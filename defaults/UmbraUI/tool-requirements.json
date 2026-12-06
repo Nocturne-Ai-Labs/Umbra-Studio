@@ -287,9 +287,9 @@
       "customNodes": [
         {
           "name": "ComfyUI-DaSiWa-Nodes",
-          "minimumCommit": "3c3fd6580e82e15143d56d6fba9ef39c86d65904",
+          "minimumCommit": "11f2c69d909468c012cdf8f6256f4eb84f83cfd3",
           "repository": "https://github.com/darksidewalker/ComfyUI-DaSiWa-Nodes",
-          "version": "0.5.51",
+          "version": "0.5.72",
           "license": "GPL-3.0",
           "webDirectory": "./js",
           "frontendAssets": [
@@ -330,9 +330,9 @@
       "customNodes": [
         {
           "name": "ComfyUI-DaSiWa-Nodes",
-          "minimumCommit": "3c3fd6580e82e15143d56d6fba9ef39c86d65904",
+          "minimumCommit": "11f2c69d909468c012cdf8f6256f4eb84f83cfd3",
           "repository": "https://github.com/darksidewalker/ComfyUI-DaSiWa-Nodes",
-          "version": "0.5.51",
+          "version": "0.5.72",
           "license": "GPL-3.0",
           "webDirectory": "./js",
           "frontendAssets": [
@@ -373,9 +373,9 @@
       "customNodes": [
         {
           "name": "ComfyUI-DaSiWa-Nodes",
-          "minimumCommit": "3c3fd6580e82e15143d56d6fba9ef39c86d65904",
+          "minimumCommit": "11f2c69d909468c012cdf8f6256f4eb84f83cfd3",
           "repository": "https://github.com/darksidewalker/ComfyUI-DaSiWa-Nodes",
-          "version": "0.5.51",
+          "version": "0.5.72",
           "license": "GPL-3.0",
           "webDirectory": "./js",
           "frontendAssets": [
@@ -638,9 +638,9 @@
         },
         {
           "name": "ComfyUI-DaSiWa-Nodes",
-          "minimumCommit": "3c3fd6580e82e15143d56d6fba9ef39c86d65904",
+          "minimumCommit": "11f2c69d909468c012cdf8f6256f4eb84f83cfd3",
           "repository": "https://github.com/darksidewalker/ComfyUI-DaSiWa-Nodes",
-          "version": "0.5.51",
+          "version": "0.5.72",
           "license": "GPL-3.0",
           "webDirectory": "./js",
           "frontendAssets": [
@@ -739,7 +739,7 @@
     },
     {
       "id": "official-dasiwa-h3-26",
-      "label": "Official DaSiWa H3 MythicAlchemy C-MMH3-33",
+      "label": "Official DaSiWa H3 MythicAlchemy C-MMH3-35",
       "workflowIds": [
         "h3-26",
         "h3-vsa"
@@ -768,9 +768,9 @@
       "customNodes": [
         {
           "name": "ComfyUI-DaSiWa-Nodes",
-          "minimumCommit": "3c3fd6580e82e15143d56d6fba9ef39c86d65904",
+          "minimumCommit": "11f2c69d909468c012cdf8f6256f4eb84f83cfd3",
           "repository": "https://github.com/darksidewalker/ComfyUI-DaSiWa-Nodes",
-          "version": "0.5.51",
+          "version": "0.5.72",
           "license": "GPL-3.0",
           "webDirectory": "./js",
           "frontendAssets": [
@@ -801,6 +801,10 @@
             {
               "path": "js/minimax_h3_tiled_upscale.js",
               "registration": "DaSiWa.H3TiledUpscaleMemoryPlanning"
+            },
+            {
+              "path": "js/h3_regenerate_widget_compat.js",
+              "registration": "DaSiWa.H3RegenerateWidgetCompat"
             }
           ],
           "requiredFrontendClasses": [
@@ -819,6 +823,7 @@
             "MiniMaxH3Cache",
             "MiniMaxH3Director",
             "MiniMaxH3DirectorGuide",
+            "DaSiWaH3HiResRegenerate",
             "DaSiWaH3TiledUpscale",
             "DaSiWa_RTX_FrameGeneration",
             "DaSiWaH3ContinuitySegmentPrepare",
@@ -839,9 +844,9 @@
           ]
         }
       ],
-      "sourceSha256": "cba462ef659ebb9c61d6a62f954164ece0b4b293220e5cdbad747b5ba79a1502",
-      "sourceCommit": "43bc259f14bdcc790d10234a53321b1c1011c29c",
-      "notes": "Load the pinned original in native ComfyUI. All serialized classes and frontend assets remain required even for currently bypassed stages; no adapted fallback. Model assets and GPU execution are separate readiness gates. C-MMH3-33 uses continuity segment prepare/decode for full-timeline and segment-only exports. DaSiWa 0.5.28 is the minimum for sample-exact Opus segment export. The h3-26 storage key is retained; source hashes invalidate captures from previous revisions."
+      "sourceSha256": "686009dcde667a69d75de01b8c6cc73a454d21d9b8e37918af209ad8a08ea684",
+      "sourceCommit": "7fbf5ca233fa2253bb0b9329ce3072b5c2da6f2a",
+      "notes": "Load the pinned original in native ComfyUI. All serialized classes and frontend assets remain required even for currently bypassed stages; no adapted fallback. Model assets and GPU execution are separate readiness gates. C-MMH3-35 uses continuity segment prepare/decode for full-timeline and segment-only exports. Hi-Res Regenerate is optional and needs a native H3 refiner LoRA. The reviewed node pack repairs legacy refiner widget ordering. The h3-26 storage key is retained; source hashes invalidate captures from previous revisions."
     },
     {
       "id": "official-dasiwa-ltx23-50",
@@ -886,9 +891,9 @@
       "customNodes": [
         {
           "name": "ComfyUI-DaSiWa-Nodes",
-          "minimumCommit": "3c3fd6580e82e15143d56d6fba9ef39c86d65904",
+          "minimumCommit": "11f2c69d909468c012cdf8f6256f4eb84f83cfd3",
           "repository": "https://github.com/darksidewalker/ComfyUI-DaSiWa-Nodes",
-          "version": "0.5.51",
+          "version": "0.5.72",
           "license": "GPL-3.0",
           "webDirectory": "./js",
           "frontendAssets": [

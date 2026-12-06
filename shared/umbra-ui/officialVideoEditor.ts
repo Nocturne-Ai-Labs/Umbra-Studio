@@ -100,7 +100,7 @@ const PINNED_SETTING_CATEGORIES: Record<number, Record<string, OfficialVideoSett
   1512: {
     sampler_name: 'sampling', scheduler: 'sampling', steps: 'sampling', shift_video: 'sampling', shift_audio: 'sampling',
     enabled: 'performance', enabled_1: 'performance', enabled_7: 'performance',
-    enabled_2: 'upscaling', enabled_3: 'upscaling', enabled_4: 'upscaling', enabled_5: 'upscaling', enabled_8: 'upscaling', model_name: 'upscaling', model_name_1: 'upscaling',
+    enabled_2: 'upscaling', enabled_3: 'upscaling', enabled_4: 'upscaling', enabled_5: 'upscaling', enabled_8: 'upscaling', enabled_10: 'upscaling', lora_name: 'upscaling', model_name: 'upscaling', model_name_1: 'upscaling',
     enabled_6: 'post-processing', enabled_9: 'post-processing', watermark_path: 'post-processing',
     unet_name: 'models', unet_name_1: 'models', clip_name: 'models', vae_name: 'models', vae_name_1: 'models',
   },
@@ -126,7 +126,7 @@ function settingCategory(setting: Setting): OfficialVideoSettingsCategory {
   if (setting.node.type === 'DaSiWa_ResolutionScaleCalculator') return 'resolution';
   if (setting.node.type === 'DaSiWa_LTX2LoraLoader') return 'performance';
   if (setting.node.type === 'ModelPreviewOverrideKJ') return 'preview';
-  if (['DaSiWaH3TiledUpscale', 'DaSiWa_RTX_UpscalerRefiner'].includes(setting.node.type)) return 'upscaling';
+  if (['DaSiWaH3TiledUpscale', 'DaSiWaH3HiResRegenerate', 'DaSiWa_RTX_UpscalerRefiner'].includes(setting.node.type)) return 'upscaling';
   if (setting.node.type === 'DaSiWa_RTX_FrameGeneration') return 'post-processing';
   if (setting.node.type === 'LTXDirectorGuide') return 'sampling';
   if (setting.node.type === 'DaSiWa_EnhancedVideoCombine') {
@@ -154,6 +154,7 @@ const RESOLUTION_FIELDS = ['no_scale', 'aspect_preset_when_not_image', 'custom_a
 const H3_NESTED_SETTINGS: Record<number, string> = {
   2810: 'DaSiWaH3TiledUpscale',
   2814: 'DaSiWa_RTX_FrameGeneration',
+  2819: 'DaSiWaH3HiResRegenerate',
   2528: 'DaSiWa_RTX_UpscalerRefiner',
 };
 const LTX_GUIDE_FIELDS = ['ic_lora_name', 'ic_lora_strength'];
@@ -173,6 +174,16 @@ function workflow(source: unknown, id: OfficialVideoWorkflowId): OfficialVideoEd
   // Older H3 exports predate these append-only Enhanced Upscale widgets.
   // Match the native widget order on the editable copy.
   for (const node of allNodes(result)) {
+    if (node.id === 2819 && node.type === 'DaSiWaH3HiResRegenerate' && !Object.hasOwn(node.widgets_values_named, 'temporal_chunking')) {
+      // 0.5.65 inserted temporal_chunking before denoise. Keep the native
+      // widget order so reopening the shot cannot shift the sharpness or strength.
+      const { spatial_tiling, denoise, upscale_sharpness, ...other } = node.widgets_values_named;
+      const named = { ...other, spatial_tiling, temporal_chunking: true, denoise, upscale_sharpness,
+        temporal_join: 'crossfade', tile_references: 'full', tile_memory_estimate: true,
+        weight_residency: 'auto', max_resident_gb: 0, refine_start: 0.6 };
+      node.widgets_values_named = named;
+      node.widgets_values = Object.values(named);
+    }
     if (node.id !== 2810 || node.type !== 'DaSiWaH3TiledUpscale') continue;
     for (const [name, fallback] of Object.entries({ enforce_memory_budget: true, memory_reserve_pct: 5, upscale_sharpness: 1 })) {
       if (!Object.hasOwn(node.widgets_values_named || {}, name)) {

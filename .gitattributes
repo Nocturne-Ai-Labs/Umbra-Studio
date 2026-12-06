@@ -10,6 +10,7 @@
 *.db binary
 *.sqlite binary
 setup/DaSiWaForgeCompute.patch text eol=lf whitespace=-blank-at-eol
+setup/DaSiWaForgeCompute.modular.0.5.72.patch text eol=lf whitespace=-blank-at-eol
 setup/DaSiWaForgeCompute.legacy.patch text eol=lf whitespace=-blank-at-eol
 # Preserve upstream OFL license whitespace without flagging it as source formatting.
 frontend/public/assets/manga-fonts/*-OFL.txt whitespace=-blank-at-eol

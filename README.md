@@ -143,10 +143,10 @@ managed ComfyUI, installed nodes, and models.
 ### Official H3 and LTX video workflows
 
 Video defaults to **DaSiWa only**, using the bundled, pinned workflows
-**MiniMax H3 MythicAlchemy C-MMH3-33** and **LTX OmniForge C-LTX23-51**.
+**MiniMax H3 MythicAlchemy C-MMH3-35** and **LTX OmniForge C-LTX23-51**.
 The H3 original and the LTX workflow with Umbra’s model-loader repair are under
 [`defaults/PowerPrompter/Official Workflows/DaSiWa`](defaults/PowerPrompter/Official%20Workflows/DaSiWa/PROVENANCE.md).
-Both use ComfyUI’s native serializer. Recreate existing LTX captures after updating.
+Both use ComfyUI’s native serializer. Recreate existing LTX captures after updating. Update the official DaSiWa bundle in **Umbra Setup → Advanced → Tools** and restart ComfyUI. Open your H3 project and generate a shot to capture the updated workflow. H3’s optional **Hi-Res Regenerate** controls are under **Mid-generation → Upscaling** and require a native H3 refiner LoRA.
 
 The separate **Longshot Studio** option embeds the original interface by
 [r34vtraining and contributors](https://github.com/r34vtraining/Longshot_Studio).

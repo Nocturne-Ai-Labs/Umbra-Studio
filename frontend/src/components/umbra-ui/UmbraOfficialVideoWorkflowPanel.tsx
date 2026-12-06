@@ -25,7 +25,7 @@ import { useDaSiWaActive } from './UmbraCommunityVideo';
 import { UmbraOfficialVideoEditor } from './UmbraOfficialVideoEditor';
 import { configureOfficialH3DirectorSettings, hasOfficialH3Continuity } from '../../../../shared/umbra-ui/officialH3Director';
 import { configureOfficialLtxDirectorSettings } from '../../../../shared/umbra-ui/officialLtxDirector';
-import { serializeOfficialVideoLoraStack, validateOfficialVideoLoraChoices } from '../../../../shared/umbra-ui/officialVideoLora';
+import { readOfficialVideoLoraChoices, serializeOfficialVideoLoraStack, validateOfficialVideoLoraChoices } from '../../../../shared/umbra-ui/officialVideoLora';
 import { readOfficialVideoReferenceDimensions } from '@/lib/umbraOfficialVideoMediaHandoff';
 import { clearPendingUmbraUiMediaHandoff, normalizeUmbraUiMediaHandoff, UMBRA_UI_MEDIA_HANDOFF_EVENT, UMBRA_UI_MEDIA_HANDOFF_KEY, type UmbraUiMediaHandoff } from '@/lib/umbraUiMediaHandoff';
 
@@ -362,8 +362,16 @@ export function UmbraOfficialVideoWorkflowPanel({ phoneMode = false, active = tr
     if (!selected || !editor) throw new Error('The official video editor is still loading.');
     if (mobileInputError) throw new Error(mobileInputError);
     setBusy('opening');
-    if (editor.draft.loraStack) validateOfficialVideoLoraChoices(editor.draft.loraStack, nodeCatalog);
     const preparedDraft = await prepareOfficialVideoResolution({ ...(studio.project && activeShot ? projectGenerationDraft(studio.project, activeShot) : phoneMode ? mobileOfficialVideoDraft(selected.id, editor.draft) : editor.draft), saveLastFrame: editor.draft.saveLastFrame !== false }, selected.id);
+    if (preparedDraft.loraStack?.some(row => row.on && row.lora !== 'None')) {
+      let catalog = nodeCatalog;
+      if (!readOfficialVideoLoraChoices(catalog)) {
+        const response = await fetch('/comfy/object_info/DaSiWa_LTX2LoraLoader', { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+        if (!response.ok) throw new Error('Could not check installed LoRAs. Reconnect ComfyUI and retry.');
+        catalog = await response.json();
+      }
+      validateOfficialVideoLoraChoices(preparedDraft.loraStack, catalog);
+    }
     if (!mountedRef.current) throw new Error('The video workspace was closed.');
     if (selected.id === 'h3-26' && hasOfficialH3Continuity(preparedDraft.h3)) {
       if (preparedDraft.resolution?.mode === 'workflow') throw new Error('Continuity needs a fixed source canvas. Use Match source settings, or choose Fixed pixels before continuing.');
@@ -471,7 +479,7 @@ export function UmbraOfficialVideoWorkflowPanel({ phoneMode = false, active = tr
               }
               setSelectedId(item.id); setCaptured(null); setActionError(''); setStatus('');
             })()} className={cn('min-w-0 rounded border p-3 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--umbra-accent)] disabled:opacity-50', selectedId === item.id ? 'border-[var(--umbra-accent)] bg-[color-mix(in_srgb,var(--umbra-accent)_8%,transparent)]' : 'border-white/10 bg-black/15 hover:bg-white/5')}>
-              <span data-i18n-skip="" className="block break-words text-xs font-bold">{item.name}</span><span className="mt-1 block text-[10px] text-zinc-400">{item.id === 'h3-vsa' ? 'Requires Turbo LoRA + Sparse Attention / CUDA' : item.id === 'h3-26' ? 'C-MMH3-33' : 'C-LTX23-51'} · {item.readiness.ready ? 'Ready' : 'Setup required'}</span>
+              <span data-i18n-skip="" className="block break-words text-xs font-bold">{item.name}</span><span className="mt-1 block text-[10px] text-zinc-400">{item.id === 'h3-vsa' ? 'Requires Turbo LoRA + Sparse Attention / CUDA' : item.id === 'h3-26' ? 'C-MMH3-35' : 'C-LTX23-51'} · {item.readiness.ready ? 'Ready' : 'Setup required'}</span>
             </button>)}
           </div>
           {selected ? <section className="space-y-3 border-b border-white/10 pb-3" aria-label="Selected official workflow">
@@ -479,6 +487,7 @@ export function UmbraOfficialVideoWorkflowPanel({ phoneMode = false, active = tr
             {!selected.readiness.ready ? <div role="status" data-official-readiness-blocked="" className="space-y-1 text-xs text-amber-200"><h4 className={labelClass}>Setup required</h4>{selected.readiness.issues.map((issue, index) => <p key={`${index}:${issue}`} className="break-words">{issue}</p>)}</div> : null}
             <div className="space-y-2 text-xs text-zinc-400">
               <p>{remoteClient ? 'Open Umbra Setup on the host PC.' : 'Open Umbra Setup to install or update this workflow’s requirements.'} Use <strong>Advanced → Tools</strong> for the {selected.id === 'h3-vsa' ? 'Official DaSiWa H3 and Turbo + Sparse Attention bundles' : 'selected DaSiWa bundle'} and <strong>Advanced → Models</strong> for {selected.id === 'ltx23-50' ? 'LTX-2.3 Video support files' : selected.id === 'h3-vsa' ? 'MiniMax H3 Reference Video and Turbo + Sparse Attention weights' : 'MiniMax H3 Video'}. Restart ComfyUI after updating nodes, then select Check readiness.</p>
+              {selected.id === 'h3-26' ? <p>For optional Hi-Res Regenerate, place a native H3 refiner LoRA in <code>ComfyUI/models/loras</code> and select it under Mid-generation → Upscaling.</p> : null}
               {selected.id !== 'ltx23-50' ? <p>For local text-only prompting, select <strong>DaSiWa H3 Prompt Forge Model (Optional)</strong> in Models.</p> : null}
               {!remoteClient ? <div className="flex flex-wrap gap-2">
                 <button type="button" className={buttonClass} onClick={() => void openSetup('tools')}><Wrench size={13} />Open Setup Tools</button>

@@ -115,9 +115,9 @@ requiring a host Node installation.
 | Umbra Remote | Tailscale installed and signed in on the host and client; Tailscale Serve is recommended for HTTPS. |
 | Video generation | ComfyUI, compatible video models/custom nodes, sufficient VRAM, and video encode/decode support. |
 
-The default official H3 C-MMH3-33 and LTX C-LTX23-51 workflows have explicit
+The default official H3 C-MMH3-35 and LTX C-LTX23-51 workflows have explicit
 dependencies in `defaults/UmbraUI/tool-requirements.json`. Their reviewed baseline
-is ComfyUI 0.38.0 with frontend 1.53.6 and DaSiWa 0.5.51, plus the declared
+is ComfyUI 0.38.0 with frontend 1.53.6 and DaSiWa 0.5.72, plus the declared
 provider suites and frontend assets. Setup repairs these through
 the existing managed installer after a dependency-plan review. Local conflicts,
 busy runtimes and unverified shutdowns hold the repair.
@@ -126,7 +126,9 @@ In Video Studio, open **Workflow & setup** and choose **Open Setup Tools** or
 **Open Setup Models**. In Umbra Setup, use **Advanced → Tools** to install or
 update the selected Official DaSiWa bundle, then **Advanced → Models** for the
 MiniMax H3 Video or LTX-2.3 Video support files. For H3 reference workflows, also
-select **MiniMax H3 Reference Video**. The experimental sparse-attention workflow
+select **MiniMax H3 Reference Video**. For the optional **Hi-Res Regenerate** stage,
+place a converted native H3 refiner LoRA in `ComfyUI/models/loras` and select it
+in Video Studio under **Mid-generation → Upscaling**. The experimental sparse-attention workflow
 also needs the **H3 REF2VA Turbo + Sparse Attention (Experimental)** entries in
 both Tools and Models. LTX-2.3 needs a compatible transformer from Model Manager.
 For local text-only H3 prompting, Models also offers the optional

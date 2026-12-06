@@ -8,7 +8,7 @@ Model weights and custom node packages retain their own licenses and are not inc
 
 | Local file | Upstream path | Upstream Git blob SHA | Bundled SHA-256 |
 | --- | --- | --- | --- |
-| h3-26.json | C-MMH3/DaSiWa MiniMaxH3 MythicAlchemy C-MMH3-33.json | 7fe62bad2369bc7e43348571c4450f9e31021fce | cba462ef659ebb9c61d6a62f954164ece0b4b293220e5cdbad747b5ba79a1502 |
+| h3-26.json | C-MMH3/DaSiWa MiniMaxH3 MythicAlchemy C-MMH3-35.json | 2e9cef65616924634defbdf921eb42570fa0792a | 686009dcde667a69d75de01b8c6cc73a454d21d9b8e37918af209ad8a08ea684 |
 | ltx23-50.json | C-LTX23/DaSiWa LTX OmniForge C-LTX23-51.json | 8bb00011ce0db6fcc215c356a94538678f693e10 | 11dd7a6497511848c8c8029dac0ad1b2538404efc6683bd329e99e947472dd47 |
 
 These are editable ComfyUI graphs with subgraphs and upstream custom widgets.
@@ -35,3 +35,7 @@ Umbra removed one malformed connection record and restored the two missing links
 from the Model Loader subgraph’s format selectors to its native If/Else Switch
 nodes. The repaired links use IDs 8199 and 8200. The ltx23-50 storage key remains
 stable for saved projects. Existing API captures require refreshing.
+
+H3 updated 2026-12-06 to the original C-MMH3-35 from commit 7fbf5ca233fa2253bb0b9329ce3072b5c2da6f2a.
+Hi-Res Regenerate is optional and uses a native H3 refiner LoRA. The experimental
+Turbo + Sparse Attention graph keeps its separately pinned C-MMH3-33 base.

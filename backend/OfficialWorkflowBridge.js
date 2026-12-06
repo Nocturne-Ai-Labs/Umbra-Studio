@@ -20,10 +20,19 @@
   const sortedIds = values => [...new Set(values || [])].sort((a, b) => String(a).localeCompare(String(b)));
   // graphToPrompt compresses unlabeled, unconnected widget slots in its UI
   // result. Compare the same representation while retaining all linked slots.
-  const nativeInputs = (values, type) => (values || []).filter(input =>
-    !(input.widget && input.link === null && !input.label)
-    // The pinned KJNodes adds this optional slot to older H3 workflows.
-    && !(type === 'ModelPreviewOverrideKJ' && input.name === 'audio_vae' && input.type === 'VAE' && input.link == null));
+  const nativeInputs = (values, type) => {
+    const ports = (values || []).filter(input =>
+      !(input.widget && input.link === null && !input.label)
+      // The pinned KJNodes adds this optional slot to older H3 workflows.
+      && !(type === 'ModelPreviewOverrideKJ' && input.name === 'audio_vae' && input.type === 'VAE' && input.link == null));
+    // The native frontend reorders sockets on these nodes. Each link still
+    // resolves through its original slot to the same uniquely named input.
+    if (['ComfyMathExpression', 'DaSiWaH3TiledUpscale', 'DaSiWaH3HiResRegenerate', 'DaSiWa_EnhancedVideoCombine'].includes(type)
+      && new Set(ports.map(port => port.name)).size === ports.length) {
+      ports.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return ports;
+  };
   const nodeId = value => {
     if (typeof value === 'string' && value.length > 0 && value.length <= 128) return value;
     if (typeof value === 'number' && Number.isSafeInteger(value)) return value;

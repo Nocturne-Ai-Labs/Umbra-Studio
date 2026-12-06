@@ -11,7 +11,7 @@ type Node = { class_type: string; inputs: Record<string, unknown>; _meta?: Recor
 export type OfficialApiGraph = Record<string, Node>;
 const SOURCE_COMMIT = 'befdca4f21e5bdd671a8ebf9e6c820f5f4aa7c50';
 export const OFFICIAL_VIDEO_SOURCES = {
-  'h3-26': { name: 'DaSiWa H3 MythicAlchemy C-MMH3-33', sourceCommit: '43bc259f14bdcc790d10234a53321b1c1011c29c', family: 'minimax_h3', sha256: 'cba462ef659ebb9c61d6a62f954164ece0b4b293220e5cdbad747b5ba79a1502', path: 'C-MMH3/DaSiWa MiniMaxH3 MythicAlchemy C-MMH3-33.json' },
+  'h3-26': { name: 'DaSiWa H3 MythicAlchemy C-MMH3-35', sourceCommit: '7fbf5ca233fa2253bb0b9329ce3072b5c2da6f2a', family: 'minimax_h3', sha256: '686009dcde667a69d75de01b8c6cc73a454d21d9b8e37918af209ad8a08ea684', path: 'C-MMH3/DaSiWa MiniMaxH3 MythicAlchemy C-MMH3-35.json' },
   'h3-vsa': { name: 'H3 REF2VA Turbo + Sparse Attention (Experimental)', sourceCommit: '43bc259f14bdcc790d10234a53321b1c1011c29c', family: 'minimax_h3', sha256: 'a59c255e51385f7ee81efae08712113b9f1a9408374493ecae02aaa9e38f8623', path: 'C-MMH3/DaSiWa MiniMaxH3 MythicAlchemy C-MMH3-33.json' },
   'ltx23-50': { name: 'DaSiWa LTX OmniForge C-LTX23-51', sourceCommit: SOURCE_COMMIT, family: 'ltx23', sha256: '11dd7a6497511848c8c8029dac0ad1b2538404efc6683bd329e99e947472dd47', path: 'C-LTX23/DaSiWa LTX OmniForge C-LTX23-51.json' },
 } as const;
@@ -26,10 +26,19 @@ export function officialUiTopology(document: any): string {
   let count = 0;
   // Native frontend1.53.6 removes only unlabeled, unconnected widget slots in
   // result.workflow. Normalize that representation without changing the graph.
-  const nativeInputs = (values: any[] = [], type = '') => (values || []).filter(input =>
-    !(input.widget && input.link === null && !input.label)
-    // The pinned KJNodes adds this optional slot to older H3 workflows.
-    && !(type === 'ModelPreviewOverrideKJ' && input.name === 'audio_vae' && input.type === 'VAE' && input.link == null));
+  const nativeInputs = (values: any[] = [], type = '') => {
+    const ports = (values || []).filter(input =>
+      !(input.widget && input.link === null && !input.label)
+      // The pinned KJNodes adds this optional slot to older H3 workflows.
+      && !(type === 'ModelPreviewOverrideKJ' && input.name === 'audio_vae' && input.type === 'VAE' && input.link == null));
+    // The native frontend reorders sockets on these nodes. Each link still
+    // resolves through its original slot to the same uniquely named input.
+    if (['ComfyMathExpression', 'DaSiWaH3TiledUpscale', 'DaSiWaH3HiResRegenerate', 'DaSiWa_EnhancedVideoCombine'].includes(type)
+      && new Set(ports.map(port => port.name)).size === ports.length) {
+      ports.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    return ports;
+  };
   const id = (value: unknown) => { if ((typeof value === 'string' && value.length > 0 && value.length <= 128) || (typeof value === 'number' && Number.isSafeInteger(value))) return String(value); throw new Error('Official workflow contains an invalid node or link ID.'); };
   const ids = (values?: unknown[] | null) => [...new Set((values || []).map(id))].sort();
   const ports = (values: any[] = [], boundary = false) => (values || []).map(port => {
@@ -346,7 +355,7 @@ export class OfficialVideoWorkflowService {
           if (!choices?.includes(file)) issues.push(`Required experimental weight missing: ${file}. Install H3 REF2VA Turbo + Sparse Attention in Setup.`);
         }
       }
-      return { id, ...definition, sourceUrl: `https://github.com/darksidewalker/dasiwa-comfyui-workflows/blob/${definition.sourceCommit}/${encodeURI(definition.path)}`, sourceCommit: definition.sourceCommit, license: 'GPL-3.0', nodeTypes, requiredRuntimeNodes: runtimeTypes, readiness: { ready: issues.length === 0, issues }, qualification: id === 'h3-vsa' ? 'Umbra adaptation of DaSiWa with Kablex Ref2VA-VSA (Apache-2.0). Requires Turbo LoRA, VSA gate and CUDA sol_attn; Short Director GPU render verified on RTX 4090; other hardware and extended modes remain unqualified.' : 'GPU execution and quality are unverified.' };
+      return { id, ...definition, sourceUrl: `https://github.com/darksidewalker/dasiwa-comfyui-workflows/blob/${definition.sourceCommit}/${encodeURI(definition.path)}`, sourceCommit: definition.sourceCommit, license: 'GPL-3.0', nodeTypes, requiredRuntimeNodes: runtimeTypes, readiness: { ready: issues.length === 0, issues }, qualification: id === 'h3-vsa' ? 'Umbra adaptation of DaSiWa with Kablex Ref2VA-VSA (Apache-2.0). Requires Turbo LoRA, VSA gate and CUDA sol_attn; Short Director GPU render verified on RTX 4090; other hardware and extended modes remain unqualified.' : id === 'h3-26' ? 'Short REF2VA timeline render and Results playback verified on RTX 4090.' : 'GPU execution and quality are unverified.' };
     }));
   }
   async importNativeExports(id: OfficialVideoWorkflowId, payload: any, objectInfo: Record<string, any> | null) {

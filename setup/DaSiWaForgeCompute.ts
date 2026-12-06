@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 
 const patchPath = join(import.meta.dir, 'DaSiWaForgeCompute.patch');
 const modularPatchPath = join(import.meta.dir, 'DaSiWaForgeCompute.modular.patch');
-const reviewedPatches = [patchPath, modularPatchPath];
+const currentModularPatch = 'DaSiWaForgeCompute.modular.0.5.72.patch';
+const reviewedPatches = [join(import.meta.dir, currentModularPatch), patchPath, modularPatchPath];
 const legacyPatchPath = join(import.meta.dir, 'DaSiWaForgeCompute.legacy.patch');
 const previousPatchPath = join(import.meta.dir, 'DaSiWaForgeCompute.previous.patch');
 const previousModularPatchPath = join(import.meta.dir, 'DaSiWaForgeCompute.modular.previous.patch');
@@ -12,7 +13,7 @@ const previousPatches = [previousModularPatchPath, previousPatchPath, legacyPatc
 
 export function reviewedDaSiWaForgePatchNames(requiredPatch: string): string[] {
     return requiredPatch === 'DaSiWaForgeCompute.patch'
-        ? [requiredPatch, 'DaSiWaForgeCompute.modular.patch']
+        ? [requiredPatch, 'DaSiWaForgeCompute.modular.patch', currentModularPatch]
         : [requiredPatch];
 }
 
