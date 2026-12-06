@@ -570,7 +570,8 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
     refreshVideoJobs,
     clearVideoJobs,
     generationPreview,
-    latestSavedImage,
+    imagePreviewPrompt,
+    recentSavedImages,
     skipActiveUmbraJob,
     stopAllUmbraJobs,
     queueImage,
@@ -2660,16 +2661,18 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
       });
     }
     return () => controller.abort();
-  }, [queueConnected, img2imgReplacementIntentRevision, latestSavedImage, queueSummary.completed, queueSummary.failed, queueSummary.canceled, replaceQueuedImg2ImgSource, showToast]);
+  }, [queueConnected, img2imgReplacementIntentRevision, recentSavedImages, queueSummary.completed, queueSummary.failed, queueSummary.canceled, replaceQueuedImg2ImgSource, showToast]);
 
   const previewProgress = generationPreview?.maxStep
     ? Math.max(0, Math.min(1, generationPreview.step / generationPreview.maxStep))
     : 0;
-  const { showingLivePreview, imagePreviewUrl, imagePreviewIsNsfw } = selectUmbraUiImagePreviewState(
-    queueSummary,
+  const { showingLivePreview, imagePreviewUrl, imagePreviewIsNsfw, saved: latestSavedImage } = selectUmbraUiImagePreviewState(
+    imagePreviewPrompt,
     generationPreview,
-    latestSavedImage,
+    recentSavedImages,
   );
+  const previewOwner = imagePreviewPrompt ?? latestSavedImage;
+  const imagePreviewKey = previewOwner && `${previewOwner.requestId}:${previewOwner.promptIndex}:${previewOwner.promptId}`;
   const samplerOptions = modelCatalog.samplers.length > 0
     ? modelCatalog.samplers
     : ['er_sde', 'euler', 'dpmpp_2m_sde'];
@@ -3865,6 +3868,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
               {imagePreviewUrl ? (
                 <img
                   data-umbra-nsfw-media={imagePreviewIsNsfw ? '' : undefined}
+                  key={imagePreviewKey}
                   src={imagePreviewUrl}
                   alt={showingLivePreview ? 'Current generation preview' : 'Latest Umbra UI output'}
                   className="h-full w-full object-contain"
@@ -3872,7 +3876,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
               ) : (
                 <div className="text-center text-zinc-700">
                   <ImageIcon size={28} className="mx-auto mb-2" />
-                  <div className="text-[10px] font-black uppercase tracking-[0.16em]">Waiting for output</div>
+                  <div className="text-[10px] font-black uppercase tracking-[0.16em]">{imagePreviewPrompt?.status === 'submitting' || imagePreviewPrompt?.status === 'running' ? 'Waiting for first preview' : 'Waiting for output'}</div>
                 </div>
               )}
               {imagePreviewUrl ? <NsfwPrivacyShield protectedMedia={imagePreviewIsNsfw} /> : null}

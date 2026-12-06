@@ -57,6 +57,7 @@ import {
   UMBRA_LTX_EXTENDED_MAX_TOTAL_SECONDS,
   type UmbraLtxExtendedSequenceMetadata,
 } from '../../../../shared/umbra-ui/videoExtension';
+import { currentImagePreviewPrompt, rememberSavedImage } from '@/lib/umbraUiImagePreviewState';
 import { resolveUmbraUiQueueControlTargets } from '@/lib/umbraUiQueueControls';
 import type { UmbraImageQueueOptions, UmbraQueuePlacement } from '../../../../shared/umbra-ui/imageQueueTypes';
 export type { UmbraImageQueueOptions, UmbraQueuePlacement } from '../../../../shared/umbra-ui/imageQueueTypes';
@@ -711,7 +712,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     [queueSnapshot],
   );
   const [generationPreview, setGenerationPreview] = React.useState<UmbraGenerationPreview | null>(null);
-  const [latestSavedImage, setLatestSavedImage] = React.useState<UmbraSavedImage | null>(null);
+  const [recentSavedImages, setRecentSavedImages] = React.useState<UmbraSavedImage[]>([]);
   const [videoJobs, setVideoJobs] = React.useState<UmbraVideoReviewJob[]>([]);
   const [videoJobsLoading, setVideoJobsLoading] = React.useState(true);
   const [videoJobsError, setVideoJobsError] = React.useState('');
@@ -1037,6 +1038,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
       const current = wsRef.current;
       if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) return;
 
+      let lastSnapshot: QueueSnapshot | null = null;
       const ws = new WebSocket(createPrompterWsUrl());
       wsRef.current = ws;
       ws.onopen = () => {
@@ -1087,6 +1089,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
               }
             }
           }
+          lastSnapshot = snapshot;
           setQueueSnapshot(snapshot);
           void refreshVideoJobs();
           return;
@@ -1186,6 +1189,12 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
           if (!requestId || !isUmbraUiImageMediaEvent(
             payload, ownedRequestIdsRef.current.has(requestId), ownedRequestKindsRef.current.get(requestId),
           )) return;
+          const promptIndex = toFiniteInteger(payload?.promptIndex, 0, 0, Number.MAX_SAFE_INTEGER);
+          const promptId = String(payload?.promptId || '').trim();
+          const knownPrompt = lastSnapshot?.requests.find((request) => request.requestId === requestId)
+            ?.prompts.find((prompt) => prompt.promptIndex === promptIndex);
+          if (knownPrompt && (['completed', 'failed', 'canceled', 'interrupted'].includes(knownPrompt.status)
+            || (promptId && knownPrompt.promptId && promptId !== knownPrompt.promptId))) return;
           const imageDataUrl = String(payload?.imageDataUrl || '').trim();
           if (!imageDataUrl.startsWith('data:image/')) return;
           setGenerationPreview({
@@ -1194,8 +1203,8 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
               || classifyUmbraPrompt(ownedRequestPromptsRef.current.get(requestId)?.[Number(payload?.promptIndex) || 0]) === 'nsfw'
               ? 'nsfw' : 'normal',
             requestId,
-            promptIndex: toFiniteInteger(payload?.promptIndex, 0, 0, Number.MAX_SAFE_INTEGER),
-            promptId: String(payload?.promptId || '').trim(),
+            promptIndex,
+            promptId,
             imageDataUrl,
             step: toFiniteInteger(payload?.step, 0, 0, Number.MAX_SAFE_INTEGER),
             maxStep: toFiniteInteger(payload?.maxStep, 0, 0, Number.MAX_SAFE_INTEGER),
@@ -1257,6 +1266,8 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
           const image = outputs.find((entry) => {
             if (!entry || typeof entry !== 'object') return false;
             const source = entry as Record<string, unknown>;
+            if (source.type === 'input' || source.type === 'temp') return false;
+            if (!(source.fullpath || source.fullPath || source.path)) return false;
             const filename = String(source.filename || source.name || '').trim();
             const mediaKind = String(source.mediaKind || '').trim().toLowerCase();
             return /\.(?:avif|bmp|gif|jpe?g|png|tiff?|webp)$/i.test(filename) || mediaKind === 'images';
@@ -1268,7 +1279,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
           const path = String(image.fullpath || image.fullPath || image.path || '').trim();
           if (!path) return;
           const name = String(image.filename || image.name || path.replace(/\\/g, '/').split('/').pop() || 'Umbra UI output').trim();
-          setLatestSavedImage({
+          const saved: UmbraSavedImage = {
             privacyClass: classifyUmbraMediaMetadata(image) === 'nsfw'
               || classifyUmbraMediaMetadata(payload) === 'nsfw'
               || classifyUmbraPrompt(ownedRequestPromptsRef.current.get(requestId)?.[Number(payload?.promptIndex) || 0]) === 'nsfw'
@@ -1278,12 +1289,13 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
             promptId: String(payload?.promptId || '').trim(),
             name,
             path,
-            imageUrl: `/api/fs/image?${new URLSearchParams({ path }).toString()}`,
+            imageUrl: `/api/fs/image?${new URLSearchParams({ path, generation: String(payload.promptId || `${requestId}:${payload.promptIndex ?? 0}`) })}`,
             ...(typeof image.filename === 'string' && ['output', 'temp', 'input'].includes(String(image.type)) ? {
               comfyViewUrl: `/comfy/view?${new URLSearchParams({ filename: image.filename, subfolder: String(image.subfolder || ''), type: String(image.type) }).toString()}`,
             } : {}),
             updatedAt: Date.now(),
-          });
+          };
+          setRecentSavedImages((recent) => rememberSavedImage(recent, saved));
           window.dispatchEvent(new CustomEvent('umbra:umbra-ui-output-refresh'));
           return;
         }
@@ -1459,6 +1471,9 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     });
   }, [connected, refreshLoraCatalog, videoModelCatalog.loras]);
 
+  const imagePreviewPrompt = React.useMemo(
+    () => currentImagePreviewPrompt(queueSnapshot, ownedRequestKindsRef.current), [queueSnapshot],
+  );
   const queueSummary = React.useMemo(() => summarizeQueue(queueSnapshot), [queueSnapshot]);
 
   const sendQueueControl = React.useCallback((
@@ -2301,7 +2316,9 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     refreshVideoJobs,
     clearVideoJobs,
     generationPreview,
-    latestSavedImage,
+    imagePreviewPrompt,
+    recentSavedImages,
+    latestSavedImage: recentSavedImages[0] ?? null,
     skipActiveUmbraJob,
     stopAllUmbraJobs,
     cancelOwnedImage,
