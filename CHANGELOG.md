@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.91.14 - 2026-12-06
+
+### Generation preview
+
+- The image preview follows the current queue item from its first sampling frame to its saved output. Late frames, retried prompts, and clearing queue history no longer switch the viewport back to an earlier image.
+- Deleting a displayed output clears the desktop viewport and mobile thumbnail. Undo Trash restores the preview when the original file returns. IMG2IMG, Inpaint, Batch, and Upscale check that the displayed output is still available before opening it.
+
+### Video Studio
+
+- Updated the bundled MiniMax H3 MythicAlchemy workflow to C-MMH3-35 and DaSiWa node support to 0.5.72. Fixed native workflow capture when ComfyUI reorders named inputs and repaired Prompt Forge setup for this node version.
+- To update the nodes, open **Umbra Setup → Advanced → Tools**, update the official DaSiWa bundle, then restart ComfyUI once its queue is idle. Optional **Hi-Res Regenerate** is under **Mid-generation → Upscaling** and requires a compatible native H3 refiner LoRA.
+
 ## v0.91.13 - 2026-11-21
 
 ### TL;DR - Setup After Updating
