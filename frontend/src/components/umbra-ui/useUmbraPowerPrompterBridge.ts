@@ -57,7 +57,7 @@ import {
   UMBRA_LTX_EXTENDED_MAX_TOTAL_SECONDS,
   type UmbraLtxExtendedSequenceMetadata,
 } from '../../../../shared/umbra-ui/videoExtension';
-import { currentImagePreviewPrompt, rememberSavedImage } from '@/lib/umbraUiImagePreviewState';
+import { imagePreviewQueueState, recordImagePreviewCompletion, rememberSavedImage } from '@/lib/umbraUiImagePreviewState';
 import { resolveUmbraUiQueueControlTargets } from '@/lib/umbraUiQueueControls';
 import type { UmbraImageQueueOptions, UmbraQueuePlacement } from '../../../../shared/umbra-ui/imageQueueTypes';
 export type { UmbraImageQueueOptions, UmbraQueuePlacement } from '../../../../shared/umbra-ui/imageQueueTypes';
@@ -246,6 +246,7 @@ export interface UmbraGenerationPreview {
 }
 
 export interface UmbraSavedImage {
+  ppuid?: string;
   privacyClass: UmbraPrivacyClass;
   requestId: string;
   promptIndex: number;
@@ -712,6 +713,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     [queueSnapshot],
   );
   const [generationPreview, setGenerationPreview] = React.useState<UmbraGenerationPreview | null>(null);
+  const [imageQueue, setImageQueue] = React.useState<ReturnType<typeof imagePreviewQueueState>>({ target: null, completed: null });
   const [recentSavedImages, setRecentSavedImages] = React.useState<UmbraSavedImage[]>([]);
   const [videoJobs, setVideoJobs] = React.useState<UmbraVideoReviewJob[]>([]);
   const [videoJobsLoading, setVideoJobsLoading] = React.useState(true);
@@ -1071,6 +1073,10 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
             ownedRequestIdsRef.current.add(request.requestId);
             const kind = snapshotKinds.get(request.requestId);
             if (kind) ownedRequestKindsRef.current.set(request.requestId, kind);
+            else {
+              const ownedKind = ownedRequestKindsRef.current.get(request.requestId);
+              if (ownedKind) snapshotKinds.set(request.requestId, ownedKind);
+            }
             if (request.prompts.length > 0) {
               const prompts: string[] = [];
               for (const prompt of request.prompts) prompts[prompt.promptIndex] = prompt.prompt;
@@ -1089,6 +1095,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
               }
             }
           }
+          setImageQueue((previous) => imagePreviewQueueState(snapshot, snapshotKinds, previous.completed));
           lastSnapshot = snapshot;
           setQueueSnapshot(snapshot);
           void refreshVideoJobs();
@@ -1280,6 +1287,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
           if (!path) return;
           const name = String(image.filename || image.name || path.replace(/\\/g, '/').split('/').pop() || 'Umbra UI output').trim();
           const saved: UmbraSavedImage = {
+            ppuid: typeof image.ppuid === 'string' ? image.ppuid : undefined,
             privacyClass: classifyUmbraMediaMetadata(image) === 'nsfw'
               || classifyUmbraMediaMetadata(payload) === 'nsfw'
               || classifyUmbraPrompt(ownedRequestPromptsRef.current.get(requestId)?.[Number(payload?.promptIndex) || 0]) === 'nsfw'
@@ -1295,6 +1303,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
             } : {}),
             updatedAt: Date.now(),
           };
+          setImageQueue((previous) => recordImagePreviewCompletion(previous, saved));
           setRecentSavedImages((recent) => rememberSavedImage(recent, saved));
           window.dispatchEvent(new CustomEvent('umbra:umbra-ui-output-refresh'));
           return;
@@ -1471,9 +1480,6 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     });
   }, [connected, refreshLoraCatalog, videoModelCatalog.loras]);
 
-  const imagePreviewPrompt = React.useMemo(
-    () => currentImagePreviewPrompt(queueSnapshot, ownedRequestKindsRef.current), [queueSnapshot],
-  );
   const queueSummary = React.useMemo(() => summarizeQueue(queueSnapshot), [queueSnapshot]);
 
   const sendQueueControl = React.useCallback((
@@ -2316,7 +2322,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     refreshVideoJobs,
     clearVideoJobs,
     generationPreview,
-    imagePreviewPrompt,
+    imagePreviewPrompt: imageQueue.target,
     recentSavedImages,
     latestSavedImage: recentSavedImages[0] ?? null,
     skipActiveUmbraJob,

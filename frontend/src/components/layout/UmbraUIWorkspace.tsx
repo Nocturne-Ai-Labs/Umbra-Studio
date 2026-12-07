@@ -194,6 +194,7 @@ import {
   resolveUmbraUiHiresResizeMode,
 } from '../../../../shared/umbra-ui/pipelineTypes';
 import { UMBRA_UI_EXTRAS_TOOL_EVENT } from '@/lib/umbraUiExtrasNavigation';
+import { useSavedGenerationPreview } from '@/hooks/useSavedGenerationPreview';
 import { selectUmbraUiImagePreviewState } from '@/lib/umbraUiImagePreviewState';
 import { resolveUmbraUiImageHandoffCheckpoint, selectUmbraUiImageCheckpoint } from '@/lib/umbraUiImageCheckpointSelection';
 import {
@@ -2666,12 +2667,21 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
   const previewProgress = generationPreview?.maxStep
     ? Math.max(0, Math.min(1, generationPreview.step / generationPreview.maxStep))
     : 0;
-  const { showingLivePreview, imagePreviewUrl, imagePreviewIsNsfw, saved: latestSavedImage } = selectUmbraUiImagePreviewState(
+  const { showingLivePreview, imagePreviewUrl: selectedPreviewUrl, imagePreviewIsNsfw, saved: selectedOutput } = selectUmbraUiImagePreviewState(
     imagePreviewPrompt,
     generationPreview,
     recentSavedImages,
   );
-  const previewOwner = imagePreviewPrompt ?? latestSavedImage;
+  const outputFile = useSavedGenerationPreview(selectedOutput, activeWorkspace === 'umbraui' && (activeMode === 'image' || activeMode === 'img2img'));
+  const verifyOutputFile = outputFile.verify;
+  const imagePreviewUrl = selectedOutput ? outputFile.src : selectedPreviewUrl;
+  const latestSavedImage = outputFile.src ? selectedOutput : null;
+  const outputUnavailable = !!selectedOutput && (outputFile.state === 'missing' || outputFile.state === 'unreadable');
+  const previewMessage = outputUnavailable
+    ? (outputFile.state === 'missing' ? 'Output is no longer at this location' : 'Could not load this output')
+    : selectedOutput ? 'Loading output'
+      : imagePreviewPrompt?.status === 'submitting' || imagePreviewPrompt?.status === 'running' ? 'Waiting for first preview' : 'Waiting for output';
+  const previewOwner = imagePreviewPrompt ?? selectedOutput;
   const imagePreviewKey = previewOwner && `${previewOwner.requestId}:${previewOwner.promptIndex}:${previewOwner.promptId}`;
   const samplerOptions = modelCatalog.samplers.length > 0
     ? modelCatalog.samplers
@@ -2837,46 +2847,30 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
   const [outputHandoffPending, setOutputHandoffPending] = React.useState(false);
   const outputHandoffBusyRef = React.useRef(false);
 
-  const sendLatestToUpscale = React.useCallback((autoStart: boolean) => {
-    if (!latestSavedImage?.path) {
-      showToast('Finish an Umbra UI image before sending it to upscale.', 'error');
-      return;
-    }
-    stageUmbraUiUpscaleHandoff({
-      path: latestSavedImage.path,
-      name: latestSavedImage.name,
-      imageUrl: latestSavedImage.imageUrl,
-      autoStart,
-    });
-    setActiveMode('extras');
-  }, [latestSavedImage, showToast]);
-
-  const sendLatestToEditor = React.useCallback(async (mode: 'img2img' | 'inpaint') => {
-    if (outputHandoffBusyRef.current) return;
-    if (!latestSavedImage?.path) {
-      showToast('Finish an Umbra UI image before opening an editor.', 'error');
-      return;
-    }
+  const sendPreviewOutput = React.useCallback(async (destination: 'img2img' | 'inpaint' | 'batch' | 'upscale') => {
+    if (outputHandoffBusyRef.current || !latestSavedImage) return;
     outputHandoffBusyRef.current = true;
     setOutputHandoffPending(true);
     try {
-      // Publish the complete handoff before opening the destination. Inpaint
-      // must not start restoring an old project while metadata is loading.
-      await stageUmbraUiMediaHandoff({
-        mode,
-        path: latestSavedImage.path,
-        originalSourcePath: latestSavedImage.path,
-        name: latestSavedImage.name,
-        imageUrl: latestSavedImage.imageUrl,
-        source: 'umbra-ui-latest-output',
-      });
+      if (!await verifyOutputFile()) return;
+      const { path, name } = latestSavedImage;
+      const imageUrl = imagePreviewUrl;
+      if (destination === 'batch' || destination === 'upscale') {
+        stageUmbraUiUpscaleHandoff({ path, name, imageUrl, autoStart: destination === 'upscale' });
+        setActiveMode('extras');
+      } else {
+        await stageUmbraUiMediaHandoff({
+          mode: destination, path, originalSourcePath: path, name, imageUrl,
+          source: 'umbra-ui-latest-output',
+        });
+      }
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Failed to open the image.', 'error');
     } finally {
       outputHandoffBusyRef.current = false;
       setOutputHandoffPending(false);
     }
-  }, [latestSavedImage, showToast]);
+  }, [latestSavedImage, imagePreviewUrl, verifyOutputFile, showToast]);
 
   const modelPickerOpen = modelPickerKind !== null || activeResourcePicker !== null;
   const activePickerItems = activeResourcePicker
@@ -3828,7 +3822,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
               ? `${queueSummary.pending} queued`
               : imagePreviewUrl
                 ? 'Latest result'
-                : 'Waiting for output'}
+                : previewMessage}
           badge={queueSummary.completed > 0 ? `${queueSummary.completed}` : undefined}
           icon={<ImageIcon size={14} />}
           thumbnailUrl={imagePreviewUrl}
@@ -3870,13 +3864,15 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                   data-umbra-nsfw-media={imagePreviewIsNsfw ? '' : undefined}
                   key={imagePreviewKey}
                   src={imagePreviewUrl}
+                  onError={selectedOutput ? outputFile.onError : undefined}
                   alt={showingLivePreview ? 'Current generation preview' : 'Latest Umbra UI output'}
                   className="h-full w-full object-contain"
                 />
               ) : (
                 <div className="text-center text-zinc-700">
                   <ImageIcon size={28} className="mx-auto mb-2" />
-                  <div className="text-[10px] font-black uppercase tracking-[0.16em]">{imagePreviewPrompt?.status === 'submitting' || imagePreviewPrompt?.status === 'running' ? 'Waiting for first preview' : 'Waiting for output'}</div>
+                  <div className="text-[10px] font-black uppercase tracking-[0.16em]">{previewMessage}</div>
+                  {outputUnavailable && <button type="button" className="mt-2 rounded border border-white/15 px-3 py-1 text-xs text-zinc-300" onClick={outputFile.retry}>Retry preview</button>}
                 </div>
               )}
               {imagePreviewUrl ? <NsfwPrivacyShield protectedMedia={imagePreviewIsNsfw} /> : null}
@@ -3957,7 +3953,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                 )}
                 <button
                   type="button"
-                  onClick={() => void sendLatestToEditor('img2img')}
+                  onClick={() => void sendPreviewOutput('img2img')}
                   disabled={!latestSavedImage?.path || outputHandoffPending}
                   className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-cyan-300/20 bg-cyan-500/[0.055] px-2.5 text-[10px] font-black uppercase tracking-[0.1em] text-cyan-100 transition-colors hover:bg-cyan-500/[0.1] disabled:cursor-not-allowed disabled:border-white/10 disabled:bg-white/[0.025] disabled:text-zinc-600"
                   title="Use the latest completed image as an IMG2IMG source"
@@ -3966,7 +3962,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                 </button>
                 <button
                   type="button"
-                  onClick={() => void sendLatestToEditor('inpaint')}
+                  onClick={() => void sendPreviewOutput('inpaint')}
                   disabled={!latestSavedImage?.path || outputHandoffPending}
                   className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-rose-300/20 bg-rose-500/[0.055] px-2.5 text-[10px] font-black uppercase tracking-[0.1em] text-rose-100 transition-colors hover:bg-rose-500/[0.1] disabled:cursor-not-allowed disabled:border-white/10 disabled:bg-white/[0.025] disabled:text-zinc-600"
                   title="Open the latest completed image in the non-destructive inpaint editor"
@@ -3975,7 +3971,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                 </button>
                 <button
                   type="button"
-                  onClick={() => sendLatestToUpscale(false)}
+                  onClick={() => void sendPreviewOutput('batch')}
                   aria-label="Add to Batch"
                   disabled={!latestSavedImage?.path || outputHandoffPending}
                   className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-white/10 bg-white/[0.025] px-2.5 text-[10px] font-black uppercase tracking-[0.1em] text-zinc-300 transition-colors hover:border-amber-300/25 hover:text-amber-100 disabled:cursor-not-allowed disabled:opacity-30"
@@ -3985,7 +3981,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                 </button>
                 <button
                   type="button"
-                  onClick={() => sendLatestToUpscale(true)}
+                  onClick={() => void sendPreviewOutput('upscale')}
                   aria-label="Upscale Now"
                   disabled={!latestSavedImage?.path || !comfyConnected || outputHandoffPending}
                   className="inline-flex h-8 items-center gap-1.5 rounded-sm border border-amber-300/25 bg-amber-500/[0.08] px-2.5 text-[10px] font-black uppercase tracking-[0.1em] text-amber-100 transition-colors hover:bg-amber-500/[0.14] disabled:cursor-not-allowed disabled:border-white/10 disabled:bg-white/[0.025] disabled:text-zinc-600"
