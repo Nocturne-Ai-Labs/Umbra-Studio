@@ -57,7 +57,7 @@ import {
   UMBRA_LTX_EXTENDED_MAX_TOTAL_SECONDS,
   type UmbraLtxExtendedSequenceMetadata,
 } from '../../../../shared/umbra-ui/videoExtension';
-import { imagePreviewQueueState, recordImagePreviewCompletion, rememberSavedImage } from '@/lib/umbraUiImagePreviewState';
+import { updateImagePreviewHistory, type ImagePreviewHistory } from '@/lib/umbraUiImagePreviewState';
 import { resolveUmbraUiQueueControlTargets } from '@/lib/umbraUiQueueControls';
 import type { UmbraImageQueueOptions, UmbraQueuePlacement } from '../../../../shared/umbra-ui/imageQueueTypes';
 export type { UmbraImageQueueOptions, UmbraQueuePlacement } from '../../../../shared/umbra-ui/imageQueueTypes';
@@ -246,6 +246,9 @@ export interface UmbraGenerationPreview {
 }
 
 export interface UmbraSavedImage {
+  revision?: string;
+  restored?: boolean;
+  savedAt?: number;
   ppuid?: string;
   privacyClass: UmbraPrivacyClass;
   requestId: string;
@@ -256,6 +259,38 @@ export interface UmbraSavedImage {
   imageUrl: string;
   comfyViewUrl?: string;
   updatedAt: number;
+}
+
+const PREVIEW_BOOKMARK = 'umbra.ui.last-generated-image.v1';
+
+function restorePreviewRecord(record: Record<string, unknown> | null) {
+  if (!record) return null;
+  const { requestId, promptIndex, promptId, path } = record;
+  const updatedAt = record.savedAt ?? record.updatedAt;
+  if (typeof requestId !== 'string' || !requestId || typeof promptId !== 'string'
+    || typeof path !== 'string' || !path || typeof promptIndex !== 'number' || !Number.isSafeInteger(promptIndex)
+    || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) return null;
+  const name = typeof record.name === 'string' ? record.name : path.replace(/\\/g, '/').split('/').pop() || 'Output';
+  const owner = { requestId, promptIndex, promptId, updatedAt, status: 'completed' };
+  const generation = promptId || `${requestId}:${promptIndex}`;
+  const image: UmbraSavedImage = { ...owner, path, name, restored: true, savedAt: updatedAt,
+    revision: typeof record.revision === 'string' ? record.revision : undefined,
+    ppuid: typeof record.ppuid === 'string' ? record.ppuid : undefined,
+    privacyClass: record.privacyClass === 'normal' ? 'normal' : 'nsfw',
+    imageUrl: `/api/fs/image?${new URLSearchParams({ path, generation })}`,
+  };
+  return { image, owner };
+}
+
+function readPreviewBookmark() {
+  try { return restorePreviewRecord(JSON.parse(sessionStorage.getItem(PREVIEW_BOOKMARK) || 'null')); }
+  catch { return null; }
+}
+
+function writePreviewBookmark(image: UmbraSavedImage, updatedAt: number) {
+  const { requestId, promptIndex, promptId, path, name, privacyClass, ppuid, revision } = image;
+  try { sessionStorage.setItem(PREVIEW_BOOKMARK, JSON.stringify({ requestId, promptIndex, promptId, path, name, privacyClass, ppuid, revision, updatedAt })); }
+  catch { /* Storage is optional in private browsing. */ }
 }
 
 export interface UmbraVideoReviewOutput {
@@ -694,7 +729,7 @@ export async function loadUmbraUiWorkflowCatalog(fetcher: typeof fetch = fetch):
   }));
 }
 
-export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
+export function useUmbraPowerPrompterBridge(comfyUiConnected = false, rememberPreview = false) {
   const wsRef = React.useRef<WebSocket | null>(null);
   const reconnectTimerRef = React.useRef<number | null>(null);
   const pendingQueueAcksRef = React.useRef(new Map<string, PendingQueueAck>());
@@ -713,8 +748,14 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     [queueSnapshot],
   );
   const [generationPreview, setGenerationPreview] = React.useState<UmbraGenerationPreview | null>(null);
-  const [imageQueue, setImageQueue] = React.useState<ReturnType<typeof imagePreviewQueueState>>({ target: null, completed: null });
-  const [recentSavedImages, setRecentSavedImages] = React.useState<UmbraSavedImage[]>([]);
+  const [imageHistory, setImageHistory] = React.useState<ImagePreviewHistory<UmbraSavedImage>>(() => {
+    const restored = rememberPreview ? readPreviewBookmark() : null;
+    return { queue: { target: null, completed: restored?.owner ?? null }, recent: [], displayed: restored?.image ?? null, displayedAt: restored?.owner.updatedAt ?? 0 };
+  });
+  React.useEffect(() => {
+    if (rememberPreview && imageHistory.displayed) writePreviewBookmark(imageHistory.displayed, imageHistory.displayedAt);
+  }, [rememberPreview, imageHistory.displayed, imageHistory.displayedAt]);
+
   const [videoJobs, setVideoJobs] = React.useState<UmbraVideoReviewJob[]>([]);
   const [videoJobsLoading, setVideoJobsLoading] = React.useState(true);
   const [videoJobsError, setVideoJobsError] = React.useState('');
@@ -1095,7 +1136,13 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
               }
             }
           }
-          setImageQueue((previous) => imagePreviewQueueState(snapshot, snapshotKinds, previous.completed));
+          const pointer = (payload.snapshot as { latestImagePreview?: Record<string, unknown> } | null)?.latestImagePreview;
+          const replay = rememberPreview && pointer && restorePreviewRecord(pointer)?.image;
+          setImageHistory(previous => {
+            const next = updateImagePreviewHistory(previous, { snapshot, kinds: snapshotKinds });
+            if (!replay || (replay.savedAt ?? 0) < next.displayedAt || next.displayed?.ppuid === replay.ppuid) return next;
+            return updateImagePreviewHistory(next, { saved: replay });
+          });
           lastSnapshot = snapshot;
           setQueueSnapshot(snapshot);
           void refreshVideoJobs();
@@ -1287,6 +1334,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
           if (!path) return;
           const name = String(image.filename || image.name || path.replace(/\\/g, '/').split('/').pop() || 'Umbra UI output').trim();
           const saved: UmbraSavedImage = {
+            savedAt: payload.source === 'backend_pipeline' && typeof payload.savedAt === 'number' && Number.isSafeInteger(payload.savedAt) && payload.savedAt > 0 ? payload.savedAt : undefined,
             ppuid: typeof image.ppuid === 'string' ? image.ppuid : undefined,
             privacyClass: classifyUmbraMediaMetadata(image) === 'nsfw'
               || classifyUmbraMediaMetadata(payload) === 'nsfw'
@@ -1303,8 +1351,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
             } : {}),
             updatedAt: Date.now(),
           };
-          setImageQueue((previous) => recordImagePreviewCompletion(previous, saved));
-          setRecentSavedImages((recent) => rememberSavedImage(recent, saved));
+          setImageHistory(previous => updateImagePreviewHistory(previous, { saved }));
           window.dispatchEvent(new CustomEvent('umbra:umbra-ui-output-refresh'));
           return;
         }
@@ -1364,7 +1411,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
       wsRef.current = null;
       try { ws?.close(); } catch { /* best effort */ }
     };
-  }, [refreshVideoJobs]);
+  }, [refreshVideoJobs, rememberPreview]);
 
   const requestLoraCatalog = React.useCallback((): Promise<string[]> => {
     const ws = wsRef.current;
@@ -1616,7 +1663,7 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
       const timer = window.setTimeout(() => {
         pendingQueueAcksRef.current.delete(requestId);
         reject(new Error('Umbra UI queue request timed out.'));
-      }, QUEUE_ACK_TIMEOUT_MS);
+      }, 45_000); // Admission can include two cold catalog reads.
       pendingQueueAcksRef.current.set(requestId, { resolve, reject, timer });
       try {
         ws.send(JSON.stringify({
@@ -2322,9 +2369,10 @@ export function useUmbraPowerPrompterBridge(comfyUiConnected = false) {
     refreshVideoJobs,
     clearVideoJobs,
     generationPreview,
-    imagePreviewPrompt: imageQueue.target,
-    recentSavedImages,
-    latestSavedImage: recentSavedImages[0] ?? null,
+    imagePreviewPrompt: imageHistory.queue.target,
+    displayedImage: imageHistory.displayed,
+    recentSavedImages: imageHistory.recent,
+    latestSavedImage: imageHistory.recent[0] ?? null,
     skipActiveUmbraJob,
     stopAllUmbraJobs,
     cancelOwnedImage,

@@ -621,7 +621,7 @@ export function getUmbraUiRuntimeNodeExecutionError(
     return formatMissingUmbraUiNodes(nodes.missing);
   }
   if (nodes.status === 'unverified') {
-    return 'ComfyUI node availability could not be verified.';
+    return 'ComfyUI did not return a usable node catalog. Check the ComfyUI connection and retry.';
   }
   return '';
 }

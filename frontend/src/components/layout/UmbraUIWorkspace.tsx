@@ -572,13 +572,14 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
     clearVideoJobs,
     generationPreview,
     imagePreviewPrompt,
+    displayedImage,
     recentSavedImages,
     skipActiveUmbraJob,
     stopAllUmbraJobs,
     queueImage,
     queueVideo,
     queueOfficialVideo,
-  } = useUmbraPowerPrompterBridge(comfyConnected);
+  } = useUmbraPowerPrompterBridge(comfyConnected, true);
   useUmbraQueueNotificationAudio(queueActivities);
   const imageQueuePlacement = useUmbraQueuePlacement(queueSummary);
   const [queueControlBusy, setQueueControlBusy] = React.useState<'skip' | 'stop' | ''>('');
@@ -2667,21 +2668,22 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
   const previewProgress = generationPreview?.maxStep
     ? Math.max(0, Math.min(1, generationPreview.step / generationPreview.maxStep))
     : 0;
-  const { showingLivePreview, imagePreviewUrl: selectedPreviewUrl, imagePreviewIsNsfw, saved: selectedOutput } = selectUmbraUiImagePreviewState(
+  const { live, showingLivePreview, saved: selectedOutput } = selectUmbraUiImagePreviewState(
     imagePreviewPrompt,
     generationPreview,
-    recentSavedImages,
+    displayedImage,
   );
   const outputFile = useSavedGenerationPreview(selectedOutput, activeWorkspace === 'umbraui' && (activeMode === 'image' || activeMode === 'img2img'));
   const verifyOutputFile = outputFile.verify;
-  const imagePreviewUrl = selectedOutput ? outputFile.src : selectedPreviewUrl;
-  const latestSavedImage = outputFile.src ? selectedOutput : null;
+  const imagePreviewUrl = showingLivePreview ? live!.imageDataUrl : outputFile.src;
+  const latestSavedImage = outputFile.src ? outputFile.image : null;
+  const imagePreviewIsNsfw = (showingLivePreview ? live : outputFile.image)?.privacyClass === 'nsfw';
   const outputUnavailable = !!selectedOutput && (outputFile.state === 'missing' || outputFile.state === 'unreadable');
   const previewMessage = outputUnavailable
     ? (outputFile.state === 'missing' ? 'Output is no longer at this location' : 'Could not load this output')
     : selectedOutput ? 'Loading output'
       : imagePreviewPrompt?.status === 'submitting' || imagePreviewPrompt?.status === 'running' ? 'Waiting for first preview' : 'Waiting for output';
-  const previewOwner = imagePreviewPrompt ?? selectedOutput;
+  const previewOwner = showingLivePreview ? live : outputFile.image ?? selectedOutput;
   const imagePreviewKey = previewOwner && `${previewOwner.requestId}:${previewOwner.promptIndex}:${previewOwner.promptId}`;
   const samplerOptions = modelCatalog.samplers.length > 0
     ? modelCatalog.samplers
@@ -3850,6 +3852,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
               {activeMode === 'img2img' ? referenceMode ? 'Reference2IMG Preview' : 'IMG2IMG Preview' : activeMode === 'image' ? 'Preview' : 'Video Queue'}
             </span>
             <span className="ml-auto font-mono text-[10px] text-zinc-500">{queueSummary.completed} outputs</span>
+            {outputUnavailable && <button type="button" className="rounded border border-white/15 px-3 py-1 text-xs text-zinc-300" onClick={outputFile.retry}>Retry preview</button>}
           </div>
           {remoteMode !== 'phone' ? <PowerPrompterSearchPanel
             onInsert={handleCatalogInsert}
@@ -3864,15 +3867,14 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                   data-umbra-nsfw-media={imagePreviewIsNsfw ? '' : undefined}
                   key={imagePreviewKey}
                   src={imagePreviewUrl}
-                  onError={selectedOutput ? outputFile.onError : undefined}
+                  onError={latestSavedImage ? outputFile.onError : undefined}
                   alt={showingLivePreview ? 'Current generation preview' : 'Latest Umbra UI output'}
                   className="h-full w-full object-contain"
                 />
-              ) : (
+              ) : selectedOutput && outputFile.state === 'missing' ? null : (
                 <div className="text-center text-zinc-700">
                   <ImageIcon size={28} className="mx-auto mb-2" />
                   <div className="text-[10px] font-black uppercase tracking-[0.16em]">{previewMessage}</div>
-                  {outputUnavailable && <button type="button" className="mt-2 rounded border border-white/15 px-3 py-1 text-xs text-zinc-300" onClick={outputFile.retry}>Retry preview</button>}
                 </div>
               )}
               {imagePreviewUrl ? <NsfwPrivacyShield protectedMedia={imagePreviewIsNsfw} /> : null}
@@ -3909,7 +3911,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                   <Info size={11} /> Info
                 </button> : null}
               </div>
-              {showingLivePreview && generationPreview && generationPreview.maxStep > 0 ? (
+              {live && generationPreview && generationPreview.maxStep > 0 ? (
                 <div className="mt-1.5 flex max-w-xl items-center gap-2 pl-5">
                   <div className="h-1 min-w-16 flex-1 overflow-hidden bg-white/10">
                     <div className="h-full bg-cyan-300 transition-[width] duration-150" style={{ width: `${previewProgress * 100}%` }} />

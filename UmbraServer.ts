@@ -81,7 +81,7 @@ import { createConnection, isIP } from 'net';
 import { lookup as lookupHostname } from 'node:dns/promises';
 import { ServerWebSocket } from 'bun';
 import { QueueUploadReceiver } from './shared/power-prompter/queueTransport';
-import { classifyUmbraPrompt } from './shared/nsfwPrivacyClassifier';
+import { classifyUmbraMediaMetadata, classifyUmbraPrompt } from './shared/nsfwPrivacyClassifier';
 import { resolveSingleByteRange } from './shared/httpByteRange';
 import { mediaFileRevision } from './backend/mediaFileRevision';
 import { getH3ContinuitySession, H3ContinuitySessionError, isH3ContinuityId } from './backend/H3ContinuitySessionService';
@@ -243,6 +243,7 @@ import { getComfyBridgeUnavailableError } from './backend/comfyBridgeAvailabilit
 import { createComfyStartup, validateComfyAutoStartSetting, waitForComfyStartup, isComfyStartupTransportFailure } from './backend/comfyStartup';
 import { getComfyHttpBaseUrl, getComfyWebSocketUrl, resolveComfyEndpoint } from './backend/comfyEndpoint';
 import { getTrackedComfyProcessPids } from './backend/comfyProcessOwnership';
+import { ComfyNodeCatalogCache } from './backend/ComfyNodeCatalogCache';
 import { officialComfySessionFromEnvironment, officialComfySessionMutationIssue } from './backend/OfficialComfySession';
 import { inspectActiveManagedWorkflowRuntimePackages } from './updater/ManagedDependencyStatus';
 import { HOST_ONLY_SERVICE_SETTING_DEFAULTS, validateHostOnlySettingChanges, preserveRemoteComfyUrl, validateFilesystemGrantRemoval } from './backend/hostOnlySettings';
@@ -6048,6 +6049,7 @@ function clonePowerPrompterQueueControllerSnapshot(reason?: string) {
     type: 'queue_snapshot',
     backendAutoDispatch: true,
     backendOwnedHistory: true,
+    latestImagePreview: umbraImageOutputReceipts.latestPreview,
     dispatchDelayMs: getEffectiveBackendPowerPrompterDispatchDelay(),
     savedQueues: {
       ...getSavedQueueAvailability(powerPrompterQueueControllerState),
@@ -10461,8 +10463,21 @@ async function emitBackendPowerPrompterSavedOutputs(
       umbra_power_prompter: outputPowerPrompterMetadata,
     };
   }));
+  const savedAt = Date.now();
   if (generation?.outputOwner === 'umbra_ui' && ['txt2img','img2img','ref2img'].includes(generation.outputMode)) {
-    try { umbraImageOutputReceipts.record(requestId, stampedOutputs.map(output => String(output.fullpath || ''))); }
+    try {
+      const primary = stampedOutputs.find(output => output.type !== 'temp' && output.type !== 'input'
+        && /\.(?:avif|bmp|gif|jpe?g|png|tiff?|webp)$/i.test(output.fullpath));
+      const resolved = primary && resolvePath(primary.fullpath);
+      const stat = resolved && await fs.stat(resolved.fullPath).catch(() => null);
+      const privacyClass = classifyUmbraMediaMetadata(metadata) === 'nsfw'
+        || classifyUmbraMediaMetadata(primary) === 'nsfw'
+        || classifyUmbraPrompt(task?.prompts[promptIndex]) === 'nsfw' ? 'nsfw' : 'normal';
+      umbraImageOutputReceipts.record(requestId, stampedOutputs.map(output => output.fullpath), primary ? {
+        requestId, promptIndex, promptId, path: primary.fullpath, ppuid: primary.ppuid, savedAt, privacyClass,
+        revision: stat ? `W/"${stat.size}-${Math.floor(stat.mtimeMs)}"` : '',
+      } : undefined);
+    }
     catch (error) { appendPowerPrompterQueueLog('image_output_receipt_save_failed', {requestId,error:String(error)}); }
   }
   const primaryPowerPrompterMetadata = stampedOutputs[0]?.umbra_power_prompter || basePowerPrompterMetadata;
@@ -10488,6 +10503,7 @@ async function emitBackendPowerPrompterSavedOutputs(
   }
   const payload = {
     type: 'queue_saved_outputs',
+    savedAt,
     requestId,
     promptIndex,
     promptId,
@@ -12024,7 +12040,11 @@ async function runBackendPowerPrompterPipelineQueue(
         if (finishBeforeNextPromptIfStopped()) return;
         throwIfBackendPowerPrompterQueueCanceled(task);
         try {
-          if (!officialCaptureMetadata(activePipeline.document)) await assertPPApiWorkflowExecutionReady(activePipeline, generation);
+          if (!officialCaptureMetadata(activePipeline.document)) {
+            // Admission verified the same resources; a delayed dispatch refreshes an expired catalog.
+            const context = await createPPQueueValidationContext(Date.now() - 15_000);
+            await assertPPApiWorkflowExecutionReady(activePipeline, generation, context);
+          }
           queuedWorkflow = officialCaptureMetadata(activePipeline.document)
             ? await compileOfficialVideoQueueCapture(activePipeline.document, generation.officialWorkflow!)
             : compileUmbraUiPipelineWorkflow(activePipeline.document, state, {
@@ -12963,13 +12983,14 @@ async function processPrompterApiWorkflowQueueBatchRequest(
     loaded: LoadedPPApiWorkflow;
   }> = [];
   try {
+    const validationStartedAt = Date.now();
     const resolved = await awaitPowerPrompterBatchValidation(admission, Promise.all(groups.map(async (group) => ({
       group,
       loaded: await loadRequestedPowerPrompterPipeline(group.state),
     }))));
     if (resolved === POWER_PROMPTER_BATCH_ADMISSION_CANCELED || admission.canceled) return;
     resolvedGroups = resolved;
-    const validationContext = await awaitPowerPrompterBatchValidation(admission, createPPQueueValidationContext());
+    const validationContext = await awaitPowerPrompterBatchValidation(admission, createPPQueueValidationContext(validationStartedAt));
     if (validationContext === POWER_PROMPTER_BATCH_ADMISSION_CANCELED || admission.canceled) return;
     for (const { group, loaded } of resolvedGroups) {
       const validated = await awaitPowerPrompterBatchValidation(
@@ -13073,13 +13094,14 @@ async function handlePrompterApiWorkflowQueueRequest(
 ) {
   let loaded: LoadedPPApiWorkflow;
   try {
+    const validationStartedAt = Date.now();
     const pendingLoad = loadRequestedPowerPrompterPipeline(data?.state);
     const loadedResult = admission
       ? await awaitUmbraUiQueueAdmissionValidation(admission, pendingLoad)
       : await pendingLoad;
     if (admission?.canceled || loadedResult === UMBRA_UI_QUEUE_ADMISSION_CANCELED) return;
     loaded = loadedResult;
-    const pendingReady = assertPPQueueExecutionReady(loaded, data?.state);
+    const pendingReady = assertPPQueueExecutionReady(loaded, data?.state, undefined, validationStartedAt);
     const readyResult = admission
       ? await awaitUmbraUiQueueAdmissionValidation(admission, pendingReady)
       : await pendingReady;
@@ -25603,36 +25625,23 @@ function describePPApiWorkflow(rawDoc: unknown): {
   };
 }
 
-let ppComfyObjectInfoCache: { expiresAt: number; objectInfo: Record<string, unknown> | null } = {
-  expiresAt: 0,
-  objectInfo: null,
-};
+const ppComfyNodeCatalog = new ComfyNodeCatalogCache(() => {
+  const target = getComfyProxyTarget();
+  const args = comfyProcess?.spawnargs ?? [];
+  const portArg = args.indexOf('--port');
+  const listenArg = args.indexOf('--listen');
+  const owned = !comfyStopRequested && isManagedComfyTarget(target) && isChildProcessAlive(comfyProcess)
+    && portArg >= 0 && Number(args[portArg + 1]) === target.port
+    && listenArg >= 0 && args[listenArg + 1]?.replace(/^\[|\]$/g, '') === target.host.replace(/^\[|\]$/g, '');
+  return { baseUrl: getComfyHttpBaseUrl(target), processId: owned ? `${comfyProcess!.pid}:${comfyStartTime}` : '' };
+}, async (baseUrl, signal) => {
+  const response = await fetch(`${baseUrl}/object_info`, { cache: 'no-store', signal });
+  if (!response.ok) throw new Error(`ComfyUI object_info returned ${response.status}`);
+  return response.json();
+});
 
-async function getPPComfyObjectInfoForValidation(forceRefresh = false): Promise<Record<string, unknown> | null> {
-  const now = Date.now();
-  if (!forceRefresh && ppComfyObjectInfoCache.expiresAt > now) return ppComfyObjectInfoCache.objectInfo;
-  try {
-    const response = await fetch(`${getComfyProxyBaseUrl()}/object_info`, {
-      cache: 'no-store',
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!response.ok) throw new Error(`ComfyUI object_info returned ${response.status}`);
-    const payload = await response.json().catch(() => null);
-    const objectInfo = payload && typeof payload === 'object' && !Array.isArray(payload)
-      ? payload as Record<string, unknown>
-      : null;
-    ppComfyObjectInfoCache = {
-      expiresAt: now + 15000,
-      objectInfo,
-    };
-    return objectInfo;
-  } catch {
-    ppComfyObjectInfoCache = {
-      expiresAt: now + 3000,
-      objectInfo: null,
-    };
-    return null;
-  }
+function getPPComfyObjectInfoForValidation(freshSince?: number) {
+  return ppComfyNodeCatalog.read(freshSince);
 }
 
 interface PPApiWorkflowValidation {
@@ -25823,9 +25832,9 @@ function formatUmbraUiQueueResourceIssue(issue: UmbraUiQueueResourceIssue): stri
   return `${issue.label} "${issue.value}" could not be verified against the live ComfyUI resource catalog.`;
 }
 
-async function createPPQueueValidationContext() {
-  // Media can be staged immediately before enqueue; validate against the live catalog.
-  const objectInfo = await getPPComfyObjectInfoForValidation(true);
+async function createPPQueueValidationContext(freshSince = Date.now()) {
+  // A catalog fetched while resolving this submission already includes its staged resources.
+  const objectInfo = await getPPComfyObjectInfoForValidation(freshSince);
   return {
     availableClassTypes: objectInfo ? new Set(Object.keys(objectInfo)) : null,
     objectInfo,
@@ -25838,10 +25847,11 @@ async function assertPPQueueExecutionReady(
   loaded: LoadedPPApiWorkflow,
   state: unknown,
   context?: Awaited<ReturnType<typeof createPPQueueValidationContext>>,
+  freshSince = Date.now(),
 ) {
   const generations = listPPQueueGenerationInputs(state);
   for (const generation of generations) assertVideoGenerationPolicy(generation, getVideoRoutePolicy(), loaded.document);
-  const validationContext = context || (officialCaptureMetadata(loaded.document) ? undefined : await createPPQueueValidationContext());
+  const validationContext = context || (officialCaptureMetadata(loaded.document) ? undefined : await createPPQueueValidationContext(freshSince));
   for (let index = 0; index < generations.length; index += 1) {
     if (index % 32 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
     await assertPPApiWorkflowExecutionReady(loaded, generations[index], validationContext);

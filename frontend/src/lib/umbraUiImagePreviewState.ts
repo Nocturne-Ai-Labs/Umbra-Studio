@@ -49,12 +49,13 @@ export function recordImagePreviewCompletion(
 ): typeof queue {
   const target = queue.target;
   if (!target || !target.promptId || (target.status !== 'running' && target.status !== 'submitting')
-    || !samePreviewPrompt(target, saved)) return queue;
+    || !samePreviewPrompt(target, saved) || (queue.completed && queue.completed.updatedAt > target.updatedAt)) return queue;
   // The saved file can arrive before the terminal snapshot, including immediately before Clear Queue.
   return { target, completed: { ...target, promptId: saved.promptId || target.promptId, status: 'completed' } };
 }
 
 interface SavedImagePreview extends PreviewIdentity {
+  savedAt?: number;
   imageUrl: string;
   privacyClass: string;
 }
@@ -64,18 +65,45 @@ export function rememberSavedImage<T extends SavedImagePreview>(recent: T[], sav
   return [saved, ...recent.filter((image) => !samePreviewPrompt(image, saved))].slice(0, 16);
 }
 
+export interface ImagePreviewHistory<T extends SavedImagePreview> {
+  queue: ReturnType<typeof imagePreviewQueueState>;
+  recent: T[];
+  displayed: T | null;
+  displayedAt: number;
+}
+
+type ImagePreviewEvent<T> =
+  | { snapshot: PreviewSnapshot | null; kinds: ReadonlyMap<string, string> }
+  | { saved: T };
+
+export function updateImagePreviewHistory<T extends SavedImagePreview>(
+  state: ImagePreviewHistory<T>, event: ImagePreviewEvent<T>,
+): ImagePreviewHistory<T> {
+  const recent = 'saved' in event ? rememberSavedImage(state.recent, event.saved) : state.recent;
+  let queue = 'snapshot' in event ? imagePreviewQueueState(event.snapshot, event.kinds, state.queue.completed) : state.queue;
+  // A file and its queue acknowledgement can arrive in either order.
+  const activeFile = queue.target && recent.find(file => samePreviewPrompt(file, queue.target!));
+  if (activeFile) queue = recordImagePreviewCompletion(queue, activeFile);
+  const confirmed = queue.completed && recent.find(file => samePreviewPrompt(file, queue.completed!));
+  // Backend file receipts carry their save time even if the queue already advanced or was cleared.
+  // Older servers need the matching queue acknowledgement to establish the order.
+  const candidate = 'saved' in event && event.saved.savedAt ? event.saved : confirmed;
+  const at = candidate?.savedAt ?? queue.completed?.updatedAt ?? 0;
+  if (candidate && at >= state.displayedAt) return { queue, recent, displayed: candidate, displayedAt: at };
+  return { ...state, queue, recent };
+}
+
 export function selectUmbraUiImagePreviewState<T extends SavedImagePreview>(
   target: PreviewPrompt | null,
   preview: (PreviewIdentity & { imageDataUrl: string; privacyClass: string }) | null,
-  recent: T[],
+  saved: T | null,
 ) {
-  const awaitingSubmission = target?.status === 'pending' || (target?.status === 'submitting' && !target.promptId);
-  const saved = target && !awaitingSubmission
-    ? recent.find((image) => samePreviewPrompt(image, target)) ?? null : null;
   const running = target?.status === 'running' || target?.status === 'submitting';
-  const live = !awaitingSubmission && !saved && running && preview && samePreviewPrompt(preview, target) ? preview : null;
+  const live = running && target.promptId && preview && samePreviewPrompt(preview, target)
+    && !(saved && samePreviewPrompt(saved, target)) ? preview : null;
   return {
-    showingLivePreview: !!live?.imageDataUrl,
+    live,
+    showingLivePreview: !saved && !!live?.imageDataUrl,
     imagePreviewUrl: saved?.imageUrl || live?.imageDataUrl || '',
     imagePreviewIsNsfw: (saved ?? live)?.privacyClass === 'nsfw',
     saved,
