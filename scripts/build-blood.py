@@ -142,7 +142,9 @@ def main():
     os.environ.setdefault("BLOOD_CC", shutil.which(CC) or CC)
     (ROOT / "build").mkdir(exist_ok=True)
     (ROOT / "bin").mkdir(exist_ok=True)
-    os.environ.setdefault("BLOOD_CACHE_DIR", str(ROOT / "build" / "cache"))
+    # Blood rejects caches inside the source checkout. Keep explicit host overrides.
+    cache = Path.home() / ".cache" / "umbra-studio" / "blood" / blood_sdk.VERSION
+    os.environ.setdefault("BLOOD_CACHE_DIR", str(cache))
     if not args.prepare:
         blood_sdk.prepare(ROOT / "build", args.sdk_archive)
     zig = str(Path(args.cross_linux).resolve(strict=True)) if args.cross_linux else None
