@@ -7,7 +7,7 @@ import { spawnSync } from 'child_process';
 const root = process.cwd();
 const platform = process.platform;
 const isWindows = platform === 'win32';
-const BUNDLED_BUN_VERSION = process.env.UMBRA_BUNDLED_BUN_VERSION || 'canary';
+const BUNDLED_BUN_VERSION = process.env.UMBRA_BUNDLED_BUN_VERSION || '1.4.2';
 
 function bunFileName(targetPlatform) {
   return targetPlatform === 'win32' ? 'bun.exe' : 'bun';
