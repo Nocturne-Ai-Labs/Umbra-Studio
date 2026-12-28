@@ -162,15 +162,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Select Clang 16 or newer for the Linux core
+      - name: Install LLVM 18 for the Linux core on Ubuntu 22.04
         run: |
-          compiler="$(command -v clang-20 || command -v clang-19 || command -v clang-18 || command -v clang-17 || command -v clang-16 || command -v clang)"
-          "$compiler" --version
-          test "$("$compiler" -dumpversion | cut -d. -f1)" -ge 16
-          echo "BLOOD_CC=$compiler" >> "$GITHUB_ENV"
-          linker="$(command -v wasm-ld || command -v wasm-ld-20 || command -v wasm-ld-19 || command -v wasm-ld-18 || command -v wasm-ld-17 || command -v wasm-ld-16)"
-          "$linker" --version
-          echo "BLOOD_WASM_LD=$linker" >> "$GITHUB_ENV"
+          key="$RUNNER_TEMP/llvm.asc"
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$key"
+          echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  $key" | sha256sum -c -
+          sudo install -m 0644 "$key" /usr/share/keyrings/umbra-llvm.asc
+          echo "deb [signed-by=/usr/share/keyrings/umbra-llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/umbra-llvm.list
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          /usr/bin/clang-18 --version
+          /usr/bin/wasm-ld-18 --version
+          echo "BLOOD_CC=/usr/bin/clang-18" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=/usr/bin/wasm-ld-18" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: canary
