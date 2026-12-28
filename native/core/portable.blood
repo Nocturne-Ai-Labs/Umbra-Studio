@@ -1,0 +1,454 @@
+namespace umbra
+
+// Called only by the offline migration worker. Recovery receipts stay in
+// its independent journal, even if the destination cannot be opened.
+@derive(std.Json)
+priv struct PortableRequest {
+    action: str
+    destination: str
+    source: str = ""
+    sigma: str = ""
+    marker: str = ""
+    language: str = ""
+    editor: bool = false
+    downloads: bool = false
+    corpus: bool = false
+}
+
+priv struct PortableRoots {
+    source: str
+    windows: bool
+    units: u64
+    sigma: str
+    forward: str
+    backward: str
+}
+
+priv fn portable_root(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    let end = normalized.len()
+    while end > 0 && normalized.byte(end - 1) == 47 { end -= 1 }
+    normalized[0..end].clone()
+}
+
+// The host supplies the context-dependent final-sigma positions for this
+// one root. Blood's simple lowercase maps both forms of capital sigma to σ
+// and does not expand dotted capital I to the two-scalar lowercase form.
+priv fn portable_lower(value: str, sigma: str) -> str {
+    if !value.contains("Σ") && !value.contains("İ") { return std.text.lower(value) }
+    let result = ""
+    let index: u64 = 0
+    for c in value.chars() {
+        if c == 931 && index < sigma.len() && sigma.byte(index) == 49 { result.push("ς") }
+        else if c == 304 { result.push("i̇") }
+        else { result.push_char(std.text.lower_char(c)) }
+        if c == 931 || c == 962 || c == 963 { index += 1 }
+    }
+    move result
+}
+
+priv fn portable_roots(source: str, destination: str, sigma: str = "") -> PortableRoots {
+    let root = portable_root(source)
+    let windows = root.starts_with("//") || (root.len() >= 2 && root.byte(1) == 58 &&
+        (root.byte(0) >= 65 && root.byte(0) <= 90 || root.byte(0) >= 97 && root.byte(0) <= 122))
+    let units: u64 = 0
+    for c in root.chars() { units += if c > 65535 { 2 } else { 1 } }
+    let target = portable_root(destination)
+    PortableRoots {
+        source: if windows { portable_lower(root, sigma) } else { root.clone() },
+        windows: windows, units: units, sigma: sigma.clone(), forward: target.clone(), backward: target.replace("/", "\\")
+    }
+}
+
+// Match the host's UTF-16 length before folding. Windows case conversion
+// may change UTF-8 byte lengths. Never replace part of a component.
+priv fn portable_path(value: str, roots: PortableRoots) -> str {
+    if roots.source.is_empty() { return value.clone() }
+    let end: u64 = 0
+    let units: u64 = 0
+    let backward = false
+    while end < value.len() && units < roots.units {
+        let ch = std.text.decode_char(value, end)
+        units += if ch.c > 65535 { 2 } else { 1 }
+        if ch.c == 92 { backward = true }
+        end += ch.len
+    }
+    if units != roots.units || (end < value.len() && value.byte(end) != 47 && value.byte(end) != 92) { return value.clone() }
+    let prefix = value[0..end].clone().replace("\\", "/")
+    let key = if roots.windows { portable_lower(prefix, roots.sigma) } else { move prefix }
+    if key != roots.source { return value.clone() }
+    let base = if backward { roots.backward.clone() } else { roots.forward.clone() }
+    base.push(value[end..value.len()])
+    move base
+}
+
+priv fn portable_text(db: u64, raw: str, roots: PortableRoots) -> str needs { Sql } fails { DbError } {
+    if raw.starts_with("ignore-sidecar:") {
+        let path = portable_path(raw[15..raw.len()].clone(), roots)
+        return "ignore-sidecar:$path"
+    }
+    let start: u64 = 0
+    while start < raw.len() {
+        let c = raw.byte(start)
+        if c != 32 && c != 9 && c != 10 && c != 13 { break }
+        start += 1
+    }
+    if start >= raw.len() { return raw.clone() }
+    let first = raw.byte(start)
+    if first != 34 && first != 91 && first != 123 { return portable_path(raw, roots) }
+    // Validate without converting numeric literals. Copy all bytes except
+    // changed JSON string tokens, including original whitespace and escapes.
+    if scalar(db, "SELECT json_valid(?1) AND instr(?1,char(0))=0", raw)? != "1" { return raw.clone() }
+    portable_json(raw, roots)?
+}
+
+// Rewrite complete JSON strings only. Scope keys to the opening brace so
+// the same key in independent objects remains legal. Leave all other bytes
+// intact, including whitespace, escaped strings and large numeric IDs.
+priv fn portable_json(raw: str, roots: PortableRoots) -> str fails { DbError } {
+    let scope: Vec<u64> = []
+    let keys: Map<str, str> = Map.new()
+    let keyBudget = 67108864u64
+    let out = std.bytes.Bytes.new()
+    let copied = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 123 { scope.push(i) }
+        if b == 125 { let _ = scope.pop() ?? { fail DbError { code: 11 } } }
+        if b != 34 { i += 1; continue }
+        let open = i
+        i += 1
+        while i < raw.len() && raw.byte(i) != 34 {
+            if raw.byte(i) == 92 { i += 1 }
+            i += 1
+        }
+        if i >= raw.len() { fail DbError { code: 11 } }
+        i += 1
+        let token = std.json.decode<str>(raw[open..i].clone()) ?? { continue }
+        let next = portable_path(token, roots)
+        let after = i
+        while after < raw.len() && json_file_space(raw.byte(after)) { after += 1 }
+        // Only a rewritten key or an existing key under the target root
+        // can collide. Ordinary configuration property names need no map.
+        if after < raw.len() && raw.byte(after) == 58
+            && (next != token || next.starts_with(roots.forward) || next.starts_with(roots.backward)) {
+            let cost = token.len() + next.len() + 128
+            if cost > keyBudget { fail DbError { code: 1006 } }
+            keyBudget -= cost
+            if scope.is_empty() { fail DbError { code: 11 } }
+            let owner = scope[scope.len() - 1]
+            let key = "$owner:$next"
+            if (try keys.get(key)) is .Ok(previous) && previous != token { fail DbError { code: 1005 } }
+            keys.insert(move key, token.clone())
+        }
+        if next == token { continue }
+        let encoded = std.json.encode(next)
+        if out.len() + open - copied + encoded.len() > 67108864 { fail DbError { code: 1006 } }
+        out.push_str(raw[copied..open])
+        out.push_str(encoded)
+        copied = i
+    }
+    if copied == 0 { return raw.clone() }
+    if out.len() + raw.len() - copied > 67108864 { fail DbError { code: 1006 } }
+    out.push_str(raw[copied..raw.len()])
+    out.to_str() ?? { fail DbError { code: 11 } }
+}
+
+priv fn portable_problem(code: i64) -> str {
+    if code == 1006 { return failure("large", "Portable settings exceed the 64 MiB document or key limit. The original was preserved.") }
+    if code != 1005 { return failure("damaged", "Cannot safely rewrite portable settings. The original was preserved.") }
+    failure("conflict", "Migrating settings would merge distinct keys. The original document was preserved.")
+}
+
+priv fn portable_config_name(leaf: str, root: bool) -> bool {
+    let name = std.text.ascii_lower_str(leaf)
+    if name.len() <= 5 || !name.ends_with(".json") || name == "onboarding.json" { return false }
+    !root || (name != APP_FILE && name != PROMPTER_FILE && name != BUNDLE_FILE)
+}
+
+// Preserve shared inodes by replacing just this directory entry. Hold the
+// source open for the access check and verify its identity again at publish.
+priv fn portable_publish(path: str, before: std.sys.Stat, next: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? { return false }
+    let directory = dataset_zip_directory(dir) ?? { return false }
+    if !migration_stage_safe(path) || std.sys.Fs.lstat(path)? != before { return false }
+    let check = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    let matched = (std.sys.Fs.stat_fd(check) ?? { std.sys.Fs.close_quiet(move check); return false }) == before
+    std.sys.Fs.close(move check)?
+    if !matched { return false }
+    let pending = std.sys.AtomicFile.create(path, before.mode.to_u32() & 511u32)?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move pending)
+    let staging = temp.to_str() ?? { std.sys.Fs.close_quiet(move fd); return false }
+    let staged = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); return false }
+    let saved = false
+    defer {
+        if !saved && migration_stage_safe(staging) {
+            if (try std.sys.Fs.lstat(staging)) is .Ok(entry) && migration_same_object(entry, staged) {
+                std.sys.Fs.remove_os(temp) ?? ()
+            }
+        }
+    }
+    {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, next)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let ready = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); return false }
+    std.sys.Fs.close(move fd)?
+    if !migration_stage_safe(path) || (dataset_zip_directory(dir) ?? "") != directory { return false }
+    let closed = std.sys.Fs.lstat(staging)?
+    if !migration_same_object(ready, closed) || closed.nlink != 1 || closed.len != next.len()
+        || std.sys.Fs.lstat(path)? != before { return false }
+    if stable_file_digest(staging, closed)? != std.enc.hex_32(std.crypto.sha256(next))
+        || !migration_stage_safe(path) || (dataset_zip_directory(dir) ?? "") != directory
+        || std.sys.Fs.lstat(path)? != before { return false }
+    std.sys.Fs.rename(staging, path)?
+    saved = true
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    true
+}
+
+priv fn portable_documents(req: PortableRequest) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let root = std.path.join(req.destination, "User/Config")
+    let invalid = failure("conflict", "Expected a local migration settings directory.")
+    let changed = failure("conflict", "Portable settings changed during migration. The current version was preserved.")
+    if !file_task_target(req.destination, std.path.host_flavor()) { return invalid }
+    if (try std.sys.Fs.lstat(root)) is .Err(error) {
+        if error.kind is .NotFound { return "0" }
+        return invalid
+    }
+    let roots = portable_roots(req.source, req.destination, req.sigma)
+    let pending: Vec<str> = [root.clone()]
+    let rewritten = 0u64
+    while !pending.is_empty() {
+        let folder = pending.pop() ?? { break }
+        if !portable_directory_safe(folder) { return invalid }
+        let dir = std.os.DirFd.open_dir_nofollow(folder) ?? { return invalid }
+        defer dir.close_quiet()
+        let entries: Vec<std.sys.DirEntry> = []
+        dir.list_dir_into(mut entries) ?? { return invalid }
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir { pending.push(move path); continue }
+            if entry.kind != .File || !portable_config_name(entry.name, folder == root) { continue }
+            if !migration_stage_safe(path) { return changed }
+            let before = std.sys.Fs.lstat(path)?
+            if before.kind != .File { return changed }
+            if before.len > 67108864 { return portable_problem(1006) }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, before.len)?
+            if !json_one_document(bytes) { continue }
+            let raw = bytes.to_str() ?? { continue }
+            let next = match try portable_json(raw, roots) {
+                .Ok(value) => move value,
+                .Err(error) => { return portable_problem(error.code) },
+            }
+            if next == raw { continue }
+            if !portable_publish(path, before, next)? { return changed }
+            rewritten += 1
+        }
+    }
+    std.json.encode(rewritten)
+}
+
+@derive(std.Json)
+priv struct PortableRow { id: str, raw: Option<str> }
+
+// Identifiers come only from the fixed list below. Keep rowids as decimal
+// strings end to end. Fetch large documents separately so a page of 128 rows
+// cannot exceed the SQLite adapter's scalar response bound.
+priv fn portable_column(db: u64, table: str, field: str, roots: PortableRoots) -> bool needs { Sql } fails { DbError } {
+    let select = "SELECT json_group_array(json_object('id',CAST(id AS TEXT),'raw',CASE WHEN length(CAST(raw AS BLOB))<=32768 THEN raw END)) FROM (SELECT rowid AS id,$field AS raw FROM $table WHERE typeof($field)='text'"
+    let order = " ORDER BY rowid LIMIT 128)"
+    let update = "UPDATE $table SET $field=? WHERE rowid=?"
+    let read = "SELECT $field FROM $table WHERE rowid=?"
+    let last = ""
+    let touched = false
+    loop {
+        let statement = if last.is_empty() { "$select$order" } else { "$select AND rowid>?$order" }
+        let page = scalar(db, statement, last)?
+        let rows = std.json.decode<Vec<PortableRow>>(page) ?? { fail DbError { code: 11 } }
+        for row in rows {
+            let raw = if row.raw is .Some(value) { value.clone() } else { scalar(db, read, row.id)? }
+            let next = portable_text(db, raw, roots)?
+            if next != raw {
+                execute(db, update, next, row.id)?
+                touched = true
+            }
+        }
+        if rows.len() < 128 { break }
+        last = rows[127].id.clone()
+    }
+    touched
+}
+
+priv fn portable_rewrite(db: u64, req: PortableRequest) -> str needs { Sql } fails { DbError } {
+    let roots = portable_roots(req.source, req.destination, req.sigma)
+    let touched = false
+    for pair in ["files.path", "files.folder_path", "folder_order.folder_path", "folder_metadata_revisions.folder_path",
+        "custom_order.folder_path", "custom_order.image_id", "editor_image_tags.image_path", "editor_adjustments.path",
+        "editor_config.value", "editor_db_meta.key", "model_manager_state.value", "model_manager_clipboard.model_json",
+        "model_manager_media_cache.local_path", "studio_downloads.receipt"] {
+        let parts = pair.split(".")
+        if portable_column(db, parts[0], parts[1], roots)? { touched = true }
+    }
+    if touched { "1" } else { "0" }
+}
+
+priv fn portable_reopen(db: u64, name: str, tables: Vec<str>, conflict: i64) needs { Sql } fails { DbError } {
+    for table in tables {
+        if scalar(db, "SELECT 1 FROM $table LIMIT 1")? == "1" { fail DbError { code: conflict } }
+    }
+    execute(db, "DELETE FROM studio_migrations WHERE name=?", name)?
+}
+
+priv fn portable_imports(db: u64, req: PortableRequest) -> str needs { Sql } fails { DbError } {
+    if scalar(db, "SELECT 1 FROM sqlite_master WHERE name='studio_migrations'")? != "1" || installed(db, req.marker)? { return "0" }
+    if req.editor {
+        portable_reopen(db, "editor-v1", ["custom_order", "presets", "editor_tags", "editor_image_tags",
+            "editor_config", "editor_adjustments", "editor_db_meta"], 1001)?
+    }
+    if req.downloads { portable_reopen(db, "model-downloads-v1", ["studio_downloads"], 1002)? }
+    if req.corpus {
+        portable_reopen(db, "data-forge-v1", ["danbooru_corpus_posts", "danbooru_corpus_context",
+            "danbooru_corpus_characters", "danbooru_corpus_related_cache", "danbooru_corpus_fts"], 1003)?
+        if scalar(db, "SELECT 1 FROM danbooru_corpus_meta WHERE (key='search_revision' AND value!='') OR (key='state' AND value!='empty') LIMIT 1")? == "1" {
+            fail DbError { code: 1004 }
+        }
+        // A freshly seeded empty index has zero counters. The importer
+        // requires an empty metadata table before copying the old index.
+        execute(db, "DELETE FROM danbooru_corpus_meta")?
+    }
+    mark_installed(db, req.marker)?
+    "1"
+}
+
+priv fn portable_run(req: PortableRequest) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    let directory = std.path.join(req.destination, "User/Config")
+    let db = Sql.existing(std.path.join(directory, "GalleryDb.db"))
+    if db == 0 { fail DbError { code: 14 } }
+    defer Sql.close(db)
+    begin_write(db, std.sys.Clock.now())?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    let result = if req.action == "rewrite" { portable_rewrite(db, req)? } else { portable_imports(db, req)? }
+    execute(db, "COMMIT")?
+    result
+}
+
+// Settings have already passed valid_preference. Replace the one member
+// without decoding sibling numbers or arbitrary extension payloads.
+priv fn portable_member(raw: str, name: str, value: str) -> str fails { DbError } {
+    let fields = std.json.Cursor.new(raw)
+    let seen = false
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    loop {
+        let field = (fields.next_field() ?? { fail DbError { code: 11 } }) ?? { break }
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str("\"")
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        if (field.key_str() ?? { fail DbError { code: 11 } }) == name {
+            if seen { fail DbError { code: 1005 } }
+            out.push_str(value)
+            seen = true
+        } else {
+            out.push_bytes(field.value.raw() ?? { fail DbError { code: 11 } })
+        }
+    }
+    if !seen {
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str(std.json.encode(name))
+        out.push_str(":")
+        out.push_str(value)
+    }
+    out.push_str("}")
+    out.to_str() ?? { fail DbError { code: 11 } }
+}
+
+priv fn portable_section(value: str, roots: PortableRoots, section: str, language: str) -> str fails { DbError } {
+    if value.is_empty() && section != "app" { return "" }
+    let input = if value.is_empty() { "{}" } else { std.text.strip_prefix(value, "\u{feff}") ?? value.clone() }
+    let text = portable_json(input, roots)?
+    let same = if text == input { "" } else { text.clone() }
+    if section.is_empty() { return same }
+    let sub = "{}"
+    if (try std.json.Cursor.new(text).field(section)) is .Ok(field) {
+        sub = std.text.from_utf8_slice(field.raw() ?? { fail DbError { code: 11 } }) ?? { fail DbError { code: 11 } }
+        if (try std.json.Cursor.new(sub).field("ui.language")) is .Ok(current) && (current.as_str() ?? "") == language { return same }
+    } else if section != "app" { return same }
+    let updated = portable_member(sub, "ui.language", std.json.encode(language))?
+    let result = portable_member(text, section, updated)?
+    result.push("\n")
+    move result
+}
+
+priv fn portable_preferences(files: Preferences, req: PortableRequest) -> Preferences fails { DbError } {
+    let roots = portable_roots(req.source, req.destination, req.sigma)
+    Preferences {
+        app: portable_section(files.app, roots, "app", req.language)?,
+        prompter: portable_section(files.prompter, roots, "", req.language)?,
+        bundle: portable_section(files.bundle, roots, "appSettings", req.language)?,
+    }
+}
+
+priv fn portable_database_safe(directory: str) -> bool needs { std.sys.Fs } {
+    for leaf in ["GalleryDb.db", "GalleryDb.db-wal", "GalleryDb.db-shm", "GalleryDb.db-journal", "umbra-preferences"] {
+        match try std.sys.Fs.lstat(std.path.join(directory, leaf)) {
+            .Ok(info) => { if info.kind != .File || info.nlink != 1 { return false } },
+            .Err(error) => { if !(error.kind is .NotFound) { return false } },
+        }
+    }
+    true
+}
+
+priv fn portable_command(input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs, std.os.Libc, PreferenceGuard } {
+    let req = std.json.decode<PortableRequest>(input) ?? { return failure("request", "Invalid portable migration request.") }
+    let directory = std.path.join(req.destination, "User/Config")
+    let unsafe = failure("forbidden", "Expected a local Studio settings directory and a regular Studio database.")
+    if !file_task_target(req.destination, std.path.host_flavor()) || !portable_directory_safe(directory) { return unsafe }
+    if req.action == "documents" {
+        return portable_documents(req) ?? failure("io", "Cannot migrate portable settings. Check the destination and retry.")
+    }
+    if req.action == "preferences" {
+        if req.language.is_empty() || !(portable_directory(directory) ?? false) { return unsafe }
+        if !portable_database_safe(directory) { return unsafe }
+        let ready = prepare_database(directory) ?? { return failure("io", "Could not prepare the Studio database.") }
+        if (try std.json.decode<StorageReady>(ready)) is .Err(_) { return ready }
+        if !portable_directory_safe(directory) || !portable_database_safe(directory) { return unsafe }
+        return preferences_command("relocate", PreferencesRequest { directory: move directory }, .Some(move req))
+            ?? failure("io", "Cannot migrate Studio preferences.")
+    }
+    let imports = req.action == "imports" && req.marker.starts_with("move-import:") && (req.editor || req.downloads || req.corpus)
+    if req.destination.is_empty() || (!imports && req.action != "rewrite") { return failure("request", "Invalid portable migration operation.") }
+    if !portable_database_safe(directory) { return unsafe }
+    if !(std.sys.Fs.exists(std.path.join(directory, "GalleryDb.db")) ?? { return unsafe }) { return "0" }
+    try { portable_run(req)? }
+    catch {
+        DbError { code } => {
+            if code >= 1001 && code <= 1003 {
+                let name = if code == 1001 { "editor-v1" } else if code == 1002 { "model-downloads-v1" } else { "data-forge-v1" }
+                return failure("conflict", "The destination already contains $name data. Both copies were retained for review.")
+            }
+            if code == 1005 || code == 1006 { return portable_problem(code) }
+            if code == 1004 { return failure("conflict", "The destination already has an active tag index. Both copies were retained for review.") }
+            if code == 5 || code == 6 { return failure("busy", "The Studio database is busy. Close other Studio instances and retry migration.") }
+            failure("io", "Studio database migration failed. The transaction was rolled back.")
+        }
+    }
+}
+
+test "portable roots match only complete path components" {
+    let windows = portable_roots("C:\\OLD\\", "E:\\New\\")
+    assert portable_path("c:/Old/a.png", windows) == "E:/New/a.png"
+    assert portable_path("c:\\old\\a.png", windows) == "E:\\New\\a.png"
+    assert portable_path("c:/Old New/a.png", windows) == "c:/Old New/a.png"
+    let linux = portable_roots("/mnt/Old", "/mnt/New")
+    assert portable_path("/mnt/old/a", linux) == "/mnt/old/a"
+    assert portable_path("/mnt/Old/a", linux) == "/mnt/New/a"
+}
+
+priv fn portable_file_segment(part: str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && !part.contains("\0") && !part.contains(":")
+        && !part.contains("/") && !part.contains("\\") && !part.ends_with(" ") && !part.ends_with(".")
+}

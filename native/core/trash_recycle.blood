@@ -1,0 +1,169 @@
+namespace umbra
+
+// The host resolves virtual paths and enforces the current workspace policy.
+// Native plans use these authorized observations, never an unverified path
+// from a manifest or a worker receipt. No system recycle operation runs here.
+@derive(std.Json)
+priv struct RecycleInput {
+    index: u64 = 0
+    requestedPath: str = ""
+    path: str
+    fullPath: str
+    physical: str
+    stamp: str = ""
+    success: bool = false
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct RecycleRequest {
+    action: str
+    mode: str
+    directory: str
+    protected: Vec<str> = []
+    items: Vec<RecycleInput>
+}
+
+@derive(std.Json)
+priv struct RecycleRow {
+    index: u64
+    tracked: bool = false
+    missing: bool = false
+    stamp: str = ""
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct RecycleSettlement {
+    indices: Vec<u64> = []
+    paths: Vec<str> = []
+    errors: Vec<str> = []
+}
+
+priv fn recycle_guard(item: RecycleInput, req: RecycleRequest) -> str {
+    let key = transfer_batch_key(item.physical)
+    let trash = transfer_batch_key(req.directory)
+    let tracked = item.path.starts_with("User/Trash/")
+    if item.path == "User/Trash" || trash.starts_with(key) {
+        return if req.mode == "stage" { "Path is already in Trash" } else { "Trash storage root cannot be deleted" }
+    }
+    if req.mode == "stage" && (tracked || key.starts_with(trash)) { return "Path is already in Trash" }
+    if (req.mode == "expire" || req.mode == "permanent" || req.mode == "empty") && !tracked {
+        return "Only items inside User/Trash are allowed"
+    }
+    for root in req.protected {
+        if transfer_batch_key(root).starts_with(key) { return "A protected workspace root cannot be deleted" }
+    }
+    if tracked {
+        let suffix = item.path["User/Trash/".len()..item.path.len()].clone()
+        for part in suffix.split("/") {
+            if !trash_leaf(part) { return "Invalid trash path" }
+        }
+        if key != "$trash${transfer_key(suffix)}/" { return "Trash item no longer resolves to its indexed location." }
+    } else if key.starts_with(trash) {
+        return "Use the indexed Trash path to modify this item"
+    }
+    ""
+}
+
+priv fn recycle_stamp(info: std.sys.Stat) -> str {
+    let kind = if info.kind == .Dir { "d" } else if info.kind == .File { "f" } else { "l" }
+    "$kind/${info.dev}/${info.inode_hi}/${info.inode}/${info.len}/${info.modified.ns}/${info.changed.ns}"
+}
+
+priv fn recycle_probe(item: RecycleInput, mode: str, i: u64) -> RecycleRow needs { std.sys.Fs } {
+    let row = RecycleRow { index: i, tracked: item.path.starts_with("User/Trash/") }
+    if !file_task_safe(item.fullPath) { row.error = "Unsafe filesystem path"; return move row }
+    match try std.sys.Fs.lstat(item.fullPath) {
+        .Ok(info) => {
+            if info.kind != .File && info.kind != .Dir && (info.kind != .Symlink || mode == "system" || mode == "expire") {
+                row.error = "Cannot recycle a link or special file."
+            } else { row.stamp = recycle_stamp(info) }
+        },
+        .Err(error) => {
+            if error.kind is .NotFound { row.missing = true }
+            else { row.error = error.kind.message() }
+        },
+    }
+    move row
+}
+
+priv fn recycle_plan(req: RecycleRequest) -> Vec<RecycleRow> needs { std.sys.Fs } {
+    let rows = Vec.new<RecycleRow>()
+    let keys = Vec.new<TransferBatchKey>()
+    let rejected = Set.new<u64>()
+    let seen = Set.new<str>()
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        let error = recycle_guard(item, req)
+        if !error.is_empty() { rows.push(RecycleRow { index: i, error: move error }); continue }
+        let row = recycle_probe(item, req.mode, i)
+        if row.error.is_empty() && row.missing && req.mode != "expire" && req.mode != "permanent" {
+            row.error = if req.mode == "system" { "File not found" } else { "Path does not exist" }
+        }
+        if row.error.is_empty() && req.mode != "expire" {
+            let key = transfer_batch_key(item.fullPath)
+            if seen.contains(key) { row.error = "Path is already being deleted" }
+            else {
+                seen.insert(key.clone())
+                keys.push(TransferBatchKey { index: i, path: move key })
+            }
+        }
+        rows.push(move row)
+    }
+    // A selected directory and a selected child cannot both yield an
+    // independent receipt. Refuse the overlap before either worker runs.
+    if keys.len() > 1 { transfer_batch_overlaps(mut keys, mut rejected, true) }
+    for i in 0..rows.len() {
+        if rejected.contains(i) { rows[i].error = "Overlapping deletion paths" }
+    }
+    move rows
+}
+
+// Distinguish a missing source, a stale selection, and an acknowledged
+// removal. A replacement cannot inherit a receipt for an older file.
+priv fn recycle_settle(req: RecycleRequest) -> RecycleSettlement needs { std.sys.Fs } {
+    let plan = RecycleSettlement {}
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        let error = recycle_guard(item, req)
+        if error.is_empty() && req.action == "settle" && !item.success {
+            error = if item.error.is_empty() { "Deletion was not confirmed." } else { item.error.clone() }
+        }
+        if error.is_empty() {
+            let row = recycle_probe(item, req.mode, i)
+            if !row.error.is_empty() { error = row.error.clone() }
+            else if req.action == "verify" {
+                if row.stamp != item.stamp { error = "Path changed before deletion. Refresh before retrying." }
+            } else if !row.missing { error = "Deletion was not confirmed. The path still exists." }
+        }
+        if error.is_empty() {
+            plan.indices.push(i)
+            if req.action == "settle" && item.path.starts_with("User/Trash/") { plan.paths.push(item.path.clone()) }
+        }
+        plan.errors.push(move error)
+    }
+    move plan
+}
+
+priv fn trash_recycle_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<RecycleRequest>(input) ?? { return failure("request", "Invalid recycle request.") }
+    if !file_task_target(req.directory, std.path.host_flavor()) ||
+        !(req.mode == "stage" || req.mode == "system" || req.mode == "direct" || req.mode == "permanent"
+          || req.mode == "expire" || req.mode == "empty") { return failure("request", "Invalid recycle mode or directory.") }
+    if req.action == "plan" { return std.json.encode(recycle_plan(req)) }
+    if req.action == "verify" || req.action == "settle" { return std.json.encode(recycle_settle(req)) }
+    failure("request", "Unknown recycle action.")
+}
+
+test "Trash recycle rejects virtual aliases and protected ancestors" {
+    let req = RecycleRequest { action: "plan", mode: "direct", directory: "/u/Trash", protected: ["/u"], items: [] }
+    let row = RecycleInput { path: "User/Trash/a", fullPath: "/u/Trash/a", physical: "/u/outside" }
+    assert !recycle_guard(row, req).is_empty()
+    row.physical = "/u/Trash/a"
+    assert recycle_guard(row, req).is_empty()
+    row.path = "User/elsewhere"
+    assert !recycle_guard(row, req).is_empty()
+    row.physical = "/u"
+    assert !recycle_guard(row, req).is_empty()
+}

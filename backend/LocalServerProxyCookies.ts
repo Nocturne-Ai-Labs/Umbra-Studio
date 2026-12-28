@@ -1,3 +1,4 @@
+import { proxyCookieRule } from './native/Proxy';
 import { createHash } from 'node:crypto';
 
 // Browser cookies belong to Umbra's origin, so each proxied app needs its own
@@ -10,12 +11,14 @@ export function getLocalServerProxyCookiePrefix(token: string): string {
 export function getLocalServerProxyCookieHeader(cookieHeader: string | null, token: string): string {
   if (!cookieHeader) return '';
   const prefix = getLocalServerProxyCookiePrefix(token);
-  return cookieHeader.split(';').flatMap((part) => {
+  const pairs: string[] = [];
+  for (const part of cookieHeader.split(';')) {
     const pair = part.trim();
     const separator = pair.indexOf('=');
-    if (separator <= prefix.length || !pair.startsWith(prefix)) return [];
-    return [pair.slice(prefix.length)];
-  }).join('; ');
+    if (separator <= prefix.length || !proxyCookieRule('request', pair.slice(0, separator), prefix)) continue;
+    pairs.push(pair.slice(prefix.length));
+  }
+  return pairs.join('; ');
 }
 
 export function rewriteLocalServerProxySetCookies(headers: Headers, token: string, proxyRoot: string, requestPath: string): void {
@@ -27,21 +30,23 @@ export function rewriteLocalServerProxySetCookies(headers: Headers, token: strin
     const pair = parts.shift()?.trim() || '';
     const separator = pair.indexOf('=');
     if (separator <= 0) continue;
-    const name = pair.slice(0, separator);
-    if (/[\s;=]/.test(name)) continue;
+    if (!proxyCookieRule('response', pair.slice(0, separator))) continue;
     let hasPath = false;
-    const attributes = parts.flatMap((part) => {
+    const attributes: string[] = [];
+    for (const part of parts) {
       const attribute = part.trim();
-      if (/^domain\s*=/i.test(attribute)) return [];
-      if (/^path\s*=/i.test(attribute)) {
+      if (!attribute) continue;
+      const eq = attribute.indexOf('=');
+      const action = eq < 0 ? 1 : proxyCookieRule('attribute', attribute.slice(0, eq));
+      if (action === 2) {
         hasPath = true;
-        const path = attribute.slice(attribute.indexOf('=') + 1).trim();
-        // Invalid or ambiguous paths must still remain inside this app's scope.
-        const safePath = path.startsWith('/') && !/\\|(?:^|\/)\.\.?($|\/)/.test(path) ? path : '/';
-        return [`Path=${proxyRoot}${safePath === '/' ? '' : safePath}`];
+        const path = attribute.slice(eq + 1).trim();
+        const suffix = proxyCookieRule('path', path) ? path : '';
+        attributes.push('Path=' + proxyRoot + suffix);
+      } else if (action === 1) {
+        attributes.push(attribute);
       }
-      return attribute ? [attribute] : [];
-    });
+    }
     // Without a slash after the token, the browser's default path would span
     // every proxied app rather than this one.
     if (!hasPath && requestPath === proxyRoot) attributes.push(`Path=${proxyRoot}`);

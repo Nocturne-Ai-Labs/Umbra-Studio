@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { AlertTriangle, CheckCircle2, ExternalLink, GraduationCap, Loader2, Play, RefreshCw, Square, Wrench } from 'lucide-react';
 
-export type FizgigStatus = { installed: boolean; ready: boolean; running: boolean; healthy: boolean; canStop: boolean; url: string; error: string };
+import type { FizgigStatus } from '@/lib/trainerStatus';
+export type { FizgigStatus } from '@/lib/trainerStatus';
 type Props = {
   status: FizgigStatus | null;
   frameUrl: string;
@@ -25,10 +26,11 @@ function FizgigFrame({ url }: { url: string }) {
 export function FizgigTab({ status, frameUrl, busyAction, onLaunch, onStop, onSetup, onRefresh }: Props) {
   const [frameKey, setFrameKey] = useState(0);
   const busy = busyAction !== null;
-  const starting = !status?.healthy && (status?.running || busyAction === '/api/data-forge/fizgig/launch');
+  const blocked = status?.ownershipVerified === false || (status?.running && status.owned === false && !!status.error);
+  const starting = !blocked && !status?.healthy && (status?.running || busyAction === '/api/data-forge/fizgig/launch');
   const repair = status?.installed && !status.ready;
-  const statusLabel = status?.healthy ? 'Online' : starting ? 'Starting' : repair ? 'Repair needed' : status?.ready ? 'Ready to launch' : 'Not installed';
-  const launchButton = <button type="button" className={`${button} border-[var(--umbra-accent)]/40 bg-[var(--umbra-accent)]/10 hover:bg-[var(--umbra-accent)]/20`} disabled={busy || !status?.ready || status.running} onClick={onLaunch}>
+  const statusLabel = blocked ? 'Port unavailable' : status?.healthy ? 'Online' : starting ? 'Starting' : repair ? 'Repair needed' : status?.ready ? 'Ready to launch' : 'Not installed';
+  const launchButton = <button type="button" className={`${button} border-[var(--umbra-accent)]/40 bg-[var(--umbra-accent)]/10 hover:bg-[var(--umbra-accent)]/20`} disabled={busy || blocked || !status?.ready || status.running} onClick={onLaunch}>
     {starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={16} />}{starting ? 'Starting Fizgig…' : 'Launch Fizgig'}
   </button>;
   return <div className="flex h-full min-h-0 flex-col bg-[var(--umbra-bg)]">
@@ -46,7 +48,7 @@ export function FizgigTab({ status, frameUrl, busyAction, onLaunch, onStop, onSe
     {!frameUrl ? <div className="flex min-h-0 flex-1 overflow-y-auto p-5 sm:p-8"><div className="m-auto w-full max-w-2xl">
       <div className="flex items-start gap-4 border-b border-white/10 pb-5">
         <GraduationCap size={40} className="mt-1 shrink-0 text-[var(--umbra-accent)]" />
-        <div><h3 className="text-xl font-black tracking-wide text-[var(--umbra-text)] sm:text-2xl">{starting ? 'Starting Fizgig' : repair ? 'Finish setting up Fizgig' : status?.ready ? 'Fizgig is ready to launch' : 'Install Fizgig to get started'}</h3>
+        <div><h3 className="text-xl font-black tracking-wide text-[var(--umbra-text)] sm:text-2xl">{blocked ? 'Fizgig port unavailable' : starting ? 'Starting Fizgig' : repair ? 'Finish setting up Fizgig' : status?.ready ? 'Fizgig is ready to launch' : 'Install Fizgig to get started'}</h3>
           <p className="mt-2 text-sm leading-6 text-zinc-400">Train and fine-tune LoRAs with Fizgig’s original workspace. Prepare datasets, review samples and use the LoRA workbench without leaving Data Forge.</p></div>
       </div>
       <div className="grid gap-4 py-5 sm:grid-cols-2">

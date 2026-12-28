@@ -1,42 +1,83 @@
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { CoreError } from './native/CoreError';
 
-const conceptTails = new Map<string, Promise<void>>();
+export class DatasetLockError extends CoreError {
+  constructor() { super('Dataset folder changed while waiting for an edit. Refresh before retrying.', 409); }
+}
 
-function conceptKey(path: string): string {
-  let canonical: string;
-  try {
-    canonical = realpathSync.native(path);
-  } catch {
-    canonical = resolve(path);
+type Owner = { path: string; physical: string; id: string };
+type Reservation = { owners: Promise<Owner[]>; done: Promise<void> };
+const reservations = new Set<Reservation>();
+
+function normalized(path: string) {
+  return process.platform === 'win32' ? path.replaceAll('\\', '/').toLowerCase() : path;
+}
+
+async function observe(path: string): Promise<Owner> {
+  const lexical = normalized(path);
+  let current = path;
+  while (true) {
+    try {
+      const [stat, physical] = await Promise.all([lstat(current, { bigint: true }), realpath(current)]);
+      const missing = path.slice(current.length);
+      return {
+        path: lexical,
+        physical: normalized(physical + missing),
+        id: [missing.length, stat.dev, stat.ino, stat.birthtimeNs].join('/'),
+      };
+    } catch (error) {
+      const parent = dirname(current);
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === current) throw error;
+      // A create or a rename target can be absent. Pin the nearest
+      // existing parent so replacing it while queued also fails closed.
+      current = parent;
+    }
   }
-  const normalized = canonical.replace(/\\/g, '/').replace(/\/+$/, '');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-async function acquireConcept(key: string): Promise<() => void> {
-  const previous = conceptTails.get(key);
-  let release!: () => void;
-  const current = new Promise<void>(resolveRelease => { release = resolveRelease; });
-  conceptTails.set(key, current);
-  if (previous) await previous;
-  return () => {
-    if (conceptTails.get(key) === current) conceptTails.delete(key);
-    release();
-  };
+function overlaps(a: string, b: string) {
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
-/** Serialize caption and image mutations that touch the same dataset concept. */
+function conflict(a: Owner[], b: Owner[]) {
+  return a.some(left => b.some(right => overlaps(left.path, right.path) || overlaps(left.physical, right.physical)));
+}
+
+// Reserve all paths together in arrival order. A parent edit waits for its
+// concepts and vice versa. Independent sibling concepts may run concurrently.
+// Never fall through to a replacement folder after waiting for a rename.
 export async function withDatasetConceptLocks<T>(
   conceptPaths: string[],
-  operation: () => Promise<T>,
+  operation: (waited: boolean) => Promise<T>,
 ): Promise<T> {
-  const keys = [...new Set(conceptPaths.map(conceptKey))].sort();
-  const releases: Array<() => void> = [];
+  const paths = [...new Set(conceptPaths.map(path => resolve(path)))];
+  const previous = [...reservations];
+  let release!: () => void;
+  const item = {
+    owners: Promise.all(paths.map(observe)),
+    done: new Promise<void>(finish => { release = finish; }),
+  };
+  reservations.add(item);
   try {
-    for (const key of keys) releases.push(await acquireConcept(key));
-    return await operation();
+    const before = await item.owners;
+    let waited = false;
+    await Promise.all(previous.map(async other => {
+      const prior = await other.owners.catch(() => []);
+      if (conflict(before, prior)) {
+        waited = true;
+        await other.done;
+      }
+    }));
+    if (waited) {
+      const now = await Promise.all(paths.map(observe));
+      if (now.some((owner, i) => owner.id !== before[i].id || owner.physical !== before[i].physical)) {
+        throw new DatasetLockError();
+      }
+    }
+    return await operation(waited);
   } finally {
-    for (const release of releases.reverse()) release();
+    reservations.delete(item);
+    release();
   }
 }

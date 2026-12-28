@@ -1,0 +1,336 @@
+namespace umbra
+
+// Use the same normalized names for bundled seeds, exact edits, legacy files
+// and catalog listings. A stored filename is retained for case-sensitive I/O.
+@derive(std.Json)
+priv struct WildcardEntry { name: str, folder: str, path: str, file: str }
+
+priv fn wildcard_component(input: str, name: bool) -> str {
+    let trimmed = js_trim(input)
+    let value = if name { std.text.lower(trimmed) } else { trimmed }
+    let end = value.len()
+    if name && value.ends_with(".txt") { end -= 4 }
+    let limit = if name { 128u64 } else { 64u64 }
+    let result = ""
+    let visible = 0u64
+    let invalid = false
+    for c in value[0..end].chars() {
+        let allowed = c == 45 || c == 95 || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || (!name && (c == 32 || (c >= 65 && c <= 90)))
+        if !allowed && invalid { continue }
+        invalid = !allowed
+        let dash = invalid || c == 45
+        if dash && result.is_empty() { continue }
+        if result.len() < limit {
+            if dash { result.push("-") } else { result.push_char(c) }
+        }
+        // Trim dashes before truncating. A later visible character can make
+        // a dash at the cutoff part of the final component.
+        if !dash { visible = result.len() }
+    }
+    result[0..visible].clone()
+}
+
+priv fn wildcard_folder(source: str) -> str {
+    let result = ""
+    let count = 0u64
+    for part in source.replace("\\", "/").split("/") {
+        let field = wildcard_component(part, false)
+        if field.is_empty() { continue }
+        if count != 0 { result.push("/") }
+        result.push(field)
+        count += 1
+        if count == 8 { break }
+    }
+    move result
+}
+
+priv fn wildcard_target(folder: str, name: str) -> str {
+    if folder.is_empty() { return name.clone() }
+    "$folder/$name"
+}
+
+priv fn wildcard_entry(file: str, path_input: bool = false) -> Option<WildcardEntry> {
+    let full = file.replace("\\", "/")
+    if path_input && std.text.ascii_lower_str(full).ends_with(".txt") { full = full[0..full.len()-4].clone() }
+    let end = full.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && full.byte(start-1) != 47 { start -= 1 }
+        let leaf = full[start..end]
+        if !js_trim(leaf).is_empty() {
+            let name = wildcard_component(leaf, true)
+            if name.is_empty() { return .None }
+            let folder = wildcard_folder(full[0..start])
+            let path = wildcard_target(folder, name)
+            return .Some(WildcardEntry { name: move name, folder: move folder, path: move path, file: file.clone() })
+        }
+        if start == 0 { break }
+        end = start - 1
+    }
+    .None
+}
+
+priv fn wildcard_entries(root: str) -> Vec<WildcardEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<WildcardEntry> = []
+    for file in wildcard_inventory(root)? {
+        if wildcard_entry(file) is .Some(row) { rows.push(row.clone()) }
+    }
+    move rows
+}
+
+priv fn wildcard_find(rows: Vec<WildcardEntry>, path: str) -> Option<str> {
+    let found = ""
+    for row in rows {
+        if row.path != path { continue }
+        if !found.is_empty() { return .None }
+        found = row.file.clone()
+    }
+    .Some(move found)
+}
+
+priv fn wildcard_prepare(directory: str, bundled: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = wildcard_entries(directory)?
+    if bundled.is_empty() { return std.json.encode(rows) }
+    let existing: Map<str, WildcardEntry> = Map.new()
+    for row in rows { existing.insert(row.name.clone(), row.clone()) }
+    let seeds: Vec<WildcardSeed> = []
+    for item in wildcard_entries(bundled)? {
+        if (try existing.get(item.name)) is .Ok(prior) {
+            if prior.file.contains("/") || item.folder.is_empty() { continue }
+            seeds.push(WildcardSeed { source: prior.file.clone(), destination: item.path.clone(), metadata: prior.path.clone(), migrate: true })
+        } else {
+            seeds.push(WildcardSeed { source: item.file.clone(), destination: item.path.clone(), metadata: item.path.clone(), migrate: false })
+        }
+        existing.insert(item.name.clone(), item.clone())
+    }
+    if seeds.is_empty() { return std.json.encode(rows) }
+    wildcard_install(directory, bundled, seeds)?
+}
+
+priv fn wildcard_lines(text: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for raw in text.split("\n") {
+        let value = js_trim(raw)
+        if !value.is_empty() { values.push(move value) }
+    }
+    move values
+}
+
+priv fn wildcard_values(body: std.json.Value) -> Vec<str> {
+    let field = body.get_view("values") ?? { return [] }
+    if field is .List { items } {
+        let values: Vec<str> = []
+        for i in 0..items.len() {
+            let value = js_trim(up_value(items.get(i)))
+            if !value.is_empty() { values.push(move value) }
+        }
+        return move values
+    }
+    wildcard_lines(up_value(field))
+}
+
+// Match the shared browser document. Deduplicate supplied IDs first.
+// Calculate the first distribution over every supplied choice, then the
+// second over just the selected values in authoritative text-file order.
+priv fn wildcard_choices(name: str, values: Vec<str>, meta: std.json.Value) -> str {
+    let choices = meta.get_view("choices") ?? { return "null" }
+    let .List { items } = choices else { return "null" }
+    if items.len() == 0 || values.is_empty() { return "null" }
+    let ids: Set<str> = Set.new()
+    let weights: Map<str, f64> = Map.new()
+    let total = 0.0
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let value = js_trim(canvas_string(row, "value"))
+        if value.is_empty() { continue }
+        let supplied = canvas_string(row, "id")
+        let id = if supplied.is_empty() { queue_uid(name, value) } else { std.text.upper(js_trim(supplied)) }
+        if !queue_uid_valid(id) || ids.contains(id) { continue }
+        ids.insert(move id)
+        let weight = if row.get_view("chance") is .Some(chance) { canvas_num(chance, 0.0) } else { 0.0 }
+        if weight < 0.0 || !std.f64.is_finite(weight) { weight = 0.0 }
+        weights.insert(move value, weight)
+        total += weight
+    }
+    let count = ids.len()
+    let selected = QueueWildcard {}
+    for value in values {
+        let id = queue_uid(name, value)
+        if selected.ids.contains(id) { continue }
+        let weight = 0.0
+        if count != 0 {
+            let raw = weights.get(value) ?? { return "null" }
+            weight = if total > 0.0 { raw / total * 100.0 } else { 100.0 / count.to_f64() }
+        }
+        queue_choice_add(mut selected, move id, value.clone(), weight)
+    }
+    if selected.choices.is_empty() { return "null" }
+    let fallback = 100.0 / selected.choices.len().to_f64()
+    if count == 0 {
+        for item in mut selected.choices { item.chance = fallback; selected.total += fallback }
+    }
+    for item in mut selected.choices {
+        item.chance = if selected.total > 0.0 { item.chance / selected.total * 100.0 } else { fallback }
+    }
+    std.json.encode(selected.choices)
+}
+
+priv fn wildcard_definition(meta: std.json.Value) -> str {
+    let field = meta.get_view("generatorDefinition") ?? { return "null" }
+    if !field.is_object() { return "null" }
+    let raw = std.json.encode(field)
+    if !preset_fits(raw, 1000000) { return "null" }
+    move raw
+}
+
+priv fn wildcard_document(row: WildcardEntry, data: WildcardData) -> str {
+    let values = wildcard_lines(data.content)
+    let name = std.json.encode(row.name)
+    let folder = std.json.encode(row.folder)
+    let path = std.json.encode(row.path)
+    let lines = std.json.encode(values)
+    let result = "{\"name\":$name,\"folder\":$folder,\"path\":$path,\"values\":$lines"
+    let source = "legacy"
+    let structured = false
+    if !data.metadata.is_empty() {
+        if (try std.json.decode<std.json.Value>(data.metadata)) is .Ok(meta) {
+            source = "umbra"
+            let choices = wildcard_choices(row.name, values, meta)
+            if choices != "null" { result.push(",\"choices\":$choices") }
+            let definition = wildcard_definition(meta)
+            if definition != "null" {
+                structured = true
+                result.push(",\"generatorDefinition\":$definition")
+            }
+        }
+    }
+    result.push(",\"source\":\"$source\",\"structured\":$structured}")
+    move result
+}
+
+priv fn wildcard_page(directory: str, files: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if files.len() > 128 { return failure("request", "Invalid wildcard catalog page.") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let consumed = 0u64
+    for file in files {
+        let row = wildcard_entry(file) ?? { return failure("request", "Invalid wildcard file.") }
+        let request = WildcardFiles { action: "read", directory: directory.clone(), path: row.path.clone(), file: file.clone() }
+        let raw = wildcard_access(request)?
+        consumed += 1
+        if raw == "null" { continue }
+        let data = std.json.decode<WildcardData>(raw) ?? { return move raw }
+        let document = wildcard_document(row, data)
+        if out.len() + document.len() > 67108700 {
+            if out.len() == 1 { return failure("large", "The wildcard document exceeds 64 MiB.") }
+            consumed -= 1
+            break
+        }
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str(document)
+        if out.len() >= 4194304 { break }
+    }
+    out.push_str("]")
+    let rows = out.to_str() ?? { return failure("io", "Could not decode wildcard catalog.") }
+    "{\"consumed\":$consumed,\"rows\":$rows}"
+}
+
+priv fn wildcard_ambiguous() -> str {
+    failure("conflict", "Multiple wildcard files have this name. Rename one before editing.")
+}
+
+priv fn wildcard_replace(directory: str, input: str, rows: Vec<WildcardEntry>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("request", "Use letters, numbers, hyphens, or underscores for a wildcard name.")
+    let body = std.json.decode<std.json.Value>(input) ?? { return invalid }
+    let name = wildcard_component(canvas_string(body, "name"), true)
+    if name.is_empty() { return invalid }
+    let values = wildcard_values(body)
+    if values.is_empty() { return failure("request", "Add at least one wildcard value.") }
+    let source = ""
+    if wildcard_entry(canvas_string(body, "path"), true) is .Some(entry) { source = entry.path.clone() }
+    let folder = ""
+    for row in rows {
+        if row.name != name { continue }
+        if source.is_empty() { source = row.path.clone() }
+        folder = row.folder.clone()
+        break
+    }
+    if body.get_view("folder") is .Some(_) { folder = wildcard_folder(canvas_string(body, "folder")) }
+    let target = wildcard_target(folder, name)
+    if !wildcard_relative(target) { return failure("request", "Invalid wildcard file path.") }
+    for row in rows {
+        if row.name == name && (row.path != source || row.path != target) {
+            let location = if row.folder.is_empty() { "the root folder" } else { row.folder }
+            return failure("conflict", "A wildcard named __${name}__ already exists in $location. Wildcard names must stay unique across folders.")
+        }
+    }
+    let renamed = !source.is_empty() && source != target
+    if source.is_empty() { source = target.clone() }
+    let file = wildcard_find(rows, source) ?? { return wildcard_ambiguous() }
+    let previous = wildcard_access(WildcardFiles { action: "read", directory: directory.clone(), path: source.clone(), file: file.clone() })?
+    let revision = ""
+    let choices = wildcard_choices(name, values, body)
+    let definition = wildcard_definition(body)
+    if previous != "null" {
+        let data = std.json.decode<WildcardData>(previous) ?? { return move previous }
+        if !renamed { revision = data.revision.clone() }
+        if !data.metadata.is_empty() {
+            let meta = std.json.decode<std.json.Value>(data.metadata) ?? {
+                return failure("conflict", "Invalid wildcard metadata. The original files were preserved.")
+            }
+            if body.get_view("choices").is_none() { choices = wildcard_choices(name, values, meta) }
+            if body.get_view("generatorDefinition").is_none() && wildcard_lines(data.content) == values {
+                definition = wildcard_definition(meta)
+            }
+        }
+    }
+    let metadata = ""
+    if choices != "null" || definition != "null" {
+        let raw = "{\"version\":2,\"choices\":$choices,\"generatorDefinition\":$definition}"
+        metadata = std.json.format_pretty_with(raw, std.json.PrettyOptions { max_output: 67108863 }) ?? {
+            return failure("large", "Wildcard metadata exceeds 64 MiB.")
+        }
+        metadata.push("\n")
+    }
+    let content = ""
+    for item in values { content.push(item); content.push("\n") }
+    let destination = if renamed { "" } else { file.clone() }
+    let saved = wildcard_access(WildcardFiles { action: "save", directory: directory.clone(), path: target.clone(),
+        file: move destination, expected: move revision, content: move content, metadata: move metadata })?
+    if saved != "true" { return move saved }
+    let path = std.json.encode(target)
+    "{\"path\":$path,\"savedAsNewWildcard\":$renamed}"
+}
+
+priv fn wildcard_erase(req: WildcardFiles, rows: Vec<WildcardEntry>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = ""
+    if req.action == "erase-name" {
+        let name = wildcard_component(req.path, true)
+        if name.is_empty() { return failure("request", "Wildcard name is required.") }
+        for row in rows { if row.name == name { path = row.path.clone(); break } }
+        if path.is_empty() { return "true" }
+    } else {
+        let row = wildcard_entry(req.path, true) ?? { return failure("request", "Wildcard path is required.") }
+        path = row.path.clone()
+    }
+    let file = wildcard_find(rows, path) ?? { return wildcard_ambiguous() }
+    let previous = wildcard_access(WildcardFiles { action: "read", directory: req.directory.clone(), path: path.clone(), file: file.clone() })?
+    let revision = ""
+    if previous != "null" {
+        let data = std.json.decode<WildcardData>(previous) ?? { return move previous }
+        revision = data.revision.clone()
+    }
+    wildcard_access(WildcardFiles { action: "delete", directory: req.directory.clone(), path: move path,
+        file: move file, expected: move revision })?
+}
+
+test "wildcard aliases, punctuation, Unicode and depth match the portable convention" {
+    assert wildcard_component("    A ! B__C .TXT  ", true) == "a-b__c"
+    assert wildcard_component("A 🍎 B.TXT", true) == "a-b"
+    assert wildcard_folder("../..\\a\\b/c/d/e/f/g/h/i") == "a/b/c/d/e/f/g/h"
+    if wildcard_entry(" \\COLORS\\This   Path/Blue sky.txt", true) is .Some(row) {
+        assert row.path == "COLORS/This   Path/blue-sky"
+    } else { assert false }
+    assert wildcard_entry("A / B / ---.txt", true).is_none()
+}

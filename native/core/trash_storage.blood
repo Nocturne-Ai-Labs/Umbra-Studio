@@ -1,0 +1,403 @@
+namespace umbra
+
+// The portable manifest stays with the User folder. Only the fixed manifest
+// is opened here. Gallery's path policy still authorizes each actual move.
+@derive(std.Json)
+priv struct TrashStorageRequest {
+    directory: str
+    action: str
+    now: str = ""
+    days: i64 = 0
+    legacy: Vec<str> = []
+    add: Vec<std.json.Value> = []
+    paths: Vec<str> = []
+    expected: str = ""
+    stamp: str = ""
+    stamps: Vec<str> = []
+    keys: Vec<str> = []
+    requested: Vec<str> = []
+    date: str = ""
+    expired: Vec<u64> = []
+    expiresAt: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct TrashStorageItem {
+    id: str
+    originalPath: str
+    trashPath: str
+    name: str
+    type: str
+    size: f64
+    deletedAt: str
+    expiresAt: str
+}
+
+@derive(std.Json)
+priv struct TrashManifest { items: Vec<TrashStorageItem> }
+
+priv fn trash_field(item: std.json.Value, key: str) -> str {
+    let .Some(field) = item.get_view(key) else { return "" }
+    if field.as_str() is .Some(text) { return move text }
+    if field.as_bool() == .Some(true) { return "true" }
+    if field.as_f64() is .Some(n) && n != 0.0 { return std.json.encode(n) }
+    ""
+}
+
+priv fn trash_storage_item(item: std.json.Value) -> Option<TrashStorageItem> {
+    let path = trash_string(item, "trashPath").replace("\\", "/")
+    if !path.starts_with("User/Trash/") { return .None }
+    // Never treat a path containing traversal, a root alias, or a NUL as
+    // an expirable item, even when it appeared in a hand-edited manifest.
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || std.text.find_byte_in(part, 0, part.len(), 0) < part.len() {
+            return .None
+        }
+    }
+    let id = trash_name(trash_field(item, "id"))
+    let original = trash_field(item, "originalPath").replace("\\", "/")
+    let name = trash_name(trash_field(item, "name"))
+    let deleted = trash_name(trash_field(item, "deletedAt"))
+    let expires = trash_name(trash_field(item, "expiresAt"))
+    if id.is_empty() || original.is_empty() || name.is_empty() || deleted.is_empty() || expires.is_empty() {
+        return .None
+    }
+    let kind = std.text.ascii_lower_str(trash_string(item, "type"))
+    let size = 0.0
+    if item.get_view("size") is .Some(value) {
+        size = value.as_f64() ?? (std.num.parse_f64(trash_name(value.as_str() ?? "")) ?? 0.0)
+        if value.as_bool() == .Some(true) { size = 1.0 }
+    }
+    .Some(TrashStorageItem {
+        id: move id, originalPath: move original, trashPath: move path,
+        name: move name, type: if kind == "video" || kind == "folder" { move kind } else { "image" },
+        size: if std.f64.is_finite(size) { size } else { 0.0 },
+        deletedAt: move deleted, expiresAt: move expires
+    })
+}
+
+// Map insertion order is significant. The first occurrence sets the slot,
+// the last supplies the value. Removals match whole components only.
+priv fn trash_merge(rows: Vec<TrashStorageItem>, paths: Vec<str>) -> Vec<TrashStorageItem> {
+    let removed = Set.new<str>()
+    for path in paths { removed.insert(path.replace("\\", "/")) }
+    let positions = Map.new<str, u64>()
+    let result = Vec.new<TrashStorageItem>()
+    for row in rows {
+        if !paths.is_empty() {
+            let end = row.trashPath.len()
+            loop {
+                if removed.contains(row.trashPath[0..end]) { end = 0; break }
+                end = std.text.rfind(row.trashPath[0..end], "/") ?? { break }
+            }
+            if end == 0 { continue }
+        }
+        if (try positions.get(row.trashPath)) is .Ok(index) { result[index] = row.clone() }
+        else {
+            positions.insert(row.trashPath.clone(), result.len())
+            result.push(row.clone())
+        }
+    }
+    move result
+}
+
+// Restore uses the first direct record, then the nearest recorded ancestor.
+// Preserve case and separators for external roots, including drive prefixes.
+priv fn trash_originals(rows: Vec<TrashStorageItem>, req: TrashStorageRequest, revision: str) -> str {
+    let index = Map.new<str, u64>()
+    for i in 0..rows.len() {
+        let path = rows[i].trashPath
+        if !index.contains(path) { index.insert(path.clone(), i) }
+    }
+    let targets = Vec.new<str>()
+    let bytes = 0u64
+    for input in req.paths {
+        let path = input.replace("\\", "/")
+        let end = path.len()
+        let target = ""
+        while end > 0 {
+            if (try index.get(path[0..end])) is .Ok(i) {
+                let original = rows[i].originalPath
+                let start = end
+                while start < path.len() && path.byte(start) == 47 { start += 1 }
+                if start == path.len() { target = original.clone() }
+                else {
+                    let n = original.len()
+                    while n > 0 && original.byte(n - 1) == 47 { n -= 1 }
+                    target = original[0..n].clone()
+                    target.push("/")
+                    target.push(path[start..path.len()])
+                }
+                break
+            }
+            end = std.text.rfind(path[0..end], "/") ?? { break }
+        }
+        bytes += target.len() + 3
+        if bytes > 67108864 { return failure("large", "Restore list exceeds 64 MiB.") }
+        targets.push(move target)
+    }
+    if req.action == "restore" { return trash_choices(req, revision, targets) }
+    std.json.encode(targets)
+}
+
+// A partial operation may encounter duplicate, malformed, or future-format
+// rows. Preserve every opaque field and every unrelated row of the snapshot.
+// An OS recycle can complete after reporting failure. Record the identity
+// once, before dispatch. A retry (including after restart) cannot promote a
+// replacement at that same path to the owner of the expired record.
+priv fn trash_prepare(req: TrashStorageRequest, path: str, document: std.json.Value, revision: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("conflict", "Trash metadata changed. Refresh Trash before retrying.")
+    if req.expected != revision || req.expired.len() != req.stamps.len() { return invalid }
+    let .Some(list) = document.get_view("items") else { return invalid }
+    let .List { items } = list else { return invalid }
+    let claims = Map.new<u64, str>()
+    for i in 0..req.expired.len() { claims.insert(req.expired[i], req.stamps[i].clone()) }
+    let next = std.buf.new<std.json.Value>()
+    let due = TrashActionRequest { action: "due" }
+    let changed = false
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if trash_storage_item(item) is .Some(row) {
+            let index = due.paths.len()
+            due.paths.push(row.trashPath.clone())
+            if (try claims.get(index)) is .Ok(stamp) {
+                if stamp.is_empty() || trash_string(item, "recycleStamp") == stamp { due.expired.push(index) }
+                else if item.get_view("recycleStamp") is .None {
+                    let edited = item.clone()
+                    json_replace_field(mut edited, "recycleStamp", .Str { value: stamp.clone() })
+                    next.push(move edited)
+                    changed = true
+                    due.expired.push(index)
+                    continue
+                }
+            }
+        }
+        next.push(item.clone())
+    }
+    let digest = revision.clone()
+    if changed {
+        let result = document.clone()
+        json_replace_field(mut result, "items", .List { items: move next })
+        let data = std.json.encode(result)
+        if data.len() > 67108864 { return failure("large", "Trash metadata exceeds 64 MiB.") }
+        digest = std.enc.hex_32(std.hash.blake3(data))
+        std.sys.Fs.write_durable(path, data, .Stable)?
+    }
+    // Stale or unauthorized children also protect expired ancestors.
+    "{\"revision\":\"$digest\",\"indices\":${trash_due(due)}}"
+}
+
+priv fn trash_patch(req: TrashStorageRequest, path: str, document: std.json.Value, revision: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("damaged", "Trash metadata has an invalid items list. The original file was preserved.")
+    let conflict = failure("conflict", "Trash metadata changed. Refresh Trash before retrying.")
+    if req.action != "append" && req.expected != revision { return conflict }
+    let .Some(list) = document.get_view("items") else { return invalid }
+    let .List { items } = list else { return invalid }
+    let removed = Set.new<str>()
+    for base in req.paths {
+        if !base.starts_with("User/Trash/") || base.ends_with("/") { return failure("request", "Invalid Trash removal path.") }
+        removed.insert(base.clone())
+    }
+    let expired = Set.new<u64>()
+    for i in req.expired { expired.insert(i) }
+    let replacements = Set.new<str>()
+    let additions = Vec.new<TrashStorageItem>()
+    if req.action == "append" {
+        for item in req.add {
+            let .Some(row) = trash_storage_item(item) else { return failure("request", "Invalid new Trash item.") }
+            let key = transfer_key(row.trashPath)
+            if replacements.contains(key) { return conflict }
+            replacements.insert(move key)
+            additions.push(move row)
+        }
+    }
+    let kept = std.buf.new<std.json.Value>()
+    let count = 0u64
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if trash_storage_item(item) is .Some(row) {
+            let index = count
+            count += 1
+            if req.action == "remove" {
+                let end = row.trashPath.len()
+                loop {
+                    if removed.contains(row.trashPath[0..end]) { end = 0; break }
+                    end = std.text.rfind(row.trashPath[0..end], "/") ?? { break }
+                }
+                if end == 0 { continue }
+            } else if req.action == "cleanup" {
+                if expired.contains(index) { continue }
+            } else if req.action == "retention" {
+                if index >= req.expiresAt.len() || req.expiresAt[index].is_empty() { return failure("request", "Invalid retention date.") }
+                let edited = item.clone()
+                json_replace_field(mut edited, "expiresAt", .Str { value: req.expiresAt[index].clone() })
+                kept.push(move edited)
+                continue
+            } else if req.action == "append" && replacements.contains(transfer_key(row.trashPath)) {
+                // Independent additions can share the writer lock. Replacing
+                // a newly recorded owner requires a fresh snapshot.
+                if revision != req.expected { return conflict }
+                continue
+            }
+        }
+        kept.push(item.clone())
+    }
+    if req.action == "retention" && count != req.expiresAt.len() { return failure("request", "Invalid retention update.") }
+    if req.action == "remove" && kept.len() == items.len() { return "true" }
+    if !additions.is_empty() {
+        let .List { items: incoming } = std.json.Value.parse(std.json.encode(additions)) ?? .Null else { return invalid }
+        for i in 0..incoming.len() { kept.push(incoming.get(i).clone()) }
+    }
+    let result = document.clone()
+    json_replace_field(mut result, "items", .List { items: move kept })
+    let data = std.json.encode(result)
+    if data.len() > 67108864 { return failure("large", "Trash metadata exceeds 64 MiB.") }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    "true"
+}
+
+// Pin the revision before cleanup. Subsequent per-item checks compare the
+// durable file identity instead of parsing or hashing a large list N times.
+priv fn trash_guard_revision(req: TrashStorageRequest, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed = failure("conflict", "Trash metadata changed. Refresh Trash before retrying.")
+    if !std.sys.Fs.exists(path)? {
+        if req.expected.is_empty() && req.stamp.is_empty() { return "\"\"" }
+        return changed
+    }
+    let before = recycle_stamp(std.sys.Fs.lstat(path)?)
+    if !req.stamp.is_empty() {
+        if req.stamp != before { return changed }
+    } else {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?
+        if req.expected != std.enc.hex_32(std.hash.blake3(bytes)) || recycle_stamp(std.sys.Fs.lstat(path)?) != before {
+            return changed
+        }
+    }
+    std.json.encode(before)
+}
+
+// Plan against one atomic snapshot. Only noncanonical dates need a host
+// callback, and their answers are bound to this exact revision. Never hold
+// the writer across the legacy Date parser or path authorization.
+priv fn trash_schedule(req: TrashStorageRequest, rows: Vec<TrashStorageItem>, revision: str)
+    -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let update = req.action == "reschedule"
+    let invalid = failure("request", "Invalid Trash schedule.")
+    let now = trash_timestamp(req.now) ?? { return invalid }
+    if update && (req.days < 1 || req.days > 3650) { return invalid }
+    if !req.expected.is_empty() && req.expected != revision {
+        return failure("conflict", "Trash metadata changed. Refresh Trash before retrying.")
+    }
+    let probe = TrashInventoryRequest {
+        action: if update { "retention" } else { "cleanup" }, now: req.now.clone(), days: req.days
+    }
+    for row in rows {
+        if update { probe.dates.push(row.deletedAt.clone()) }
+        else { probe.dates.push(row.expiresAt.clone()) }
+    }
+    let plan = trash_plan_dates(probe, now)
+    if !plan.legacy.is_empty() && req.expected.is_empty() {
+        let dates = Vec.new<str>()
+        for index in plan.legacy { dates.push(probe.dates[index].clone()) }
+        return "{\"revision\":\"$revision\",\"legacy\":${std.json.encode(dates)}}"
+    }
+    if req.legacy.len() != plan.legacy.len() { return invalid }
+    for i in 0..plan.legacy.len() {
+        let index = plan.legacy[i]
+        let answer = req.legacy[i]
+        if update {
+            if answer.is_empty() { return invalid }
+            plan.expiresAt[index] = answer.clone()
+        } else if answer == "1" { plan.expired.push(index) }
+        else if answer != "0" { return invalid }
+    }
+    if update {
+        if !rows.is_empty() {
+            let patch = TrashStorageRequest {
+                directory: req.directory.clone(), action: "retention",
+                expected: revision.clone(), expiresAt: move plan.expiresAt
+            }
+            let saved = trash_storage_access(patch)?
+            if saved != "true" { return move saved }
+        }
+        return "{\"updated\":${rows.len()}}"
+    }
+    let due = "[]"
+    if !plan.expired.is_empty() {
+        let selection = TrashActionRequest { action: "due", expired: move plan.expired }
+        for row in rows { selection.paths.push(row.trashPath.clone()) }
+        due = trash_due(selection)
+    }
+    "{\"revision\":\"$revision\",\"items\":${std.json.encode(rows)},\"due\":$due}"
+}
+
+priv fn trash_storage_apply(req: TrashStorageRequest, path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("damaged", "Trash metadata has an invalid items list. The original file was preserved.")
+    let revision = ""
+    let rows = Vec.new<TrashStorageItem>()
+    if req.action == "guard" { return trash_guard_revision(req, path)? }
+    if std.sys.Fs.exists(path)? {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?
+        if req.action != "merge" && req.action != "lookup" { revision = std.enc.hex_32(std.hash.blake3(bytes)) }
+        let doc = std.json.decode_bytes<std.json.Value>(bytes) ?? { return invalid }
+        if req.action == "prepare" { return trash_prepare(req, path, doc, revision)? }
+        if req.action == "remove" || req.action == "append" || req.action == "retention" || req.action == "cleanup" {
+            return trash_patch(req, path, doc, revision)?
+        }
+        let .Some(list) = doc.get_view("items") else { return invalid }
+        let .List { items } = list else { return invalid }
+        if req.action == "revision" { return std.json.encode(revision) }
+        for i in 0..items.len() {
+            if trash_storage_item(items.get(i)) is .Some(row) { rows.push(move row) }
+        }
+    }
+    if req.action == "schedule" || req.action == "reschedule" { return trash_schedule(req, rows, revision)? }
+    if req.action == "read" { return "{\"revision\":\"$revision\",\"items\":${std.json.encode(rows)}}" }
+    if req.action == "lookup" || req.action == "restore" { return trash_originals(rows, req, revision) }
+    if req.action == "revision" { return std.json.encode(revision) }
+
+    if req.action == "merge" || req.action == "append" {
+        if req.action == "append" && !req.expected.is_empty() { return failure("conflict", "Trash metadata changed. Refresh Trash before retrying.") }
+        for item in req.add {
+            let .Some(row) = trash_storage_item(item) else { return failure("request", "Invalid new Trash item.") }
+            rows.push(move row)
+        }
+        rows = trash_merge(rows, req.paths)
+    } else {
+        if revision != req.expected { return failure("conflict", "Trash metadata changed. Refresh Trash before retrying.") }
+        if req.action == "remove" || req.action == "cleanup" { return "true" }
+        if req.action == "retention" {
+            if !req.expiresAt.is_empty() { return failure("request", "Invalid retention update.") }
+            return "true"
+        }
+        if req.action != "clear" { return failure("request", "Unknown Trash metadata operation.") }
+        rows = []
+    }
+    let data = std.json.encode_pretty(TrashManifest { items: move rows })
+    if data.len() > 67108864 { return failure("large", "Trash metadata exceeds 64 MiB.") }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    "true"
+}
+
+priv fn trash_storage_access(req: TrashStorageRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("io", "Invalid Trash metadata location.")
+    if !std.path.OsPath.from_str(req.directory).is_absolute() || req.directory.contains("/../")
+        || req.directory.contains("\\") || !portable_directory_safe(req.directory) { return invalid }
+    let path = std.path.join(req.directory, "trash-metadata.json")
+    if !portable_leaf(path) { return invalid }
+    // Readers see a complete atomic snapshot and never wait on the writer.
+    if req.action == "read" || req.action == "lookup" || req.action == "restore" || req.action == "revision" || req.action == "guard"
+        || req.action == "schedule" || req.action == "reschedule" {
+        return trash_storage_apply(req, path)?
+    }
+    if !portable_directory(req.directory)? { return invalid }
+    let guard = portable_lock(path)? ?? { return failure("busy", "Trash metadata is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(req.directory) || !portable_leaf(path) { return invalid }
+    trash_storage_apply(req, path)?
+}
+
+priv fn trash_storage_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<TrashStorageRequest>(input) ?? { return failure("request", "Invalid Trash metadata request.") }
+    trash_storage_access(req) ?? failure("io", "Could not access Trash metadata.")
+}

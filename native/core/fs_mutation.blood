@@ -1,0 +1,155 @@
+namespace umbra
+
+// The HTTP owner retains the stream, scope and live filesystem handles.
+// Plan only authorized strings and small envelopes. Never move file bytes,
+// prompts or whole transfer journals through a planning lane.
+@derive(std.Json)
+priv struct MutationSource {
+    sourcePath: str
+    sourceFullPath: str
+    @std.Json(omit_empty) targetFullPath: str = ""
+}
+
+@derive(std.Json)
+priv struct MutationRequest {
+    action: str
+    path: str = ""
+    binary: bool = false
+    files: Vec<UploadLeaf> = []
+    staged: bool = false
+    sameDirectory: bool = false
+    leaf: str = ""
+    sources: Vec<MutationSource> = []
+    background: bool = false
+    moving: bool = false
+}
+
+@derive(std.Json)
+priv struct MutationWrite {
+    kind: str
+    prompt: bool
+    logical: str
+}
+
+priv fn mutation_write(req: MutationRequest) -> MutationWrite {
+    let lower = std.text.ascii_lower_str(req.path)
+    let prompt = lower.ends_with(".txt") || lower.ends_with(".ppcards.json")
+    let logical = if lower.ends_with(".txt.ppcards.json") {
+        req.path[0..req.path.len()-13].clone()
+    } else { req.path.clone() }
+    MutationWrite {
+        kind: fs_raw_kind(FsRequestPolicy { action: "write", path: req.path.clone(), binary: req.binary }),
+        logical: move logical, prompt: prompt
+    }
+}
+
+priv fn mutation_stage(name: str) -> bool {
+    if name.len() != 55 { return false }
+    let lower = std.text.ascii_lower_str(name)
+    if !lower.starts_with(".umbra-upload-") || !lower.ends_with(".part") { return false }
+    for i in 0..36 {
+        let c = lower.byte(14+i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn mutation_upload(req: MutationRequest) -> str {
+    let publish = req.action == "publish"
+    if req.files.is_empty() || req.files.len() > 128 || (publish && req.files.len() != 1) {
+        return failure("request","Invalid upload batch")
+    }
+    let actions = Vec.new<str>()
+    for file in req.files {
+        if !valid_upload_name(file.name, std.os.windows()) {
+            return failure("request","Upload requires files with valid filenames, without paths or reserved characters")
+        }
+    }
+    for file in req.files {
+        let strategy = if !publish && file.strategy.is_empty() { "keepBoth" } else { file.strategy.clone() }
+        if !upload_strategy(strategy) { return failure("request","Invalid duplicate handling strategy") }
+        if publish && strategy != "skip" {
+            if req.staged == req.binary || (req.staged && req.leaf.is_empty()) {
+                return failure("request","Upload requires exactly one content source")
+            }
+            if req.staged && (!req.sameDirectory || !mutation_stage(req.leaf)) {
+                return failure("request","Invalid staged upload")
+            }
+        }
+        actions.push(move strategy)
+    }
+    std.json.encode(actions)
+}
+
+@derive(std.Json)
+priv struct MutationProbe { path: str, source: bool }
+
+@derive(std.Json)
+priv struct MutationTransfer {
+    items: Vec<MutationSource> = []
+    invalid: Vec<GalleryTransferResult> = []
+    probes: Vec<MutationProbe> = []
+}
+
+// Map each physical spelling to one authorization probe per batch. A
+// denial of a source takes precedence even when it first occurs as a
+// restore target. The host always authorizes before executing any item.
+priv fn mutation_transfer(req: MutationRequest) -> MutationTransfer {
+    let plan = MutationTransfer {}
+    let seen = Map.new<str,u64>()
+    for row in req.sources {
+        if row.sourceFullPath.is_empty() {
+            if req.background || !row.sourcePath.is_empty() {
+                plan.invalid.push(GalleryTransferResult { path: row.sourcePath.clone(), error: "Invalid source path" })
+            }
+            continue
+        }
+        let target = if req.background && req.moving { row.targetFullPath.clone() } else { "" }
+        plan.items.push(MutationSource {
+            sourcePath: row.sourcePath.clone(), sourceFullPath: row.sourceFullPath.clone(), targetFullPath: target.clone()
+        })
+        for i in 0..2 {
+            let path = if i == 0 { row.sourceFullPath.clone() } else { target.clone() }
+            if path.is_empty() { continue }
+            let prior = seen.get(path) ?? plan.probes.len()
+            if prior < plan.probes.len() {
+                if i == 0 { plan.probes[prior].source = true }
+            } else {
+                seen.insert(path.clone(),plan.probes.len())
+                plan.probes.push(MutationProbe { path: move path, source: i == 0 })
+            }
+        }
+    }
+    move plan
+}
+
+priv fn fs_mutation_command(input: str) -> str {
+    let invalid = failure("request","Invalid filesystem mutation request")
+    let req = std.json.decode<MutationRequest>(input) ?? { return invalid }
+    if req.action == "write" { return std.json.encode(mutation_write(req)) }
+    if req.action == "uploads" || req.action == "publish" { return mutation_upload(req) }
+    if req.action == "transfer" && req.sources.len() <= 128 { return std.json.encode(mutation_transfer(req)) }
+    invalid
+}
+
+test "raw writes derive only a terminal card extension" {
+    let req = MutationRequest { action: "write", path: "x/雪.TXT.ppCARDS.Json" }
+    let plan = mutation_write(req)
+    assert plan.logical == "x/雪.TXT" && plan.prompt && plan.kind == "card"
+    assert mutation_stage(".umbra-upload-12345678-abcd-abcd-abcd-abcdef123456.part")
+    assert !mutation_stage(".umbra-upload-12345678-abcd-abcd-abcg-abcdef123456.part")
+}
+
+test "transfer probes distinguish sources and restore targets" {
+    let req = MutationRequest { action: "transfer", background: true, moving: true, sources: [
+        MutationSource { sourcePath: "a", sourceFullPath: "A", targetFullPath: "B" },
+        MutationSource { sourcePath: "b", sourceFullPath: "B", targetFullPath: "C" },
+        MutationSource { sourcePath: "x", sourceFullPath: "" },
+    ] }
+    let plan = mutation_transfer(req)
+    assert plan.items.len() == 2 && plan.probes.len() == 3 && plan.invalid.len() == 1
+    assert plan.probes[1].source && !plan.probes[2].source
+}
+

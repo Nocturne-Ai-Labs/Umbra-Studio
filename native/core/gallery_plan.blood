@@ -1,0 +1,115 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct GalleryPlanRequest {
+    action: str
+    directory: str = ""
+    entries: Vec<GalleryScanEntry> = []
+}
+
+@derive(std.Json)
+priv struct GallerySummaryPlan {
+    signature: str
+    firstMedia: Option<GalleryScanEntry>
+    totalMediaCount: u64
+}
+
+// The caller supplies the existing ICU ordering. Hash UTF-8 names framed
+// with their JavaScript string lengths, including both units of a surrogate
+// pair. Summary and progressive listing must use exactly the same framing.
+priv fn gallery_summary_plan(entries: Vec<GalleryScanEntry>) -> str {
+    let hash = std.crypto.Sha256.new()
+    let first: Option<GalleryScanEntry> = .None
+    let count = 0u64
+    for entry in entries {
+        let folder = entry.kind == "folder"
+        if !folder {
+            if count == 0 { first = .Some(entry.clone()) }
+            count += 1
+        }
+        let units = 0u64
+        for c in entry.name.chars() { units += if c > 65535 { 2 } else { 1 } }
+        hash.update(if folder { "d:$units:" } else { "f:$units:" })
+        hash.update(entry.name)
+    }
+    std.json.encode(GallerySummaryPlan {
+        signature: std.enc.hex_32(hash.finish()), firstMedia: move first, totalMediaCount: count
+    })
+}
+
+// Directory mtime and change time advance when children are renamed. They
+// must never trigger watch replacement. Use device, the full file ID and
+// birth time when available, including on paths with an authorized alias.
+priv fn gallery_watch_identity(directory: str) -> str needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(directory))?
+    if stat.kind != .Dir { return failure("missing", "Watched Gallery directory is unavailable.") }
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let status = FsInfo.info(directory, mut fields)
+    if status < 0 || status == 1 { return failure("io", "Cannot inspect watched Gallery folder.") }
+    let born = if status == 2 { fields[1] } else { 0 }
+    std.json.encode("${stat.dev}:${stat.inode_hi}:${stat.inode}:$born")
+}
+
+priv struct GalleryBranch {
+    path: str
+    parent: u64
+    occupied: bool = false
+}
+
+// A folder is removable if it contains nothing after its empty descendants
+// are removed. Walk iteratively, then propagate occupancy back to the root.
+// A failed scan must never masquerade as an empty folder. Links, hidden
+// files and names which cannot be represented in UTF-8 all count as content.
+priv fn gallery_empty_plan(directory: str) -> str needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let branches: Vec<GalleryBranch> = [GalleryBranch { path: "", parent: 0 }]
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let head = 0u64
+    let bytes = 0u64
+    while head < branches.len() {
+        let rel = branches[head].path.clone()
+        let current = std.path.join_in(std.path.host_flavor(), directory, rel)
+        if FsInfo.info(current, mut fields) != 2 {
+            return failure("conflict", "Gallery directory changed or is unavailable. Refresh before cleanup.")
+        }
+        let listing = std.sys.Fs.list_lossless(current)?
+        let occupied = !listing.invalid.is_empty()
+        for entry in listing.entries {
+            if entry.kind != .Dir {
+                occupied = true
+                continue
+            }
+            let path = if rel.is_empty() { entry.name.clone() } else {
+                std.path.join_in(std.path.host_flavor(), rel, entry.name)
+            }
+            bytes += path.len() + 3
+            if bytes > 67108864 { return failure("large", "Gallery cleanup is too large. Select a smaller folder.") }
+            branches.push(GalleryBranch { path: move path, parent: head })
+        }
+        branches[head].occupied = occupied
+        head += 1
+    }
+    let empty: Vec<str> = []
+    while head > 1 {
+        head -= 1
+        if branches[head].occupied {
+            let parent = branches[head].parent
+            branches[parent].occupied = true
+        } else { empty.push(branches[head].path.clone()) }
+    }
+    std.json.encode(empty)
+}
+
+priv fn gallery_plan_command(input: str) -> str needs { std.sys.Fs, FsInfo } {
+    let req = std.json.decode<GalleryPlanRequest>(input) ?? { return failure("request", "Invalid Gallery folder request.") }
+    if req.action == "summary" { return gallery_summary_plan(req.entries) }
+    if req.directory.contains("\0") || !std.path.is_abs_in(std.path.host_flavor(), req.directory) {
+        return failure("request", "Expected an absolute Gallery directory.")
+    }
+    if req.action == "identity" {
+        return gallery_watch_identity(req.directory) ?? failure("io", "Could not identify watched Gallery folder.")
+    }
+    if req.action == "empty" {
+        return gallery_empty_plan(req.directory) ?? failure("io", "Could not inspect all Gallery directories for cleanup.")
+    }
+    failure("request", "Unknown Gallery folder operation.")
+}

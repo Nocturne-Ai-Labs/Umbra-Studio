@@ -1,0 +1,221 @@
+namespace umbra
+
+// Relative command locations are joined to trusted roots by the host.
+// A helper virtualenv and the shipped isolated interpreter are separate
+// candidates. They must retain their distinct prefix arguments.
+@derive(std.Json)
+priv struct CaptionInterpreter {
+    area: str
+    leaf: str
+    prefixArgs: Vec<str> = []
+    group: u32 = 0
+    receipt: str = ""
+}
+
+@derive(std.Json)
+priv struct CaptionLaunch {
+    kind: str
+    windows: bool
+    tools: Vec<str> = []
+    model: str = ""
+    device: str = ""
+    general: str = ""
+    character: str = ""
+    rating: str = ""
+    maximum: str = ""
+    generalMcut: bool = false
+    characterMcut: bool = false
+}
+
+// A single root is authoritative. For a portable asset, search in
+// priority order and keep the first root as the default write location.
+@derive(std.Json)
+priv struct CaptionLookup {
+    roots: Vec<str> = []
+    path: str = ""
+}
+
+priv fn caption_portable(path: str) -> CaptionLookup {
+    CaptionLookup { roots: ["root", "app", "source"], path: path.clone() }
+}
+
+@derive(std.Json)
+priv struct CaptionProgram {
+    candidates: Vec<CaptionInterpreter> = []
+    comfy: Option<u64> = .None
+    fallback: str = ""
+    task: u32 = 0
+    script: CaptionLookup = CaptionLookup {}
+    modelRoot: CaptionLookup = CaptionLookup {}
+    temp: CaptionLookup = CaptionLookup {}
+    folder: Option<str> = .None
+    manifestPrefix: str = ""
+    failureMessage: str = ""
+    beforeRoot: Vec<str> = []
+    afterRoot: Vec<str> = []
+    inputFlag: str = ""
+    failureCount: u64 = 3
+    mcutBlocked: bool = false
+}
+
+priv fn caption_venvs(mut out: Vec<CaptionInterpreter>, area: str, windows: bool) {
+    let leaf = if windows { "Scripts/python.exe" } else { "bin/python" }
+    let group = if area == "helpers" { 1u32 } else { 2u32 }
+    for folder in ["venv", "env", ".venv"] {
+        out.push(CaptionInterpreter { area: area.clone(), leaf: "$folder/$leaf", group: group })
+    }
+}
+
+priv fn caption_interpreters(windows: bool) -> Vec<CaptionInterpreter> {
+    let out: Vec<CaptionInterpreter> = []
+    out.push(CaptionInterpreter { area: "configured", leaf: "" })
+    caption_venvs(mut out, "helpers", windows)
+    let bundled = if windows { "win32/python/python.exe" } else { "linux/python/bin/python3.11" }
+    let receipt = if windows { "win32/installed.json" } else { "linux/installed.json" }
+    out.push(CaptionInterpreter { area: "bundled", leaf: move bundled, prefixArgs: ["-I", "-B"], receipt: move receipt })
+    for base in ["", "resources/app/", "../", "../../"] {
+        if windows {
+            out.push(CaptionInterpreter { area: "runtime", leaf: "${base}Runtime/Python311/python.exe" })
+            out.push(CaptionInterpreter { area: "runtime", leaf: "${base}Runtime/Python311/Scripts/python.exe" })
+        } else {
+            out.push(CaptionInterpreter { area: "runtime", leaf: "${base}Runtime/Python311/bin/python3.11" })
+            if base.is_empty() {
+                out.push(CaptionInterpreter { area: "runtime", leaf: "Runtime/Python311/bin/python3" })
+                out.push(CaptionInterpreter { area: "runtime", leaf: "Runtime/Python311/bin/python" })
+            }
+        }
+    }
+    caption_venvs(mut out, "comfy", windows)
+    if windows {
+        out.push(CaptionInterpreter { area: "path", leaf: "python" })
+        out.push(CaptionInterpreter { area: "path", leaf: "py", prefixArgs: ["-3"] })
+        out.push(CaptionInterpreter { area: "path", leaf: "python3" })
+    } else {
+        out.push(CaptionInterpreter { area: "path", leaf: "python3" })
+        out.push(CaptionInterpreter { area: "path", leaf: "python" })
+    }
+    out
+}
+
+// Original spellings and full paths remain on the host. Rank
+// case-folded names once in directory order, preserving the first tie.
+priv fn caption_comfy(dirs: Vec<str>) -> Option<u64> {
+    let prefix: Option<u64> = .None
+    let other: Option<u64> = .None
+    for i in 0..dirs.len() {
+        let name = dirs[i]
+        if name.starts_with(".") { continue }
+        if name == "comfyui" { return .Some(i) }
+        if prefix.is_none() && name.starts_with("comfyui") { prefix = .Some(i) }
+        if other.is_none() && name.contains("comfyui") { other = .Some(i) }
+    }
+    if prefix.is_some() { return prefix }
+    other
+}
+
+// Match the caption helper's repository leaf, independent of OS path
+// separators. A trailing slash is deliberately an empty leaf.
+priv fn caption_model_folder(repo: str) -> str {
+    let folder = ""
+    for c in repo.chars() {
+        if c == 47 { folder = ""; continue }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 46 || c == 95 || c == 45 { folder.push_char(c) }
+    }
+    move folder
+}
+
+priv fn caption_program(req: CaptionLaunch) -> CaptionProgram {
+    let plan = CaptionProgram {
+        candidates: caption_interpreters(req.windows), comfy: caption_comfy(req.tools),
+        fallback: if req.windows { "python" } else { "python3" }
+    }
+    if req.kind == "python" { return plan }
+    let single = req.kind == "single"
+    plan.inputFlag = if single { "--image" } else { "--manifest" }
+    if req.kind == "natural" {
+        plan.task = 3
+        plan.script = caption_portable("backend/python/natural_captioner.py")
+        plan.failureMessage = "Natural captioner failed."
+        plan.modelRoot = caption_portable("User/Models/DataForgeCaption")
+        plan.temp = caption_portable("User/Temp")
+        let leaf = caption_model_folder(req.model)
+        // A repository leaf can never be either directory component.
+        // Distinguish an invalid path from a genuinely absent model.
+        if leaf != "." && leaf != ".." { plan.folder = .Some(move leaf) }
+        plan.manifestPrefix = "dataforge-caption-"
+        plan.beforeRoot = ["--model-path"]
+        plan.afterRoot = ["--device", req.device.clone(), "--max-new-tokens", req.maximum.clone()]
+        return plan
+    }
+    plan.task = if single { 1u32 } else { 2u32 }
+    plan.modelRoot = if single { caption_portable("User/Models/WaifuTagger") }
+        else { CaptionLookup { roots: ["root"], path: "User/Models/WaifuTagger" } }
+    plan.failureMessage = if single { "Waifu tagger failed." } else { "Tagger failed." }
+    let pixai = req.model == "pixai-labs/pixai-tagger-v1.0"
+    plan.script = caption_portable(if pixai { "backend/python/pixai_tagger.py" } else { "backend/python/waifu_tagger.py" })
+    plan.mcutBlocked = pixai && (req.generalMcut || req.characterMcut)
+    let thresholds: Vec<str> = ["--general-threshold", req.general.clone(), "--character-threshold",
+                                req.character.clone(), "--rating-threshold", req.rating.clone(), "--max-tags", req.maximum.clone()]
+    if single {
+        plan.beforeRoot = move thresholds
+        plan.beforeRoot.push("--local-model-root")
+        if !req.device.is_empty() {
+            plan.afterRoot.push("--device")
+            plan.afterRoot.push(req.device.clone())
+        }
+    } else {
+        let device = if req.device.is_empty() { "auto" } else { req.device.clone() }
+        plan.beforeRoot = ["--device", move device, "--local-model-root"]
+        plan.afterRoot = move thresholds
+        plan.failureCount = 2
+        plan.manifestPrefix = "tagger-batch-"
+        plan.temp = CaptionLookup { roots: ["user"], path: "Temp" }
+    }
+    if !pixai {
+        plan.afterRoot.push("--model")
+        plan.afterRoot.push(req.model.clone())
+        if req.generalMcut { plan.afterRoot.push("--general-mcut-enabled") }
+        if req.characterMcut { plan.afterRoot.push("--character-mcut-enabled") }
+    }
+    plan
+}
+
+priv fn caption_runtime_command(input: str) -> str {
+    let req = std.json.decode<CaptionLaunch>(input) ?? { return failure("request", "Invalid caption options.") }
+    if req.kind != "single" && req.kind != "batch" && req.kind != "natural" && req.kind != "python" {
+        return failure("request", "Unknown caption task.")
+    }
+    std.json.encode(caption_program(req))
+}
+
+test "caption interpreter precedence and batch arguments" {
+    let windows = caption_interpreters(true)
+    let linux = caption_interpreters(false)
+    assert windows.len() == 19 && linux.len() == 16
+    assert windows[4].prefixArgs.len() == 2 && windows[4].receipt == "win32/installed.json"
+    assert windows[17].leaf == "py" && linux[14].leaf == "python3"
+    let tag = caption_program(CaptionLaunch { kind: "batch", windows: false, model: "test", generalMcut: true })
+    assert tag.task == 2 && tag.failureCount == 2
+    assert tag.modelRoot.roots.len() == 1 && tag.temp.roots[0] == "user"
+    assert tag.beforeRoot[1] == "auto" && tag.afterRoot[10] == "--general-mcut-enabled"
+    let blocked = caption_program(CaptionLaunch { kind: "single", windows: true, model: "pixai-labs/pixai-tagger-v1.0", characterMcut: true })
+    assert blocked.mcutBlocked && blocked.afterRoot.is_empty()
+}
+
+test "caption tool affinity, model leaf and host roots" {
+    let plan = caption_program(CaptionLaunch {
+        kind: "natural", windows: false, model: "fixture/sub/∆A.B-2_ 3",
+        tools: [".comfyui", "mycomfyui", "comfyui-test", "comfyui"]
+    })
+    assert plan.comfy == .Some(3) && plan.fallback == "python3"
+    assert plan.task == 3 && plan.modelRoot.path == "User/Models/DataForgeCaption" && plan.folder == .Some("A.B-2_3")
+    assert plan.temp.roots.len() == 3 && plan.temp.path == "User/Temp"
+    assert caption_program(CaptionLaunch { kind: "natural", windows: false, model: "repo/.." }).folder.is_none()
+    assert caption_program(CaptionLaunch { kind: "natural", windows: true, model: "repo/." }).folder.is_none()
+    assert plan.candidates[1].group == 1 && plan.candidates[11].group == 2
+    assert plan.candidates[4].receipt == "linux/installed.json"
+    assert caption_model_folder("repo/").is_empty()
+    assert caption_comfy(["xxcomfyui", "comfyui-1", "comfyui-2"]) == .Some(1)
+    assert caption_comfy([".comfyui", "unrelated"]).is_none()
+}

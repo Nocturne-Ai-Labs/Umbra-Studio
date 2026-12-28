@@ -1,0 +1,230 @@
+namespace umbra
+
+// Only the small ownership projection crosses the pipe. The original reply
+// stays in the HTTP adapter, including arbitrary nested data and JSON numbers.
+@derive(std.Json)
+priv struct H3Checkpoint { session: str, clip_id: str, status: str }
+
+@derive(std.Json)
+priv struct H3Permission { token: str, revision: str }
+
+@derive(std.Json)
+priv struct H3Lookup {
+    action: str
+    session: str
+    appRoot: str
+    outputRoot: str
+    rows: Vec<H3Checkpoint>
+    permissions: Vec<H3Permission> = []
+}
+
+@derive(std.Json)
+priv struct H3Proposal { index: u64, client: str = "", video: str = "", token: str = "" }
+
+@derive(std.Json)
+priv struct H3Preview { index: u64, filename: str = "", thumbnailUrl: Option<str> = .None }
+
+priv struct H3Roots { output: str, continuity: str }
+priv struct H3Source { client: str = "", video: str = "", filename: str = "", token: str = "" }
+
+priv fn h3_checkpoint_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 80 { return false }
+    for c in value.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+// GetFinalPathNameByHandle returns an extended DOS or UNC path. Keep the
+// server and share intact. Never turn a device namespace into a local path.
+priv fn h3_dos_name(path: str) -> str {
+    if path.starts_with("\\\\?\\UNC\\") { return "\\\\${path[8..path.len()]}" }
+    if path.starts_with("\\\\?\\") && path.len() >= 7 && path.byte(5) == 58 && path.byte(6) == 92 {
+        return path[4..path.len()].clone()
+    }
+    ""
+}
+
+priv fn h3_physical(path: str, mut scratch: std.bytes.Bytes) -> Option<str> needs { FsInfo } {
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\0") { return .None }
+    let n = FsInfo.realpath(path, mut scratch)
+    if n <= 0 { return .None }
+    let result = std.text.from_utf8_slice(scratch.view_of()[0..n.to_u64()]) ?? { return .None }
+    if !std.os.windows() { return .Some(move result) }
+    let dos = h3_dos_name(result)
+    if dos.is_empty() { return .None }
+    .Some(move dos)
+}
+
+// Both names have been resolved to their on-disk spelling. Preserve exact
+// case even for a case-sensitive subtree on Windows.
+priv fn h3_relative(root: str, path: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let relative = std.path.relative_in(flavor, root, path)
+    if relative.is_empty() || relative == ".." || relative.starts_with("../") ||
+        (flavor == .Windows && relative.starts_with("..\\")) || std.path.is_abs_in(flavor, relative) { return .None }
+    if flavor == .Windows { return .Some(relative.replace("\\", "/")) }
+    .Some(move relative)
+}
+
+priv fn h3_roots(req: H3Lookup, mut scratch: std.bytes.Bytes) -> Option<H3Roots> needs { FsInfo } {
+    if !std.path.is_abs_in(std.path.host_flavor(), req.appRoot) || req.appRoot.contains("\0") ||
+        (h3_relative(req.appRoot, req.outputRoot) ?? "") != "Tools/ComfyUI/output" { return .None }
+    let output = h3_physical(req.outputRoot, mut scratch) ?? { return .None }
+    let continuity = h3_physical(std.path.join(req.outputRoot, "df_h3_continuity"), mut scratch) ?? { return .None }
+    if h3_relative(output, continuity) is .None { return .None }
+    .Some(H3Roots { output: move output, continuity: move continuity })
+}
+
+priv fn h3_video_leaf(path: str) -> Option<str> {
+    let leaf = std.path.file_name_in(std.path.host_flavor(), path) ?? { return .None }
+    if (std.text.rfind(leaf, ".") ?? 0) == 0 || fs_classify(leaf) != "video" { return .None }
+    .Some(move leaf)
+}
+
+priv fn h3_field(root: std.json.DocNode, name: str) -> str {
+    let field = root.get(name) ?? { return "" }
+    field.as_str() ?? ""
+}
+
+// Doc stores a flat tape, so opaque nested values do not consume the call
+// stack. The byte budget bounds even the deepest possible list. Last-key
+// semantics match JSON.parse for duplicate and escaped field names.
+priv fn h3_output(data: [u8], row: H3Checkpoint) -> Option<str> {
+    let options = std.json.ParseOptions { max_depth: 32768 }
+    let document = std.json.Doc.parse_bytes_with(data, options) ?? { return .None }
+    let root = document.root()
+    if h3_field(root, "session") != row.session || h3_field(root, "clip_id") != row.clip_id ||
+        h3_field(root, "status") != "ready" { return .None }
+    let output = h3_field(root, "output_path")
+    if h3_video_leaf(output) is .None { return .None }
+    .Some(move output)
+}
+
+priv fn h3_stamp(stat: std.sys.Stat) -> str {
+    "${stat.dev}/${stat.inode}/${stat.inode_hi}/${stat.len}/${stat.modified.ns}/${stat.changed.ns}"
+}
+
+// The open descriptor must still own the previously observed budget. Check
+// the path and handle again after the read, and never block on a FIFO.
+priv fn h3_read(path: str, before: std.sys.Stat) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if before.kind != .File || before.len < 2 || before.len > 65536 { return .None }
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? { return .None }
+    defer { std.sys.Fs.close(move file) ?? () }
+    if (std.sys.Fs.stat_fd(file) ?? { return .None }) != before { return .None }
+    let data = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(file, 0, before.len + 1, mut data) ?? 0) != before.len ||
+        (std.sys.Fs.stat_fd(file) ?? { return .None }) != before ||
+        (std.sys.Fs.lstat(path) ?? { return .None }) != before { return .None }
+    .Some(move data)
+}
+
+priv fn h3_source(roots: H3Roots, row: H3Checkpoint, mut scratch: std.bytes.Bytes)
+    -> Option<H3Source> needs { FsInfo, std.sys.Fs } {
+    let folder = std.path.join(std.path.join(roots.continuity, row.session), row.clip_id)
+    let dir = h3_physical(folder, mut scratch) ?? { return .None }
+    if h3_relative(roots.continuity, dir) is .None { return .None }
+    let metadata = h3_physical(std.path.join(dir, "clip.json"), mut scratch) ?? { return .None }
+    if (h3_relative(dir, metadata) ?? "") != "clip.json" { return .None }
+    let info = std.sys.Fs.lstat(metadata) ?? { return .None }
+    let data = h3_read(metadata, info) ?? { return .None }
+    let source = h3_output(data, row) ?? { return .None }
+    let video = h3_physical(source, mut scratch) ?? { return .None }
+    let relative = h3_relative(roots.output, video) ?? { return .None }
+    if relative == "." || h3_video_leaf(video) is .None { return .None }
+    let stat = std.sys.Fs.lstat(video) ?? { return .None }
+    if stat.kind != .File || stat.len == 0 { return .None }
+    let filename = h3_video_leaf(source) ?? { return .None }
+    let client = "Tools/ComfyUI/output/$relative"
+    // Bind approval to both files, the original JSON and the resolved path,
+    // even when a replacement preserves its size and modification time.
+    let fields: Vec<str> = [metadata.clone(), h3_stamp(info), std.enc.hex_32(std.hash.blake3(data)),
+        video.clone(), h3_stamp(stat), client.clone()]
+    let token = std.enc.hex_32(std.hash.blake3(std.json.encode(fields)))
+    .Some(H3Source { client: move client, video: move video, filename: move filename, token: move token })
+}
+
+// URLSearchParams uses application/x-www-form-urlencoded over UTF-8.
+priv fn form_url_component(value: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == 32 { out.push_byte(43) }
+        else if c == 42 || c == 45 || c == 46 || c == 95 || (c >= 48 && c <= 57) ||
+            (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { out.push_byte(c) }
+        else {
+            out.push_byte(37)
+            out.push_byte(digits.byte(c.to_u64() / 16))
+            out.push_byte(digits.byte(c.to_u64() % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn h3_session_command(input: str) -> str needs { std.sys.Fs, FsInfo } {
+    let invalid = failure("request", "Invalid continuity session request.")
+    let req = std.json.decode<H3Lookup>(input) ?? { return invalid }
+    let confirm = req.action == "confirm"
+    if (!confirm && req.action != "inspect") || !h3_checkpoint_id(req.session) || req.session == "_imports" {
+        return invalid
+    }
+    if req.rows.is_empty() && req.permissions.is_empty() { return "[]" }
+    let scratch = std.bytes.Bytes.zeroed(131072)
+    let roots = h3_roots(req, mut scratch)
+    let seen = Map.new<str, H3Source>()
+    let proposals = Vec.new<H3Proposal>()
+    let previews = Vec.new<H3Preview>()
+    // Apply the window before filtering. Duplicate checkpoints share the
+    // same file snapshot per pass but each has its own permission decision.
+    for index in 0..std.num.min(201, req.rows.len()) {
+        let row = req.rows[index]
+        if row.session != req.session || row.status != "ready" || !h3_checkpoint_id(row.clip_id) { continue }
+        if confirm {
+            if previews.len() >= req.permissions.len() { return invalid }
+            let approval = req.permissions[previews.len()]
+            if approval.token.is_empty() || approval.revision.is_empty() {
+                previews.push(H3Preview { index: index })
+                continue
+            }
+        }
+        if !seen.contains(row.clip_id) {
+            let source = H3Source {}
+            if roots is .Some(base) { source = h3_source(base, row, mut scratch) ?? H3Source {} }
+            seen.insert(row.clip_id.clone(), move source)
+        }
+        let source = seen.get(row.clip_id) ?? { return invalid }
+        if !confirm {
+            proposals.push(H3Proposal { index: index, client: source.client.clone(), video: source.video.clone(), token: source.token.clone() })
+            continue
+        }
+        let permission = req.permissions[previews.len()]
+        let preview = H3Preview { index: index }
+        if !source.token.is_empty() && permission.token == source.token {
+            let url = "/api/fs/thumbnail?path=${form_url_component(source.client)}&size=small&q=70&rev=${form_url_component(permission.revision)}"
+            preview.filename = source.filename.clone()
+            preview.thumbnailUrl = .Some(move url)
+        }
+        previews.push(move preview)
+    }
+    if !confirm { return std.json.encode(proposals) }
+    if req.permissions.len() != previews.len() { return invalid }
+    std.json.encode(previews)
+}
+
+test "H3 physical DOS and UNC roots, form encoding and ID bounds" {
+    assert h3_dos_name("\\\\?\\C:\\a\\B") == "C:\\a\\B"
+    assert h3_dos_name("\\\\?\\UNC\\Host\\Share\\A") == "\\\\Host\\Share\\A"
+    assert h3_dos_name("\\\\?\\GLOBALROOT\\Device\\a").is_empty()
+    assert form_url_component("a b*~!&/=雪") == "a+b*%7E%21%26%2F%3D%E9%9B%AA"
+    assert h3_checkpoint_id("a-B_3") && !h3_checkpoint_id("x\0") && !h3_checkpoint_id("../x")
+}
+
+test "H3 metadata uses the final owner and rejects trailing data" {
+    let row = H3Checkpoint { session: "s", clip_id: "x", status: "ready" }
+    let good = r#"{"session":"s","clip_id":"old","clip\u005fid":"x","status":"ready","output_path":"/v.mp4"}"#
+    let bad = r#"{"session":"s","clip_id":"x","status":"ready","output_path":"/v.mp4","status":null}"#
+    assert (h3_output(good, row) ?? "") == "/v.mp4"
+    assert h3_output(bad, row) is .None
+    assert h3_output("$good{}", row) is .None
+}

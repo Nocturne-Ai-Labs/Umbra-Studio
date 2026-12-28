@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 
-export type SetupInspectionKind = 'onboarding' | 'dependencies';
+export type SetupInspectionKind = 'onboarding' | 'dependencies' | 'managed' | 'tools' | 'media' | 'fizgig-idle' | 'aitoolkit-idle';
 
 /** Keep synchronous Git, Python and file checks out of the Setup listener. */
 export function createSetupInspector(options: { entrypoint: string; runtimeRoot: string; sourceRoot: string }) {
@@ -9,10 +9,14 @@ export function createSetupInspector(options: { entrypoint: string; runtimeRoot:
   let tail = Promise.resolve();
   let closed = false;
 
-  const inspect = <T = unknown>(kind: SetupInspectionKind): Promise<T> => {
+  let waiting = 0;
+  const inspect = <T = unknown>(kind: SetupInspectionKind, fresh = false): Promise<T> => {
     if (closed) return Promise.reject(new Error('Setup is closing.'));
-    const existing = pending.get(kind);
+    // A mutation barrier must never join an inspection started before the change.
+    const existing = !fresh && pending.get(kind);
     if (existing) return existing as Promise<T>;
+    if (waiting >= 8) return Promise.reject(new Error('Setup is busy checking dependencies. Retry the check.'));
+    waiting++;
     const result = tail.then(() => new Promise<unknown>((resolve, reject) => {
       if (closed) { reject(new Error('Setup is closing.')); return; }
       const child = spawn(process.execPath, [options.entrypoint, '--inspect', kind,
@@ -49,10 +53,10 @@ export function createSetupInspector(options: { entrypoint: string; runtimeRoot:
         } catch (error) { reject(error instanceof SyntaxError ? new Error('The installation check could not be read. Retry the check.') : error); }
       });
     }));
-    pending.set(kind, result);
-    tail = result.then(() => {}, () => {});
+    if (!fresh) pending.set(kind, result);
+    tail = result.then(() => { waiting--; }, () => { waiting--; });
     void result.finally(() => { if (pending.get(kind) === result) pending.delete(kind); }).catch(() => {});
     return result as Promise<T>;
   };
-  return { inspect, close() { closed = true; active?.kill(); } };
+  return { inspect, fresh: <T>(kind: SetupInspectionKind) => inspect<T>(kind, true), close() { closed = true; active?.kill(); } };
 }

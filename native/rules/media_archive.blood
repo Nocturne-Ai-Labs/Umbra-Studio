@@ -1,0 +1,118 @@
+namespace rules
+
+// Each row supplies one UTF-16 name length. The page returns the exact
+// root span and classification in-place. No normalization of archive names.
+priv fn archive_literal(name: [u16], word: str, fold: bool = false) -> bool {
+    if name.len() < word.len() { return false }
+    for i in 0..word.len() {
+        let c = name[i]
+        if fold && c >= 65 && c <= 90 { c += 32 }
+        if c.to_u32() != word.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+priv fn archive_device(part: [u16]) -> bool {
+    let n = 0u64
+    while n < part.len() && part[n] != 46 { n += 1 }
+    while n > 0 && part[n - 1] == 32 { n -= 1 }
+    if n == 3 {
+        return archive_literal(part, "con", true) || archive_literal(part, "nul", true)
+            || archive_literal(part, "prn", true) || archive_literal(part, "aux", true)
+    }
+    if n == 4 {
+        let d = part[3]
+        return ((d >= 49 && d <= 57) || d == 185 || d == 178 || d == 179)
+            && (archive_literal(part, "com", true) || archive_literal(part, "lpt", true))
+    }
+    (n == 6 && archive_literal(part, "conin$", true)) || (n == 7 && archive_literal(part, "conout$", true))
+}
+
+priv fn archive_entry(path: [u16], windows: bool) -> u32 {
+    let n = path.len()
+    // A selected entry will become a literal tar argument. Reject options,
+    // glob syntax, control characters and cross-platform path escapes.
+    if n == 0 || path[0] == 45 { return 0 }
+    let root = n
+    let start = 0u64
+    let leaf = 0u64
+    while start < n {
+        let end = start
+        while end < n && path[end] != 47 {
+            let c = path[end]
+            if c < 32 || c == 127 || c == 92 || c == 58 || c == 42 || c == 63 || c == 91 || c == 93 { return 0 }
+            if windows && (c == 34 || c == 60 || c == 62 || c == 124) { return 0 }
+            end += 1
+        }
+        if end == start { return 0 }
+        let part = path[start..end]
+        if (part.len() == 1 && part[0] == 46) || (part.len() == 2 && part[0] == 46 && part[1] == 46) { return 0 }
+        if windows && (path[end - 1] == 46 || path[end - 1] == 32 || archive_device(part)) { return 0 }
+        if start == 0 { root = end }
+        leaf = start
+        start = end + 1
+    }
+    let span = root.to_u32() * 8
+    if path[n - 1] == 47 { return span + 5 }
+    if leaf == 0 { return span + 1 }
+    let rest = path[root..n]
+    if windows {
+        if rest.len() == 15 && archive_literal(rest, "/bin/ffmpeg.exe") { return span + 2 }
+        if rest.len() == 16 && archive_literal(rest, "/bin/ffprobe.exe") { return span + 3 }
+    } else {
+        if rest.len() == 11 && archive_literal(rest, "/bin/ffmpeg") { return span + 2 }
+        if rest.len() == 12 && archive_literal(rest, "/bin/ffprobe") { return span + 3 }
+    }
+    let last = path[leaf..n]
+    if archive_literal(last, "license", true) || archive_literal(last, "copying", true) { return span + 4 }
+    span + 1
+}
+
+@export("mediaArchivePage")
+pub fn media_archive_page(text: [u16], mut rows: [u32], windows: u32, details: u32) -> u32 {
+    if text.len() > 65536 || rows.len() > 10000 || windows > 1 || details > 1 { return 0 }
+    let at = 0u64
+    for row in mut rows {
+        let end = at + row.to_u64()
+        if end <= at || end > text.len() { return 0 }
+        if details == 1 {
+            // The selected names must each describe a regular file.
+            row = if text[at] == 45 { 1 } else { 0 }
+        } else {
+            row = archive_entry(text[at..end], windows == 1)
+        }
+        at = end
+    }
+    if at == text.len() { 1 } else { 0 }
+}
+
+// Admission errors keep their original precedence across page boundaries.
+// Flags: unsafe or duplicate, mixed roots, ffmpeg, ffprobe, license.
+@export("mediaArchiveCheck")
+pub fn media_archive_check(count: u32, flags: u32, details: u32, expected: u32) -> u32 {
+    if details != 0 {
+        return if details == 1 && count > 0 && count <= 10000 && count == expected && flags == 0 { 0 } else { 6 }
+    }
+    if count == 0 || count > 10000 { return 1 }
+    if flags & 1 != 0 { return 2 }
+    if flags & 2 != 0 { return 3 }
+    if flags & 12 != 12 { return 4 }
+    if flags & 16 == 0 { return 5 }
+    0
+}
+
+test "Media archive pages require safe names and exact file selections" {
+    let names: Vec<u16> = [65,47,65,47,98,105,110,47,102,102,109,112,101,103,65,47,46,46,47,66]
+    let lengths: Vec<u32> = [2,12,6]
+    assert media_archive_page(names, mut lengths, 0, 0) == 1
+    assert lengths[0] == 13
+    assert lengths[1] == 10
+    assert lengths[2] == 0
+    let bad: Vec<u32> = [21]
+    assert media_archive_page(names, mut bad, 0, 0) == 0
+    assert media_archive_check(10000,28,0,0) == 0
+    assert media_archive_check(10001,31,0,0) == 1
+    assert media_archive_check(5,31,0,0) == 2
+    assert media_archive_check(3,0,1,2) == 6
+    assert media_archive_check(3,0,1,3) == 0
+}

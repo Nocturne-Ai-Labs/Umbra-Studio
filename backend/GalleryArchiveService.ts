@@ -1,9 +1,11 @@
 import * as fs from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { basename, extname, join, relative, resolve, sep } from 'node:path';
+import { basename, join, relative, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Transform, type Readable } from 'node:stream';
 import { ZipFile } from 'yazl';
+import { type ArchiveEntry, checkedArchivePath, openArchiveSource, scanArchiveFolder } from './native/Archive';
+import { admitGalleryArchive } from './native/GalleryArchive';
 
 export type GalleryArchiveJob = {
   id: string;
@@ -21,33 +23,21 @@ export type GalleryArchiveJob = {
 const jobs = new Map<string, GalleryArchiveJob>();
 const publishing = new Set<string>();
 let archiveQueue = Promise.resolve();
-const compressed = new Set(['.png', '.jpg', '.jpeg', '.webp', '.avif', '.mp4', '.webm', '.gif', '.zip', '.7z']);
 
 export function getGalleryArchiveJob(id: string) { return jobs.get(id); }
 
 export async function listGalleryArchives(fullPath: string, clientPath: string) {
-  const result: Array<{ name: string; path: string; size: number; modified: number }> = [];
-  for (const entry of await fs.readdir(fullPath, { withFileTypes: true })) {
-    if (!entry.isFile() || extname(entry.name).toLowerCase() !== '.zip' || publishing.has(join(fullPath, entry.name))) continue;
-    let stat;
-    try { stat = await fs.stat(join(fullPath, entry.name)); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
-    }
-    result.push({ name: entry.name, path: `${clientPath.replace(/[\\/]+$/, '')}/${entry.name}`, size: stat.size, modified: stat.mtimeMs });
-  }
+  const directory = await fs.realpath(fullPath);
+  const { entries } = await scanArchiveFolder('list', directory);
+  const result = entries
+    .filter(entry => !publishing.has(join(directory, entry.name)))
+    .map(({ name, size, mtimeMs }) => ({ name, path: `${clientPath.replace(/[\\/]+$/, '')}/${name}`, size, modified: mtimeMs }));
   return result.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 }
 
 export function queueGalleryArchive(fullPath: string, folder: string) {
-  const existing = Array.from(jobs.values()).find(job => job.folder === folder && !['completed', 'failed'].includes(job.phase));
+  const existing = admitGalleryArchive(jobs, folder);
   if (existing) return existing;
-  for (const [id, job] of jobs) {
-    if (jobs.size < 100) break;
-    if (['completed', 'failed'].includes(job.phase)) jobs.delete(id);
-  }
-  if (jobs.size >= 100) throw new Error('Archive queue is full');
   const job: GalleryArchiveJob = { id: crypto.randomUUID(), folder, phase: 'queued', files: 0, bytes: 0, processedBytes: 0, skippedLinks: 0 };
   jobs.set(job.id, job);
   archiveQueue = archiveQueue.then(async () => {
@@ -62,24 +52,19 @@ export async function createGalleryArchive(fullPath: string, job: GalleryArchive
   if (!(await fs.stat(root)).isDirectory()) throw new Error('Select a folder to archive');
   const label = basename(root).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'Archive';
   const partial = join(root, `.umbra-archive-${job.id}.partial`);
-  const entries: Array<{ path: string; name: string; size: number; mtime: Date; mtimeMs: number; directory: boolean }> = [];
+  const entries: Array<ArchiveEntry & { path: string }> = [];
   job.phase = 'scanning';
   const walk = async (directory: string) => {
-    const real = await fs.realpath(directory);
-    if (real !== root && !real.startsWith(`${root}${sep}`)) throw new Error('Folder link changed outside the selected folder');
-    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+    const real = await checkedArchivePath(root, directory);
+    const folder = await scanArchiveFolder('gallery', real, { label: directory === root ? label : '' });
+    job.files += folder.files;
+    job.bytes += folder.bytes;
+    job.skippedLinks += folder.skippedLinks;
+    for (const entry of folder.entries) {
       const path = join(directory, entry.name);
-      if (entry.name.startsWith('.umbra-archive-') && entry.name.endsWith('.partial')) continue;
-      if (directory === root && entry.isFile() && entry.name.startsWith(label)
-        && /^(?: \(\d+\))?\.zip$/i.test(entry.name.slice(label.length))) continue;
-      if (entry.isSymbolicLink()) { job.skippedLinks++; continue; }
-      const stat = await fs.lstat(path);
-      if (stat.isSymbolicLink()) { job.skippedLinks++; continue; }
-      if (!stat.isFile() && !stat.isDirectory()) continue;
       const name = relative(root, path).split(sep).join('/');
-      entries.push({ path, name, size: stat.size, mtime: stat.mtime, mtimeMs: stat.mtimeMs, directory: stat.isDirectory() });
-      if (stat.isDirectory()) await walk(path);
-      else { job.files++; job.bytes += stat.size; }
+      entries.push({ ...entry, path, name });
+      if (entry.directory) await walk(path);
     }
   };
   await walk(root);
@@ -95,20 +80,14 @@ export async function createGalleryArchive(fullPath: string, job: GalleryArchive
   try {
     job.phase = 'packing';
     for (const entry of entries) {
-      if (entry.directory) { zip.addEmptyDirectory(entry.name, { mtime: entry.mtime }); continue; }
-      zip.addReadStreamLazy(entry.name, { size: entry.size, mtime: entry.mtime, compress: !compressed.has(extname(entry.name).toLowerCase()) }, callback => {
+      if (entry.directory) { zip.addEmptyDirectory(entry.name, { mtime: new Date(entry.mtimeMs) }); continue; }
+      zip.addReadStreamLazy(entry.name, { size: entry.size, mtime: new Date(entry.mtimeMs), compress: !entry.store }, callback => {
         void (async () => {
           if (zipOutput.destroyed) throw new Error('Archive writing stopped');
-          const real = await fs.realpath(entry.path);
-          if (!resolve(real).startsWith(`${resolve(root)}${sep}`)) throw new Error('Source link changed outside the selected folder');
-          const inputHandle = await fs.open(real, 'r');
-          const stat = await inputHandle.stat().catch(async error => {
-            await inputHandle.close().catch(() => {});
-            throw error;
-          });
-          if (zipOutput.destroyed || stat.size !== entry.size || stat.mtimeMs !== entry.mtimeMs) {
+          const inputHandle = await openArchiveSource(root, entry.path, entry);
+          if (zipOutput.destroyed) {
             await inputHandle.close();
-            throw new Error(`Source changed while packing: ${entry.name}`);
+            throw new Error('Archive writing stopped');
           }
           job.currentFile = entry.name;
           const counter = new Transform({

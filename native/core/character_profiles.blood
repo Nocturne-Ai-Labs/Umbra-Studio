@@ -1,0 +1,846 @@
+namespace umbra
+
+// Collection workers supply the existing shared taxonomy and ICU collation
+// ranks. No files, handles or network configuration cross this boundary.
+@derive(std.Json)
+priv struct CpPost {
+    id: str = ""
+    tags: Vec<str> = []
+    copyrights: Vec<str> = []
+    characters: Vec<str> = []
+    general: bool = false
+    number: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CpProfile {
+    posts: Vec<CpPost>
+    character: str = ""
+    minFrequency: f64 = 0.0
+    maxAttributes: u64 = 24
+    order: Vec<str> = []
+    accessories: Vec<str> = []
+    blocked: Vec<str> = []
+    hair: Vec<str> = []
+    clothing: Vec<str> = []
+    patterns: Vec<str> = []
+    copyright: str = ""
+    appendCopyright: bool = true
+    qualified: bool = false
+}
+
+@derive(std.Json)
+priv struct CpHit { name: str, count: u64 }
+
+@derive(std.Json)
+priv struct CpResult {
+    eligible: Vec<u64> = []
+    identity: Vec<CpHit> = []
+    clothing: Vec<CpHit> = []
+    accessories: Vec<CpHit> = []
+    traits: Vec<CpHit> = []
+    attributes: Vec<CpHit> = []
+    outfitSampleCount: u64 = 0
+    profileStatus: str = "needs_review_outfit"
+    copyright: str = ""
+    character: str = ""
+}
+
+priv struct CpRow {
+    tags: Set<str> = Set.new()
+    garments: Set<str> = Set.new()
+    accessories: Set<str> = Set.new()
+    headwear: bool = false
+}
+
+priv struct CpContext {
+    rows: Vec<CpRow> = []
+    counts: Map<str,u64> = Map.new()
+    ranks: Map<str,u64> = Map.new()
+    min: f64 = 0.0
+}
+
+priv fn cp_increment(mut counts: Map<str,u64>, token: str) {
+    let n = counts.get(token) ?? 0
+    counts.insert(token.clone(), n + 1)
+}
+
+priv fn cp_rank(counts: Map<str,u64>, ranks: Map<str,u64>) -> Vec<CpHit> {
+    let rows: Vec<CpHit> = []
+    for tag in counts.keys_view() {
+        rows.push(CpHit { name: tag.clone(), count: counts.get(tag) ?? 0 })
+    }
+    rows.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) }
+        else { (ranks.get(a.name) ?? 0).cmp(ranks.get(b.name) ?? 0) }
+    }
+    move rows
+}
+
+priv fn cp_minimum(ctx: CpContext, floor: f64) -> u64 {
+    std.num.max(3, std.f64.ceil(ctx.rows.len().to_f64() * std.num.max(floor, ctx.min)).to_u64())
+}
+
+priv fn cp_suffix(tag: str, word: str) -> bool {
+    tag == word || (tag.len() > word.len() && tag.ends_with(word) && tag.byte(tag.len() - word.len() - 1) == 95)
+}
+
+priv fn cp_one(tag: str, words: str) -> bool {
+    for word in words.split(" ") {
+        if word == tag { return true }
+    }
+    false
+}
+
+priv fn cp_color(tag: str, suffix: str) -> str {
+    if !tag.ends_with(suffix) { return "" }
+    let end = tag.len() - suffix.len()
+    let start: u64 = if tag.starts_with("light_") { 6 } else if tag.starts_with("dark_") { 5 } else { 0 }
+    if start >= end { return "" }
+    tag[start..end].clone()
+}
+
+priv fn cp_color_match(tag: str, eyes: bool) -> bool {
+    let color = cp_color(tag, if eyes { "_eyes" } else { "_hair" })
+    !color.is_empty() && cp_one(color, "aqua amber black blonde blue brown cyan gold green grey gray hazel orange pink platinum_blonde purple red silver white yellow")
+}
+
+priv fn cp_priority(tag: str, profile: CpProfile) -> u64 {
+    if tag == "1girl" || tag == "1boy" { return 0 }
+    if tag == "heterochromia" || cp_one(cp_color(tag, "_eyes"), "aqua amber black blue brown cyan gold green grey gray hazel orange pink purple red silver white yellow multicolored")
+        || cp_one(cp_color(tag, "_hair"), "aqua black blonde blue brown cyan green grey gray orange pink platinum_blonde purple red silver white yellow multicolored two-tone") { return 1 }
+    if profile.hair.contains(tag) { return 2 }
+    if profile.clothing.contains(tag) { return 3 }
+    5
+}
+
+// Infer two different colors only from paired posts with an explicit qualifier.
+priv fn cp_colors(ctx: CpContext, ranked: Vec<CpHit>, eyes: bool, mut out: Vec<CpHit>) {
+    let names = if eyes { "heterochromia two-tone_eyes multicolored_eyes" }
+        else { "colored_inner_hair streaked_hair gradient_hair two-tone_hair multicolored_hair" }
+    let qualifier = ""
+    for tag in names.split(" ") {
+        let count = ctx.counts.get(tag) ?? 0
+        if count >= cp_minimum(ctx, 0.35) {
+            qualifier = tag.clone()
+            out.push(CpHit { name: tag.clone(), count: count })
+            break
+        }
+    }
+    let seen = Set.new<str>()
+    if !qualifier.is_empty() {
+        let pairs = Map.new<str,u64>()
+        let paired: u64 = 0
+        for row in ctx.rows {
+            let qualified = for tag in names.split(" ") {
+                if row.tags.contains(tag) { break true }
+            } else { false }
+            if !qualified { continue }
+            let colors: Vec<str> = []
+            for tag in row.tags.items_view() {
+                if !cp_color_match(tag, eyes) { continue }
+                colors.push(tag.clone())
+                seen.insert(tag.clone())
+            }
+            if colors.len() < 2 { continue }
+            paired += 1
+            colors.sort_by { a, b => std.text.cmp(a, b) }
+            for i in 0..colors.len() {
+                for j in (i + 1)..colors.len() {
+                    cp_increment(mut pairs, "${colors[i]} ${colors[j]}")
+                }
+            }
+        }
+        let choices = cp_rank(pairs, ctx.ranks)
+        if !choices.is_empty() && choices[0].count >= cp_minimum(ctx, 0.0)
+            && choices[0].count.to_f64() >= paired.to_f64() * 0.6
+            && (choices.len() == 1 || choices[0].count > choices[1].count) {
+            for tag in choices[0].name.split(" ") {
+                out.push(CpHit { name: tag.clone(), count: ctx.counts.get(tag) ?? 0 })
+            }
+            return
+        }
+    }
+    for hit in ranked {
+        if cp_color_match(hit.name, eyes) && (qualifier.is_empty() || seen.contains(hit.name)) {
+            out.push(hit.clone())
+            break
+        }
+    }
+}
+
+priv fn cp_identity(ctx: CpContext, profile: CpProfile) -> Vec<CpHit> {
+    let minimum = cp_minimum(ctx, 0.35)
+    let ranked = cp_rank(ctx.counts, ctx.ranks)
+    while !ranked.is_empty() && ranked[ranked.len() - 1].count < minimum { let _ = ranked.pop() ?? { break } }
+    let out: Vec<CpHit> = []
+    cp_colors(ctx, ranked, true, mut out)
+    cp_colors(ctx, ranked, false, mut out)
+    let patterns = Map.new<str,u64>()
+    let count: u64 = 0
+    for row in ctx.rows {
+        let specific = false
+        for tag in profile.patterns {
+            if row.tags.contains(tag) && tag != "symbol-shaped_pupils" && tag.ends_with("-shaped_pupils") { specific = true }
+        }
+        let any = false
+        for tag in profile.patterns {
+            if row.tags.contains(tag) && !(tag == "symbol-shaped_pupils" && specific) {
+                cp_increment(mut patterns, tag)
+                any = true
+            }
+        }
+        if any { count += 1 }
+    }
+    let best = cp_rank(patterns, ctx.ranks)
+    if !best.is_empty() && best[0].count >= minimum && best[0].count.to_f64() >= count.to_f64() * 0.6
+        && (best.len() == 1 || best[0].count > best[1].count) { out.push(best[0].clone()) }
+    for options in ["very_long_hair long_hair medium_hair short_hair very_short_hair",
+        "twintails twin_braids braid ponytail side_ponytail low_ponytail low-tied_long_hair hair_bun double_bun bob_cut hime_cut drill_hair ahoge",
+        "blunt_bangs swept_bangs parted_bangs double-parted_bangs hair_over_one_eye hair_between_eyes"] {
+        if out.len() >= 5 { break }
+        for hit in ranked {
+            // Detail candidates still require the original taxonomy or an
+            // attribute keyword. A style such as double_bun alone is neither.
+            if cp_one(hit.name, options) && (profile.hair.contains(hit.name)
+                || hit.name.contains("tail") || hit.name.contains("bra")) { out.push(hit.clone()); break }
+        }
+    }
+    move out
+}
+
+
+priv struct CpSlot { name: str, values: Vec<str> }
+priv fn cp_slots() -> Vec<CpSlot> {
+    [
+        CpSlot { name: "top", values: ["tank_top", "crop_top", "tube_top", "halter_top", "camisole", "blouse", "shirt", "sweater", "hoodie"] },
+        CpSlot { name: "bottom", values: ["miniskirt", "skirt", "shorts", "pants", "trousers"] },
+        CpSlot { name: "body", values: ["dress", "china_dress", "kimono", "yukata", "leotard", "robe", "overalls", "bodysuit", "jumpsuit"] },
+        CpSlot { name: "outer", values: ["jacket", "coat", "cape", "blazer"] },
+        CpSlot { name: "signature", values: ["detached_sleeves"] },
+        CpSlot { name: "armor", values: ["armor", "japanese_armor", "power_armor", "full_armor"] },
+        CpSlot { name: "uniform", values: ["serafuku", "maid", "military_uniform"] },
+        CpSlot { name: "footwear", values: ["shoes", "boots", "sneakers", "sandals", "loafers", "pumps"] },
+        CpSlot { name: "straps", values: ["thong_straps", "garter_straps", "garter_belt", "garters", "leg_garter", "thigh_strap"] },
+        CpSlot { name: "leg_warmers", values: ["leg_warmers"] },
+        CpSlot { name: "arm_warmers", values: ["arm_warmers"] },
+        CpSlot { name: "legwear", values: ["thighhighs", "leggings", "pantyhose", "stockings", "socks", "striped_thighhighs", "striped_stockings", "striped_socks", "argyle_thighhighs", "argyle_pantyhose", "fishnet_thighhighs", "fishnet_pantyhose"] },
+    ]
+}
+priv const CP_ALTERNATE: str = "alternate_costume alternate_outfit official_alternate_costume official_alternate_outfit alternate_hairstyle official_alternate_hairstyle alternate_hair_color official_alternate_hair_color alternate_eye_color official_alternate_eye_color alternate_color alternate_form alternate_age aged_up aged_down costume_switch clothes_swap hairstyle_switch color_swap palette_swap cosplay alternate_animal_ears alternate_tail"
+priv const CP_ANIMALS: str = "cat dog fox wolf rabbit horse cow mouse rat raccoon squirrel lion tiger leopard cheetah lynx deer sheep goat bear panda red_panda hyena bat bird monkey dragon"
+
+priv fn cp_garments(slot: CpSlot, allowed: Set<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for item in slot.values {
+        if allowed.contains(item) { found.push(item.clone()) }
+    }
+    if found.len() < 2 { return move found }
+    let specific: Vec<str> = []
+    for tag in found {
+        let implied = for other in found {
+            if other != tag && (other.ends_with(tag) || (tag == "kimono" && other == "yukata") || (slot.name == "footwear" && tag == "shoes")) {
+                break true
+            }
+        } else { false }
+        if !implied { specific.push(tag.clone()) }
+    }
+    move specific
+}
+
+priv struct CpChoice {
+    slot: str
+    hit: CpHit
+    matchIds: Vec<u64>
+    priority: u64
+    skip: bool = false
+}
+
+priv fn cp_overlap(left: Vec<u64>, right: Vec<u64>) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let j: u64 = 0
+    for i in left {
+        while j < right.len() && right[j] < i { j += 1 }
+        if j < right.len() && i == right[j] { indices.push(i) }
+    }
+    move indices
+}
+
+priv fn cp_candidates(ctx: CpContext, slot: CpSlot, mut strong: Vec<CpChoice>, mut fallback: Vec<CpChoice>) {
+    let family = slot.name == "legwear"
+    let tagged: u64 = 0
+    let counts = Map.new<str,u64>()
+    let variants = Map.new<str,u64>()
+    let detailed = Map.new<str,u64>()
+    let tokens: Vec<Vec<str>> = []
+    for row in ctx.rows {
+        let found = cp_garments(slot, row.garments)
+        if !found.is_empty() { tagged += 1 }
+        let families = Set.new<str>()
+        let specific = Set.new<str>()
+        for name in found {
+            let base = name.clone()
+            if family {
+                for word in ["thighhighs","leggings","pantyhose","stockings","socks"] {
+                    if cp_suffix(name, word) { base = word.clone(); break }
+                }
+                if name != base {
+                    cp_increment(mut variants, name)
+                    if !specific.contains(base) { cp_increment(mut detailed, base); specific.insert(base.clone()) }
+                }
+            }
+            if !families.contains(base) { cp_increment(mut counts, base); families.insert(move base) }
+        }
+        tokens.push(move found)
+    }
+    if tagged == 0 { return }
+    let ranked = cp_rank(counts, ctx.ranks)
+    let n = ranked[0].count
+    if ranked.len() > 1 && n == ranked[1].count { return }
+    let frequency = n.to_f64() / tagged.to_f64()
+    let required = cp_minimum(ctx, 0.3)
+    let needed = if slot.name == "uniform" { cp_minimum(ctx, 0.15) } else { required }
+    if n < needed || frequency < std.num.max(0.7, ctx.min) { return }
+    let tag = ranked[0].name.clone()
+    if family {
+        let options: Vec<CpHit> = []
+        for hit in cp_rank(variants, ctx.ranks) {
+            if cp_suffix(hit.name, tag) { options.push(hit.clone()) }
+        }
+        if !options.is_empty() && options[0].count >= required
+            && options[0].count.to_f64() >= (detailed.get(tag) ?? 0).to_f64() * std.num.max(0.9, ctx.min)
+            && (options.len() == 1 || options[0].count > options[1].count) { tag = options[0].name.clone() }
+    }
+    let matches: Vec<u64> = []
+    for i in 0..tokens.len() {
+        for value in tokens[i] {
+            if value == tag || (family && cp_suffix(value, tag)) { matches.push(i); break }
+        }
+    }
+    let choice = CpChoice { slot: slot.name.clone(), hit: CpHit { name: tag.clone(), count: matches.len() },
+        matchIds: move matches, priority: if slot.name == "uniform" { 2 } else if cp_suffix(tag, "dress") { 1 } else { 0 } }
+    if choice.hit.count >= required { fallback.push(choice.clone()) }
+    if frequency >= std.num.max(0.9, ctx.min) { strong.push(move choice) }
+}
+
+priv fn cp_outfit(ctx: CpContext, mut result: CpResult) {
+    let strong: Vec<CpChoice> = []
+    let fallback: Vec<CpChoice> = []
+    for slot in cp_slots() { cp_candidates(ctx, slot, mut strong, mut fallback) }
+    strong.sort_by { a, b =>
+        if a.priority != b.priority { b.priority.cmp(a.priority) }
+        else if a.hit.count != b.hit.count { b.hit.count.cmp(a.hit.count) }
+        else { std.text.cmp(a.slot,b.slot) }
+    }
+    for i in 0..strong.len() {
+        for j in (i + 1)..strong.len() {
+            let a = strong[i].hit.count.to_f64()
+            let b = strong[j].hit.count.to_f64()
+            if std.num.min(a,b) / std.num.max(a,b) >= 0.8 && cp_overlap(strong[i].matchIds, strong[j].matchIds).len() < 3 {
+                strong[i].skip = true
+                strong[j].skip = true
+            }
+        }
+    }
+    let support: Vec<u64> = []
+    for i in 0..ctx.rows.len() { support.push(i) }
+    let slots = Set.new<str>()
+    for item in strong {
+        if item.skip { continue }
+        if slots.contains("uniform") && cp_one(item.slot, "top bottom body") { continue }
+        if slots.contains("body") && cp_one(item.slot, "top bottom") { continue }
+        if item.slot == "body" && (slots.contains("top") || slots.contains("bottom")) { continue }
+        let matching = cp_overlap(support, item.matchIds)
+        if matching.len() < 3 { continue }
+        support = move matching
+        slots.insert(item.slot.clone())
+        result.clothing.push(item.hit.clone())
+        if result.clothing.len() == 3 { break }
+    }
+    if result.clothing.is_empty() {
+        if fallback.is_empty() { return }
+        fallback.sort_by { a, b =>
+            if a.hit.count != b.hit.count { b.hit.count.cmp(a.hit.count) }
+            else if a.priority != b.priority { b.priority.cmp(a.priority) }
+            else { std.text.cmp(a.slot,b.slot) }
+        }
+        for i in 1..fallback.len() {
+            if fallback[i].hit.count.to_f64() >= fallback[0].hit.count.to_f64() * 0.8
+                && cp_overlap(fallback[i].matchIds,fallback[0].matchIds).len() < 3 { return }
+        }
+        result.clothing.push(fallback[0].hit.clone())
+        result.outfitSampleCount = fallback[0].matchIds.len()
+        return
+    }
+    result.outfitSampleCount = support.len()
+    result.profileStatus = "consistent_minimal_outfit"
+    let accessories = Map.new<str,u64>()
+    let headwear: u64 = 0
+    for row in ctx.rows {
+        if row.headwear { headwear += 1 }
+        for name in row.accessories.items_view() {
+            if !cp_one(name, "jewelry hair_ornament bow ribbon") { cp_increment(mut accessories, name) }
+        }
+    }
+    for hit in cp_rank(accessories, ctx.ranks) {
+        if hit.count < cp_minimum(ctx,0.3) { break }
+        if hit.count < cp_minimum(ctx,0.9) && hit.name != "choker" && !(hit.name.ends_with("_headdress")
+            && hit.count.to_f64() >= ctx.rows.len().to_f64()*0.5 && hit.count.to_f64() >= headwear.to_f64()*0.9) { continue }
+        let n: u64 = 0
+        for i in support {
+            if ctx.rows[i].accessories.contains(hit.name) { n += 1 }
+        }
+        if n >= 3 { result.accessories.push(hit.clone()); break }
+    }
+}
+
+// Generic ears, fur and fish tails are implied by more specific observations.
+// Count only one vote per post in each group, including ambiguous size labels.
+priv fn cp_traits(ctx: CpContext) -> Vec<CpHit> {
+    let out: Vec<CpHit> = []
+    let required = cp_minimum(ctx,0.3)
+    let tails = Set.new<str>()
+    let ears = Set.new<str>()
+    for kind in CP_ANIMALS.split(" ") {
+        tails.insert(std.text.join([kind.clone(),"tail"],"_"))
+        ears.insert(std.text.join([kind.clone(),"ears"],"_"))
+    }
+    for tag in ["shark_tail","fish_tail","demon_tail","lizard_tail","snake_tail","scorpion_tail"] { tails.insert(tag.clone()) }
+    for group in ["tail","ears","fur","size","navel"] {
+        let counts = Map.new<str,u64>()
+        let tagged: u64 = 0
+        let fake: u64 = 0
+        for row in ctx.rows {
+            if group == "ears" && row.tags.contains("fake_animal_ears") { fake += 1; continue }
+            if group == "navel" {
+                if row.tags.contains("covered_navel") { tagged += 1 }
+                else if row.tags.contains("navel") { cp_increment(mut counts,"navel"); tagged += 1 }
+                continue
+            }
+            let marked = false
+            for tag in row.tags.items_view() {
+                let include = false
+                if group == "tail" { include = tails.contains(tag) && !(tag == "fish_tail" && row.tags.contains("shark_tail")) }
+                else if group == "ears" { include = ears.contains(tag) }
+                else if group == "fur" && tag.ends_with("_fur") { include = cp_one(tag, "white_fur black_fur grey_fur gray_fur brown_fur blue_fur red_fur orange_fur yellow_fur green_fur pink_fur purple_fur cream_fur tan_fur multicolored_fur") }
+                else if group == "size" { include = cp_one(tag,"flat_chest small_breasts medium_breasts large_breasts huge_breasts gigantic_breasts") }
+                if include { cp_increment(mut counts,tag); marked = true }
+            }
+            if !marked && group == "ears" && row.tags.contains("animal_ears") { cp_increment(mut counts,"animal_ears"); marked = true }
+            if !marked && group == "fur" && row.tags.contains("fur") { cp_increment(mut counts,"fur"); marked = true }
+            if marked { tagged += 1 }
+        }
+        if fake >= required { out.push(CpHit { name: "fake_animal_ears", count: fake }); continue }
+        let agreement = if group == "tail" || group == "ears" { 0.9 } else { 0.6 }
+        let best = cp_rank(counts, ctx.ranks)
+        if !best.is_empty() && best[0].count >= required && best[0].count.to_f64() >= tagged.to_f64()*agreement
+            && (best.len() == 1 || best[0].count > best[1].count) { out.push(best[0].clone()) }
+    }
+    move out
+}
+
+priv fn cp_profile(profile: CpProfile) -> CpResult {
+    let ctx = CpContext { min: profile.minFrequency }
+    let result = CpResult { character: profile.character.clone(), copyright: profile.copyright.clone() }
+    let ignore = Set.new<str>()
+    for word in CP_ALTERNATE.split(" ") { ignore.insert(word.clone()) }
+    let allowed = Set.new<str>()
+    for slot in cp_slots() {
+        for value in slot.values { allowed.insert(value.clone()) }
+    }
+    let accessories = Set.new<str>()
+    let blocked = Set.new<str>()
+    for value in profile.accessories { accessories.insert(value.clone()) }
+    for value in profile.blocked { blocked.insert(value.clone()) }
+    for i in 0..profile.order.len() { ctx.ranks.insert(profile.order[i].clone(),i) }
+    let ids = Set.new<str>()
+    let copyrights = Map.new<str,u64>()
+    for i in 0..profile.posts.len() {
+        let post = profile.posts[i]
+        let unique = Set.new<str>()
+        for tag in post.copyrights {
+            if !unique.contains(tag) { unique.insert(tag.clone()); cp_increment(mut copyrights,tag) }
+        }
+        if !post.id.is_empty() {
+            if ids.contains(post.id) { continue }
+            ids.insert(post.id.clone())
+        }
+        let alternate = for tag in post.tags {
+            if ignore.contains(tag) { break true }
+        } else { false }
+        if alternate || post.tags.is_empty() { continue }
+        let row = CpRow {}
+        for tag in post.tags {
+            if row.tags.contains(tag) { continue }
+            row.tags.insert(tag.clone())
+            if tag != profile.character { cp_increment(mut ctx.counts,tag) }
+            if tag.ends_with("_headdress") { row.headwear = true }
+            if accessories.contains(tag) { row.accessories.insert(if cp_suffix(tag,"choker") { "choker" } else { tag.clone() }) }
+            if blocked.contains(tag) || tag.starts_with("no_") || tag.starts_with("unworn_") || tag.starts_with("missing_") || tag.starts_with("invisible_") { continue }
+            if allowed.contains(tag) { row.garments.insert(tag.clone()) }
+            for j in 0..tag.len() {
+                if tag.byte(j) == 95 && allowed.contains(tag[(j+1)..tag.len()]) { row.garments.insert(tag[(j+1)..tag.len()].clone()) }
+            }
+        }
+        result.eligible.push(i)
+        ctx.rows.push(move row)
+    }
+    if result.copyright.is_empty() {
+        let rights = cp_rank(copyrights,ctx.ranks)
+        if !rights.is_empty() { result.copyright = rights[0].name.clone() }
+    }
+    if profile.appendCopyright && !result.copyright.is_empty() && !profile.qualified {
+        let suffix = "_("
+        suffix.push(result.copyright)
+        suffix.push(")")
+        if !result.character.contains(suffix) { result.character.push(suffix) }
+    }
+    if ctx.rows.len() < 3 {
+        result.profileStatus = "needs_review_insufficient_samples"
+        return move result
+    }
+    result.identity = cp_identity(ctx,profile)
+    result.traits = cp_traits(ctx)
+    cp_outfit(ctx,mut result)
+    let boy = ctx.counts.get("1boy") ?? 0
+    let girl = ctx.counts.get("1girl") ?? 0
+    if std.num.max(boy,girl).to_f64() >= ctx.rows.len().to_f64()*std.num.max(ctx.min,0.5) && profile.maxAttributes > 0 {
+        result.attributes.push(CpHit { name: if boy >= girl { "1boy" } else { "1girl" }, count: std.num.max(boy,girl) })
+    }
+    for group in [result.identity.clone(),result.clothing.clone(),result.accessories.clone(),result.traits.clone()] {
+        for hit in group {
+            if result.attributes.len() >= profile.maxAttributes { break }
+            result.attributes.push(hit.clone())
+        }
+    }
+    result.attributes.sort_by { a,b =>
+        let left = cp_priority(a.name,profile)
+        let right = cp_priority(b.name,profile)
+        if left != right { left.cmp(right) }
+        else if a.count != b.count { b.count.cmp(a.count) }
+        else { (ctx.ranks.get(a.name) ?? 0).cmp(ctx.ranks.get(b.name) ?? 0) }
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct CpCell {
+    name: str
+    category: str = ""
+    character: bool = false
+    series: bool = false
+    color: str = ""
+    attributes: Vec<str> = []
+    classifiers: Vec<str> = []
+    collected: bool = false
+    samples: str = ""
+    status: str = ""
+    profile: str = ""
+    eligible: str = ""
+    outfit: str = ""
+    copyright: str = ""
+    posts: str = ""
+    aliases: Vec<str> = []
+    others: Vec<str> = []
+    spaces: bool = false
+}
+
+@derive(std.Json)
+priv struct CpSource {
+    tag: str
+    posts: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct CpBatch {
+    options: Option<CpOptions> = .None
+    action: str
+    profiles: Vec<CpProfile> = []
+    posts: Vec<CpPost> = []
+    character: str = ""
+    limit: u64 = 0
+    mode: str = ""
+    cells: Vec<CpCell> = []
+    rows: Vec<CpSource> = []
+    header: bool = false
+    localized: bool = false
+    minimum: f64 = 0.0
+    beforeId: str = ""
+    lastId: str = ""
+    page: u64 = 1
+    count: u64 = 0
+    pageLimit: u64 = 0
+}
+
+priv fn cp_multitude(tag: str) -> bool {
+    if cp_one(tag,"multiple_girls multiple_boys multiple_others multiple_persona crowd group") { return true }
+    let pos: u64 = 0
+    while pos < tag.len() && tag.byte(pos) >= 48 && tag.byte(pos) <= 57 { pos += 1 }
+    if pos == 0 || pos == tag.len() { return false }
+    let suffix = tag[pos..tag.len()]
+    if cp_one(suffix,"+girls +boys +others") { return true }
+    cp_one(suffix,"girls boys others") && (std.num.parse_f64(tag[0..pos]) ?? 2.0) > 1.0
+}
+
+priv fn cp_samples(req: CpBatch) -> str {
+    let indices: Vec<u64> = []
+    let ids = Set.new<u64>()
+    for i in 0..req.posts.len() {
+        let p = req.posts[i]
+        if req.action == "merge" {
+            if p.number == 0 || p.number > 9007199254740991 || ids.contains(p.number) { continue }
+            ids.insert(p.number)
+        } else {
+            if !p.general || p.characters.is_empty() { continue }
+            let reject = for name in p.characters {
+                if name != req.character { break true }
+            } else { false }
+            let subjects: u64 = 0
+            for tag in p.tags {
+                if cp_multitude(tag) { reject = true; break }
+                if cp_one(tag,"1girl 1boy 1other") { subjects += 1 }
+            }
+            if reject || subjects > 1 { continue }
+        }
+        indices.push(i)
+    }
+    if req.action == "merge" {
+        indices.sort_by { a,b => req.posts[b].number.cmp(req.posts[a].number) }
+        while indices.len() > req.limit { let _ = indices.pop() ?? { break } }
+    }
+    std.json.encode(indices)
+}
+
+priv fn cp_cell(mut line: str, value: str) {
+    if value.contains(",") || value.contains("\"") || value.contains("\r") || value.contains("\n") {
+        line.push("\"")
+        line.push(std.text.replace(value,"\"","\"\""))
+        line.push("\"")
+    } else { line.push(value) }
+}
+
+priv fn cp_render(req: CpBatch) -> str {
+    let out = ""
+    let combined = req.mode == "combined"
+    let chars = req.mode == "characters"
+    if req.header {
+        if chars { out.push("character,attributes") }
+        else { out.push("tag,category,color,post_count,classifiers") }
+        if combined { out.push(",type,attributes,attributes_collected,sample_count,attribute_status,profile_status,eligible_sample_count,outfit_sample_count,copyright") }
+        if req.localized { out.push(",localized_name,localized_aliases") }
+        if chars { out.push(",profile_status,eligible_sample_count,outfit_sample_count,copyright,post_count") }
+        out.push("\n")
+    }
+    for row in req.cells {
+        let attrs = std.text.join(row.attributes,", ")
+        let cells: Vec<str> = [if row.spaces { std.text.replace(row.name,"_"," ") } else { row.name.clone() }]
+        if !chars {
+            cells.push(row.category.clone())
+            cells.push(row.color.clone())
+            cells.push(row.posts.clone())
+            cells.push(std.text.join(row.classifiers,"|"))
+        }
+        if combined { cells.push(if row.character { "character" } else { "tag" }) }
+        if chars || combined { cells.push(if row.spaces { std.text.replace(attrs,"_"," ") } else { attrs.clone() }) }
+        if combined {
+            cells.push(if row.collected { "1" } else { "" })
+            for text in [row.samples.clone(),row.status.clone(),row.profile.clone(),row.eligible.clone(),row.outfit.clone()] {
+                cells.push(if row.character { text.clone() } else { "" })
+            }
+            cells.push(if row.copyright.is_empty() && row.series { row.name.clone() } else { row.copyright.clone() })
+        }
+        if req.localized {
+            cells.push(if row.aliases.is_empty() { "" } else { row.aliases[0].clone() })
+            let names = row.aliases.clone()
+            if chars {
+                for alias in row.others {
+                    if !names.contains(alias) { names.push(alias.clone()) }
+                }
+            }
+            cells.push(std.text.join(names,", "))
+        }
+        if chars {
+            for text in [row.profile.clone(),row.eligible.clone(),row.outfit.clone(),row.copyright.clone(),row.posts.clone()] { cells.push(text.clone()) }
+        }
+        for i in 0..cells.len() {
+            if i != 0 { out.push(",") }
+            cp_cell(mut out, cells[i])
+        }
+        out.push("\n")
+    }
+    move out
+}
+
+// Keep one descriptor open for the whole checkpoint. The host supplies
+// ranked pages, never a path after the first frame or pre-rendered bytes.
+priv fn cp_receive(fd: std.os.Fd, total: u64) -> Option<u64>
+    needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let offset = 0u64
+    let size = 0u64
+    let mode = ""
+    let localized = false
+    loop {
+        write_session_reply("$offset")?
+        let line = read_session_request()? ?? { return .None }
+        let page = std.json.decode<CpBatch>(line) ?? { return .None }
+        if page.action != "csv" || page.count != offset || page.header != (offset == 0)
+            || page.cells.len() > total - offset || (total > 0 && page.cells.is_empty()) { return .None }
+        if offset == 0 {
+            if page.mode != "tags" && page.mode != "combined" && page.mode != "characters" { return .None }
+            mode = page.mode.clone()
+            localized = page.localized
+        } else if mode != page.mode || localized != page.localized { return .None }
+        offset += page.cells.len()
+        let text = cp_render(page)
+        std.sys.Fs.write_all(fd, text)?
+        size += text.len()
+        if offset == total { return .Some(size) }
+    }
+}
+
+@derive(std.Json)
+priv struct CpCursor { page: u64, beforeId: str, count: u64, done: bool }
+
+@derive(std.Json)
+priv struct CpPage { accepted: Vec<u64>, cursor: CpCursor }
+
+priv fn cp_page(req: CpBatch) -> str {
+    let count = req.count
+    let accepted: Vec<u64> = []
+    for i in 0..req.rows.len() {
+        if req.limit != 0 && count >= req.limit { break }
+        if req.rows[i].posts < req.minimum || req.rows[i].tag.is_empty() { continue }
+        accepted.push(i)
+        count += 1
+    }
+    let empty = req.rows.is_empty()
+    let done = empty || req.rows.len() < req.pageLimit || (req.limit != 0 && count >= req.limit)
+        || (req.limit == 0 && (req.lastId.is_empty() || req.lastId == req.beforeId))
+    let cursor = CpCursor { page: if empty { req.page } else { req.page + 1 },
+        beforeId: if empty { req.beforeId.clone() } else if req.limit == 0 { req.lastId.clone() } else { "" },
+        count: count, done: done }
+    std.json.encode(CpPage { accepted: move accepted, cursor: move cursor })
+}
+
+priv fn character_profiles_command(input: str) -> str {
+    let req = std.json.decode<CpBatch>(input) ?? { return failure("request","Invalid character collection batch.") }
+    if req.action == "command" {
+        let options = req.options ?? { return failure("request","Missing collection options.") }
+        return cp_command(options)
+    }
+    if req.action == "profile" {
+        let results: Vec<CpResult> = []
+        for profile in req.profiles { results.push(cp_profile(profile)) }
+        return std.json.encode(results)
+    }
+    if req.action == "merge" || req.action == "single" { return cp_samples(req) }
+    if req.action == "csv" { return std.json.encode(cp_render(req)) }
+    if req.action == "page" { return cp_page(req) }
+    failure("request","Unknown character collection operation.")
+}
+
+@derive(std.Json)
+priv struct CpOptions {
+    mode: str
+    language: str
+    source: str = ""
+    tag: str = ""
+    series: str = ""
+    category: str = "0"
+    all: bool = false
+    limit: f64 = 0.0
+    useCorpus: bool = true
+    append: bool = true
+    resume: bool = false
+    spaces: bool = false
+    artist: bool = false
+    sample: f64 = 100.0
+    seriesSample: f64 = 200.0
+    maxAttributes: f64 = 24.0
+    minTags: f64 = 201.0
+    minCharacters: f64 = 51.0
+    frequency: f64 = 0.12
+    frequencyText: str = "0.12"
+    filter: str = ""
+    concurrency: f64 = 4.0
+    rate: f64 = 100.0
+}
+
+@derive(std.Json)
+priv struct CpPlan {
+    args: Vec<str> = []
+    mode: str
+    ratePercent: f64
+    defaultFile: str
+    corpusAt: Option<u64> = .None
+    animaArtistTokens: bool
+    tagCategory: str
+}
+
+priv fn cp_number(mut plan: CpPlan, flag: str, value: f64, low: f64, high: f64) {
+    plan.args.push(flag.clone())
+    plan.args.push(std.json.encode(std.f64.floor(std.num.clamp(value,low,high) + 0.5).to_u64()))
+}
+
+// Keep output and database paths host-owned. The insertion point refers to
+// the argv vector, never a position in an untrusted string.
+priv fn cp_command(options: CpOptions) -> str {
+    let tag = options.mode == "tags"
+    let combined = options.mode == "combined"
+    if !tag && !combined && options.mode != "character-attributes" { return failure("request","Unknown CSV generator mode.") }
+    if options.language != "canonical" && options.language != "ja" && options.language != "zh-cn" {
+        return failure("request","Localized search aliases must be canonical, Japanese, or Chinese.")
+    }
+    let plan = CpPlan { mode: options.mode.clone(), tagCategory: options.category.clone(),
+        ratePercent: std.num.clamp(if options.rate == 0.0 { 100.0 } else { options.rate },10.0,100.0),
+        animaArtistTokens: tag && options.category == "1" && options.artist,
+        defaultFile: if tag { "danbooru-tags.csv" } else if combined { "danbooru-catalog.csv" } else { "danbooru-character-attributes.csv" } }
+    if tag {
+        plan.args.push("--tags")
+        plan.args.push("--tag-category")
+        plan.args.push(if cp_one(options.category,"0 1 5") { options.category.clone() } else { "0" })
+    } else {
+        if combined {
+            plan.args.push("--mode")
+            plan.args.push("combined")
+            cp_number(mut plan,"--min-tag-posts",options.minTags,0.0,10000000.0)
+        }
+        if options.useCorpus { plan.corpusAt = .Some(plan.args.len()) }
+        if !combined && options.source == "single" {
+            if options.tag.is_empty() { return failure("request","Character tag is required.") }
+            plan.args.push("--tag")
+            plan.args.push(options.tag.clone())
+        } else if !combined && options.source == "series" {
+            if options.series.is_empty() { return failure("request","Series/copyright tag is required.") }
+            plan.args.push("--series")
+            plan.args.push(options.series.clone())
+            cp_number(mut plan,"--series-post-sample",options.seriesSample,1.0,5000.0)
+        } else {
+            plan.args.push("--character-source")
+            plan.args.push("danbooru")
+        }
+    }
+    if options.all { plan.args.push("--all") }
+    else {
+        let limit = if options.limit != 0.0 { options.limit } else if tag { 1000.0 } else { 100.0 }
+        cp_number(mut plan,"--limit",limit,1.0,50000.0)
+    }
+    if tag { cp_number(mut plan,"--min-tag-posts",options.minTags,0.0,10000000.0) }
+    else {
+        cp_number(mut plan,"--post-sample",options.sample,1.0,200.0)
+        cp_number(mut plan,"--max-attributes",options.maxAttributes,1.0,80.0)
+        cp_number(mut plan,"--min-character-posts",options.minCharacters,0.0,10000000.0)
+        plan.args.push("--min-frequency")
+        plan.args.push(if options.frequency <= 0.0 { "0" } else if options.frequency >= 1.0 { "1" } else { options.frequencyText.clone() })
+        if !options.filter.is_empty() { plan.args.push("--post-filter"); plan.args.push(options.filter.clone()) }
+        cp_number(mut plan,"--concurrency",options.concurrency,1.0,5.0)
+        if !options.append { plan.args.push("--no-append-copyright") }
+    }
+    if options.spaces { plan.args.push("--remove-underscores") }
+    let rate = plan.ratePercent
+    cp_number(mut plan,"--rate-percent",rate,10.0,100.0)
+    if combined && options.resume { plan.args.push("--resume-existing") }
+    plan.args.push("--output-language")
+    plan.args.push(if options.language == "zh-cn" { "zh-CN" } else { options.language.clone() })
+    std.json.encode(plan)
+}

@@ -1,0 +1,155 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct ToolUpdatesEntry {
+    tool: str
+    currentVersion: str
+    latestVersion: str
+    hasUpdate: bool
+    updateType: str
+    details: str
+}
+
+@derive(std.Json)
+priv struct ToolUpdatesPending {
+    tool: str
+    type: str
+    from: str
+    to: str
+}
+
+@derive(std.Json)
+priv struct ToolUpdatesTorch { latestVersion: str, cudaVersion: str }
+
+@derive(std.Json)
+priv struct ToolUpdatesResult {
+    pytorch: ToolUpdatesTorch
+    tools: Vec<ToolUpdatesEntry> = []
+    pending: Vec<ToolUpdatesPending> = []
+}
+
+@derive(std.Json)
+priv struct ToolUpdatesObservation { torch: str, local: str, remote: str }
+
+@derive(std.Json)
+priv struct ToolUpdatesRequest {
+    action: str
+    cudaVersion: str = ""
+    html: str = ""
+    tools: Vec<ToolUpdatesObservation> = []
+    mode: u32 = 0
+    models: Vec<SetupModel> = []
+    unsafeModels: Vec<u64> = []
+}
+
+priv fn tool_updates_digits(text: str, mut pos: u64, end: u8) -> Option<f64> {
+    let start = pos
+    while pos < text.len() && text.byte(pos) >= 48 && text.byte(pos) <= 57 { pos += 1 }
+    if start == pos || pos == text.len() || text.byte(pos) != end { return .None }
+    let number = std.num.parse_f64(text[start..pos]) ?? { return .None }
+    pos += 1
+    .Some(number)
+}
+
+// Scan the upstream wheel index once. Only the leading stable triplet of
+// torch-x.y.z+ filenames participates. A numeric tie retains the first
+// spelling. Neither route needs a sorted list of all published versions.
+priv fn tool_updates_latest(text: str) -> str {
+    let first = -1.0f64
+    let second = -1.0f64
+    let third = -1.0f64
+    let best = "2.9.1"
+    let pos = 0u64
+    while pos + 12 <= text.len() {
+        if text.byte(pos) != 116 || text.byte(pos+1) != 111 || text.byte(pos+2) != 114
+            || text.byte(pos+3) != 99 || text.byte(pos+4) != 104 || text.byte(pos+5) != 45 {
+            pos += 1
+            continue
+        }
+        pos += 6
+        let start = pos
+        let major = tool_updates_digits(text,mut pos,46) ?? { continue }
+        let minor = tool_updates_digits(text,mut pos,46) ?? { continue }
+        let patch = tool_updates_digits(text,mut pos,43) ?? { continue }
+        if major > first || (major == first && (minor > second || (minor == second && patch > third))) {
+            first = major
+            second = minor
+            third = patch
+            best = text[start..pos-1].clone()
+        }
+    }
+    move best
+}
+
+// Preserve the public row order (both PyTorch installations before Git).
+// Torch includes installed rows even when current. Git shows pending only.
+priv fn tool_updates_project(req: ToolUpdatesRequest) -> ToolUpdatesResult {
+    let latest = tool_updates_latest(req.html)
+    let cuda = req.cudaVersion
+    let result = ToolUpdatesResult { pytorch: ToolUpdatesTorch { latestVersion: latest.clone(), cudaVersion: cuda.clone() } }
+    for kind in 0..2 {
+        for i in 0..req.tools.len() {
+            let item = req.tools[i]
+            let torch = kind == 0
+            let current = if torch { item.torch.clone() } else { item.local.clone() }
+            let remote = if torch { latest.clone() } else { item.remote.clone() }
+            if current.is_empty() || remote.is_empty() { continue }
+            let newer = runtime_newer(RuntimeUpdate { current: current.clone(), latest: remote.clone(), pytorch: torch })
+            if !torch && !newer { continue }
+            let name = if i == 0 { "ComfyUI" } else { "AI-Toolkit" }
+            let mode = if torch { "pytorch" } else { "tool" }
+            if newer {
+                result.pending.push(ToolUpdatesPending { tool: name.clone(), type: mode.clone(), from: current.clone(), to: remote.clone() })
+            }
+            result.tools.push(ToolUpdatesEntry { tool: move name, updateType: move mode, currentVersion: move current,
+                latestVersion: move remote, hasUpdate: newer, details: if torch { "CUDA $cuda" } else { "git pull to update" } })
+        }
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct ToolVideoFiles { profiles: Vec<str>, indexes: Vec<u64> }
+
+priv fn tool_video_selection(req: ToolUpdatesRequest) -> str {
+    let mode = req.mode
+    let profiles: Vec<str> = []
+    if mode == 1 || mode == 9 || mode == 17 || mode == 25 {
+        profiles.push("minimax-h3")
+        if (mode & 8) != 0 { profiles.push("minimax-h3-reference") }
+        if (mode & 16) != 0 { profiles.push("minimax-h3-autoprompter") }
+    } else if mode == 2 { profiles.push("ltx-2.3") }
+    else if mode == 3 { profiles.push("ltx-2.5") }
+    else { return failure("request","Unsupported managed video family.") }
+    // Reject unsafe selected destinations before deduplication, even if
+    // the later spelling of the same key would have replaced the entry.
+    for i in req.unsafeModels {
+        if i >= req.models.len() { return failure("request","Invalid model manifest.") }
+        let model = req.models[i]
+        if model.automatic {
+            for profile in model.profiles {
+                if profiles.contains(profile) { return failure("io","Unsafe video model destination.") }
+            }
+        }
+    }
+    let indexes = setup_files(req.models, profiles)
+    std.json.encode(ToolVideoFiles { profiles: move profiles, indexes: move indexes })
+}
+
+priv fn tool_updates_command(input: str) -> str {
+    let req = std.json.decode<ToolUpdatesRequest>(input) ?? { return failure("request","Invalid tool check.") }
+    if req.action == "video" { return tool_video_selection(req) }
+    if req.action == "check" {
+        if req.tools.len() != 2 || (req.cudaVersion != "cu126" && req.cudaVersion != "cu130") {
+            return failure("request","Invalid tool update.")
+        }
+        return std.json.encode(tool_updates_project(req))
+    }
+    failure("request","Unknown tool check.")
+}
+
+test "wheel scan uses numeric versions and keeps the first stable spelling" {
+    assert tool_updates_latest("torch-2.9.9+ torch-02.10.1+ torch-2.10.1+ torch-3.1.1rc+ ") == "02.10.1"
+    assert tool_updates_latest("torch-3.1.invalid torch-2.0.1+") == "2.0.1"
+    assert tool_updates_latest("torch-2.9+ torch-4.4.4") == "2.9.1"
+}

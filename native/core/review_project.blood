@@ -1,0 +1,328 @@
+namespace umbra
+
+// One plan per edit or render. The host retains the review files and all
+// image bytes. Only validated numeric coordinates are used to build paths.
+@derive(std.Json)
+priv struct ReviewRegion {
+    enabled: bool
+    change: std.json.Value = .Null
+    reviewOnly: bool = false
+    target: str = ""
+    score: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct ReviewRequest {
+    action: str
+    @std.Json(raw) rectangles: str
+    @std.Json(raw) strokes: str
+    regions: Vec<ReviewRegion> = []
+    width: f64 = 0.0
+    height: f64 = 0.0
+    overlay: bool = false
+    autoDetect: bool = false
+    cutoff: f64 = 0.0
+    targets: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ReviewRect {
+    id: str
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    enabled: bool
+}
+
+priv struct ReviewBrush {
+    id: str
+    erase: bool
+    radius: f64
+    points: Vec<[f64; 2]>
+}
+
+@derive(std.Json)
+priv struct ReviewStroke {
+    id: str
+    erase: bool
+    radius: f64
+    @std.Json(raw) points: str
+}
+
+@derive(std.Json)
+priv struct ReviewEdits {
+    rectangles: Vec<ReviewRect>
+    strokes: Vec<ReviewStroke>
+    enabled: Vec<bool>
+}
+
+priv fn review_number(row: std.json.Cursor, key: str, low: f64, high: f64, fallback: f64) -> f64 {
+    let value = row.field(key) ?? { return fallback }
+    if (try value.as_f64()) is .Ok(n) { return std.num.clamp(n, low, high) }
+    // Import uses the canvas Number conversion, except null and an empty
+    // string request the default rather than the lower bound.
+    let bytes = value.raw() ?? { return fallback }
+    let scalar = std.json.decode_bytes<std.json.Value>(bytes) ?? { return fallback }
+    if scalar.is_null() || scalar.as_str() == .Some("") { return fallback }
+    std.num.clamp(canvas_num(scalar, fallback), low, high)
+}
+
+priv fn review_id(row: std.json.Cursor) -> str {
+    let field = row.field("id") ?? { return "" }
+    let raw = field.raw() ?? { return "" }
+    let id = canvas_scalar(std.json.decode_bytes<std.json.Value>(raw) ?? { return "" })
+    if id.len() != 36 { return "" }
+    for c in id.chars() {
+        if !(c == 45 || c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return "" }
+    }
+    move id
+}
+
+// Count before accepting any coordinates, matching edit-limit precedence.
+// Cursors skip nested values without creating a JSON tree per point.
+priv fn review_count(array: std.json.Cursor, limit: u64) -> Option<u64> {
+    let items = array
+    let count = 0u64
+    while count <= limit {
+        let _ = (items.next_elem() ?? { return .None }) ?? { break }
+        count += 1
+    }
+    .Some(count)
+}
+
+priv fn review_point(value: std.json.Cursor) -> Option<[f64; 2]> {
+    let pair = value
+    let x = (pair.next_elem() ?? { return .None }) ?? { return .None }
+    let a = x.as_f64() ?? { return .None }
+    let y = (pair.next_elem() ?? { return .None }) ?? { return .None }
+    let b = y.as_f64() ?? { return .None }
+    if (pair.next_elem() ?? { return .None }).is_some() { return .None }
+    .Some([std.num.clamp(a, 0.0, 1.0), std.num.clamp(b, 0.0, 1.0)])
+}
+
+priv fn review_geometry(req: ReviewRequest, mut rectangles: Vec<ReviewRect>, mut brushes: Vec<ReviewBrush>) -> str {
+    let invalid = "Invalid mask edits."
+    let rects = std.json.Cursor.new(req.rectangles)
+    let strokes = std.json.Cursor.new(req.strokes)
+    let rect_count = review_count(rects, 256) ?? { return invalid }
+    let stroke_count = review_count(strokes, 4000) ?? { return invalid }
+    if rect_count > 256 || stroke_count > 4000 {
+        return "This mask exceeds the editing safety limit (256 rectangles or 4000 strokes)."
+    }
+    let seen: Set<str> = Set.new()
+    let duplicate = "Duplicate mask edit identifier."
+    let bad_id = "Invalid review identifier."
+    for _ in 0..rect_count {
+        let row = (rects.next_elem() ?? { return invalid }) ?? { return invalid }
+        let kind = row.kind() ?? { return invalid }
+        if kind != .Object && kind != .Array { return "Invalid rectangle." }
+        let id = review_id(row)
+        if id.is_empty() { return bad_id }
+        if !seen.insert(id.clone()) { return duplicate }
+        let width = review_number(row, "width", 0.0001, 1.0, 0.1)
+        let height = review_number(row, "height", 0.0001, 1.0, 0.1)
+        rectangles.push(ReviewRect {
+            id: move id, x: review_number(row, "x", 0.0, 1.0 - width, 0.0),
+            y: review_number(row, "y", 0.0, 1.0 - height, 0.0),
+            width, height, enabled: row.bool_or("enabled", true) ?? true
+        })
+    }
+    let remaining = 200000u64
+    let bad_stroke = "Invalid brush stroke."
+    for _ in 0..stroke_count {
+        let row = (strokes.next_elem() ?? { return invalid }) ?? { return invalid }
+        let input = row.field("points") ?? { return bad_stroke }
+        let count = review_count(input, remaining) ?? { return bad_stroke }
+        if count == 0 { return bad_stroke }
+        if count > remaining { return "This mask exceeds the 200,000-point editing safety limit." }
+        remaining -= count
+        let id = review_id(row)
+        if id.is_empty() { return bad_id }
+        if !seen.insert(id.clone()) { return duplicate }
+        let points: Vec<[f64; 2]> = []
+        for _ in 0..count {
+            let point = (input.next_elem() ?? { return invalid }) ?? { return invalid }
+            points.push(review_point(point) ?? { return "Invalid brush coordinate." })
+        }
+        brushes.push(ReviewBrush {
+            id: move id, erase: row.bool_or("erase", false) ?? false,
+            radius: review_number(row, "radius", 0.0001, 0.5, 0.01), points: move points
+        })
+    }
+    ""
+}
+
+priv fn review_edits(req: ReviewRequest, move rectangles: Vec<ReviewRect>, brushes: Vec<ReviewBrush>) -> str {
+    let strokes: Vec<ReviewStroke> = []
+    for brush in brushes {
+        // Emit the wire pairs directly from finite coordinates. Keeping
+        // fixed-size pairs internally avoids 200,000 separate allocations.
+        let points = "["
+        for i in 0..brush.points.len() {
+            if i != 0 { points.push(",") }
+            points.push("[")
+            std.text.push_f64_shortest_compact(mut points, brush.points[i][0])
+            points.push(",")
+            std.text.push_f64_shortest_compact(mut points, brush.points[i][1])
+            points.push("]")
+        }
+        points.push("]")
+        strokes.push(ReviewStroke { id: brush.id.clone(), erase: brush.erase, radius: brush.radius, points: move points })
+    }
+    let enabled: Vec<bool> = []
+    for detected in req.regions { enabled.push(detected.change.as_bool() ?? detected.enabled) }
+    std.json.encode(ReviewEdits { rectangles: move rectangles, strokes: move strokes, enabled: move enabled })
+}
+
+@derive(std.Json, Copy)
+priv struct ReviewBounds { left: f64, top: f64, right: f64, bottom: f64 }
+
+@derive(std.Json)
+priv struct ReviewPlan {
+    autoIndices: Vec<u64>
+    boxes: Vec<ReviewBounds>
+    paths: str
+}
+
+// Touching edges count as overlap. Each union can reach a previous box,
+// so restart the scan and append the merged box in original overlay order.
+priv fn review_add(req: ReviewRequest, mut boxes: Vec<ReviewBounds>, left: f64, top: f64, right: f64, bottom: f64) {
+    let box = ReviewBounds {
+        left: std.num.max(0.0, std.f64.floor(left)), top: std.num.max(0.0, std.f64.floor(top)),
+        right: std.num.min(req.width, std.f64.ceil(right)), bottom: std.num.min(req.height, std.f64.ceil(bottom))
+    }
+    let i = 0u64
+    while i < boxes.len() {
+        let other = boxes[i]
+        if box.left <= other.right && box.right >= other.left && box.top <= other.bottom && box.bottom >= other.top {
+            box.left = std.num.min(box.left, other.left)
+            box.top = std.num.min(box.top, other.top)
+            box.right = std.num.max(box.right, other.right)
+            box.bottom = std.num.max(box.bottom, other.bottom)
+            let _ = boxes.remove(i) ?? { break }
+            i = 0
+        } else { i += 1 }
+    }
+    boxes.push(box)
+}
+
+// SVG uses the shortest finite representation of a scaled coordinate.
+// ECMAScript uses plain decimals down to 1e-6 before switching to e.
+priv fn review_svg_number(mut path: str, value: f64) {
+    if value >= 0.000001 && value < 0.0001 {
+        let text = ""
+        std.text.push_f64_shortest_compact(mut text, value)
+        if text.ends_with("e-6") || text.ends_with("e-5") {
+            path.push(if text.ends_with("e-6") { "0.00000" } else { "0.0000" })
+            for i in 0..text.len() - 3 {
+                if text.byte(i) != 46 { path.push(text[i..i + 1]) }
+            }
+            return
+        }
+        path.push(text)
+    } else { std.text.push_f64_shortest_compact(mut path, value) }
+}
+
+// Only numeric, validated geometry is interpolated into this fragment.
+// No identifiers, supplied colors, markup or resource URLs enter the SVG.
+priv fn review_paths(req: ReviewRequest, brushes: Vec<ReviewBrush>, mut plan: ReviewPlan) {
+    for brush in brushes {
+        let radius = brush.radius * std.num.min(req.width, req.height)
+        let color = if brush.erase { "#000000" } else { "#ffffff" }
+        let single = brush.points.len() == 1
+        let left = 1.0
+        let top = 1.0
+        let right = 0.0
+        let bottom = 0.0
+        if single { plan.paths.push("<circle cx=\"") }
+        else { plan.paths.push("<path d=\"M") }
+        for i in 0..brush.points.len() {
+            let point = brush.points[i]
+            if i > 0 { plan.paths.push(" L") }
+            review_svg_number(mut plan.paths, point[0] * req.width)
+            if single { plan.paths.push("\" cy=\"") } else { plan.paths.push(",") }
+            review_svg_number(mut plan.paths, point[1] * req.height)
+            left = std.num.min(left, point[0])
+            top = std.num.min(top, point[1])
+            right = std.num.max(right, point[0])
+            bottom = std.num.max(bottom, point[1])
+        }
+        if single {
+            plan.paths.push("\" r=\"")
+            review_svg_number(mut plan.paths, radius)
+            plan.paths.push("\" fill=\"$color\"/>")
+        } else {
+            plan.paths.push("\" fill=\"none\" stroke=\"$color\" stroke-width=\"")
+            review_svg_number(mut plan.paths, radius * 2.0)
+            plan.paths.push("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+        }
+        if req.overlay && !brush.erase {
+            let pad = radius + 1.0
+            review_add(req, mut plan.boxes, left * req.width - pad, top * req.height - pad,
+                right * req.width + pad, bottom * req.height + pad)
+        }
+    }
+}
+
+priv fn review_render(req: ReviewRequest, rectangles: Vec<ReviewRect>, brushes: Vec<ReviewBrush>) -> str {
+    if req.width < 1.0 || req.height < 1.0 || req.width * req.height > 67108864.0
+        || req.width != std.f64.floor(req.width) || req.height != std.f64.floor(req.height) {
+        return failure("request", "Invalid review image dimensions.")
+    }
+    let plan = ReviewPlan { autoIndices: [], boxes: [], paths: "" }
+    if req.autoDetect {
+        for i in 0..req.regions.len() {
+            let r = req.regions[i]
+            if !r.enabled || r.reviewOnly || r.score < req.cutoff || !req.targets.contains(r.target) { continue }
+            plan.autoIndices.push(i)
+            if req.overlay {
+                review_add(req, mut plan.boxes, r.x * req.width - 3.0, r.y * req.height - 3.0,
+                    (r.x + r.width) * req.width + 3.0, (r.y + r.height) * req.height + 3.0)
+            }
+        }
+    }
+    if req.overlay {
+        for r in rectangles {
+            if r.enabled {
+                review_add(req, mut plan.boxes, r.x * req.width, r.y * req.height,
+                    (r.x + r.width) * req.width, (r.y + r.height) * req.height)
+            }
+        }
+    }
+    review_paths(req, brushes, mut plan)
+    std.json.encode(plan)
+}
+
+priv fn review_project_command(input: str) -> str {
+    let invalid = failure("request", "Invalid mask edits.")
+    let req = std.json.decode<ReviewRequest>(input) ?? { return invalid }
+    let rectangles: Vec<ReviewRect> = []
+    let brushes: Vec<ReviewBrush> = []
+    let problem = review_geometry(req, mut rectangles, mut brushes)
+    if !problem.is_empty() { return failure("request", problem) }
+    if req.action == "edits" { return review_edits(req, move rectangles, brushes) }
+    if req.action == "render" { return review_render(req, rectangles, brushes) }
+    invalid
+}
+
+test "review validation shares the identifier namespace across rectangles and strokes" {
+    let request = r#"{"action":"edits","rectangles":[{"id":"00000000-0000-0000-0000-000000000000"}],"strokes":[{"id":"00000000-0000-0000-0000-000000000000","points":[[0,1]]}]}"#
+    assert review_project_command(request) == failure("request", "Duplicate mask edit identifier.")
+}
+
+test "review coordinates are strict numeric pairs" {
+    assert review_point(std.json.Cursor.new("[2,-0.2]")) == .Some([1.0, 0.0])
+    assert review_point(std.json.Cursor.new("[1,2,3]")).is_none()
+    assert review_point(std.json.Cursor.new("[1,\"0\"]")).is_none()
+    assert review_point(std.json.Cursor.new("[null,0]")).is_none()
+}
+
+test "review rendering rejects invalid dimensions before constructing paths" {
+    let request = r#"{"action":"render","width":8193,"height":8192,"rectangles":[],"strokes":[]}"#
+    assert review_project_command(request) == failure("request", "Invalid review image dimensions.")
+}

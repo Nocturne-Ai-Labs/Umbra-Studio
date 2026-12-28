@@ -1,0 +1,63 @@
+namespace rules
+
+// Reply kinds are private to the synchronous bridge adapter. Classify the
+// event before resolving the request ID. Control replies trim IDs, while
+// queue, mutation and model replies must preserve the exact wire value.
+@export("bridgeKind")
+pub fn bridge_kind(name: [u8]) -> u32 {
+    if token(name, "queue_result") { return 1 }
+    if token(name, "queue_prompt_remove_result") { return 2 }
+    if token(name, "queue_delay_result") || token(name, "queue_reorder_result") { return 3 }
+    if token(name, "queue_progress") { return 4 }
+    if token(name, "queue_saved_outputs") { return 5 }
+    if token(name, "generation_preview") { return 6 }
+    if token(name, "job_progress") { return 7 }
+    if token(name, "job_idle") { return 8 }
+    if token(name, "lora_catalog_result") || token(name, "lora_info_result") { return 9 }
+    if token(name, "model_catalog_result") || token(name, "model_info_result") { return 10 }
+    if token(name, "queue_pause_state") { return 11 }
+    if token(name, "queue_pause_result") { return 12 }
+    if token(name, "queue_cancel_result") || token(name, "queue_interrupt_result") { return 13 }
+    if token(name, "queue_clear_future_result") { return 14 }
+    0
+}
+
+priv const SEND_SOURCE: u32 = 1
+priv const OPEN_ONLY: u32 = 2
+priv const SEND_TARGETS: u32 = 4
+priv const END_PENDING: u32 = 8
+
+// Routed controls are mutually exclusive. A remote bridge never receives
+// a command already applied to the backend, even when no jobs matched.
+priv fn bridge_route(command: u32, pipeline: i32, connected: i32, all: i32) -> u32 {
+    if command < 1 || command > 5 { return 0 }
+    if pipeline == 0 { return if connected == 0 { 1 } else { 2 } }
+    if command == 1 { return 3 }
+    if command == 2 { return 4 }
+    if command == 3 { return if all != 0 { 5 } else { 6 } }
+    if command == 4 { return 7 }
+    8
+}
+
+@export("bridgeResult")
+pub fn bridge_result(route: u32, affected: u32, batches: u32, errors: u32, paused: i32) -> u32 {
+    if errors != 0 || (affected == 0 && batches == 0) { return 0 }
+    if route == 6 { return 3 }
+    if route == 7 && paused != 0 { return 5 }
+    1
+}
+
+@export("bridgeActions")
+pub fn bridge_actions(kind: u32, id: i32, failed: i32) -> u32 {
+    if kind == 0 || kind > 14 || (kind <= 3 && id == 0) { return 0 }
+    if kind == 1 {
+        return SEND_SOURCE + SEND_TARGETS + (if failed != 0 { END_PENDING } else { 0 })
+    }
+    if kind == 2 || kind == 3 { return SEND_SOURCE + END_PENDING }
+    if kind <= 10 {
+        let broadcast = SEND_SOURCE + OPEN_ONLY + SEND_TARGETS
+        if kind >= 8 && id != 0 { return broadcast + END_PENDING }
+        return broadcast
+    }
+    SEND_TARGETS
+}

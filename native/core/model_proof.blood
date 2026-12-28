@@ -1,0 +1,35 @@
+namespace umbra
+
+// Hold the original through a worker rename. A missing acknowledgement
+// closes stdin. Same-inode moves need no data reads and can still be
+// reversed by the caller using its ordinary revision receipt.
+priv fn model_proof(req: MigrationStage) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(req.source, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move input) ?? () }
+    let before = std.sys.Fs.stat_fd(input)?
+    if before.kind != .File || migration_identity(before) != req.expected { return false }
+    write_session_reply("true")?
+    let line = read_session_request()? ?? { return false }
+    let target = std.json.decode<MigrationIdentity>(line) ?? { return false }
+    // Moving changes link count and ctime. Compare the stable identity and
+    // content clock across the move, then full stamps across the reads.
+    let source = std.sys.Fs.stat_fd(input)?
+    if !migration_same_object(before, source) || migration_identity(source) != req.expected { return false }
+    let output = std.sys.Fs.open(req.destination, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move output) ?? () }
+    let staged = std.sys.Fs.stat_fd(output)?
+    if staged.kind != .File || migration_identity(staged) != target || migration_same_object(source, staged) { return false }
+    verify_file_bytes(input, output, source, staged)? && std.sys.Fs.lstat(req.destination)? == staged
+}
+
+priv fn serve_model_proof() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<MigrationStage>(line) ?? {
+            write_session_reply("false")?
+            continue
+        }
+        let result = model_proof(req) ?? false
+        write_session_reply(if result { "true" } else { "false" })?
+    }
+}

@@ -386,7 +386,7 @@ const workflows: Array<[string, PromptGraph]> = [
 ];
 
 // Ship standard-mode graphs; acceleration nodes are added only when requested.
-for (const [, graph] of workflows) applyMiniMaxH3Acceleration(graph);
+for (const [, graph] of workflows) await applyMiniMaxH3Acceleration(graph);
 
 for (const targetDir of TARGET_DIRS) {
   mkdirSync(targetDir, { recursive: true });

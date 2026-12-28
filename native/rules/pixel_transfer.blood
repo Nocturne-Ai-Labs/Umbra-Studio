@@ -1,0 +1,147 @@
+namespace rules
+
+// The host only moves buffers. All offsets are exact for JS buffer lengths,
+// including >4 GiB. Validate doubles before narrowing any geometry.
+priv const UMP_PIXELS: u64 = 262144
+
+priv fn ump_integer(value: f64) -> bool {
+    value >= 0.0 && value <= 9007199254740991.0 && std.f64.floor(value) == value
+}
+
+priv fn ump_u32(mut header: [u8], at: u64, value: u64) {
+    for i in 0u64..4u64 { header[at + i] = ((value >> (8 * i)) & 255).to_u8() }
+}
+
+priv fn ump_plane(mut p: [f64], index: u64, source: u64, from: u64, pitch: u64,
+                  to: u64, width: u64, rows: u64, length: u64) -> bool {
+    if width == 0 || rows == 0 || pitch < width || from + (rows - 1) * pitch + width > length
+        || to + width * rows > p[14].to_u64() { return false }
+    let i = 24 + 6 * index
+    p[i] = source.to_f64()
+    p[i + 1] = from.to_f64()
+    p[i + 2] = pitch.to_f64()
+    p[i + 3] = to.to_f64()
+    p[i + 4] = if pitch == width { (width * rows).to_f64() } else { width.to_f64() }
+    p[i + 5] = if pitch == width { 1.0 } else { rows.to_f64() }
+    p[18] += 1.0
+    true
+}
+
+// Mode 0 applies a mosaic or overlay, 1 unions masks, 2 generates grain.
+// Input: width, height, left, top, stride, block, target/mask/original
+// lengths (-1 for absent), spread, alpha, seed, pixel cursor, sequence.
+// Output starts at 12: next cursor (-1 at end), next sequence, request and
+// reply lengths, request capacity, destination length, plane count, target
+// start, pitch, row bytes, rows, prefix size, then up to three copy records
+// (source, start, pitch, destination, width, rows). Return invalid (0),
+// contiguous output (1) or strided output (2).
+@export("pixelPlan")
+pub fn pixel_plan(mode: u32, mut p: [f64], mut header: [u8]) -> u32 {
+    if mode > 2 || p.len() != 42 || header.len() != 29 { return 0 }
+    for i in 0u64..6u64 { if !ump_integer(p[i]) { return 0 } }
+    if !(p[0] > 0.0 && p[1] > 0.0) || !ump_integer(p[12]) || !ump_integer(p[13]) { return 0 }
+    let grain = mode == 2
+    let union = mode == 1
+    let channels: u64 = if union { 1 } else { 4 }
+    let pixels = p[0] * p[1]
+    let mask = p[7] != -1.0
+    let original = p[8] != -1.0
+    let block = p[5].to_u64()
+    if grain {
+        if p[0] > 1024.0 || p[1] > 1024.0 || p[2] != 0.0 || p[3] != 0.0 || p[4] != p[0]
+            || block != 0 || p[6] != -1.0 || original || mask
+            || !(p[9] >= 0.0 && p[9] <= 80.0) || !ump_integer(p[10]) || p[10] > 204.0
+            || !ump_integer(p[11]) || p[11] > 4294967295.0 { return 0 }
+    } else {
+        if !ump_integer(p[6]) || p[4] < p[2] + p[0] || (p[3] + p[1]) * p[4] * channels.to_f64() > p[6]
+            || (mask && p[7] != pixels) || (original && p[8] != pixels * 4.0)
+            || (block == 0 && (!mask || original)) || block == 1 || block > 160 || (union && block != 0) { return 0 }
+    }
+    if p[12] >= pixels { return 0 }
+    let width = if grain { pixels.to_u64() } else { p[0].to_u64() }
+    let height = if grain { 1u64 } else { p[1].to_u64() }
+    let stride = if grain { width } else { p[4].to_u64() }
+    let left = if grain { 0u64 } else { p[2].to_u64() }
+    let top = if grain { 0u64 } else { p[3].to_u64() }
+    let unit = if block == 0 { 1u64 } else { block }
+    // An image shorter than one block needs no padding to block height.
+    // Cap strided host copy loops, but let contiguous stripes fill the pipe.
+    let columns = std.num.min(width, UMP_PIXELS / (unit * std.num.min(unit, height)) * unit)
+    let limit = if stride == columns { UMP_PIXELS / columns } else { std.num.min(2048, UMP_PIXELS / columns) }
+    let rows = std.num.min(height, if height < unit { height } else { limit / unit * unit })
+    let cursor = p[12].to_u64()
+    let x = cursor % width
+    let y = cursor / width
+    if x % columns != 0 || y % rows != 0 { return 0 }
+    let w = std.num.min(columns, width - x)
+    let h = std.num.min(rows, height - y)
+    let count = w * h
+    let start = ((top + y) * stride + left + x) * channels
+    let pitch = stride * channels
+    let line = w * channels
+    let flags: u8 = if grain { 8 } else if union { 4 } else if !mask { 0 } else if original { 3 } else { 1 }
+    let bytes: u64 = if union { 2 } else if flags == 3 { 9 } else if mask { 5 } else { 4 }
+    let next = if x + w < width { cursor + w } else { (y + h) * width }
+    p[12] = if next == pixels.to_u64() { -1.0 } else { next.to_f64() }
+    p[14] = if grain { 29.0 } else { (16 + count * bytes).to_f64() }
+    p[15] = (16 + count * channels).to_f64()
+    p[16] = if grain { 29.0 } else { (16 + columns * rows * bytes).to_f64() }
+    p[17] = if grain { pixels * 4.0 } else { p[6] }
+    p[18] = 0.0
+    p[19] = start.to_f64()
+    p[20] = pitch.to_f64()
+    p[21] = if pitch == line { (count * channels).to_f64() } else { line.to_f64() }
+    p[22] = if pitch == line { 1.0 } else { h.to_f64() }
+    if count == 0 || count > UMP_PIXELS || start + (h - 1) * pitch + line > p[17].to_u64() { return 0 }
+
+    let magic = b"UMP1"
+    for index in 0u64..4u64 { header[index] = magic[index] }
+    ump_u32(mut header, 4, w)
+    ump_u32(mut header, 8, h)
+    header[12] = block.to_u8()
+    header[13] = flags
+    header[14] = (p[13].to_u64() & 255).to_u8()
+    header[15] = 0
+    p[13] = ((p[13].to_u64() + 1) & 255).to_f64()
+    p[23] = if grain { 29.0 } else { 16.0 }
+    if grain {
+        // Keep one deterministic noise sequence across the entire run.
+        let spread = std.f64.to_bits(p[9])
+        ump_u32(mut header, 16, spread)
+        ump_u32(mut header, 20, spread >> 32)
+        header[24] = p[10].to_u8()
+        ump_u32(mut header, 25, p[11].to_u64() + 0x6d2b79f5 * cursor)
+    } else {
+        if original {
+            if !ump_plane(mut p, 0, 2, cursor * channels, width * channels, 16, line, h, p[8].to_u64()) { return 0 }
+        } else if !ump_plane(mut p, 0, 0, start, pitch, 16, line, h, p[6].to_u64()) { return 0 }
+        if mask && !ump_plane(mut p, 1, 1, cursor, width, 16 + count * channels, w, h, p[7].to_u64()) { return 0 }
+        if flags == 3 && !ump_plane(mut p, 2, 0, start, pitch, 16 + count * 5, line, h, p[6].to_u64()) { return 0 }
+    }
+    if pitch == line || h == 1 { 1 } else { 2 }
+}
+
+// One reply can arrive in many pieces, including before the write callback.
+// No plane may be committed on a malformed header, partial reply or missing
+// write acknowledgement. Fold coverage across every tile.
+// Flags: acknowledged (1), buffered (2), earlier coverage (4), final (8).
+// Reply: reject length (0), wait (1), buffer fragments (2), reject header (3),
+// accepted (4), covered (5), or terminal empty mask (6).
+@export("pixelExchange")
+pub fn pixel_exchange(expected: f64, received: f64, pieces: u32, flags: u32, headers: [u8]) -> u32 {
+    if !ump_integer(expected) || expected <= 16.0 || expected > (16 + 4 * UMP_PIXELS).to_f64()
+        || !(received >= 0.0 && received <= expected) || received != std.f64.floor(received)
+        || headers.len() != 32 || flags > 15 { return 0 }
+    if received >= 16.0 {
+        for i in 0u64..15u64 { if headers[i] != headers[16 + i] { return 3 } }
+        if headers[31] > 1 { return 3 }
+    }
+    if received != expected || (flags & 1) == 0 {
+        // Bound retained pipe fragments even for one-byte reads.
+        if pieces >= 128 && (flags & 2) == 0 { return 2 }
+        return 1
+    }
+    if (flags & 4) != 0 || headers[31] != 0 { return 5 }
+    if (flags & 8) != 0 && (headers[13] & 5) != 0 { return 6 }
+    4
+}

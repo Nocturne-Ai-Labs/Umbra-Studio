@@ -1,0 +1,207 @@
+namespace rules
+
+// The server owns fixed argv, settings and storage. Requests provide none
+// of these. A backup receipt and a still-current source are prerequisites
+// for either staging a portable release or fast-forwarding tracked source.
+@export("updateRunStep")
+pub fn update_run_step(done: u32, flags: u32) -> i32 {
+    if done == 0 {
+        if flags & 1 != 0 { return -1 }
+        return if flags & 2 != 0 { -2 } else { 1 }
+    }
+    if done == 1 {
+        if flags & 1 != 0 {
+            // Ready feed, package URL and target version, then update due.
+            if flags & 14 != 14 { return -3 }
+            if flags & 16 == 0 { return 11 }
+            // The private feed snapshot has to describe the exact version,
+            // package, channel, feed and digest shown in the public status.
+            return if flags & 15872 == 15872 { 2 } else { -8 }
+        }
+        if flags & 32 == 0 { return -4 }
+        if flags & 64 == 0 { return -5 }
+        if flags & 128 == 0 { return -6 }
+        return if flags & 256 == 0 { -7 } else { 2 }
+    }
+    if done == 2 {
+        if flags & 2 == 0 { return -8 }
+        return if flags & 1 == 0 { 3 } else { 4 }
+    }
+    if done == 3 {
+        // Check mode, branch, remote and upstream after backup. A clean
+        // snapshot is not authority to overwrite a tree edited since.
+        // Two source observations, Git, repo, branch, remote, upstream.
+        if flags & 127 != 127 { return -8 }
+        return if flags & 128 == 0 { -7 } else { 5 }
+    }
+    if done == 4 { return 6 }
+    if done == 5 { return 7 }
+    if done == 6 { return 8 }
+    if done == 7 { return if flags & 1 != 0 { 9 } else { 10 } }
+    -9
+}
+
+// The same feed snapshot supplies both the display status and the
+// normalized manifest. Never stage it under a different channel or URL.
+@export("updateFeed")
+pub fn update_feed(mode: u32, flags: u32, comparison: i32) -> u32 {
+    if mode == 0 {
+        // Compare only settings that apply to the chosen operation.
+        if flags & 3 == 0 { return 1 }
+        return if flags & 15 == 15 { 1 } else { 0 }
+    }
+    if mode == 1 {
+        if flags & 1 == 0 { return 0 }
+        return if comparison < 0 { 3 } else { 1 }
+    }
+    0
+}
+
+// Stable maximum across bounded asynchronous stat windows. Ignore partial
+// stage directories and retain enumeration order on equal timestamps.
+@export("updateStageIndex")
+pub fn update_stage_index(times: [f64], previous: f64) -> i32 {
+    let best = previous
+    let selected = -1i32
+    for i in 0..times.len() {
+        let value = times[i]
+        if std.f64.is_finite(value) && (!std.f64.is_finite(best) || value > best) {
+            best = value
+            selected = i.to_i32()
+        }
+    }
+    selected
+}
+
+// Only a boolean auth result crosses the boundary. Unknown authenticated
+// updater paths are 404. Other namespaces still belong to Setup.
+@export("updatePanelRoute")
+pub fn update_panel_route(path: [u16], method: u32, flags: u32) -> i32 {
+    if !boot_path(path, "/api/updates/", true) { return 0 }
+    if flags & 1 == 0 { return -1 }
+    if boot_path(path, "/api/updates/health") { return 1 }
+    if method == 1 {
+        if boot_path(path, "/api/updates/releases") { return 2 | ((flags & 6) << 7).to_i32() }
+        if boot_path(path, "/api/updates/state") { return 3 }
+        if boot_path(path, "/api/updates/relaunch-state") { return 6 }
+    }
+    if method == 2 {
+        if boot_path(path, "/api/updates/update") { return 4 }
+        if boot_path(path, "/api/updates/relaunch") { return 5 }
+        if boot_path(path, "/api/updates/close") { return 7 }
+    }
+    -2
+}
+
+priv fn update_same_tag(left: [u16], right: [u16]) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() { if left[i] != right[i] { return false } }
+    true
+}
+
+// Query + records containing two little-endian u32 lengths, channel, tag
+// and version. An exact tag or its one-v-stripped version selects the
+// first eligible row. No sorting or case folding of prerelease identifiers.
+@export("updateChooseRelease")
+pub fn update_choose_release(frame: [u16], split: u32, prerelease: u32) -> i32 {
+    let at = split.to_u64()
+    if at == 0 || at > frame.len() { return -1 }
+    let tag = frame[0..at]
+    let skip = if update_fold(tag[0]) == 118 { 1u64 } else { 0u64 }
+    let version = tag[skip..at]
+    let found = -1i32
+    let index = 0i32
+    while at < frame.len() {
+        if at+5 > frame.len() { return -1 }
+        let a = frame[at].to_u64() + 65536*frame[at+1].to_u64()
+        let b = frame[at+2].to_u64() + 65536*frame[at+3].to_u64()
+        let channel = frame[at+4]
+        at += 5
+        if at+a+b > frame.len() || channel > 1 { return -1 }
+        if found < 0 && (channel == 0 || prerelease != 0)
+            && (update_same_tag(tag, frame[at..at+a]) || update_same_tag(version, frame[at+a..at+a+b])) {
+            found = index
+        }
+        at += a+b
+        index += 1
+    }
+    found
+}
+
+// The controller alone owns the lease callbacks. Acquire both before
+// publishing progress, then verify again before the detached handoff.
+// A rejected handoff must finish the progress record before unlocking.
+@export("updateInstallStep")
+pub fn update_install_step(done: u32, facts: u32) -> i32 {
+    if done == 0 { return 1 }
+    if done == 1 { return if facts & 1 != 0 { 2 } else { -1 } }
+    if done == 2 { return if facts & 2 != 0 { 3 } else { 4 } }
+    if done == 3 { return 4 }
+    if done == 4 { return if facts & 4 != 0 { 5 } else { -2 } }
+    if done >= 5 && done < 8 { return (done+1).to_i32() }
+    if done == 8 { return if facts & 8 != 0 { 10 } else { 9 } }
+    if done == 9 { return -3 }
+    if done == 10 { return 11 }
+    // The same unwind path handles partial acquisition, rejection and
+    // background completion. Toolkit is always released before ComfyUI.
+    if done == 12 && facts & 1 != 0 { return 13 }
+    if (done == 12 || done == 13) && facts & 2 != 0 { return 14 }
+    if done >= 12 && done <= 14 { return 15 }
+    -4
+}
+
+@export("updateControllerState")
+pub fn update_controller_state(mode: u32, facts: u32, comparison: i32) -> u32 {
+    if mode == 0 {
+        // Polling must not replace the service while selection or
+        // publication owns it. A relaunch alone does not block refresh.
+        let result = if facts & 7 != 0 { 1u32 } else { 0u32 }
+        if facts & 5 == 0 { result |= 2 }
+        return result
+    }
+    if mode == 1 {
+        // Only a known nonzero installed version can authorize installation.
+        if facts & 1 == 0 { return 4 }
+        let result = if facts & 2 != 0 { 1u32 } else { 3u32 }
+        if facts & 4 == 0 { result |= 4 }
+        return result
+    }
+    if mode == 2 {
+        if facts & 1 == 0 || comparison <= 0 { return 0 }
+        // Bit 1 requests a maintenance check. Bit 2 permits continuing
+        // only with matching version, Setup fingerprint and both claims.
+        return if facts & 30 == 30 { 3 } else { 1 }
+    }
+    0
+}
+
+test "update preparation gates mutation on backup and fresh status" {
+    assert update_run_step(0, 3) == -1
+    assert update_run_step(1, 15) == 11
+    assert update_run_step(1, 31) == -8
+    assert update_run_step(1, 15903) == 2
+    assert update_run_step(1, 480) == 2
+    assert update_run_step(2, 0) == -8
+    assert update_run_step(3, 253) == -8
+    assert update_run_step(3, 127) == -7
+    assert update_run_step(3, 255) == 5
+    assert update_feed(1, 1, -1) == 3
+    let values: Vec<f64> = [2.0, 7.0, 7.0, 5.0]
+    assert update_stage_index(values, 0.0) == 1
+    assert update_stage_index(values, 7.0) == -1
+}
+
+test "updater channel, version and maintenance ownership" {
+    let packet: Vec<u16> = [86, 50, 2, 0, 1, 0, 1, 118, 50, 50]
+    assert update_choose_release(packet, 2, 0) == -1
+    assert update_choose_release(packet, 2, 1) == 0
+    assert update_controller_state(0, 4, 0) == 1
+    assert update_controller_state(1, 7, 0) == 1
+    assert update_controller_state(2, 3, 1) == 1
+    assert update_controller_state(2, 15, 1) == 1
+    assert update_controller_state(2, 31, 1) == 3
+    assert update_install_step(8, 0) == 9
+    assert update_install_step(12, 3) == 13
+    assert update_install_step(13, 3) == 14
+    assert update_install_step(14, 3) == 15
+}

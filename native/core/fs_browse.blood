@@ -1,0 +1,91 @@
+namespace umbra
+
+// Inputs are canonical paths authorized by the request owner. The client
+// label remains separate. Only probe a physical search root once, but keep
+// the first spelling and request order (also on case-insensitive hosts).
+@derive(std.Json)
+priv struct BrowseRoot { path: str, key: str }
+@derive(std.Json)
+priv struct BrowseInput {
+    path: str = ""
+    fullPath: str = ""
+    folderPath: str = ""
+    name: str = ""
+    type: str = ""
+}
+
+@derive(std.Json)
+priv struct BrowseRequest {
+    action: str
+    roots: Vec<BrowseRoot> = []
+    items: Vec<BrowseInput> = []
+}
+
+@derive(std.Json)
+priv struct BrowseMedia {
+    path: str
+    folderPath: str
+    name: str
+    type: str
+    size: i64
+    createdMs: f64
+    modifiedMs: f64
+}
+
+priv fn browse_roots(roots: Vec<BrowseRoot>) -> str needs { FsInfo } {
+    let seen = Set.new<str>()
+    let entries = Vec.new<u64>()
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    for i in 0..roots.len() {
+        let root = roots[i]
+        if root.key.is_empty() || seen.contains(root.key) { continue }
+        if !std.path.OsPath.from_str(root.path).is_absolute() || root.path.contains("\0") {
+            return failure("request", "Expected a physical search directory.")
+        }
+        let status = FsInfo.info(root.path, mut fields)
+        if status < 0 { return failure("io", "Could not inspect a search directory.") }
+        if status != 2 { continue }
+        seen.insert(root.key.clone())
+        entries.push(i)
+    }
+    std.json.encode(entries)
+}
+
+// Preserve every occurrence of a file in request order. Repeated physical
+// paths in a metadata refresh share one no-follow probe and one timestamp.
+priv fn browse_media(items: Vec<BrowseInput>) -> str needs { FsInfo } {
+    let entries = Vec.new<BrowseMedia>()
+    let seen = Map.new<str, FsFileInfo>()
+    let missing = Set.new<str>()
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    for item in items {
+        let full = item.fullPath
+        if item.path.is_empty() || full.is_empty() || full.contains("\0") || missing.contains(full) { continue }
+        let info = seen.get(full) ?? {
+            if !std.path.OsPath.from_str(full).is_absolute() || FsInfo.info(full, mut fields) != 1 {
+                missing.insert(full.clone())
+                continue
+            }
+            let details = fs_details(0, fields)
+            seen.insert(full.clone(), details)
+            details
+        }
+        let path = item.path.replace("\\", "/")
+        let name = std.text.trim(item.name)
+        if name.is_empty() { name = std.path.file_name_in(.Posix, path) ?? "" }
+        entries.push(BrowseMedia {
+            path: move path, folderPath: item.folderPath.replace("\\", "/"), name: move name,
+            type: item.type.clone(), size: info.size,
+            createdMs: std.f64.floor(info.createdMs), modifiedMs: std.f64.floor(info.modifiedMs)
+        })
+    }
+    std.json.encode(entries)
+}
+
+priv fn fs_browse_command(input: str) -> str needs { FsInfo } {
+    let invalid = failure("request", "Invalid filesystem listing request.")
+    let req = std.json.decode<BrowseRequest>(input) ?? { return invalid }
+    if req.action == "roots" { return browse_roots(req.roots) }
+    if req.action == "media" { return browse_media(req.items) }
+    invalid
+}

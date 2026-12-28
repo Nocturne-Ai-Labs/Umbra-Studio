@@ -1,3 +1,12 @@
+import {
+  checkedUpdateEntry, requiredUpdateFiles, requireUpdateVersion,
+  updateNodeMaintenance, freshShutdownMarker,
+  executeUpdateTransaction, setupArguments, matchesWorkerRequest, updateInterval, UpdateInterval,
+  waitForVerifiedStop, shutdownEvidence, stopVerifiedProcesses, workerPoll, nodeRuntimePath,
+  archiveDisposition, prepareWorkerUpdate,
+} from './UpdatePolicy';
+import { applyPayload, checkBackupRemoval, rollbackSwap } from './UpdateSwap';
+export { applyPayload, rollbackSwap };
 import { cleanupLegacyUmbraUpdater } from '../shared/legacyUmbraUpdater';
 import { writeUpdateJsonAtomic as writeJsonAtomic } from '../shared/updateStateFile';
 import {
@@ -7,16 +16,14 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  rmdirSync,
-  renameSync,
   rmSync,
-  writeFileSync,
+  appendFileSync,
   lstatSync,
   type WriteStream,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { crc32 } from 'node:zlib';
@@ -28,35 +35,26 @@ import {
 } from '../shared/appUpdate';
 import { resolveUmbraWindowsLauncher } from '../shared/portableLauncher';
 import { inspectUmbraRuntimeHealth } from '../shared/umbraRuntimeHealth';
-import { readUmbraProcessIdentity, processIdentityMatches, processIdentityBelongsToRoot, type UmbraProcessIdentity } from '../shared/umbraProcessIdentity';
+import { isUmbraProcessAlive, readUmbraProcessIdentity, processIdentityMatches, processIdentityBelongsToRoot, type UmbraProcessIdentity } from '../shared/umbraProcessIdentity';
 import { isUmbraInstallationListenerClosed } from '../shared/umbraInstallationShutdown';
 import { verifyBundledMediaRuntime } from '../shared/bundledMediaRuntime';
+import { verifyBloodRuntime } from '../shared/bloodRuntime.mjs';
 import { verifyBundledPythonHelpers } from '../shared/bundledPythonHelpers';
 import {
-  isUmbraShutdownMarkerForProcess,
+  isUmbraShutdownMarkerForProcess, UMBRA_SHUTDOWN_MARKER_MAX_AGE_MS,
   readUmbraShutdownMarker,
 } from '../shared/umbraShutdownMarker';
 import {
-  isUmbraUpdaterWorkspace,
   markUmbraUpdaterProcessHeartbeat,
   requestUmbraUpdaterWorkspaceCleanup,
 } from '../shared/umbraUpdaterWorkspace';
-
-const UPDATE_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 12_000;
-const UPDATE_FORCED_SHUTDOWN_TIMEOUT_MS = 30_000;
-const UMBRA_LISTENER_STOP_TIMEOUT_MS = 8_000;
-const UMBRA_SHUTDOWN_REQUEST_TIMEOUT_MS = 3_000;
-const UMBRA_SHUTDOWN_SETTLE_MS = 3_000;
-const MAX_EXTRACTED_PACKAGE_BYTES = 16 * 1024 * 1024 * 1024;
-const MAX_ARCHIVE_ENTRIES = 100_000;
 
 function log(request: UmbraUpdateWorkerRequest, message: string) {
   const line = `[${new Date().toISOString()}] ${message}`;
   console.log(`[UmbraUpdater] ${message}`);
   try {
     const logPath = join(request.workspaceRoot, 'update.log');
-    const previous = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
-    writeFileSync(logPath, `${previous}${line}\n`, 'utf8');
+    appendFileSync(logPath, line + '\n', 'utf8');
   } catch {
     // The update remains functional if logging is unavailable.
   }
@@ -94,56 +92,57 @@ async function writeState(
   return next;
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function requestUmbraShutdown(request: UmbraUpdateWorkerRequest) {
+export async function requestUmbraShutdown(
+  request: Pick<UmbraUpdateWorkerRequest, 'bindHost' | 'port'>,
+  send: (url: string, options: RequestInit) => Promise<Response> = fetch,
+) {
+  let busy = false;
   const host = request.bindHost === '::1' ? '[::1]' : '127.0.0.1';
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), UMBRA_SHUTDOWN_REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), updateInterval(UpdateInterval.ShutdownRequest));
   try {
-    await fetch(`http://${host}:${request.port}/api/app/updater/shutdown`, {
-      method: 'POST',
+    const response = await send(`http://${host}:${request.port}/api/app/updater/shutdown`, {
+      method: 'POST', redirect: 'manual',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
       signal: controller.signal,
     });
+    busy = response.status === 409;
+    void response.body?.cancel().catch(() => undefined);
   } catch {
     // A missing listener means Umbra is already stopped. A live owned process
     // is handled by the exact-PID shutdown path below.
   } finally {
     clearTimeout(timeout);
   }
+  // A deliberate refusal must never fall through to the process-stop path.
+  if (busy) throw new Error('Studio is preparing another operation. Wait for it to finish before updating.');
 }
 
 async function waitForUmbraListenerToStop(
   request: UmbraUpdateWorkerRequest,
-  timeoutMs = UMBRA_LISTENER_STOP_TIMEOUT_MS,
+  timeoutMs = updateInterval(UpdateInterval.Listener),
 ): Promise<boolean> {
   const host = request.bindHost === '::1' ? '[::1]' : '127.0.0.1';
   const healthUrl = `http://${host}:${request.port}/api/healthz/ready`;
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeoutMs) {
+  const started = performance.now();
+  for (;;) {
+    const timeout = workerPoll('probe', performance.now() - started, timeoutMs);
+    if (!timeout) return false;
+    let stopped = false;
     try {
-      const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
       const response = await fetch(healthUrl, {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(Math.min(1_000, remainingMs)),
+        cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(timeout),
       });
-      if (!response.ok) return true;
+      void response.body?.cancel().catch(() => undefined);
+      stopped = !response.ok;
     } catch {
-      return true;
+      stopped = true;
     }
-    await Bun.sleep(250);
+    const delay = workerPoll('listener', performance.now() - started, timeoutMs, stopped);
+    if (delay <= 0) return delay < 0;
+    await Bun.sleep(delay);
   }
-  return false;
 }
 
 export type UmbraUpdateShutdownWaitOptions = {
@@ -155,97 +154,58 @@ export type UmbraUpdateShutdownWaitOptions = {
 
 const shutdownIdentities = new WeakMap<UmbraUpdateWorkerRequest, UmbraProcessIdentity[]>();
 
-export function adoptShutdownProcesses(request: UmbraUpdateWorkerRequest, startedAtMs: number): UmbraProcessIdentity[] {
-  const marker = readUmbraShutdownMarker(request.runtimeRoot);
-  if (!marker || marker.requestedAtMs < startedAtMs || !isUmbraShutdownMarkerForProcess(marker, marker.serverPid)) {
-    throw new Error('A fresh owned shutdown marker is required. Close Umbra Studio and retry; no application files were replaced.');
-  }
-  const saved = marker.processIdentities || [];
-  const serverIdentity = saved.find(identity => identity.pid === marker.serverPid) || readUmbraProcessIdentity(marker.serverPid);
-  if (serverIdentity ? !processIdentityBelongsToRoot(serverIdentity, request.runtimeRoot) : isProcessAlive(marker.serverPid)) {
-    throw new Error('The shutdown server identity could not be verified for this installation. No application files were replaced.');
-  }
-  const identities: UmbraProcessIdentity[] = [];
-  const parent = !marker.launcherPid && serverIdentity ? readUmbraProcessIdentity(serverIdentity.parentPid) : null;
-  const legacyLauncherPid = parent && processIdentityBelongsToRoot(parent, request.runtimeRoot) && /UmbraWebLauncher|UmbraStudio\.bat|start-umbra\.sh/i.test(parent.commandLine) ? parent.pid : 0;
-  for (const pid of [...new Set([marker.serverPid, ...marker.managedProcessPids, marker.launcherPid || legacyLauncherPid])]) {
-    if (!pid) continue;
-    if (pid === process.pid) throw new Error('The updater cannot stop its own process. No application files were replaced.');
-    const identity = saved.find(entry => entry.pid === pid) || readUmbraProcessIdentity(pid);
-    if (!identity) {
-      if (isProcessAlive(pid)) throw new Error(`Process ${pid} identity could not be verified. No application files were replaced.`);
-      continue;
-    }
-    // Old marker formats have no start identities. Capture only demonstrably
-    // owned processes; stale Setup PID fields never authorize a forced stop.
-    if (!saved.includes(identity) && !processIdentityBelongsToRoot(identity, request.runtimeRoot)
-      && identity.parentPid !== marker.serverPid) throw new Error(`Process ${pid} ownership could not be verified. No application files were replaced.`);
-    identities.push(identity);
-  }
-  shutdownIdentities.set(request, identities);
+function bindShutdown(request: UmbraUpdateWorkerRequest, startedAtMs: number, required: boolean,
+  marker: ReturnType<typeof readUmbraShutdownMarker>) {
+  shutdownIdentities.delete(request);
+  const identities = shutdownEvidence(marker, startedAtMs, required, [request.serverPid ?? 0, request.launcherPid ?? 0], {
+    self: process.pid,
+    fresh: () => !!marker && isUmbraShutdownMarkerForProcess(marker, marker.serverPid),
+    read: readUmbraProcessIdentity, alive: isUmbraProcessAlive, matches: processIdentityMatches,
+    owned: identity => processIdentityBelongsToRoot(identity, request.runtimeRoot),
+  });
+  if (identities) shutdownIdentities.set(request, identities);
   return identities;
 }
 
-export async function waitForProcesses(request: UmbraUpdateWorkerRequest, options: UmbraUpdateShutdownWaitOptions = {}) {
-  let identities = shutdownIdentities.get(request);
-  if (!identities) {
+export function adoptShutdownProcesses(request: UmbraUpdateWorkerRequest, startedAtMs: number): UmbraProcessIdentity[] {
+  const identities = bindShutdown(request, startedAtMs, true, readUmbraShutdownMarker(request.runtimeRoot))!;
+  // The public result must not expose the worker's future signal targets.
+  return identities.map(identity => ({ ...identity }));
+}
+
+async function awaitShutdownMarker(request: UmbraUpdateWorkerRequest, earliest: number) {
+  const started = performance.now();
+  const limit = updateInterval(UpdateInterval.Listener);
+  for (;;) {
     const marker = readUmbraShutdownMarker(request.runtimeRoot);
-    if (marker) {
-      const earliest = options.shutdownStartedAtMs ?? Date.parse(request.createdAt);
-      if (!Number.isFinite(earliest) || marker.requestedAtMs < earliest || !isUmbraShutdownMarkerForProcess(marker, marker.serverPid)) {
-        for (const pid of [marker.serverPid, ...marker.managedProcessPids, marker.launcherPid || 0]) {
-          const saved = marker.processIdentities?.find(identity => identity.pid === pid);
-          if (saved ? processIdentityMatches(saved) : isProcessAlive(pid)) throw new Error('An earlier Umbra shutdown is still releasing files. Close its tools and retry; no application files were replaced.');
-        }
-        return;
-      }
-      identities = adoptShutdownProcesses(request, earliest);
-    } else {
-      // A closed standalone installation can update without a marker. Any live
-      // recorded PID is uncertainty, never permission to kill a recycled PID.
-      if ([request.serverPid, request.launcherPid].some(isProcessAlive)) throw new Error('Umbra is still releasing files and has no verified shutdown marker. No application files were replaced.');
-      return;
-    }
+    const delay = workerPoll('marker', performance.now() - started, limit,
+      freshShutdownMarker(marker?.requestedAtMs, earliest));
+    if (delay <= 0) return bindShutdown(request, earliest, true, marker)!;
+    await Bun.sleep(delay);
   }
-  const gracefulTimeoutMs = Math.max(1, Number(options.gracefulTimeoutMs) || UPDATE_GRACEFUL_SHUTDOWN_TIMEOUT_MS);
-  const forcedTimeoutMs = Math.max(1, Number(options.forcedTimeoutMs) || UPDATE_FORCED_SHUTDOWN_TIMEOUT_MS);
-  const pollIntervalMs = Math.max(10, Number(options.pollIntervalMs) || 250);
-  const wait = async (timeoutMs: number) => {
-    const deadline = Date.now() + timeoutMs;
-    while (identities!.some(processIdentityMatches)) {
-      if (Date.now() >= deadline) return false;
-      await Bun.sleep(pollIntervalMs);
-    }
-    return true;
-  };
-  if (await wait(gracefulTimeoutMs)) return;
-  log(request, 'Umbra did not exit gracefully. Stopping verified owned processes.');
-  await writeState(request, { phase: 'stopping', currentItem: 'Stopping a hung Umbra process' });
-  // Every force is preceded by a fresh start-identity check. Stop tools first,
-  // without broad descendants/PID trees that could include this updater.
-  for (const identity of [...identities].reverse()) {
-    if (!processIdentityMatches(identity)) continue;
-    if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(identity.pid), '/F'], { stdio: 'ignore', windowsHide: true, timeout: 10_000 });
-    else process.kill(identity.pid, 'SIGKILL');
-  }
-  if (!await wait(forcedTimeoutMs)) throw new Error('An owned Umbra process did not exit. No application files were replaced.');
+}
+
+export async function waitForProcesses(request: UmbraUpdateWorkerRequest, options: UmbraUpdateShutdownWaitOptions = {}) {
+  const identities = shutdownIdentities.get(request) ?? bindShutdown(request,
+    options.shutdownStartedAtMs ?? Date.parse(request.createdAt), false, readUmbraShutdownMarker(request.runtimeRoot));
+  if (!identities) return;
+  await waitForVerifiedStop(options, {
+    running: () => identities.some(processIdentityMatches),
+    clock: () => performance.now(),
+    sleep: delay => Bun.sleep(delay),
+    force: async () => {
+      log(request, 'Umbra did not exit gracefully. Stopping verified owned processes.');
+      await writeState(request, { phase: 'stopping', currentItem: 'Stopping a hung Umbra process' });
+      stopVerifiedProcesses(identities, process.pid, process.platform === 'win32', processIdentityMatches, (pid, windows) => {
+        if (windows) spawnSync('taskkill.exe', ['/PID', String(pid), '/F'], { stdio: 'ignore', windowsHide: true, timeout: 10_000 });
+        else process.kill(pid, 'SIGKILL');
+      });
+    },
+  });
 }
 
 export function safeArchiveEntryName(value: string): string {
-  const normalized = value.replace(/\\/g, '/').replace(/^\.\/+/, '');
-  if (
-    !normalized
-    || normalized.startsWith('/')
-    || /^[a-z]:/i.test(normalized)
-    || normalized.split('/').some((segment) => segment === '..')
-    || /[\x00-\x1f]/.test(normalized)
-    || (process.platform === 'win32' && normalized.split('/').some((segment) =>
-      /[<>:"|?*]/.test(segment) || /[. ]$/.test(segment)
-      || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment)))
-  ) {
-    throw new Error(`Release archive contains an unsafe path: ${value}`);
-  }
-  return normalized;
+  return checkedUpdateEntry(value, process.platform === 'win32', 0, 0, 0);
 }
 
 async function extractZip(
@@ -289,23 +249,22 @@ async function extractZip(
         entries += 1;
         extractedBytes += entry.uncompressedSize;
         const fileType = (entry.externalFileAttributes >>> 16) & 0o170000;
-        if (entries > MAX_ARCHIVE_ENTRIES || !Number.isSafeInteger(extractedBytes) || extractedBytes > MAX_EXTRACTED_PACKAGE_BYTES)
-          throw new Error('Release archive exceeds the supported extraction size.');
-        if (fileType && fileType !== 0o100000 && fileType !== 0o040000)
-          throw new Error(`Release archive contains a non-regular entry: ${entry.fileName}`);
-        const relativePath = safeArchiveEntryName(entry.fileName);
+        const relativePath = checkedUpdateEntry(entry.fileName, process.platform === 'win32', entries, extractedBytes, fileType);
         const destinationPath = resolve(destinationRoot, ...relativePath.split('/'));
         const rel = relative(resolve(destinationRoot), destinationPath);
-        if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+        const now = Date.now();
+        const action = archiveDisposition(!!rel && !rel.startsWith('..') && !isAbsolute(rel),
+          relativePath.endsWith('/'), now - lastStateWriteAt, process.platform === 'win32', entry.externalFileAttributes >>> 16);
+        if (!action) {
           fail(new Error(`Release archive escaped its extraction root: ${entry.fileName}`));
           return;
         }
-        const now = Date.now();
-        if (now - lastStateWriteAt >= 150) {
+        if (action.notify) {
           lastStateWriteAt = now;
           await writeState(request, { phase: 'extracting', currentItem: relativePath });
+          if (settled) return;
         }
-        if (/\/$/.test(relativePath)) {
+        if (action.directory) {
           mkdirSync(destinationPath, { recursive: true });
           archive.readEntry();
           return;
@@ -336,14 +295,11 @@ async function extractZip(
         activeInput = undefined;
         activeOutput = undefined;
         if (settled) return;
-        if (process.platform !== 'win32') {
-          const unixMode = (entry.externalFileAttributes >>> 16) & 0xffff;
-          if (unixMode) {
-            try {
-              chmodSync(destinationPath, unixMode & 0o777);
-            } catch {
-              // Known launchers are repaired after extraction.
-            }
+        if (action.permissions !== null) {
+          try {
+            chmodSync(destinationPath, action.permissions);
+          } catch {
+            // Known launchers are repaired after extraction.
           }
         }
         archive.readEntry();
@@ -371,31 +327,12 @@ export function findPayloadRoot(extractionRoot: string): string {
   throw new Error('The release package is not a complete Umbra Studio portable build.');
 }
 
-function verifyPayload(payloadRoot: string, request: UmbraUpdateWorkerRequest) {
+export function verifyPayload(payloadRoot: string, request: UmbraUpdateWorkerRequest) {
   const currentWindowsLauncher = process.platform === 'win32'
     ? resolveUmbraWindowsLauncher(request.runtimeRoot)
     : null;
-  if (process.platform === 'win32' && !currentWindowsLauncher) {
-    throw new Error('The installed Umbra Studio launcher is missing. Re-extract the matching Windows package before updating.');
-  }
-  const required = [
-    join(payloadRoot, 'resources', 'app', 'package.json'),
-    join(payloadRoot, 'resources', 'app', 'UmbraServer.js'),
-    join(payloadRoot, 'resources', 'app', 'launcher', 'UmbraUpdateWorker.js'),
-    join(payloadRoot, 'resources', 'app', 'launcher', 'UmbraUpdaterBootstrap.js'),
-    join(payloadRoot, 'resources', 'app', 'setup', 'UmbraSetupApp.js'),
-    join(payloadRoot, 'resources', 'app', 'setup', 'index.html'),
-    join(payloadRoot, 'resources', 'app', 'setup', 'models.js'),
-    join(payloadRoot, 'resources', 'app', 'setup', 'onboarding.js'),
-    ...['update-panel.html', 'update-panel.css', 'update-panel.js', 'update-panel.bundle.js'].map(name => join(payloadRoot, 'resources', 'app', 'updater', name)),
-    join(payloadRoot, 'resources', 'app', 'updater', 'UmbraRelaunchWorker.js'),
-    process.platform === 'win32'
-      ? join(payloadRoot, currentWindowsLauncher!.flavor === 'exe' ? 'UmbraStudio.exe' : 'UmbraStudio.bat')
-      : join(payloadRoot, 'start-umbra.sh'),
-    process.platform === 'win32'
-      ? join(payloadRoot, 'UmbraSetup.bat')
-      : join(payloadRoot, 'umbra-setup.sh'),
-  ];
+  const required = requiredUpdateFiles(process.platform === 'win32', currentWindowsLauncher?.flavor)
+    .map(name => join(payloadRoot, name));
   const missing = required.filter((candidate) => {
     try { const entry = lstatSync(candidate); return !entry.isFile() || entry.isSymbolicLink(); }
     catch { return true; }
@@ -404,10 +341,8 @@ function verifyPayload(payloadRoot: string, request: UmbraUpdateWorkerRequest) {
     throw new Error(`Release package is incomplete: ${missing.map((candidate) => basename(candidate)).join(', ')}`);
   }
   const packageJson = JSON.parse(readFileSync(required[0], 'utf8')) as Record<string, unknown>;
-  const packagedVersion = String(packageJson.version || '').trim().replace(/^v/i, '');
-  if (packagedVersion !== request.targetVersion.replace(/^v/i, '')) {
-    throw new Error(`Release version mismatch: expected ${request.targetVersion}, found ${packagedVersion || 'unknown'}.`);
-  }
+  requireUpdateVersion(packageJson.version, request.targetVersion);
+  verifyBloodRuntime(payloadRoot, process.platform);
   const mediaPolicy = join(payloadRoot, 'resources', 'app', 'defaults', 'MediaTools', 'source-build-manifest.json');
   if (!existsSync(mediaPolicy)) throw new Error('Release package is missing its source-built media policy.');
   verifyBundledMediaRuntime(payloadRoot, process.platform, JSON.parse(readFileSync(mediaPolicy, 'utf8')));
@@ -415,137 +350,13 @@ function verifyPayload(payloadRoot: string, request: UmbraUpdateWorkerRequest) {
   if (existsSync(helperPolicy)) verifyBundledPythonHelpers(payloadRoot, process.platform, JSON.parse(readFileSync(helperPolicy, 'utf8')));
 }
 
-const PROTECTED_RUNTIME_ENTRIES = new Set(['user', 'tools']);
-const PERSISTENT_PYTHON_PATHS = [
-  'Runtime/Python311', 'Runtime/Python312', 'Runtime/Python313', 'Runtime/Git', 'Runtime/PythonHelpers/venv', 'Runtime/PythonHelpers/env',
-  'Runtime/PythonHelpers/.venv', 'Runtime/PythonHelpers/.helper_requirements_installed',
-];
-
-function movePersistentPython(sourceRoot: string, destinationRoot: string, restoring = false) {
-  for (const name of PERSISTENT_PYTHON_PATHS) {
-    const source = join(sourceRoot, name);
-    if (!existsSync(source)) continue;
-    for (const root of [sourceRoot, destinationRoot]) {
-      let path = root;
-      for (const part of name.split('/')) {
-        path = join(path, part);
-        if (existsSync(path) && lstatSync(path).isSymbolicLink()) throw new Error('Python runtime preservation refuses redirected paths.');
-      }
-    }
-    const destination = join(destinationRoot, name);
-    if (existsSync(destination)) {
-      if (restoring) continue; // The original was never moved out of the backup.
-      throw new Error(`Release package conflicts with preserved Python runtime: ${name}`);
-    }
-    mkdirSync(dirname(destination), { recursive: true });
-    renameSync(source, destination);
-  }
-}
-
-function isProtectedRuntimeEntry(name: string): boolean {
-  return PROTECTED_RUNTIME_ENTRIES.has(name.trim().toLowerCase());
-}
-
-function moveApplicationEntries(sourceRoot: string, destinationRoot: string) {
-  if (!existsSync(sourceRoot)) return;
-  mkdirSync(destinationRoot, { recursive: true });
-  for (const entry of readdirSync(sourceRoot, { withFileTypes: true })) {
-    if (isProtectedRuntimeEntry(entry.name)) continue;
-    const sourcePath = join(sourceRoot, entry.name);
-    const destinationPath = join(destinationRoot, entry.name);
-    if (existsSync(destinationPath)) rmSync(destinationPath, { recursive: true, force: true });
-    renameSync(sourcePath, destinationPath);
-  }
-}
-
-function restoreLegacyPreservedEntry(
-  request: UmbraUpdateWorkerRequest,
-  preservedRoot: string,
-  name: 'User' | 'Tools',
-) {
-  const sourcePath = join(preservedRoot, name);
-  if (!existsSync(sourcePath)) return;
-  const destinationPath = join(request.runtimeRoot, name);
-  if (existsSync(destinationPath)) {
-    throw new Error(`Refusing to overwrite the live ${name} directory while recovering an older update transaction.`);
-  }
-  mkdirSync(request.runtimeRoot, { recursive: true });
-  renameSync(sourcePath, destinationPath);
-}
-
-export function rollbackSwap(
-  request: UmbraUpdateWorkerRequest,
-  backupRoot: string,
-  preservedRoot: string,
-) {
-  if (!existsSync(backupRoot)) {
-    if (!existsSync(request.runtimeRoot)) {
-      throw new Error('The original application root and its backup are both missing.');
-    }
-    restoreLegacyPreservedEntry(request, preservedRoot, 'User');
-    restoreLegacyPreservedEntry(request, preservedRoot, 'Tools');
-    return;
-  }
-
-  const failedRoot = join(request.workspaceRoot, `failed-app-${Date.now()}`);
-  mkdirSync(request.runtimeRoot, { recursive: true });
-  moveApplicationEntries(request.runtimeRoot, failedRoot);
-  moveApplicationEntries(backupRoot, request.runtimeRoot);
-  movePersistentPython(failedRoot, request.runtimeRoot, true);
-  restoreLegacyPreservedEntry(request, preservedRoot, 'User');
-  restoreLegacyPreservedEntry(request, preservedRoot, 'Tools');
-  if (existsSync(failedRoot)) rmSync(failedRoot, { recursive: true, force: true });
-  if (existsSync(backupRoot)) rmSync(backupRoot, { recursive: true, force: true });
-}
-
-export function applyPayload(
-  request: UmbraUpdateWorkerRequest,
-  payloadRoot: string,
-): { backupRoot: string; preservedRoot: string } {
-  const safeCurrentVersion = request.currentVersion.replace(/[^a-z0-9._-]+/gi, '-');
-  const backupRoot = join(request.workspaceRoot, `backup-${safeCurrentVersion}-${Date.now()}`);
-  const preservedRoot = join(request.workspaceRoot, 'preserved');
-
-  mkdirSync(request.runtimeRoot, { recursive: true });
-  mkdirSync(backupRoot, { recursive: false });
-  let backupComplete = false;
-  try {
-    moveApplicationEntries(request.runtimeRoot, backupRoot);
-    backupComplete = true;
-    moveApplicationEntries(payloadRoot, request.runtimeRoot);
-    movePersistentPython(backupRoot, request.runtimeRoot);
-    mkdirSync(join(request.runtimeRoot, 'User'), { recursive: true });
-    mkdirSync(join(request.runtimeRoot, 'Tools'), { recursive: true });
-    return { backupRoot, preservedRoot };
-  } catch (error) {
-    try {
-      if (backupComplete) rollbackSwap(request, backupRoot, preservedRoot);
-      else {
-        // Replacement has not begun: untouched entries are still the old app.
-        for (const entry of readdirSync(backupRoot, { withFileTypes: true })) {
-          const target = join(request.runtimeRoot, entry.name);
-          if (existsSync(target)) throw new Error(`Refusing to overwrite ${target} while restoring the incomplete backup.`);
-          renameSync(join(backupRoot, entry.name), target);
-        }
-        rmdirSync(backupRoot);
-      }
-    } catch (recoveryError) {
-      throw new Error(`Update failed: ${error instanceof Error ? error.message : String(error)}. Recovery incomplete; retain ${backupRoot}. ${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)}`);
-    }
-    throw error;
-  }
-}
-
 function updateUmbraNodes(request: UmbraUpdateWorkerRequest): { status: UmbraUpdateState['nodeUpdate']; warning: string } {
   const comfyRoot = join(request.runtimeRoot, 'Tools', 'ComfyUI');
-  if (!existsSync(comfyRoot)) return { status: 'skipped', warning: '' };
+  const installed = existsSync(comfyRoot);
   const setupScript = join(request.runtimeRoot, 'resources', 'app', 'setup-tools.ts');
-  const bunBinary = process.platform === 'win32'
-    ? join(request.runtimeRoot, 'Runtime', 'Bun', 'win32', 'bun.exe')
-    : join(request.runtimeRoot, 'Runtime', 'Bun', 'linux', 'bun');
-  if (!existsSync(setupScript) || !existsSync(bunBinary)) {
-    return { status: 'warning', warning: 'Umbra Nodes could not be checked because its setup runtime is missing.' };
-  }
+  const bunBinary = join(request.runtimeRoot, nodeRuntimePath(process.platform === 'win32'));
+  const decision = updateNodeMaintenance(installed, installed && existsSync(setupScript) && existsSync(bunBinary));
+  if (decision) return decision;
   const result = spawnSync(bunBinary, [setupScript, 'umbra-nodes'], {
     cwd: join(request.runtimeRoot, 'resources', 'app'),
     env: {
@@ -558,129 +369,120 @@ function updateUmbraNodes(request: UmbraUpdateWorkerRequest): { status: UmbraUpd
     maxBuffer: 8 * 1024 * 1024,
   });
   const output = `${result.stdout || ''}\n${result.stderr || ''}`.trim();
-  if (result.status === 0 && output.includes('UMBRA_VERIFY_OK|setup-tools')) {
-    return { status: 'updated', warning: '' };
-  }
-  return {
-    status: 'warning',
-    warning: output || 'Umbra Nodes could not be updated. Use ComfyUI custom-node setup after Umbra restarts.',
-  };
+  return updateNodeMaintenance(true, true, { status: result.status, output })!;
 }
 
 export async function runUpdateRequest(request: UmbraUpdateWorkerRequest) {
-  let backupRoot = '';
-  let preservedRoot = '';
-  try {
-    await writeState(request, { phase: 'extracting', currentItem: 'Verifying release package before closing Umbra Studio' });
-    const extractionRoot = join(request.workspaceRoot, `payload-${randomUUID()}`);
-    await extractZip(request.archivePath, extractionRoot, request);
-    const payloadRoot = findPayloadRoot(extractionRoot);
-    verifyPayload(payloadRoot, request);
-
-    const health = await inspectUmbraRuntimeHealth(request.runtimeRoot, request.port, request.bindHost);
-    if (health === 'foreign') {
-      throw new Error(`Port ${request.port} belongs to another or unverified installation. No shutdown was requested and no application files were replaced. Close the intended Umbra Studio and retry.`);
-    }
-    await writeState(request, { phase: 'stopping', currentItem: 'Closing Umbra Studio and managed tools' });
-    const shutdownStartedAtMs = Date.now();
-    let listenerStoppedGracefully = true;
-    if (health === 'owned') {
-      log(request, `Requesting Umbra ${request.currentVersion} shutdown.`);
-      await requestUmbraShutdown(request);
-      // The server records the marker before closing its listener. Never use
-      // stale session PID values when Setup was opened independently or reused.
-      const markerDeadline = Date.now() + UMBRA_LISTENER_STOP_TIMEOUT_MS;
-      while (Date.now() < markerDeadline) {
-        const marker = readUmbraShutdownMarker(request.runtimeRoot);
-        if (marker && marker.requestedAtMs >= shutdownStartedAtMs) break;
-        await Bun.sleep(100);
-      }
-      adoptShutdownProcesses(request, shutdownStartedAtMs);
-      listenerStoppedGracefully = await waitForUmbraListenerToStop(request);
-    } else {
-      log(request, `Umbra ${request.currentVersion} already closed before the update worker started.`);
-    }
-    if (!listenerStoppedGracefully && !shutdownIdentities.get(request)?.length) {
-      throw new Error(`Umbra is still listening on port ${request.port}, but this standalone updater does not own that process. Close Umbra Studio and try again. No application files were replaced.`);
-    }
-    log(request, `Waiting for Umbra ${request.currentVersion} to close.`);
-    await waitForProcesses(request, { shutdownStartedAtMs: health === 'owned' ? shutdownStartedAtMs : Date.now() - 5 * 60 * 1000 });
-    await writeState(request, {
-      phase: 'stopping',
-      currentItem: 'Allowing the previous Umbra server to finish releasing resources',
-    });
-    await Bun.sleep(UMBRA_SHUTDOWN_SETTLE_MS);
-    // Recheck after the settling delay: a tool may have survived the server or
-    // an unrelated process may have taken the listener. Never replace live files.
-    await waitForProcesses(request, { shutdownStartedAtMs: health === 'owned' ? shutdownStartedAtMs : Date.now() - 5 * 60 * 1000 });
-    if (!await isUmbraInstallationListenerClosed(request.bindHost === '::1' ? '::1' : '127.0.0.1', request.port)) {
-      throw new Error(`Port ${request.port} is still in use after shutdown. No application files were replaced.`);
-    }
-    await writeState(request, { phase: 'applying', currentItem: 'Replacing application files' });
-    ({ backupRoot, preservedRoot } = applyPayload(request, payloadRoot));
-    const retiredUpdater = cleanupLegacyUmbraUpdater(request.runtimeRoot);
-    for (const warning of retiredUpdater.warnings) log(request, warning);
-    await writeState(request, { phase: 'updating_nodes', currentItem: 'Updating Umbra Nodes' });
-    const nodeResult = updateUmbraNodes(request);
-    await writeState(request, {
-      phase: 'complete',
-      currentVersion: request.targetVersion,
-      nodeUpdate: nodeResult.status,
-      warning: [...retiredUpdater.warnings, nodeResult.warning].filter(Boolean).join('\n'),
-      completedAt: new Date().toISOString(),
-      currentItem: '',
-      error: '',
-    });
-    if (backupRoot && existsSync(backupRoot)) {
-      try {
+  let backupRoot = '', preservedRoot = '', payloadRoot = '';
+  let warnings: string[] = [];
+  let nodeResult: ReturnType<typeof updateUmbraNodes>;
+  await executeUpdateTransaction(!!request.keepWorkspaceAlive, {
+    verify: async () => {
+      await writeState(request, { phase: 'extracting', currentItem: 'Verifying release package before closing Umbra Studio' });
+      const extractionRoot = join(request.workspaceRoot, `payload-${randomUUID()}`);
+      await extractZip(request.archivePath, extractionRoot, request);
+      payloadRoot = findPayloadRoot(extractionRoot);
+      verifyPayload(payloadRoot, request);
+    },
+    shutdown: async () => {
+      shutdownIdentities.delete(request);
+      const health = await inspectUmbraRuntimeHealth(request.runtimeRoot, request.port, request.bindHost);
+      let shutdownStartedAtMs = 0;
+      await prepareWorkerUpdate(request.port, health, {
+        stopping: async () => {
+          await writeState(request, { phase: 'stopping', currentItem: 'Closing Umbra Studio and managed tools' });
+          shutdownStartedAtMs = Date.now();
+        },
+        request: async () => {
+          log(request, `Requesting Umbra ${request.currentVersion} shutdown.`);
+          await requestUmbraShutdown(request);
+          // The server records the marker before closing its listener. Never use
+          // stale session PID values when Setup was opened independently or reused.
+          const identities = await awaitShutdownMarker(request, shutdownStartedAtMs);
+          const graceful = await waitForUmbraListenerToStop(request);
+          return { graceful, verified: identities.length > 0 };
+        },
+        alreadyClosed: () => {
+          log(request, `Umbra ${request.currentVersion} already closed before the update worker started.`);
+        },
+        wait: async (first) => {
+          // Check again after settling. A tool may have survived the server.
+          if (first) log(request, `Waiting for Umbra ${request.currentVersion} to close.`);
+          await waitForProcesses(request, {
+            shutdownStartedAtMs: health === 'owned' ? shutdownStartedAtMs : Date.now() - UMBRA_SHUTDOWN_MARKER_MAX_AGE_MS,
+          });
+        },
+        settle: async () => {
+          await writeState(request, {
+            phase: 'stopping',
+            currentItem: 'Allowing the previous Umbra server to finish releasing resources',
+          });
+          await Bun.sleep(updateInterval(UpdateInterval.Settle));
+        },
+        // Another process could have reclaimed the port during shutdown.
+        closed: () => isUmbraInstallationListenerClosed(request.bindHost === '::1' ? '::1' : '127.0.0.1', request.port),
+      });
+    },
+    replace: async () => {
+      await writeState(request, { phase: 'applying', currentItem: 'Replacing application files' });
+      ({ backupRoot, preservedRoot } = applyPayload(request, payloadRoot));
+    },
+    maintain: async () => {
+      const retiredUpdater = cleanupLegacyUmbraUpdater(request.runtimeRoot);
+      warnings = retiredUpdater.warnings;
+      for (const warning of warnings) log(request, warning);
+      await writeState(request, { phase: 'updating_nodes', currentItem: 'Updating Umbra Nodes' });
+      nodeResult = updateUmbraNodes(request);
+    },
+    publish: async () => {
+      await writeState(request, {
+        phase: 'complete',
+        currentVersion: request.targetVersion,
+        nodeUpdate: nodeResult.status,
+        warning: [...warnings, nodeResult.warning].filter(Boolean).join('\n'),
+        completedAt: new Date().toISOString(),
+        currentItem: '',
+        error: '',
+      });
+    },
+    discardBackup: () => {
+      if (backupRoot && existsSync(backupRoot)) {
+        checkBackupRemoval(request, backupRoot);
         rmSync(backupRoot, { recursive: true, force: true });
-      } catch (cleanupError) {
-        log(request, `The update succeeded, but its old-build backup could not be removed: ${
-          cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-        }`);
       }
-    }
-    log(request, `Umbra Studio ${request.targetVersion} was installed and is ready to launch from the updater.`);
-    if (!request.keepWorkspaceAlive) requestUmbraUpdaterWorkspaceCleanup(request.workspaceRoot);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    try {
-      if (backupRoot && existsSync(backupRoot)) rollbackSwap(request, backupRoot, preservedRoot);
-    } catch (rollbackError) {
-      log(request, `Rollback also failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
-    }
-    await writeState(request, {
-      phase: 'failed',
-      completedAt: new Date().toISOString(),
-      currentItem: '',
-      error: message,
-    });
-    log(request, `Update failed: ${message}`);
-    throw error;
-  }
-}
-
-function requestPathFromArgs(argv: string[]): string {
-  const index = argv.findIndex((entry) => entry === '--request');
-  if (index >= 0) return String(argv[index + 1] || '').trim();
-  const inline = argv.find((entry) => entry.startsWith('--request='));
-  return inline ? inline.slice('--request='.length).trim() : '';
+    },
+    cleanup: () => requestUmbraUpdaterWorkspaceCleanup(request.workspaceRoot),
+    rollback: () => {
+      if (backupRoot && existsSync(backupRoot)) {
+        const retained = rollbackSwap(request, backupRoot, preservedRoot);
+        if (retained) log(request, 'Failed update files retained for recovery: ' + retained + '. Review them before reclaiming disk space.');
+      }
+    },
+    fail: async error => {
+      const message = error instanceof Error ? error.message : String(error);
+      await writeState(request, {
+        phase: 'failed',
+        completedAt: new Date().toISOString(),
+        currentItem: '',
+        error: message,
+      });
+      log(request, `Update failed: ${message}`);
+    },
+    warn: (stage, error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (stage === 'rollback') log(request, 'Rollback also failed: ' + message);
+      else log(request, 'The update succeeded, but ' + stage + ' cleanup needs attention: ' + message);
+    },
+  });
+  log(request, 'Umbra Studio ' + request.targetVersion + ' was installed and is ready to launch from the updater.');
 }
 
 async function main() {
-  const requestPath = resolve(requestPathFromArgs(Bun.argv.slice(2)));
-  if (!requestPath || !existsSync(requestPath)) throw new Error('A valid update request is required.');
+  const raw = setupArguments(Bun.argv.slice(2)).request.trim();
+  if (!raw || !existsSync(raw)) throw new Error('A valid update request is required.');
+  const requestPath = resolve(raw);
   const request = JSON.parse(readFileSync(requestPath, 'utf8')) as UmbraUpdateWorkerRequest;
-  if (
-    request.schemaVersion !== 1
-    || resolve(request.requestPath) !== requestPath
-    || resolve(request.workspaceRoot) !== dirname(requestPath)
-    || !isUmbraUpdaterWorkspace(request.runtimeRoot, request.workspaceRoot)
-    || resolve(request.runtimeRoot) === resolve(request.workspaceRoot)
-    || resolve(request.runtimeRoot).startsWith(`${resolve(request.workspaceRoot)}${sep}`)
-  ) {
-    throw new Error('The update request failed its path safety validation.');
-  }
+  if (!matchesWorkerRequest(requestPath, request)) throw new Error('The update request failed its path safety validation.');
   markUmbraUpdaterProcessHeartbeat(request.workspaceRoot, 'worker');
   const heartbeat = setInterval(() => {
     try {
@@ -690,7 +492,8 @@ async function main() {
     }
   }, 2_500);
   heartbeat.unref();
-  await runUpdateRequest(request);
+  try { await runUpdateRequest(request); }
+  finally { clearInterval(heartbeat); }
 }
 
 if (import.meta.main) {

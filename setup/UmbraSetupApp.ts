@@ -1,6 +1,13 @@
+import { Inspection, inspectionKind, validLanguage, initialTab, setupDocument, useBootstrap, assertSession, setupPort,
+  recheckSetup, Boundary, detectToolOwner, assertToolOwner, verifyMaintenance, verifyDependency, pythonEvidenceTarget,
+  Task, jobTerminal, repairDecision, preflightPhase, Launch, launchStep, setupCloser, modelSelection, modelCheck,
+  needsModelHelper } from './SetupAppPolicy';
+import { setupRoute, SetupRoute, setupConflict, setupSteps, Preparation, SetupStep, ScriptPolicy,
+  assertScriptResult, scriptPolicy, scriptEvidence, admitSetup, cancelChannel, dependencyArgs, dependencyFailure, Evidence, maintenanceDecision, setupEvidence, classifyModel, InstallStep, ModelView, nextInstallStep, onboardingRules, setupBusy as installerBusy, SetupField, validateSetup } from './OnboardingPolicy';
 import { inspectUmbraRuntimeHealth } from '../shared/umbraRuntimeHealth';
 import { assertFizgigStopped } from './Fizgig';
-import { SetupJobLogStore, redactSetupOutput, validSetupJobId, MAX_SETUP_LOG_LINES, type SetupLogStatus } from './SetupJobLogs';
+import { SetupJobLogStore, redactSetupOutput, validSetupJobId, type SetupLogStatus } from './SetupJobLogs';
+import { appendSetupTail } from './SetupLogPolicy';
 import { createSetupInspector } from './SetupInspection';
 import { launchVisibleWindowsUmbra } from '../shared/visibleUmbraLaunch';
 import { cleanupLegacyUmbraUpdater } from '../shared/legacyUmbraUpdater';
@@ -18,13 +25,13 @@ import { assertOnboardingPaths, inspectOnboarding, readOnboarding, updateOnboard
 import { pathToFileURL } from 'node:url';
 import { invalidateManagedPythonSetupEvidence, managedMaintenanceAction, prepareManagedDependencyInstallPolicy } from '../updater/ManagedDependencyInstallPolicy';
 import { resolveUmbraWindowsLauncher } from '../shared/portableLauncher';
-import { MODEL_MANIFESTS, SHARED_VISION_PROFILES, sharedSupportCatalog, readModelSetupManifest, modelSetupCatalog, modelSetupSelection, type ModelSetupPack } from './ModelSetupCatalog';
-import { inspectManagedDependencies } from '../updater/ManagedDependencyStatus';
+import { MODEL_MANIFESTS, SHARED_VISION_PROFILES, sharedSupportCatalog, readModelSetupManifest, modelSetupCatalog, modelSetupSelection } from './ModelSetupCatalog';
+import { assertManagedRequirementsCurrent, inspectManagedDependencies, inspectManagedRequirements } from '../updater/ManagedDependencyStatus';
 import { inspectFrameForge, installFrameForge } from './FrameForge';
 import { assertAIToolkitStopped, inspectToolMaintenance, toolMaintenanceArgs } from './ToolMaintenance';
 import { claimToolMaintenance, readToolMaintenance, trackToolMaintenanceChild } from '../shared/toolMaintenanceLock';
 import { createUmbraUpdateController } from '../updater/UmbraUpdateController';
-import { setupSourceFingerprint } from '../launcher/UmbraUpdaterBootstrap';
+import { createSetupSourceMonitor } from '../launcher/SetupAssets';
 import { installerFailureMessage, parseInstallerFailure } from '../shared/installerFailure';
 import { compareUmbraVersions } from '../shared/appUpdate';
 import { installMediaTools, inspectMediaTools } from './MediaTools';
@@ -33,8 +40,6 @@ import { shutdownUmbraForInstallation } from '../shared/umbraInstallationShutdow
 import { assertManagedDependencyRepairIdle, createManagedWorkflowRepairPlan, managedRepairStepArgs, managedRepairStatePath, managedWorkflowRepairPlans, preflightManagedWorkflowRepair, readManagedRepairState, runManagedWorkflowRepair, type ManagedRepairState } from '../updater/ManagedDependencyRepair';
 
 const DEFAULT_SETUP_PORT = 8215;
-const SUPPORTED_LANGUAGES = new Set(['en', 'ja', 'zh-CN', 'ko', 'de']);
-const MAX_LOG_LINES = MAX_SETUP_LOG_LINES;
 
 type SetupJobKind = 'data-forge' | 'data-forge-pixai' | 'umbra-ui' | 'requirements' | 'support' | 'managed-tools' | 'media-tools' | 'python-helpers' | 'readiness';
 export type SetupJobState = {
@@ -57,6 +62,15 @@ const jobChildren = new Map<string, ReturnType<typeof spawn>>();
 const jobLogStores = new WeakMap<SetupJobState, SetupJobLogStore>();
 export function attachSetupJobLog(job: SetupJobState, store: SetupJobLogStore, secrets: string[] = []) { jobLogStores.set(job, store); store.start(job, secrets); }
 export function finishSetupJobLog(job: SetupJobState) { jobLogStores.get(job)?.finish(job); }
+
+function settleJob(job: SetupJobState, task: Task, success: boolean, error?: unknown, tool = '') {
+  Object.assign(job, jobTerminal(task, success, job.cancelRequested, tool));
+  job.completedAt = new Date().toISOString();
+  if (!success) {
+    job.error = error instanceof Error ? error.message : String(error);
+    appendOutput(job, job.error);
+  }
+}
 
 function readArg(name: string, fallback = ''): string {
   const args = Bun.argv.slice(2);
@@ -98,8 +112,9 @@ function readSettings(settingsPath: string): Record<string, unknown> {
 
 export function saveSetupLanguage(runtimeRoot: string, languageValue: unknown): string {
   assertOnboardingPaths(runtimeRoot);
+  onboardingRules();
   const language = String(languageValue || '').trim();
-  if (!SUPPORTED_LANGUAGES.has(language)) throw new Error('Choose a supported Umbra Studio language.');
+  if (!validLanguage(language)) throw new Error('Choose a supported Umbra Studio language.');
 
   const configRoot = join(resolve(runtimeRoot), 'User', 'Config');
   const settingsPath = join(configRoot, 'settings.json');
@@ -143,15 +158,7 @@ function openBrowser(url: string) {
 
 export function appendOutput(job: SetupJobState, value: string) {
   const safe = jobLogStores.get(job)?.append(job, value) ?? redactSetupOutput(value);
-  const normalized = safe.replace(/\r/g, '\n');
-  for (const line of normalized.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    job.lines.push(trimmed.slice(0, 2048));
-  }
-  if (job.lines.length > MAX_LOG_LINES) {
-    job.lines.splice(0, job.lines.length - MAX_LOG_LINES);
-  }
+  appendSetupTail(job.lines, safe);
 }
 
 export async function runScript(runtimeRoot: string, scriptPath: string, args: string[], job: SetupJobState, hfToken = '', sourceRoot = '', installEnv: Record<string, string> = {}) {
@@ -204,26 +211,50 @@ export async function runScript(runtimeRoot: string, scriptPath: string, args: s
     child.once('error', reject);
     child.once('close', (value) => resolveExit(value ?? 1));
   }).finally(() => jobChildren.delete(job.id));
-  if (job.cancelRequested) throw new Error('Installation cancelled.');
-  if (code !== 0) throw new Error(installerFailureMessage(lastFailureLine ? [lastFailureLine] : job.lines, code));
+  assertScriptResult(!!job.cancelRequested, code, () => installerFailureMessage(lastFailureLine ? [lastFailureLine] : job.lines, code));
 }
 
-async function runManagedToolScript(runtimeRoot: string, sourceRoot: string, args: string[], job: SetupJobState) {
-  if (args[0] === 'fizgig' || args[0] === 'update-fizgig') { await runScript(runtimeRoot, join(sourceRoot, 'setup-tools.ts'), args, job, '', sourceRoot); return; }
+type ManagedStatus = Awaited<ReturnType<typeof inspectManagedRequirements>>;
+type InspectManaged = () => Promise<ManagedStatus>;
+
+function verifyManagedInstall(verified: ManagedStatus, kind: string, target: string, repair: boolean) {
+  const requirements = kind === 'node' ? verified.features.flatMap(feature => feature.customNodes.filter(node => node.name === target)) : [];
+  const failed = requirements.filter(node => !node.filesVerified || !node.pythonDependencies.verified);
+  const core = verified.comfyui;
+  let evidence = true;
+  if (kind === 'package') evidence = verified.backgroundCompatibility.verified;
+  if (kind === 'comfyui') {
+    evidence = !!setupEvidence(Evidence.CoreBundle, core.installed,
+      verified.features.every(feature => !feature.minimumComfyCommit || feature.comfyCommitVerified),
+      (!repair && !core.minimumRequired) || compareUmbraVersions(core.version || '0.0.0', core.minimumRequired || '0.0.0') >= 0,
+      (!repair && !core.minimumFrontendRequired) || compareUmbraVersions(core.frontendVersion || '0.0.0', core.minimumFrontendRequired || '0.0.0') >= 0);
+  }
+  switch (dependencyFailure(kind, requirements.length, failed.length, evidence)) {
+    case 1: throw new Error(`Managed ${target} verification failed. ${failed.map(node => node.pythonDependencies.detail || node.reason || node.status).join(' ')}`);
+    case 2: throw new Error(repair ? 'The core/frontend bundle still needs repair.' : `ComfyUI ${core.minimumRequired || 'installation'} is still required. Review the setup log.`);
+    case 3: throw new Error(verified.backgroundCompatibility.detail);
+  }
+}
+
+async function runManagedToolScript(runtimeRoot: string, sourceRoot: string, args: string[], job: SetupJobState,
+  inspectManaged: InspectManaged, approval?: { featureId: string; id: string }) {
   // Old interpreter constraints cannot be applied to a fresh Python ABI. The migration
   // snapshots optional attention packages and rolls back if they cannot be restored.
   const selection = managedMaintenanceAction(args[0] || '');
-  if (selection.pythonMigration) {
+  const mode = scriptPolicy(args[0], selection);
+  if (mode === ScriptPolicy.Direct) {
     await runScript(runtimeRoot, join(sourceRoot, 'setup-tools.ts'), args, job, '', sourceRoot);
     return;
   }
-  const before = selection.tool === 'ComfyUI' ? inspectManagedDependencies(sourceRoot, runtimeRoot) : null;
-  const policy = prepareManagedDependencyInstallPolicy(runtimeRoot, before?.features.flatMap((feature) => feature.runtimePackages) || [], selection);
+  const before = mode === ScriptPolicy.Inspect ? await inspectManaged() : null;
+  scriptEvidence(!!approval, !!(approval && before && createManagedWorkflowRepairPlan(before, approval.featureId).id === approval.id));
+  const policy = await prepareManagedDependencyInstallPolicy(runtimeRoot, before?.features.flatMap((feature) => feature.runtimePackages) || [], selection);
   try {
-    const target = args[0] === 'managed-comfyui' ? 'ComfyUI' : args[0] === 'comfy-node' ? args[1] : null;
+    if (before) assertManagedRequirementsCurrent(sourceRoot, before.requirementsHash);
+    const target = pythonEvidenceTarget(args);
     const pythonVerified = target === 'ComfyUI' ? before!.comfyui.pythonDependencies.verified
       : target ? before!.features.flatMap((feature) => feature.customNodes.filter((node) => node.name === target)).every((node) => node.pythonDependencies.verified) : true;
-    if (target && !pythonVerified) invalidateManagedPythonSetupEvidence(runtimeRoot, target);
+    if (scriptEvidence(false, true, !!target, pythonVerified) && target) invalidateManagedPythonSetupEvidence(runtimeRoot, target);
     await runScript(runtimeRoot, join(sourceRoot, 'setup-tools.ts'), args, job, '', sourceRoot,
       { PIP_CONSTRAINT: pathToFileURL(policy.path).href });
   } finally { policy.cleanup(); }
@@ -238,49 +269,50 @@ async function runModelInstall(
   check = false,
   hfToken = '',
 ) {
-  if (kind === 'python-helpers') {
-    job.step = 'Installing Python Helpers';
-    await runScript(runtimeRoot, join(sourceRoot, 'setup-tools.ts'), ['python-helpers'], job, '', sourceRoot);
-    if (!job.lines.some((line) => line === 'UMBRA_VERIFY_OK|setup-tools')) {
-      throw new Error('Python Helpers verification did not complete. Review the setup log.');
+  const helper = needsModelHelper(kind) && existsSync(join(runtimeRoot, 'Runtime', 'PythonHelpers', 'venv',
+    process.platform === 'win32' ? 'Scripts' : 'bin', process.platform === 'win32' ? 'python.exe' : 'python'));
+  let step = InstallStep.Done;
+  for (;;) {
+    step = nextInstallStep(kind, step, helper, profiles.length);
+    switch (step) {
+      case InstallStep.Done: return;
+      case InstallStep.Helpers:
+        job.step = 'Installing Python Helpers';
+        await runScript(runtimeRoot, join(sourceRoot, 'setup-tools.ts'), ['python-helpers'], job, '', sourceRoot);
+        if (!job.lines.some((line) => line === 'UMBRA_VERIFY_OK|setup-tools')) {
+          throw new Error('Python Helpers verification did not complete. Review the setup log.');
+        }
+        break;
+      case InstallStep.Tagger:
+        job.step = 'Installing WD tagger models';
+        await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'download-waifu-models.mjs'), [], job);
+        break;
+      case InstallStep.Captions:
+        job.step = 'Installing natural-language caption models';
+        await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'download-caption-models.mjs'), [], job);
+        break;
+      case InstallStep.PixaiDependencies:
+        job.step = 'Installing PixAI Python dependencies';
+        await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'install-pixai-tagger-deps.mjs'), [], job);
+        break;
+      case InstallStep.PixaiTagger:
+        job.step = 'Installing optional PixAI tagger';
+        await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'download-waifu-models.mjs'), ['--only', 'pixai-tagger-v1.0'], job);
+        break;
+      case InstallStep.Requirements:
+      case InstallStep.Support: {
+        const pack = step === InstallStep.Requirements ? 'requirements' : 'support';
+        job.step = check ? 'Verifying selected models' : 'Installing selected models';
+        await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'download-umbra-ui-models.mjs'),
+          ['--manifest', join(sourceRoot, 'defaults', 'UmbraUI', MODEL_MANIFESTS[pack]),
+            '--profile', profiles.join(','), '--comfy-root', join(runtimeRoot, 'Tools', 'ComfyUI'),
+            '--state-file', pack === 'requirements' ? 'model-requirements.json' : 'support-models.json',
+            '--json-progress', '--cancel-stdin', ...(check ? ['--check'] : [])], job, hfToken);
+        break;
+      }
+      default: throw new Error('Unknown model installation step.');
     }
-    return;
   }
-  if (kind === 'data-forge') {
-    job.step = 'Installing WD tagger models';
-    await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'download-waifu-models.mjs'), [], job);
-    job.step = 'Installing natural-language caption models';
-    await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'download-caption-models.mjs'), [], job);
-    return;
-  }
-  if (kind === 'data-forge-pixai') {
-    // The packaged CPU bundle deliberately excludes PyTorch. PixAI needs the
-    // separate writable helper venv, including on an otherwise complete install.
-    const helperPython = join(runtimeRoot, 'Runtime', 'PythonHelpers', 'venv',
-      process.platform === 'win32' ? 'Scripts' : 'bin', process.platform === 'win32' ? 'python.exe' : 'python');
-    if (!existsSync(helperPython)) {
-      job.step = 'Preparing PixAI Python environment';
-      await runModelInstall(runtimeRoot, sourceRoot, 'python-helpers', job);
-    }
-    job.step = 'Installing PixAI Python dependencies';
-    await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'install-pixai-tagger-deps.mjs'), [], job);
-    job.step = 'Installing optional PixAI tagger';
-    await runScript(runtimeRoot, join(sourceRoot, 'scripts', 'download-waifu-models.mjs'), ['--only', 'pixai-tagger-v1.0'], job);
-    return;
-  }
-  const pack = kind === 'requirements' ? 'requirements' : 'support';
-  if (!profiles.length) return;
-  job.step = check ? 'Verifying selected models' : 'Installing selected models';
-  await runScript(
-    runtimeRoot,
-    join(sourceRoot, 'scripts', 'download-umbra-ui-models.mjs'),
-    ['--manifest', join(sourceRoot, 'defaults', 'UmbraUI', MODEL_MANIFESTS[pack]),
-      '--profile', profiles.join(','), '--comfy-root', join(runtimeRoot, 'Tools', 'ComfyUI'),
-      '--state-file', pack === 'requirements' ? 'model-requirements.json' : 'support-models.json',
-      '--json-progress', '--cancel-stdin', ...(check ? ['--check'] : [])],
-    job,
-    hfToken,
-  );
 }
 
 async function launchUmbra(runtimeRoot: string, port: number): Promise<void> {
@@ -321,13 +353,23 @@ async function main() {
     try {
       assertOnboardingPaths(runtimeRoot);
       let result: unknown;
-      if (inspection === 'onboarding') result = await inspectOnboarding(sourceRoot, runtimeRoot);
-      else if (inspection === 'dependencies') {
-        const status = inspectManagedDependencies(sourceRoot, runtimeRoot);
-        result = { success: true, ...status, frameforge: inspectFrameForge(runtimeRoot),
-          maintenanceTools: inspectToolMaintenance(runtimeRoot), sharedSupport: sharedSupportCatalog(sourceRoot),
-          repairPlans: managedWorkflowRepairPlans(status) };
-      } else throw new Error('Unknown Setup inspection.');
+      switch (inspectionKind(inspection)) {
+        case Inspection.Onboarding: result = await inspectOnboarding(sourceRoot, runtimeRoot); break;
+        case Inspection.Managed: result = await inspectManagedRequirements(sourceRoot, runtimeRoot); break;
+        case Inspection.Fizgig: await assertFizgigStopped(runtimeRoot); result = true; break;
+        case Inspection.Toolkit: await assertAIToolkitStopped(runtimeRoot); result = true; break;
+        case Inspection.Tools: result = inspectToolMaintenance(runtimeRoot); break;
+        case Inspection.Media: result = inspectMediaTools(runtimeRoot); break;
+        case Inspection.Dependencies: {
+          const status = await inspectManagedDependencies(sourceRoot, runtimeRoot);
+          const { repairEvidence: _, ...visible } = status;
+          result = { success: true, ...visible, frameforge: inspectFrameForge(runtimeRoot),
+            maintenanceTools: inspectToolMaintenance(runtimeRoot), sharedSupport: sharedSupportCatalog(sourceRoot),
+            repairPlans: managedWorkflowRepairPlans(status) };
+          break;
+        }
+        default: throw new Error('Unknown Setup inspection.');
+      }
       console.log(JSON.stringify({ success: true, result }));
     } catch (error) {
       console.log(JSON.stringify({ success: false, error: redactSetupOutput(error instanceof Error ? error.message : String(error)) }));
@@ -338,21 +380,21 @@ async function main() {
   const sessionPath = readArg('--session');
   const bootstrap = join(sourceRoot, 'launcher', 'UmbraUpdaterBootstrap.js');
   // Run outside replaceable application files so the shared app survives an update.
-  if (!sessionPath && existsSync(bootstrap) && existsSync(join(sourceRoot, 'setup', 'UmbraSetupApp.js'))) {
+  if (useBootstrap(!!sessionPath, () => existsSync(bootstrap), () => existsSync(join(sourceRoot, 'setup', 'UmbraSetupApp.js')))) {
     const child = spawn(process.execPath, [bootstrap, '--tab', readArg('--tab', 'onboarding'), ...Bun.argv.slice(2)], { cwd: runtimeRoot, windowsHide: true, stdio: 'inherit' });
     const code = await new Promise<number>((done, fail) => { child.once('error', fail); child.once('close', code => done(code ?? 1)); });
     if (code) throw new Error(`Setup bootstrap exited with code ${code}.`);
     return;
   }
   const requestedPort = Number(readArg('--port', String(DEFAULT_SETUP_PORT)));
-  const port = Number.isInteger(requestedPort) && requestedPort >= 0 && requestedPort <= 65535 ? requestedPort : DEFAULT_SETUP_PORT;
+  const port = setupPort(requestedPort, DEFAULT_SETUP_PORT);
   const token = readArg('--token') || randomUUID();
   const session = sessionPath ? JSON.parse(readFileSync(sessionPath, 'utf8')) : null;
-  if (session) {
-    if (resolve(session.runtimeRoot) !== runtimeRoot || resolve(session.sourceRoot) !== sourceRoot || session.token !== token) throw new Error('Setup and update session ownership does not match this installation.');
-  }
+  if (sessionPath) assertSession(!!session && resolve(session.runtimeRoot) === runtimeRoot,
+    !!session && resolve(session.sourceRoot) === sourceRoot, session?.token === token);
   const uiSourceRoot = resolve(readArg('--ui-source', sourceRoot));
-  const sourceFingerprint = sessionPath ? JSON.parse(readFileSync(sessionPath, 'utf8')).sourceFingerprint : '';
+  // Consult the same snapshot whose session ownership was just checked.
+  const sourceFingerprint = sessionPath ? session.sourceFingerprint : '';
   const htmlPath = join(uiSourceRoot, 'setup', 'index.html');
   if (!existsSync(htmlPath)) throw new Error(`Setup page is missing: ${htmlPath}`);
   const updateBundlePath = join(uiSourceRoot, 'updater', 'update-panel.bundle.js');
@@ -369,9 +411,10 @@ async function main() {
     .replace('<!-- UPDATE_PANEL -->', () => readFileSync(join(uiSourceRoot, 'updater', 'update-panel.html'), 'utf8'))
     .replace('/* UPDATE_STYLE */', () => readFileSync(join(uiSourceRoot, 'updater', 'update-panel.css'), 'utf8'))
     .replace('/* UPDATE_SCRIPT */', () => updatePanelScript);
+  onboardingRules();
   const jobLogs = new SetupJobLogStore(runtimeRoot);
   let activeJob = jobLogs.latest() as SetupJobState | null;
-  const startJob = (job: SetupJobState) => { attachSetupJobLog(job, jobLogs, [token]); activeJob = job; };
+  const startJob = (job: SetupJobState) => { closer.invalidate(); attachSetupJobLog(job, jobLogs, [token]); activeJob = job; };
   process.once('exit', () => jobLogs.close());
   let appLaunch: Promise<void> | null = null;
   let managedRepairState = readManagedRepairState(runtimeRoot);
@@ -379,35 +422,61 @@ async function main() {
   const umbraOrigin = () => {
     const settings = readSettings(join(runtimeRoot, 'User', 'Config', 'settings.json'));
     const servers = settings.servers as { umbra?: { port?: number } } | undefined;
-    const appPort = Number(session?.appPort || process.env.UMBRA_PORT || servers?.umbra?.port || 8212);
-    if (!Number.isInteger(appPort) || appPort < 1 || appPort > 65535) throw new Error('The Umbra Studio listener port is invalid.');
+    const appPort = setupPort(Number(session?.appPort || process.env.UMBRA_PORT || servers?.umbra?.port || 8212));
     return `http://${session?.appHost === '::1' ? '[::1]' : '127.0.0.1'}:${appPort}`;
   };
   const assertDependencyIdle = () => assertManagedDependencyRepairIdle({ runtimeRoot, origin: umbraOrigin() });
+  const inspector = createSetupInspector({ entrypoint: Bun.main, runtimeRoot, sourceRoot });
   let installationPreparing = false;
   const prepareForInstallation = async (job?: SetupJobState) => {
     if (installationPreparing) throw new Error('Another installation is preparing. Wait for it to finish.');
+    closer.invalidate();
     installationPreparing = true;
     try {
-      await assertFizgigStopped(runtimeRoot);
-      await shutdownUmbraForInstallation({ runtimeRoot, origin: umbraOrigin(), serverPid: session?.serverPid, launcherPid: session?.launcherPid,
-        onProgress: message => { if (job) { job.step = message; appendOutput(job, message); } } });
-      await assertDependencyIdle();
-      await assertAIToolkitStopped(runtimeRoot);
+      for (const step of setupSteps(Preparation.Installation)) {
+        // Idle checks can yield before shutdown. Exclude only this job's
+        // own preparation flag and live log from the ownership probe.
+        const conflict = recheckSetup(SetupRoute.Tool, Boundary.Prepare, step === SetupStep.Shutdown && needsReopen(),
+          () => installerBusy(false, activeJob?.phase === 'running' && activeJob !== job,
+            !job && jobLogs.hasLiveJobs(), updateController?.isBusy() === true), !!job && activeJob !== job, !!appLaunch);
+        if (conflict) throw new Error(conflict.error);
+        switch (step) {
+          case SetupStep.FizgigIdle: await inspector.fresh('fizgig-idle'); break;
+          case SetupStep.Shutdown:
+            await shutdownUmbraForInstallation({ runtimeRoot, origin: umbraOrigin(), serverPid: session?.serverPid, launcherPid: session?.launcherPid,
+              onProgress: message => { if (job) { job.step = message; appendOutput(job, message); } } });
+            break;
+          case SetupStep.DependencyIdle: await assertDependencyIdle(); break;
+          case SetupStep.ToolkitIdle: await inspector.fresh('aitoolkit-idle'); break;
+          default: throw new Error('Invalid installation step.');
+        }
+      }
     } finally { installationPreparing = false; }
   };
   let updateController: Awaited<ReturnType<typeof createUmbraUpdateController>> | null = null;
-  const inspector = createSetupInspector({ entrypoint: Bun.main, runtimeRoot, sourceRoot });
-  const setupBusy = () => installationPreparing || activeJob?.phase === 'running' || jobLogs.hasLiveJobs() || !!readToolMaintenance(runtimeRoot, 'comfyui') || !!readToolMaintenance(runtimeRoot, 'aitoolkit') || !!readToolMaintenance(runtimeRoot, 'fizgig');
-  const hasRunningInstaller = () => installationPreparing || activeJob?.phase === 'running' || jobLogs.hasLiveJobs() || updateController?.isBusy() === true;
-  const closeSetup = () => { inspector.close(); updateController?.close(); server.stop(true); process.exit(0); };
-  process.once('exit', () => inspector.close());
-  const snapshotNeedsReopen = () => {
-    try { return !!sourceFingerprint && sourceFingerprint !== setupSourceFingerprint(sourceRoot); }
-    catch { return true; }
+  const inspectManaged = async () => {
+    const status = await inspector.fresh<ManagedStatus>('managed');
+    if (needsReopen()) throw new Error('Close and reopen Setup after updating Umbra Studio.');
+    return status;
   };
-  const needsReopen = () => snapshotNeedsReopen() || updateController?.needsReopen() === true;
-  if (sessionPath) updateController = await createUmbraUpdateController(sessionPath, { isSetupBusy: setupBusy, needsReopen: snapshotNeedsReopen, onClose: closeSetup });
+  const freshOnboarding = () => inspector.fresh<Awaited<ReturnType<typeof inspectOnboarding>>>('onboarding');
+  const freshTools = () => inspector.fresh<ReturnType<typeof inspectToolMaintenance>>('tools');
+  const localBusy = () => installerBusy(installationPreparing, activeJob?.phase === 'running', false, false);
+  const setupBusy = () => !!appLaunch || localBusy() || jobLogs.hasLiveJobs() || !!readToolMaintenance(runtimeRoot, 'comfyui') || !!readToolMaintenance(runtimeRoot, 'aitoolkit') || !!readToolMaintenance(runtimeRoot, 'fizgig');
+  const hasRunningInstaller = () => localBusy() || installerBusy(false, false, jobLogs.hasLiveJobs(), updateController?.isBusy() === true);
+  const closeSetup = () => { inspector.close(); updateController?.close(); server.stop(true); process.exit(0); };
+  // A tool may already own a maintenance lease while the health probe
+  // is pending, before it has a job log or has started preparation.
+  let pendingTools = 0;
+  const lifecycleBusy = () => pendingTools > 0 || hasRunningInstaller();
+  const closer = setupCloser(closeSetup, lifecycleBusy, () => !!appLaunch);
+  process.once('exit', () => inspector.close());
+  const source = createSetupSourceMonitor(sourceRoot, sourceFingerprint);
+  const needsReopen = () => updateController?.needsReopen() ?? source.fresh();
+  const pollReopen = (full = false) => updateController?.pollReopen(full) ?? source.poll(full);
+  if (sessionPath) updateController = await createUmbraUpdateController(sessionPath, {
+    isSetupBusy: setupBusy, needsReopen: source.fresh, pollReopen: source.poll, onClose: closeSetup,
+  });
 
   const server = Bun.serve({
     idleTimeout: 255,
@@ -419,19 +488,29 @@ async function main() {
         || request.headers.get('x-umbra-setup-token')
         || '';
       if (suppliedToken !== token) return json({ success: false, error: 'Unauthorized setup session.' }, 403);
-      if (url.pathname.startsWith('/api/updates/')) {
+      const route = setupRoute(url.pathname, request.method);
+      if (route === SetupRoute.Updates) {
         return await updateController?.fetch(request) || json({ success: false, error: 'Open the packaged Umbra Setup launcher to manage updates.' }, 503);
       }
-      if (url.pathname !== '/api/health') {
+      // Yield before checking paths or sampling installer state.
+      const statusReopen = route === SetupRoute.Status && await pollReopen();
+      if (route !== SetupRoute.Health) {
         try { assertOnboardingPaths(runtimeRoot); }
         catch (error) { return json({ success: false, error: (error as Error).message }, 409); }
       }
-      if (needsReopen() && !['GET', 'HEAD'].includes(request.method) && !['/api/close', '/api/cancel', '/api/launch'].includes(url.pathname)) {
-        return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
-      }
+      const conflict = setupConflict(route, request.method, needsReopen, hasRunningInstaller);
+      if (conflict) return json(conflict, 409);
 
-      if (url.pathname === '/api/logs' && request.method === 'GET') return json({ success: true, jobs: jobLogs.history() });
-      if (url.pathname.startsWith('/api/logs/') && request.method === 'GET') {
+      // Capture the active slot before yielding. A completed intervening
+      // job can invalidate an inspection even when the installer is idle.
+      const observed = activeJob;
+      const recheck = (at: Boundary = Boundary.Body) => {
+        const hold = recheckSetup(route, at, needsReopen(), hasRunningInstaller, observed !== activeJob, !!appLaunch);
+        return hold ? json(hold, 409) : null;
+      };
+
+      if (route === SetupRoute.Logs) return json({ success: true, jobs: jobLogs.history() });
+      if (route === SetupRoute.Log) {
         const id = url.pathname.slice('/api/logs/'.length);
         if (!validSetupJobId(id)) return json({ success: false, error: 'Invalid setup job ID.' }, 400);
         try {
@@ -440,80 +519,90 @@ async function main() {
             : json({ success: false, error: 'Saved installer log not found.' }, 404);
         } catch (error) { return json({ success: false, error: redactSetupOutput(error instanceof Error ? error.message : String(error), [token]) }, 500); }
       }
-      if (url.pathname === '/api/health') {
-        return json({ success: true, port: server.port, runtimeRoot, sourceFingerprint, needsReopen: needsReopen() });
+      if (route === SetupRoute.Health) {
+        return json({ success: true, port: server.port, runtimeRoot, sourceFingerprint, needsReopen: await pollReopen(true) });
       }
-      if (url.pathname === '/api/models' && request.method === 'GET') {
+      if (route === SetupRoute.Models) {
         try { return json({ success: true, ...await modelSetupCatalog(sourceRoot, runtimeRoot) }); }
         catch (error) { return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500); }
       }
-      if (url.pathname === '/api/onboarding' && request.method === 'GET') {
+      if (route === SetupRoute.Onboarding) {
         try { return json(await inspector.inspect('onboarding')); }
         catch (error) { return json({ success: false, error: (error as Error).message }, 500); }
       }
-      if (url.pathname === '/api/onboarding' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
+      if (route === SetupRoute.SaveOnboarding) {
         try {
           const body = await request.json() as Record<string, unknown>;
-          if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
-          if (hasRunningInstaller()) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
-          return json({ success: true, state: updateOnboarding(sourceRoot, runtimeRoot, body) });
+          const hold = recheck();
+          if (hold) return hold;
+          closer.invalidate();
+          const state = await updateOnboarding(sourceRoot, runtimeRoot, body, () => !recheck());
+          return json({ success: true, state });
         } catch (error) { return json({ success: false, error: (error as Error).message }, 400); }
       }
-      if (url.pathname === '/api/onboarding/verify' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
+      if (route === SetupRoute.Verify) {
+        const launchHold = recheckSetup(route, Boundary.Body, false, () => false, false, !!appLaunch);
+        if (launchHold) return json(launchHold, 409);
         const state = readOnboarding(runtimeRoot);
-        if (!state.languageSaved || !state.profiles.length) return json({ success: false, error: 'Save your language and select a generation model family first.' }, 400);
+        try { validateSetup(SetupField.Verify, state.languageSaved, state.profiles.length); }
+        catch (error) { return json({ success: false, error: (error as Error).message }, 400); }
         const job: SetupJobState = { id: randomUUID(), kind: 'readiness', phase: 'running', step: 'Verifying installation', lines: [], startedAt: new Date().toISOString(), completedAt: null, error: '', cancellable: true };
         startJob(job);
         void (async () => {
-          await runModelInstall(runtimeRoot, sourceRoot, 'support', job, modelSetupSelection(sourceRoot, 'support', state.supportProfiles), true);
-          await runModelInstall(runtimeRoot, sourceRoot, 'requirements', job, modelSetupSelection(sourceRoot, 'requirements', state.profiles), true);
-          const checkpoint = await inspectOnboarding(sourceRoot, runtimeRoot);
-          job.step = 'Verifying generation checkpoint';
+          for (const step of setupSteps(Preparation.Verify)) {
+            const kind = step === SetupStep.CheckSupport ? 'support' : 'requirements';
+            const profiles = kind === 'support' ? state.supportProfiles : state.profiles;
+            await runModelInstall(runtimeRoot, sourceRoot, kind, job, modelSetupSelection(sourceRoot, kind, profiles), true);
+          }
           job.cancelInProcess = true;
+          job.step = 'Verifying generation checkpoint';
+          const checkpoint = await freshOnboarding();
           const checkpointVerification = await verifyOnboardingCheckpoint(runtimeRoot, checkpoint.selectedCheckpoint, {
             isCancelled: () => job.cancelRequested === true,
             onProgress: (bytes, totalBytes) => { job.progress = { stage: 'checking', file: checkpoint.selectedCheckpoint, bytes, totalBytes, completedFiles: 0, totalFiles: 1 }; },
           });
+          if (job.cancelRequested) throw new Error('Checkpoint verification cancelled.');
           job.cancelInProcess = false; job.cancellable = false;
           writeOnboarding(runtimeRoot, { ...readOnboarding(runtimeRoot), checkpointVerification });
           job.progress = { stage: 'verified', file: checkpoint.selectedCheckpoint, bytes: checkpointVerification.identity.size, totalBytes: checkpointVerification.identity.size, completedFiles: 1, totalFiles: 1 };
-          const result = await inspectOnboarding(sourceRoot, runtimeRoot);
-          if (result.issues.length) throw new Error(result.issues.join(' '));
+          const result = await freshOnboarding();
+          validateSetup(SetupField.Receipt, result.checkpointIntegrity, result.issues.length,
+            result.selectedCheckpoint === checkpointVerification.path, result.issues);
           writeOnboarding(runtimeRoot, { ...readOnboarding(runtimeRoot), verificationFingerprint: result.fingerprint, verifiedAt: new Date().toISOString() });
           appendOutput(job, result.qualification);
-          job.phase = 'complete'; job.step = 'Installation verified'; job.completedAt = new Date().toISOString();
-        })().catch(error => { job.phase = job.cancelRequested ? 'cancelled' : 'failed'; job.step = job.cancelRequested ? 'Verification cancelled' : 'Verification held'; job.error = (error as Error).message; job.completedAt = new Date().toISOString(); appendOutput(job, job.error); }).finally(() => { job.cancelInProcess = false; finishSetupJobLog(job); });
+          settleJob(job, Task.Verify, true);
+        })().catch(error => settleJob(job, Task.Verify, false, error))
+          .finally(() => { job.cancelInProcess = false; finishSetupJobLog(job); });
         return json({ success: true, accepted: true, job }, 202);
       }
-      if (url.pathname === '/api/dependencies' && request.method === 'GET') {
+      if (route === SetupRoute.Dependencies) {
         try {
           const status = await inspector.inspect<Record<string, unknown>>('dependencies');
           return json({ ...status, repairState: managedRepairState });
         }
         catch (error) { return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500); }
       }
-      if (url.pathname === '/api/frameforge/install' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ error: 'Finish the current installation first.' }, 409);
+      if (route === SetupRoute.FrameForge) {
         let release: (() => void) | undefined;
         try {
           release = claimToolMaintenance(runtimeRoot, 'frameforge');
           await prepareForInstallation();
+          const hold = recheck(Boundary.Prepare);
+          if (hold) { release(); return hold; }
           const job: SetupJobState = { id: randomUUID(), kind: 'managed-tools', phase: 'running', step: 'Installing Frame Forge', lines: [], startedAt: new Date().toISOString(), completedAt: null, error: '', cancellable: false };
           startJob(job);
           const unlock = release;
-          void installFrameForge(runtimeRoot, line => appendOutput(job, line), pid => trackToolMaintenanceChild(runtimeRoot, 'frameforge', pid)).then(() => {
-            job.phase = 'complete'; job.step = 'Frame Forge installation verified'; job.completedAt = new Date().toISOString();
-          }).catch(error => { job.phase = 'failed'; job.error = String(error.message || error); job.step = 'Frame Forge installation failed'; job.completedAt = new Date().toISOString(); appendOutput(job, job.error); })
+          void installFrameForge(runtimeRoot, line => appendOutput(job, line), pid => trackToolMaintenanceChild(runtimeRoot, 'frameforge', pid))
+            .then(() => settleJob(job, Task.FrameForge, true))
+            .catch(error => settleJob(job, Task.FrameForge, false, error))
             .finally(() => { finishSetupJobLog(job); unlock(); });
           return json({ success: true, accepted: true, job }, 202);
         } catch (error) { release?.(); return json({ error: String((error as Error).message) }, 409); }
       }
-      if (url.pathname === '/api/tools/action' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ success: false, error: 'Finish the current installation first.' }, 409);
+      if (route === SetupRoute.Tool) {
         const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-        if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
+        const hold = recheck();
+        if (hold) return hold;
         let args: string[];
         try { args = toolMaintenanceArgs(body.tool, body.action, body.ref); }
         catch (error) { return json({ success: false, error: String((error as Error).message) }, 400); }
@@ -521,161 +610,169 @@ async function main() {
         try {
           const release = claimToolMaintenance(runtimeRoot, String(body.tool));
           releaseMaintenance = release;
-          try {
-            const health = await inspectUmbraRuntimeHealth(runtimeRoot, Number(new URL(umbraOrigin()).port), session?.appHost);
-            if (health === 'foreign') throw new Error('The Umbra endpoint belongs to another installation or could not be verified.');
-            if (health === 'owned') {
-              const detect = await fetch(`${umbraOrigin()}/api/tools/detect`, { signal: AbortSignal.timeout(1500) }).then(response => response.json()) as any;
-              const action = detect[body.tool as string]?.activeAction;
-              if (action && action.ownerPid !== process.pid) throw new Error('Finish the active Umbra tool operation before maintenance.');
+          pendingTools++;
+          closer.invalidate();
+          const origin = umbraOrigin();
+          const health = await inspectUmbraRuntimeHealth(runtimeRoot, Number(new URL(origin).port), session?.appHost);
+          if (detectToolOwner(health)) {
+            const detection = await fetch(`${origin}/api/tools/detect`, { signal: AbortSignal.timeout(1500), redirect: 'error' })
+              .then(response => response.json()) as any;
+            const action = detection[body.tool as string]?.activeAction;
+            assertToolOwner(!!action, action?.ownerPid === process.pid);
+          }
+          // Ownership probes can race a new installer. Stop before any
+          // shutdown, then check again before accepting fresh tool state.
+          const before = recheck(Boundary.Prepare);
+          if (before) { release(); return before; }
+          for (const step of setupSteps(Preparation.Tool, body.tool)) {
+            switch (step) {
+              case SetupStep.Prepare: await prepareForInstallation(); break;
+              case SetupStep.DependencyIdle: await assertDependencyIdle(); break;
+              case SetupStep.FizgigIdle: await inspector.fresh('fizgig-idle'); break;
+              case SetupStep.ToolkitIdle: await inspector.fresh('aitoolkit-idle'); break;
+              default: throw new Error('Invalid tool preparation step.');
             }
-            if (body.tool !== 'fizgig') await prepareForInstallation();
-            if (body.tool === 'comfyui') await assertDependencyIdle();
-            else if (body.tool === 'fizgig') await assertFizgigStopped(runtimeRoot);
-            else await assertAIToolkitStopped(runtimeRoot);
-          } catch (error) { release(); throw error; }
-          if (hasRunningInstaller()) { release(); return json({ success: false, error: 'Finish the current installation first.' }, 409); }
-          const tool = inspectToolMaintenance(runtimeRoot).find(item => item.id === body.tool)!;
-          if (!['install', 'install_core', 'set_comfyui_version'].includes(String(body.action)) && !tool.installed) { release(); return json({ success: false, error: `Install ${tool.name} first.` }, 400); }
+          }
+          const prepared = recheck(Boundary.Prepare);
+          if (prepared) { release(); return prepared; }
+          const tool = (await freshTools()).find(item => item.id === body.tool)!;
+          const inspected = recheck(Boundary.Tools);
+          if (inspected) { release(); return inspected; }
+          const maintenance = maintenanceDecision(tool.installed, tool.id, String(body.action));
+          if (!maintenance) { release(); return json({ success: false, error: `Install ${tool.name} first.` }, 400); }
           const job: SetupJobState = { id: randomUUID(), kind: 'managed-tools', maintenanceTool: tool.id, phase: 'running', step: `${tool.name}: ${String(body.action).replaceAll('_', ' ')}`,
             lines: [], startedAt: new Date().toISOString(), completedAt: null, error: '', cancellable: false };
           startJob(job);
           // The wrapper selects this tool's own environment and action-specific policy.
-          void runManagedToolScript(runtimeRoot, sourceRoot, args, job)
+          void runManagedToolScript(runtimeRoot, sourceRoot, args, job, inspectManaged)
             .then(async () => {
-              if (!job.lines.includes('UMBRA_VERIFY_OK|setup-tools')) throw new Error('Tool installer verification did not complete. Review the log.');
-              if (!inspectToolMaintenance(runtimeRoot).find(item => item.id === body.tool)?.installed) throw new Error(`${tool.name} installation is missing after maintenance.`);
-              if (body.tool === 'comfyui' && ['nodes_only', 'custom_nodes', 'install'].includes(String(body.action))) {
-                const inspected = await inspectOnboarding(sourceRoot, runtimeRoot);
+              if (await verifyMaintenance(tool.name, maintenance, job.lines.includes('UMBRA_VERIFY_OK|setup-tools'),
+                async () => !!(await freshTools()).find(item => item.id === body.tool)?.installed)) {
+                const inspected = await freshOnboarding();
                 writeOnboarding(runtimeRoot, { ...readOnboarding(runtimeRoot), nodesFingerprint: inspected.nodesFingerprint });
               }
               appendOutput(job, 'Maintenance verified. Launch the tool from Umbra Studio to check runtime readiness.');
-              job.phase = 'complete'; job.step = `${tool.name} maintenance complete`; job.completedAt = new Date().toISOString();
-            }).catch(error => { job.phase = 'failed'; job.step = `${tool.name} maintenance failed`; job.error = error instanceof Error ? error.message : String(error); job.completedAt = new Date().toISOString(); appendOutput(job, job.error); }).finally(() => { finishSetupJobLog(job); release(); });
+              settleJob(job, Task.Tool, true, undefined, tool.name);
+            }).catch(error => settleJob(job, Task.Tool, false, error, tool.name))
+            .finally(() => { finishSetupJobLog(job); release(); });
           return json({ success: true, accepted: true, job }, 202);
         } catch (error) { releaseMaintenance?.(); return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 409); }
+        finally { if (releaseMaintenance) pendingTools--; }
       }
-      if (url.pathname === '/api/dependencies/action' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ success: false, error: 'Finish the current installation first.' }, 409);
+      if (route === SetupRoute.Dependency) {
         const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-        if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
+        const hold = recheck();
+        if (hold) return hold;
         try {
+          closer.invalidate();
           const target = String(body.target || '');
           const kind = String(body.kind || '');
-          const media = kind === 'media' && target === 'FFmpeg';
-          const status = inspectManagedDependencies(sourceRoot, runtimeRoot);
-          const args = media ? ['media-tools'] : kind === 'comfyui' && target === 'ComfyUI' ? ['managed-comfyui']
-            : kind === 'node' && status.features.some((feature) => feature.customNodes.some((node) => node.name === target)) ? ['comfy-node', target]
-            : null;
+          const status = await inspectManaged();
+          const changed = recheck(Boundary.Prepare);
+          if (changed) return changed;
+          const args = dependencyArgs(kind, target, kind === 'node' && status.features.some(feature => feature.customNodes.some(node => node.name === target)));
+          const media = args?.[0] === 'media-tools';
           if (!args) return json({ success: false, error: 'Choose a dependency declared by this Umbra Studio build.' }, 400);
           await prepareForInstallation();
           if (!media) await assertDependencyIdle();
-          if (hasRunningInstaller()) return json({ success: false, error: 'Finish the current installation first.' }, 409);
+          const prepared = recheck(Boundary.Prepare);
+          if (prepared) return prepared;
           const job: SetupJobState = {
             id: randomUUID(), kind: media ? 'media-tools' : 'managed-tools', phase: 'running', step: `Installing ${target}`,
             lines: [], startedAt: new Date().toISOString(), completedAt: null, error: '', cancellable: false,
           };
           startJob(job);
           void (media ? installMediaTools(runtimeRoot, (line) => appendOutput(job, line))
-            : runManagedToolScript(runtimeRoot, sourceRoot, args, job))
-            .then(() => {
-              if (media) {
-                if (!inspectMediaTools(runtimeRoot).ready) throw new Error('Media tools could not be verified. Review configured FFmpeg/ffprobe paths and retry.');
-                job.phase = 'complete'; job.step = 'FFmpeg and ffprobe verified'; job.completedAt = new Date().toISOString();
-                return;
+            : runManagedToolScript(runtimeRoot, sourceRoot, args, job, inspectManaged))
+            .then(async () => {
+              const ready = media && (await inspector.fresh<ReturnType<typeof inspectMediaTools>>('media')).ready;
+              if (verifyDependency(media, ready, job.lines.includes('UMBRA_VERIFY_OK|setup-tools')) === 'managed') {
+                verifyManagedInstall(await inspectManaged(), kind, target, false);
+                appendOutput(job, 'Managed files verified. Restart managed ComfyUI and refresh its frontend before opening the workflow. Runtime class registration remains to be checked.');
               }
-              if (!job.lines.some((line) => line === 'UMBRA_VERIFY_OK|setup-tools')) throw new Error('Managed tool installation did not complete verification. Review the log.');
-              const verified = inspectManagedDependencies(sourceRoot, runtimeRoot);
-              const requirements = kind === 'node' ? verified.features.flatMap((feature) => feature.customNodes.filter((node) => node.name === target)) : [];
-              const failed = requirements.filter((node) => !node.filesVerified || !node.pythonDependencies.verified);
-              if (kind === 'node' && (!requirements.length || failed.length)) {
-                throw new Error(`Managed ${target} verification failed. ${failed.map((node) => node.pythonDependencies.detail || node.reason || node.status).join(' ')}`);
-              }
-              if (kind === 'comfyui' && (verified.features.some(feature => feature.minimumComfyCommit && !feature.comfyCommitVerified) || !verified.comfyui.installed || (verified.comfyui.minimumRequired
-                && compareUmbraVersions(verified.comfyui.version, verified.comfyui.minimumRequired) < 0)
-                || (verified.comfyui.minimumFrontendRequired && compareUmbraVersions(verified.comfyui.frontendVersion || '0.0.0', verified.comfyui.minimumFrontendRequired) < 0))) {
-                throw new Error(`ComfyUI ${verified.comfyui.minimumRequired || 'installation'} is still required. Review the setup log.`);
-              }
-              appendOutput(job, 'Managed files verified. Restart managed ComfyUI and refresh its frontend before opening the workflow. Runtime class registration remains to be checked.');
-              job.phase = 'complete'; job.step = 'Managed tool files verified'; job.completedAt = new Date().toISOString();
+              settleJob(job, media ? Task.Media : Task.Managed, true);
             })
-            .catch((error) => {
-              job.phase = 'failed'; job.step = 'Managed tool repair failed'; job.completedAt = new Date().toISOString();
-              job.error = error instanceof Error ? error.message : String(error); appendOutput(job, job.error);
-            }).finally(() => finishSetupJobLog(job));
+            .catch(error => settleJob(job, media ? Task.Media : Task.Managed, false, error))
+            .finally(() => finishSetupJobLog(job));
           return json({ success: true, accepted: true, job }, 202);
         } catch (error) { return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500); }
       }
-      if (url.pathname === '/api/dependencies/repair' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ success: false, error: 'Finish the current installation first.' }, 409);
+      if (route === SetupRoute.Repair) {
         const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-        if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
+        const hold = recheck();
+        if (hold) return hold;
         try {
-          const plan = createManagedWorkflowRepairPlan(inspectManagedDependencies(sourceRoot, runtimeRoot), String(body.featureId || ''));
-          if (body.planId !== plan.id) return json({ success: false, error: 'Review and approve the current managed dependency plan.' }, 409);
+          closer.invalidate();
+          const plan = createManagedWorkflowRepairPlan(await inspectManaged(), String(body.featureId || ''));
+          const changed = recheck(Boundary.Prepare);
+          if (changed) return changed;
+          if (!repairDecision(plan, managedRepairState, body.planId)) return json({ success: false, error: 'Review and approve the current managed dependency plan.' }, 409);
           await prepareForInstallation();
           await assertDependencyIdle();
-          if (hasRunningInstaller()) return json({ success: false, error: 'Finish the current installation first.' }, 409);
+          const prepared = recheck(Boundary.Prepare);
+          if (prepared) return prepared;
+          assertManagedRequirementsCurrent(sourceRoot, plan.requirementsHash);
           const prior = managedRepairState;
-          const state: ManagedRepairState = prior?.planId === plan.id && prior.featureId === plan.featureId
+          const state: ManagedRepairState = prior && repairDecision(plan, prior, body.planId) === 2
             ? { ...prior, completedTargets: [...prior.completedTargets], priorVersions: { ...prior.priorVersions }, lines: [...prior.lines] }
             : { schemaVersion: 1, planId: plan.id, featureId: plan.featureId, phase: 'held', completedTargets: [], priorVersions: {}, lines: [], error: '', updatedAt: new Date().toISOString() };
           const job: SetupJobState = { id: randomUUID(), kind: 'managed-tools', phase: 'running', step: `Preparing ${plan.label}`,
             lines: [], startedAt: new Date().toISOString(), completedAt: null, error: '', cancellable: false };
           startJob(job);
           void (async () => {
-            if (plan.featureId === 'all-managed-dependencies') {
-              await runModelInstall(runtimeRoot, sourceRoot, 'python-helpers', job);
-              await runModelInstall(runtimeRoot, sourceRoot, 'data-forge-pixai', job);
-              await runModelInstall(runtimeRoot, sourceRoot, 'data-forge', job);
-              await runModelInstall(runtimeRoot, sourceRoot, 'support', job, ['core']);
-              await runModelInstall(runtimeRoot, sourceRoot, 'requirements', job, SHARED_VISION_PROFILES);
+            for (const step of setupSteps(Preparation.Repair, plan.featureId)) {
+              switch (step) {
+                case SetupStep.Helpers: await runModelInstall(runtimeRoot, sourceRoot, 'python-helpers', job); break;
+                case SetupStep.Pixai: await runModelInstall(runtimeRoot, sourceRoot, 'data-forge-pixai', job); break;
+                case SetupStep.Forge: await runModelInstall(runtimeRoot, sourceRoot, 'data-forge', job); break;
+                case SetupStep.Support: await runModelInstall(runtimeRoot, sourceRoot, 'support', job, ['core']); break;
+                case SetupStep.Requirements: await runModelInstall(runtimeRoot, sourceRoot, 'requirements', job, SHARED_VISION_PROFILES); break;
+                default: throw new Error('Invalid managed repair step.');
+              }
             }
             await runManagedWorkflowRepair(plan, state, {
             assertIdle: assertDependencyIdle, persist: persistManagedRepair,
-            inspect: () => inspectManagedDependencies(sourceRoot, runtimeRoot),
+            inspect: inspectManaged,
             install: async (step) => {
               job.step = `Installing ${step.target}`;
               job.lines = [];
               try {
-                await runManagedToolScript(runtimeRoot, sourceRoot, managedRepairStepArgs(step), job);
+                await runManagedToolScript(runtimeRoot, sourceRoot, managedRepairStepArgs(step), job, inspectManaged, plan);
                 if (!job.lines.some((line) => line === 'UMBRA_VERIFY_OK|setup-tools')) throw new Error(`${step.target} did not finish managed verification.`);
-                const verified = inspectManagedDependencies(sourceRoot, runtimeRoot);
-                if (step.kind === 'package' && !verified.backgroundCompatibility.verified) throw new Error(verified.backgroundCompatibility.detail);
-                const requirements = step.kind === 'node' ? verified.features.flatMap((feature) => feature.customNodes.filter((node) => node.name === step.target)) : [];
-                const failed = requirements.filter((node) => !node.filesVerified || !node.pythonDependencies.verified);
-                if (step.kind === 'node' && (!requirements.length || failed.length)) {
-                  throw new Error(`Managed ${step.target} verification failed. ${failed.map((node) => node.pythonDependencies.detail || node.reason || node.status).join(' ')}`);
-                }
-                if (step.kind === 'comfyui' && (verified.features.some(feature => feature.minimumComfyCommit && !feature.comfyCommitVerified) || !verified.comfyui.installed || compareUmbraVersions(verified.comfyui.version || '0.0.0', verified.comfyui.minimumRequired || '0.0.0') < 0
-                  || compareUmbraVersions(verified.comfyui.frontendVersion || '0.0.0', verified.comfyui.minimumFrontendRequired || '0.0.0') < 0)) throw new Error('The core/frontend bundle still needs repair.');
+                verifyManagedInstall(await inspectManaged(), step.kind, step.target, true);
               } finally { state.lines.push(...job.lines.slice(-20)); }
             },
             });
-          })().then(() => { job.phase = 'complete'; job.step = 'Restart required; runtime preflight pending'; job.completedAt = new Date().toISOString(); })
-            .catch((error) => { job.phase = 'failed'; job.step = 'Managed repair held'; job.error = error instanceof Error ? error.message : String(error); job.completedAt = new Date().toISOString(); appendOutput(job, job.error); }).finally(() => finishSetupJobLog(job));
+          })().then(() => settleJob(job, Task.Repair, true))
+            .catch(error => settleJob(job, Task.Repair, false, error))
+            .finally(() => finishSetupJobLog(job));
           return json({ success: true, accepted: true, job, repairState: state }, 202);
         } catch (error) { return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 409); }
       }
-      if (url.pathname === '/api/dependencies/preflight' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ success: false, error: 'Finish the current installation before refreshing readiness.' }, 409);
+      if (route === SetupRoute.Preflight) {
         try {
           const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-          if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
-          const status = inspectManagedDependencies(sourceRoot, runtimeRoot);
+          const hold = recheck();
+          if (hold) return hold;
+          const status = await inspectManaged();
+          const changed = recheck(Boundary.Prepare);
+          if (changed) return changed;
           const plan = createManagedWorkflowRepairPlan(status, String(body.featureId || ''));
           const issues = await preflightManagedWorkflowRepair(plan, status, umbraOrigin());
-          if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
-          if (managedRepairState?.planId === plan.id) await persistManagedRepair({ ...managedRepairState, phase: issues.length ? 'preflight-held' : 'preflight-passed', error: issues.join(' '), updatedAt: new Date().toISOString() });
+          const prepared = recheck(Boundary.Prepare);
+          if (prepared) return prepared;
+          const phase = preflightPhase(plan, managedRepairState, issues.length);
+          if (phase && managedRepairState) await persistManagedRepair({ ...managedRepairState, phase, error: issues.join(' '), updatedAt: new Date().toISOString() });
           return json({ success: true, ready: issues.length === 0, issues, qualification: 'Installed files and owned runtime classes only. Refresh/import the native workflow; frontend hooks, GPU execution and quality remain unqualified. Queue Resume is explicit.' });
         } catch (error) { return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 409); }
       }
-      if (url.pathname === '/api/cancel' && request.method === 'POST') {
-        if (!activeJob || activeJob.phase !== 'running' || !activeJob.cancellable) return json({ success: false, error: 'No cancellable download is running.' }, 409);
+      if (route === SetupRoute.Cancel) {
         const job = activeJob;
-        if (job.cancelInProcess) { job.cancelRequested = true; return json({ success: true }); }
-        const child = jobChildren.get(job.id);
-        if (!child?.stdin?.writable) return json({ success: false, error: 'Installer is finishing. Try again shortly.' }, 409);
+        const child = job && jobChildren.get(job.id);
+        const channel = job ? cancelChannel(job, child?.stdin?.writable) : 0;
+        if (!job || !channel) return json({ success: false, error: 'No cancellable download is running.' }, 409);
+        if (channel === 1) { job.cancelRequested = true; return json({ success: true }); }
+        if (channel !== 2 || !child?.stdin?.writable) return json({ success: false, error: 'Installer is finishing. Try again shortly.' }, 409);
         try {
           await new Promise<void>((resolveWrite, rejectWrite) => {
             child.stdin!.write('q', (error) => error ? rejectWrite(error) : resolveWrite());
@@ -687,56 +784,47 @@ async function main() {
         job.cancelRequested = true;
         return json({ success: true });
       }
-      if (url.pathname === '/api/status' && request.method === 'GET') {
+      if (route === SetupRoute.Status) {
         const settingsPath = join(runtimeRoot, 'User', 'Config', 'settings.json');
         let language = 'en';
         try {
           const settings = readSettings(settingsPath);
           const app = settings.app as Record<string, unknown> | undefined;
           const configured = String(app?.['ui.language'] || '');
-          if (SUPPORTED_LANGUAGES.has(configured)) language = configured;
+          if (validLanguage(configured)) language = configured;
         } catch {
           // The save endpoint reports malformed settings without blocking this page.
         }
-        return json({ success: true, language, job: activeJob, savedLogs: jobLogs.history(), busy: hasRunningInstaller(), needsReopen: needsReopen() });
+        return json({ success: true, language, job: activeJob, savedLogs: jobLogs.history(), busy: hasRunningInstaller(), needsReopen: statusReopen });
       }
-      if (url.pathname === '/api/language' && request.method === 'POST') {
-        if (hasRunningInstaller()) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
+      if (route === SetupRoute.Language) {
         try {
           const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-          if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
+          const hold = recheck();
+          if (hold) return hold;
           return json({ success: true, language: saveSetupLanguage(runtimeRoot, body.language) });
         } catch (error) {
           return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 400);
         }
       }
-      if (url.pathname === '/api/install' && request.method === 'POST') {
-        if (hasRunningInstaller()) {
-          return json({ success: false, error: 'A model installation is already running.' }, 409);
-        }
+      if (route === SetupRoute.Install) {
         const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-        if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup after updating Umbra Studio.' }, 409);
-        if (!body || typeof body !== 'object' || Array.isArray(body)) {
-          return json({ success: false, error: 'Model installation requires a settings object.' }, 400);
-        }
-        const kind = String(body.kind || '') as SetupJobKind;
-        if (!['data-forge', 'data-forge-pixai', 'umbra-ui', 'requirements', 'support', 'python-helpers'].includes(kind)) {
-          return json({ success: false, error: 'Choose a supported model pack.' }, 400);
-        }
+        const hold = recheck();
+        if (hold) return hold;
+        const kind = String(body?.kind || '') as SetupJobKind;
+        const check = modelCheck(body?.check);
         let profiles: string[] = ['core'];
+        let cancellable: boolean;
         try {
-          if (kind === 'requirements' || kind === 'support') {
-            profiles = modelSetupSelection(sourceRoot, kind as ModelSetupPack, body.profiles);
-            const manifest = readModelSetupManifest(sourceRoot, kind as ModelSetupPack);
-            if (!manifest.models.some(model => model.installPolicy === 'automatic' && model.files.length && model.profiles.some(profile => profiles.includes(profile)))) throw new Error('This family has no automatic model downloads. Open Model Manager to import its checkpoint.');
+          const pack = modelSelection(body, kind);
+          let automatic = false;
+          if (pack) {
+            profiles = modelSetupSelection(sourceRoot, pack, body.profiles);
+            const manifest = readModelSetupManifest(sourceRoot, pack);
+            automatic = manifest.models.some(model => classifyModel(ModelView.Install, model, profiles));
           }
-          if (body.hfToken !== undefined && (typeof body.hfToken !== 'string' || body.hfToken.length > 512 || /[\r\n]/.test(body.hfToken))) throw new Error('Invalid Hugging Face token.');
-          if (['data-forge', 'data-forge-pixai', 'python-helpers'].includes(kind) && body.check) throw new Error('This installer verifies its dependencies during installation.');
+          cancellable = admitSetup(kind, automatic, body.hfToken, body.check);
         } catch (error) { return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 400); }
-        // Reading the request body yields; another installer may now own the slot.
-        if (hasRunningInstaller()) {
-          return json({ success: false, error: 'A model installation is already running.' }, 409);
-        }
         const job: SetupJobState = {
           id: randomUUID(),
           kind,
@@ -746,72 +834,55 @@ async function main() {
           startedAt: new Date().toISOString(),
           completedAt: null,
           error: '',
-          cancellable: kind !== 'data-forge' && kind !== 'data-forge-pixai' && kind !== 'python-helpers',
+          cancellable,
         };
         startJob(job);
         jobLogs.addSecrets(job, [String(body.hfToken || '')]);
-        void (body.check === true ? Promise.resolve() : prepareForInstallation(job))
-          .then(() => runModelInstall(runtimeRoot, sourceRoot, kind, job, profiles, body.check === true, String(body.hfToken || '').trim()))
-          .then(() => {
-            job.phase = 'complete';
-            job.step = 'Installation complete';
-            job.completedAt = new Date().toISOString();
-          })
-          .catch((error) => {
-            job.phase = job.cancelRequested ? 'cancelled' : 'failed';
-            job.step = job.cancelRequested ? 'Installation cancelled' : 'Installation failed';
-            job.completedAt = new Date().toISOString();
-            job.error = error instanceof Error ? error.message : String(error);
-            appendOutput(job, job.error);
-          }).finally(() => finishSetupJobLog(job));
+        void (check ? Promise.resolve() : prepareForInstallation(job))
+          .then(() => runModelInstall(runtimeRoot, sourceRoot, kind, job, profiles, check, String(body.hfToken || '').trim()))
+          .then(() => settleJob(job, Task.Install, true))
+          .catch(error => settleJob(job, Task.Install, false, error))
+          .finally(() => finishSetupJobLog(job));
         return json({ success: true, accepted: true, job }, 202);
       }
-      if (url.pathname === '/api/launch' && request.method === 'POST') {
-        if (hasRunningInstaller()) {
-          return json({ success: false, error: 'Wait for the model installer to finish.' }, 409);
-        }
+      if (route === SetupRoute.Launch) {
         try {
           const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-          if (body.destination !== undefined && body.destination !== 'models') return json({ success: false, error: 'Choose a supported launch destination.' }, 400);
-          if (hasRunningInstaller()) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
-          const destination = body.destination === 'models';
+          const action = launchStep(body.destination, lifecycleBusy, !!appLaunch, false, activeJob === observed);
+          if (action === Launch.Invalid) return json({ success: false, error: 'Choose a supported launch destination.' }, 400);
+          if (action === Launch.Wait) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
           const origin = umbraOrigin();
           const target = new URL(origin);
-          if (!appLaunch) {
+          closer.invalidate();
+          if (action === Launch.Begin) {
             appLaunch = ensureUmbraRuntimeReady({
               runtimeRoot, port: Number(target.port), host: target.hostname === '[::1]' ? '::1' : '127.0.0.1',
               launch: () => {
-                if (hasRunningInstaller()) throw new Error('Wait for the current operation to finish.');
+                if (lifecycleBusy()) throw new Error('Wait for the current operation to finish.');
                 return launchUmbra(runtimeRoot, Number(target.port));
               },
             });
           }
-          const pending = appLaunch;
+          const pending = appLaunch!;
           try { await pending; } finally { if (appLaunch === pending) appLaunch = null; }
-          if (hasRunningInstaller()) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
-          if (destination) {
+          const result = launchStep(body.destination, lifecycleBusy, !!appLaunch, true, activeJob === observed);
+          if (result === Launch.Wait) return json({ success: false, error: 'Wait for the current operation to finish.' }, 409);
+          if (result === Launch.Models) {
             const destinationUrl = `${origin}/?umbraSetup=models`;
             openBrowser(destinationUrl);
             return json({ success: true, origin, destinationUrl });
           }
-          setTimeout(() => {
-            closeSetup();
-          }, 750);
+          closer.defer(750);
           return json({ success: true });
         } catch (error) {
           return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500);
         }
       }
-      if (url.pathname === '/api/close' && request.method === 'POST') {
-        if (hasRunningInstaller()) {
-          return json({ success: false, error: 'Wait for the model installer to finish.' }, 409);
-        }
-        setTimeout(() => {
-          closeSetup();
-        }, 200);
+      if (route === SetupRoute.Close) {
+        closer.defer(200);
         return json({ success: true });
       }
-      if (url.pathname === '/' || url.pathname === '/index.html') {
+      if (setupDocument(url.pathname)) {
         return new Response(html, {
           headers: {
             'Content-Type': 'text/html; charset=utf-8',
@@ -825,7 +896,7 @@ async function main() {
     },
   });
 
-  const setupUrl = `http://127.0.0.1:${server.port}/?token=${encodeURIComponent(token)}&tab=${['models', 'tools', 'updates'].includes(readArg('--tab')) ? readArg('--tab') : 'general'}&pack=${encodeURIComponent(readArg('--pack', 'requirements'))}`;
+  const setupUrl = `http://127.0.0.1:${server.port}/?token=${encodeURIComponent(token)}&tab=${initialTab(readArg('--tab'))}&pack=${encodeURIComponent(readArg('--pack', 'requirements'))}`;
   const retiredUpdater = cleanupLegacyUmbraUpdater(runtimeRoot);
   if (retiredUpdater.removed.length) console.log('[UmbraSetup] Removed retired Umbra Updater application files.');
   for (const warning of retiredUpdater.warnings) console.warn(`[UmbraSetup] ${warning}`);

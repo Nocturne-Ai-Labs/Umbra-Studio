@@ -1,0 +1,72 @@
+namespace umbra
+
+// Keep existing gallery keys, remap imported tag IDs by name, and never
+// drop a deprecated table while opening a user's collection.
+priv fn editor_schema(db: u64) needs { Sql } fails { DbError } {
+    execute(db, "CREATE TABLE IF NOT EXISTS custom_order ( folder_path TEXT NOT NULL, image_id TEXT NOT NULL, position INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (folder_path, image_id) )")?
+    execute(db, "CREATE INDEX IF NOT EXISTS idx_custom_order_folder ON custom_order(folder_path, position)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS presets ( id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, category TEXT DEFAULT 'custom', adjustments TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL )")?
+    execute(db, "CREATE TABLE IF NOT EXISTS editor_tags ( id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, color TEXT DEFAULT '' )")?
+    if scalar(db, "SELECT 1 FROM pragma_table_info('editor_tags') WHERE name='color'")? != "1" {
+        execute(db, "ALTER TABLE editor_tags ADD COLUMN color TEXT DEFAULT ''")?
+    }
+    execute(db, "CREATE TABLE IF NOT EXISTS editor_image_tags ( image_path TEXT NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY (image_path, tag_id), FOREIGN KEY (tag_id) REFERENCES editor_tags(id) ON DELETE CASCADE )")?
+    execute(db, "CREATE INDEX IF NOT EXISTS idx_editor_image_tags_path ON editor_image_tags(image_path)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS editor_config ( key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')) )")?
+    execute(db, "CREATE TABLE IF NOT EXISTS editor_adjustments ( path TEXT PRIMARY KEY, sidecar_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL )")?
+    execute(db, "CREATE TABLE IF NOT EXISTS editor_db_meta ( key TEXT PRIMARY KEY, value TEXT NOT NULL )")?
+    execute(db, "SELECT folder_path,image_id,position,updated_at FROM custom_order LIMIT 0")?
+    execute(db, "SELECT id,name,category,adjustments,created_at,updated_at FROM presets LIMIT 0")?
+    execute(db, "SELECT id,name,color FROM editor_tags LIMIT 0")?
+    execute(db, "SELECT image_path,tag_id FROM editor_image_tags LIMIT 0")?
+    execute(db, "SELECT key,value,updated_at FROM editor_config LIMIT 0")?
+    execute(db, "SELECT path,sidecar_json,created_at,updated_at FROM editor_adjustments LIMIT 0")?
+}
+
+priv const LEGACY_EDITOR: str = "legacy-editor-db-migrated-to-gallerydb"
+
+priv fn has_legacy_table(db: u64, table: str) -> bool needs { Sql } fails { DbError } {
+    scalar(db, "SELECT 1 FROM old.sqlite_schema WHERE type='table' AND name=?", table)? == "1"
+}
+
+priv fn copy_editor(db: u64) needs { Sql } fails { DbError } {
+    // Older releases did not all have the same optional tables. Missing
+    // columns in an existing table are an error, not a completed migration.
+    if has_legacy_table(db, "custom_order")? {
+        execute(db, "INSERT INTO main.custom_order(folder_path,image_id,position,updated_at) SELECT folder_path,image_id,position,updated_at FROM old.custom_order WHERE 1 ON CONFLICT(folder_path,image_id) DO NOTHING")?
+    }
+    if has_legacy_table(db, "presets")? {
+        execute(db, "INSERT INTO main.presets(name,category,adjustments,created_at,updated_at) SELECT name,category,adjustments,created_at,updated_at FROM old.presets WHERE 1 ON CONFLICT(name) DO NOTHING")?
+    }
+    if has_legacy_table(db, "tags")? {
+        execute(db, "INSERT INTO main.editor_tags(name,color) SELECT name,color FROM old.tags WHERE 1 ON CONFLICT(name) DO NOTHING")?
+    }
+    if has_legacy_table(db, "image_tags")? {
+        if scalar(db, "SELECT 1 FROM old.image_tags t LEFT JOIN old.tags s ON t.tag_id=s.id WHERE s.name IS NULL LIMIT 1")? == "1" {
+            fail DbError { code: 19 }
+        }
+        execute(db, "INSERT INTO main.editor_image_tags(image_path,tag_id) SELECT t.image_path,n.id FROM old.image_tags t JOIN old.tags s ON t.tag_id=s.id JOIN main.editor_tags n ON s.name=n.name WHERE 1 ON CONFLICT(image_path,tag_id) DO NOTHING")?
+    }
+    if has_legacy_table(db, "editor_config")? {
+        execute(db, "INSERT INTO main.editor_config(key,value,updated_at) SELECT key,value,updated_at FROM old.editor_config WHERE 1 ON CONFLICT(key) DO NOTHING")?
+    }
+    if has_legacy_table(db, "editor_adjustments")? {
+        execute(db, "INSERT INTO main.editor_adjustments(path,sidecar_json,created_at,updated_at) SELECT path,sidecar_json,created_at,updated_at FROM old.editor_adjustments WHERE 1 ON CONFLICT(path) DO NOTHING")?
+    }
+    execute(db, "INSERT OR REPLACE INTO main.editor_db_meta(key,value) VALUES(?,'1')", LEGACY_EDITOR)?
+}
+
+priv fn import_editor(db: u64, directory: str) needs { Sql, std.sys.Fs } fails { DbError, std.sys.IoError } {
+    let ready = installed(db, "editor-v1")?
+    if !ready { editor_schema(db)? }
+    // The primary key starts with image_path. Tag deletion and its foreign
+    // key check otherwise scan every image's tags while holding the writer.
+    execute(db, "CREATE INDEX IF NOT EXISTS idx_editor_image_tags_tag ON editor_image_tags(tag_id)")?
+    if ready { return }
+    if scalar(db, "SELECT value FROM editor_db_meta WHERE key=?", LEGACY_EDITOR)? == "1" {
+        // A previously imported copy may be out of date or missing.
+        execute(db, "INSERT OR IGNORE INTO studio_migrations(name,completed_at) VALUES('editor-v1',unixepoch())")?
+        return
+    }
+    import_source(db, std.path.join(directory, "EditorDb.db"), "editor-v1")?
+}

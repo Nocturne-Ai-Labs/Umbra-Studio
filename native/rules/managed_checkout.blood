@@ -1,0 +1,323 @@
+namespace rules
+
+// Reviewed Comfy core repair. The caller holds the repository, immutable
+// object names and fixed Git arguments. Decisions use observations only.
+// Phase numbers match Step in setup/ManagedComfyCore.ts:
+// 1..5 root, clean, HEAD, pins, installed coverage
+// 6..12 fetch, stable, fetch pins, coverage, shallow, deepen, retry
+// 13..18 candidate, advance, version, ancestry, official tag, confirm
+// 19..23 recheck root/clean/HEAD, checkout, verify
+// 24..26 updated, unchanged, retain (recheck first)
+// Negative outcomes are terminal refusals. Flags in bit order: sufficient,
+// valid minimum, tag-shaped installed version, pinned, retaining current.
+@export("managedCheckoutStep")
+pub fn managed_checkout_step(done: u32, flags: u32, result: u32, more: u32) -> i32 {
+    let ok = result == 1
+    let sufficient = flags & 1 != 0
+    let pins = flags & 8 != 0
+    if done == 0 { return 1 }
+    if done == 1 || done == 19 { return if ok { (done+1).to_i32() } else { -1 } }
+    if done == 2 || done == 20 { return if ok { (done+1).to_i32() } else { -2 } }
+    if done == 3 { return if ok { 4 } else { -3 } }
+    if done == 4 {
+        if !ok { return -4 }
+        if sufficient { return if pins { 5 } else { 26 } }
+        return if flags & 2 != 0 { 6 } else { -5 }
+    }
+    if done == 5 {
+        if ok { return 26 }
+        return if flags & 2 != 0 { 6 } else { -5 }
+    }
+    if done == 6 { return 7 }
+    if done == 7 {
+        if !ok { return -3 }
+        return if pins { 8 } else { 13 }
+    }
+    if done == 8 { return 9 }
+    // A truncated ancestry graph is insufficient evidence for switching
+    // a customized branch. Deepen once, then retry the installed revision.
+    if done == 9 && !ok { return 10 }
+    if done == 10 && ok { return 11 }
+    if done >= 9 && done <= 11 { return if sufficient { 12 } else { 13 } }
+    if (done == 12 || done == 13) && result == 2 { return -12 }
+    if done == 12 { return if ok { 26 } else { 13 } }
+    if done == 13 {
+        if !ok { return if more != 0 { 14 } else { -6 } }
+        return if pins { 15 } else { 16 }
+    }
+    if done == 14 { return 13 }
+    // Both floors (installed and reviewed) must pass on the same version.
+    if done == 15 { return if result == 3 { 16 } else { -7 } }
+    if done == 16 {
+        if ok { return 19 }
+        // Only an actual negative ancestry result permits the official
+        // backport exception. Failure to run the probe is not evidence.
+        return if result == 0 && flags & 4 != 0 { 17 } else { -8 }
+    }
+    if done == 17 { return 18 }
+    if done == 18 { return if ok { 19 } else { -8 } }
+    if done == 21 {
+        if !ok { return -9 }
+        return if flags & 16 != 0 { 25 } else { 22 }
+    }
+    if done == 22 { return 23 }
+    if done == 23 { return if ok { 24 } else { -10 } }
+    if done == 26 { return 19 }
+    -11
+}
+
+// Validate the whole ordered set of full lowercase object IDs in one
+// observation. For the candidate metadata, return the original UTF-16
+// range of __version__ without interpreting Python code.
+@export("managedCheckoutPins")
+pub fn managed_checkout_pins(mode: u32, value: [u16], mut span: [u32]) -> u32 {
+    if mode == 0 {
+        if value.len() % 40 != 0 { return 0 }
+        for c in value {
+            if !rel_digit(c) && (c < 97 || c > 102) { return 0 }
+        }
+        return 1
+    }
+    // Source.CorePython (1), CoreToml (2), NodePython (5).
+    if (mode != 1 && mode != 2 && mode != 5) || span.len() < 2 { return 0 }
+    let n = value.len()
+    for i in 0..n {
+        let p = i
+        if mode == 2 {
+            if value[i] != 118 || (i != 0 && value[i-1] != 10 && !requirement_break(value[i-1])) { continue }
+            if !boot_path(value[i..n], "version", true) { continue }
+            p += 7
+        } else {
+            if value[i] != 95 || !boot_path(value[i..n], "__version__", true) { continue }
+            p += 11
+        }
+        while p < n && migration_trim(value[p]) { p += 1 }
+        if p == n || value[p] != 61 { continue }
+        p += 1
+        while p < n && migration_trim(value[p]) { p += 1 }
+        if p == n || (value[p] != 34 && value[p] != 39) { continue }
+        p += 1
+        let start = p
+        let dots = 0u32
+        let digit = false
+        while p < n {
+            let c = value[p]
+            if rel_digit(c) { digit = true }
+            else if c == 46 && digit && dots < 2 { dots += 1; digit = false }
+            else { break }
+            p += 1
+        }
+        if !digit || dots != 2 { continue }
+        if mode == 5 {
+            while p < n {
+                let c = value[p]
+                if !rel_digit(c) && !requirement_alpha(c) && c != 46 && c != 43 && c != 45 { break }
+                p += 1
+            }
+        }
+        if p < n && (value[p] == 34 || value[p] == 39) {
+            span[0] = start.to_u32()
+            span[1] = p.to_u32()
+            return 1
+        }
+    }
+    0
+}
+
+priv fn requirement_alpha(c: u16) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+@export("managedLocalPath")
+pub fn managed_local_path(text: [u16]) -> u32 {
+    let n = text.len()
+    // Windows also interprets mixed leading separators as a remote share.
+    let share = n >= 2 && update_slash(text[0]) && update_slash(text[1])
+    let drive = n >= 3 && requirement_alpha(text[0]) && text[1] == 58 && update_slash(text[2])
+    let possible = n > 0 && requirement_alpha(text[0])
+    let scheme = false
+    let unsafe_input = share
+    for i in 0..n {
+        let c = text[i]
+        if c == 36 && i+1 < n && text[i+1] == 123 { unsafe_input = true }
+        if possible {
+            if c == 58 { scheme = true; possible = false }
+            else if !requirement_alpha(c) && !rel_digit(c) && c != 43 && c != 45 && c != 46 { possible = false }
+        }
+    }
+    managed_inspection(2, if unsafe_input { 1.0 } else { 0.0 }, if scheme { 1.0 } else { 0.0 },
+        if drive { 1.0 } else { 0.0 }, if boot_path(text, "file:", true) { 1.0 } else { 0.0 })
+}
+
+// Mirrors ECMAScript '.' in trailing comments and quoted include paths.
+// LF has already been split out. Bare CR, LS and PS may remain in a line.
+priv fn requirement_break(c: u16) -> bool { c == 13 || c == 8232 || c == 8233 }
+
+// Remove only complete hash options. A failed match consumes no text.
+// Scan each whitespace run once, including on malformed long lines.
+priv fn requirement_hashes(mut text: [u16], start: u64, end: u64) -> u64 {
+    let write = start
+    let read = start
+    while read < end {
+        let first = read
+        while read < end && migration_trim(text[read]) { read += 1 }
+        if first < read && read+6 < end && boot_path(text[read..end], "--hash", true) {
+            let arg = read + 6
+            if text[arg] == 61 || migration_trim(text[arg]) {
+                if text[arg] == 61 { arg += 1 }
+                else { while arg < end && migration_trim(text[arg]) { arg += 1 } }
+                if arg < end && !migration_trim(text[arg]) {
+                    while arg < end && !migration_trim(text[arg]) { arg += 1 }
+                    read = arg
+                    continue
+                }
+            }
+        }
+        while read < end && !migration_trim(text[read]) { read += 1 }
+        if first == write { write = read }
+        else { for i in first..read { text[write] = text[i]; write += 1 } }
+    }
+    write
+}
+
+priv fn requirement_end(text: [u16], start: u64, until: u64) -> u64 {
+    let end = until
+    let i = end
+    while i > start {
+        i -= 1
+        if requirement_break(text[i]) { break }
+        if text[i] == 35 && i > start && migration_trim(text[i-1]) { end = i }
+    }
+    while start < end && migration_trim(text[end-1]) { end -= 1 }
+    end
+}
+
+// DaSiWa probe declarations are physical lines. Keep option text, hashes
+// and backslashes literal. Slot zero carries the next line offset, followed
+// by half-open UTF-16 spans. A comment-only page can consume the whole input.
+@export("managedSpecialRequirements")
+pub fn managed_special_requirements(text: [u16], mut rows: [u32]) -> u32 {
+    if rows.len() < 3 { return 0 }
+    let cursor = rows[0].to_u64()
+    if cursor > text.len() { return 0 }
+    let row = 1u64
+    while cursor < text.len() && row + 2 <= rows.len() {
+        let start = cursor
+        while cursor < text.len() && text[cursor] != 10 { cursor += 1 }
+        let until = cursor
+        if cursor < text.len() {
+            if until > start && text[until-1] == 13 { until -= 1 }
+            cursor += 1
+        }
+        let end = requirement_end(text, start, until)
+        while start < end && migration_trim(text[start]) { start += 1 }
+        if start == end || text[start] == 35 { continue }
+        rows[row] = start.to_u32()
+        rows[row+1] = end.to_u32()
+        row += 2
+    }
+    rows[0] = cursor.to_u32()
+    row.to_u32()
+}
+
+priv fn requirement_record(mut text: [u16], mut prefix: [u8], mut rows: [u32], row: u64, at: u64, until: u64) {
+    let start = at
+    let end = requirement_end(text, start, until)
+    while start < end && migration_trim(text[start]) { start += 1 }
+    let len = if end-start > 32 { 32u64 } else { end-start }
+    for j in 0..len {
+        let c = text[start+j]
+        prefix[j] = if migration_trim(c) { 32 } else if c > 127 { 255 } else { c.to_u8() }
+    }
+    let kind = requirement_kind(prefix[0..len], 0)
+    if kind == 1 { end = requirement_hashes(mut text, start, end) }
+    if kind >= 3 && kind <= 6 {
+        start += if kind == 5 { 13u64 } else if kind == 6 { 12u64 } else { 2u64 }
+        if kind >= 5 && start < end && text[start] == 61 { start += 1 }
+        while start < end && migration_trim(text[start]) { start += 1 }
+        if start+2 <= end && (text[start] == 34 || text[start] == 39) && text[end-1] == text[start] {
+            let quoted = for j in start+1..end-1 { if requirement_break(text[j]) { break false } } else { true }
+            if quoted { start += 1; end -= 1 }
+        }
+    }
+    rows[row] = kind
+    rows[row+1] = start.to_u32()
+    rows[row+2] = (end-start).to_u32()
+}
+
+// A row for *every* logical line, including the final empty line, preserves
+// the depth-first include/error order and aggregate inspection limit. Allow
+// one extra sentinel row so the host can stop at precisely the limit.
+@export("managedRequirementPage")
+pub fn managed_requirement_page(mut text: [u16], mut prefix: [u8], mut rows: [u32]) -> u32 {
+    if prefix.len() < 32 || rows.len() < 3 { return 0 }
+    let n = text.len()
+    let start = 0u64
+    let write = 0u64
+    let read = 0u64
+    let row = 0u64
+    while read < n {
+        let c = text[read]
+        read += 1
+        if c == 92 && read < n {
+            if text[read] == 10 { read += 1; continue }
+            if text[read] == 13 && read+1 < n && text[read+1] == 10 { read += 2; continue }
+        }
+        if c == 10 {
+            if write > start && text[write-1] == 13 { write -= 1 }
+            requirement_record(mut text, mut prefix, mut rows, row, start, write)
+            start = write
+            row += 3
+            if row >= 30003 { return 10001 }
+            if row+3 > rows.len() { return 0 }
+        } else { text[write] = c; write += 1 }
+    }
+    requirement_record(mut text, mut prefix, mut rows, row, start, write)
+    (row/3+1).to_u32()
+}
+
+test "managed checkout protects custom history and once-only deepening" {
+    assert managed_checkout_step(4, 1, 1, 0) == 26
+    assert managed_checkout_step(9, 8, 0, 0) == 10
+    assert managed_checkout_step(10, 8, 1, 0) == 11
+    assert managed_checkout_step(11, 9, 1, 0) == 12
+    assert managed_checkout_step(13, 8, 0, 1) == 14
+    assert managed_checkout_step(13, 8, 0, 0) == -6
+    assert managed_checkout_step(13, 8, 2, 1) == -12
+    assert managed_checkout_step(15, 8, 1, 0) == -7
+    assert managed_checkout_step(15, 8, 2, 0) == -7
+    assert managed_checkout_step(15, 8, 3, 0) == 16
+    assert managed_checkout_step(16, 4, 0, 0) == 17
+    assert managed_checkout_step(16, 4, 2, 0) == -8
+    assert managed_checkout_step(18, 4, 0, 0) == -8
+    assert managed_checkout_step(21, 4, 0, 0) == -9
+    assert managed_checkout_step(23, 4, 0, 0) == -10
+}
+
+test "managed checkout batches local directives and reviewed pins" {
+    let file: [u16; 9] = [102,105,108,101,58,114,111,111,116]
+    let share: [u16; 6] = [47,92,104,111,115,116]
+    let env: [u16; 8] = [112,36,123,114,111,111,116,125]
+    assert managed_local_path(file) == 2
+    assert managed_local_path(share) == 1
+    assert managed_local_path(env) == 1
+    let pins: [u16; 40] = [97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97,97]
+    let code: [u16; 21] = [95,95,118,101,114,115,105,111,110,95,95,32,61,32,39,50,46,48,46,52,39]
+    let span: [u32; 2] = [0,0]
+    assert managed_checkout_pins(0, pins, mut span) == 1
+    assert managed_checkout_pins(1, code, mut span) == 1
+    assert span[0] == 15 && span[1] == 20
+    let special: [u16; 13] = [35,10,32,97,32,35,98,13,10,45,99,32,120]
+    let offsets: [u32; 3] = [0,0,0]
+    assert managed_special_requirements(special, mut offsets) == 3
+    assert offsets[0] == 9 && offsets[1] == 3 && offsets[2] == 4
+    assert managed_special_requirements(special, mut offsets) == 3
+    assert offsets[0] == 13 && offsets[1] == 9 && offsets[2] == 13
+    let page: [u16; 26] = [97,92,13,10,98,32,45,45,104,97,115,104,61,99,32,35,32,120,10,45,99,32,34,122,34,10]
+    let prefix: [u8; 32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let rows: [u32; 9] = [0,0,0,0,0,0,0,0,0]
+    assert managed_requirement_page(mut page, mut prefix, mut rows) == 3
+    assert rows[0] == 1 && rows[2] == 2 && page[1] == 98
+    assert rows[3] == 4 && rows[5] == 1 && page[rows[4].to_u64()] == 122
+    assert rows[6] == 0 && rows[8] == 0
+}

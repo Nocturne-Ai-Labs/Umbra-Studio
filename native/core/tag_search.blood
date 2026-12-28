@@ -1,0 +1,471 @@
+namespace umbra
+
+// Data Forge reads a single CSV snapshot into this process. Only the
+// classifier definitions, query pages and exceptional case folds cross
+// the session boundary. The host never holds a second catalog.
+priv const SEARCH_BATCH: u64 = 512
+
+@derive(std.Json)
+priv struct TagRule {
+    mask: u64
+    categories: Vec<f64>
+    exact: Vec<str>
+    prefixes: Vec<str>
+    suffixes: Vec<str>
+    fragments: Vec<str>
+}
+
+@derive(std.Json)
+priv struct TagSearchRequest {
+    action: str
+    version: str
+    path: str = ""
+    ids: Vec<str> = []
+    rules: Vec<TagRule> = []
+    explicitMask: u64 = 0
+    offset: u64 = 0
+    keys: Vec<str> = []
+    order: Vec<Vec<u64>> = []
+    total: u64 = 0
+    query: str = ""
+    category: f64 = -1.0
+    mask: u64 = 0
+    includeExplicit: bool = true
+    limit: u64 = 20
+    forge: ForgeRequest = ForgeRequest {}
+}
+
+priv struct SearchTag {
+    tag: str
+    key: str
+    category: f64
+    count: f64
+    units: u64
+    mask: u64
+    explicit: bool
+}
+
+@derive(std.Json)
+priv struct TagHit { tag: str, category: f64, count: f64, mask: u64, group: u64 }
+
+@derive(std.Json)
+priv struct TagPage { rows: Vec<TagHit> = [], ties: Vec<Vec<str>> = [], offset: u64 = 0, ready: bool = false }
+
+@derive(std.Json)
+priv struct TagLoad {
+    totals: Vec<u64> = []
+    safe: Vec<u64> = []
+    folds: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct SearchRank { index: u64, count: f64, units: u64 }
+
+@derive(Copy)
+priv struct TagSelection { index: u64, group: u64 }
+
+priv struct SearchCatalog {
+    version: str = ""
+    ready: bool = false
+    rows: Vec<SearchTag> = []
+    byTag: Map<str, u64> = Map.new()
+    totals: Vec<u64> = []
+    safe: Vec<u64> = []
+    special: Vec<u64> = []
+    folded: u64 = 0
+    popular: Vec<SearchRank> = []
+    matching: Vec<SearchRank> = []
+    selected: Vec<TagSelection> = []
+    sent: u64 = 0
+    pendingKey: str = ""
+    window: Vec<TagSelection> = []
+    previous: u64 = 0
+    limit: u64 = 0
+    cache: Vec<TagSuggestion> = []
+    remote: ForgeRemotePage = ForgeRemotePage {}
+}
+
+// Preserve one search scalar per UTF-16 code unit, including a final
+// isolated high surrogate when the 180-unit cutoff splits a pair.
+priv fn tag_unit(mut result: str, c: std.text.Char, split: bool) {
+    if c <= 65535 { result.push_char(c); return }
+    let n = c - 65536
+    result.push_char(std.text.Char(983040 + n / 1024))
+    if !split { result.push_char(std.text.Char(984064 + n % 1024)) }
+}
+
+priv fn tag_spelling(raw: str, mut item: SearchTag) {
+    // The CSV reader already applied ECMAScript trim. Strip bounding
+    // commas before collapsing whitespace and trimming underscores.
+    let start = 0u64
+    let end = raw.len()
+    while start < end && raw.byte(start) == 44 { start += 1 }
+    while end > start && raw.byte(end - 1) == 44 { end -= 1 }
+    while end > start {
+        let at = std.text.char_start_before(raw, end)
+        let c = std.text.decode_char(raw, at).c
+        if c != 95 && !csv_space(c) { break }
+        end = at
+    }
+    let space = false
+    let at = start
+    while at < end && item.units < 180 {
+        let ch = std.text.decode_char(raw, at)
+        at += ch.len
+        let blank = csv_space(ch.c)
+        if (blank && space) || (item.units == 0 && (blank || ch.c == 95)) { continue }
+        space = blank
+        let c = if blank { std.text.Char(95) } else { ch.c }
+        let split = c > 65535 && item.units == 179
+        tag_unit(mut item.tag, c, split)
+        item.units += if c > 65535 && !split { 2 } else { 1 }
+        if c == 304 { item.key.push("i̇") }
+        else { tag_unit(mut item.key, if split { c } else { std.text.lower_char(c) }, split) }
+    }
+}
+
+priv fn tag_count(value: str) -> f64 {
+    if value.is_empty() { return -1.0 }
+    if value.len() > 2 && value.byte(0) == 48 {
+        let kind = value.byte(1)
+        if kind == 120 || kind == 88 { return canvas_radix(value, 16, -1.0) }
+        if kind == 98 || kind == 66 { return canvas_radix(value, 2, -1.0) }
+        if kind == 111 || kind == 79 { return canvas_radix(value, 8, -1.0) }
+    }
+    let n = std.num.parse_f64(value) ?? { return -1.0 }
+    if !std.f64.is_finite(n) || n < 0.0 { return -1.0 }
+    std.f64.floor(n)
+}
+
+priv fn tag_stored(value: str, ids: Map<str, u64>) -> u64 {
+    let mask = 0u64
+    let word = ""
+    for c in value.chars() {
+        if c == 124 || c == 59 || c == 44 || csv_space(c) {
+            if !word.is_empty() { mask |= ids.get(word) ?? 0; word = "" }
+        } else if c == 304 { word.push("i̇") }
+        else { word.push_char(std.text.lower_char(c)) }
+    }
+    mask | (ids.get(word) ?? 0)
+}
+
+priv fn tag_rule_matches(key: str, rule: TagRule) -> bool {
+    if rule.exact.contains(key) { return true }
+    for text in rule.prefixes { if key.starts_with(text) { return true } }
+    for text in rule.suffixes { if key.ends_with(text) { return true } }
+    for text in rule.fragments { if key.contains(text) { return true } }
+    false
+}
+
+priv fn tag_infer(item: SearchTag, rules: Vec<TagRule>) -> u64 {
+    let mask = 0u64
+    for rule in rules {
+        if rule.categories.contains(std.num.max(item.category, 0.0)) && tag_rule_matches(item.key, rule) { mask |= rule.mask }
+    }
+    mask
+}
+
+priv fn tag_ingest(mut catalog: SearchCatalog, mut scan: CsvScan, req: TagSearchRequest) {
+    let ids: Map<str, u64> = Map.new()
+    let bit = 1u64
+    for id in req.ids {
+        ids.insert(id.clone(), bit)
+        bit *= 2
+        catalog.totals.push(0)
+        catalog.safe.push(0)
+    }
+    // Consume rows in place. A present classifier column is authoritative
+    // even when the individual field is empty or missing from a short row.
+    let cols = scan.columns
+    while scan.cursor < scan.text.len() {
+        let row = csv_record(scan.text, mut scan.cursor, true)
+        if row.is_empty() { break }
+        if cols.tag >= row.len() { continue }
+        let item = SearchTag { tag: "", key: "", units: 0, category: 0.0, count: -1.0, mask: 0, explicit: false }
+        tag_spelling(row[cols.tag], mut item)
+        if item.units == 0 { continue }
+        if cols.category < row.len() {
+            // Positive parseInt overflow is not category zero. Carry it
+            // separately because JSON has no representation for Infinity.
+            let category = csv_count(row[cols.category], -2.0)
+            item.category = if category == -2.0 { -1.0 } else { std.num.max(0.0, category) }
+        }
+        if cols.count < row.len() { item.count = tag_count(row[cols.count]) }
+        if cols.classifiers == CSV_ABSENT { item.mask = tag_infer(item, req.rules) }
+        else if cols.classifiers < row.len() { item.mask = tag_stored(row[cols.classifiers], ids) }
+        item.explicit = (item.mask & req.explicitMask) != 0
+        let index = catalog.rows.len()
+        if item.tag.contains("Σ") { catalog.special.push(index) }
+        let rank = SearchRank { index, count: item.count, units: item.units }
+        catalog.popular.push(rank)
+        catalog.matching.push(rank)
+        bit = 1
+        for i in 0..req.ids.len() {
+            if (item.mask & bit) != 0 {
+                catalog.totals[i] += 1
+                if !item.explicit { catalog.safe[i] += 1 }
+            }
+            bit *= 2
+        }
+        catalog.rows.push(move item)
+    }
+}
+
+priv fn tag_finish(mut catalog: SearchCatalog) -> str {
+    // Only capital sigma needs contextual casing from the JS runtime.
+    if catalog.folded < catalog.special.len() {
+        let reply = TagLoad {}
+        for i in catalog.folded..std.num.min(catalog.folded + SEARCH_BATCH, catalog.special.len()) {
+            reply.folds.push(catalog.rows[catalog.special[i]].tag.clone())
+        }
+        return std.json.encode(reply)
+    }
+    // Direct lookup is last-wins. Ranked suggestions and classifier totals
+    // intentionally count every CSV record, including duplicates.
+    for i in 0..catalog.rows.len() { catalog.byTag.insert(catalog.rows[i].key.clone(), i) }
+    catalog.popular.sort_by { a, b =>
+        if a.count > b.count { .Less } else if a.count < b.count { .Greater }
+        else { a.index.cmp(b.index) }
+    }
+    catalog.matching.sort_by { a, b =>
+        if a.count > b.count { .Less } else if a.count < b.count { .Greater }
+        else if a.units != b.units { a.units.cmp(b.units) }
+        else { a.index.cmp(b.index) }
+    }
+    catalog.ready = true
+    std.json.encode(TagLoad { totals: catalog.totals.clone(), safe: catalog.safe.clone() })
+}
+
+priv fn tag_search_open(mut catalog: SearchCatalog, req: TagSearchRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if req.path.is_empty() || req.path.contains("\0") || req.ids.is_empty() || req.ids.len() > 32 {
+        return failure("request", "Invalid tag catalog.")
+    }
+    let scan = CsvScan {}
+    let reply = csv_begin(mut scan, CsvRequest { action: "open", mode: "forge", path: req.path.clone() })?
+    if !reply.is_empty() { return move reply }
+    catalog = SearchCatalog { version: req.version.clone() }
+    tag_ingest(mut catalog, mut scan, req)
+    scan.text = ""
+    tag_finish(mut catalog)
+}
+
+priv fn tag_hit(item: SearchTag, group: u64) -> TagHit {
+    TagHit { tag: item.tag.clone(), category: item.category, count: item.count, mask: item.mask, group }
+}
+
+// A catalog replacement drops all previously ranked and remote pages.
+// Keep a FIFO of immutable encoded replies. Remote expiry is monotonic.
+// Local and remote keys cannot collide, even for the same folded spelling.
+@derive(std.Json)
+priv struct TagQueryKey {
+    remote: bool
+    query: str
+    limit: u64
+    category: f64
+    mask: u64
+    includeExplicit: bool
+}
+
+priv struct TagSuggestion { key: str, value: str, expires: u64 }
+
+priv fn suggestion_key(req: TagSearchRequest, remote: bool) -> str {
+    std.json.encode(TagQueryKey {
+        remote, query: req.query.clone(), limit: req.limit, category: req.category,
+        mask: req.mask, includeExplicit: req.includeExplicit
+    })
+}
+
+priv fn suggestion_lookup(cache: Vec<TagSuggestion>, key: str, now: u64) -> Option<str> {
+    for item in cache {
+        if item.key == key && (item.expires == 0 || item.expires > now) { return .Some(item.value.clone()) }
+    }
+    .None
+}
+
+priv fn suggestion_save(mut cache: Vec<TagSuggestion>, key: str, value: str, expires: u64) {
+    // Refreshing an expired or concurrent result replaces its one slot.
+    for item in mut cache {
+        if item.key == key { item.value = value.clone(); item.expires = expires; return }
+    }
+    if cache.len() == 32 { let _ = cache.remove(0) ?? { return } }
+    cache.push(TagSuggestion { key: key.clone(), value: value.clone(), expires })
+}
+
+priv fn tag_group_end(window: Vec<TagSelection>, start: u64) -> u64 {
+    let end = start + 1
+    while end < window.len() && window[end].group == window[start].group { end += 1 }
+    end
+}
+
+// Keep at most limit prior winners plus one fresh batch. Already resolved
+// groups need no further comparisons. At a page seam put previous winners
+// first so a stable ICU sort retains CSV order for equivalent spellings.
+priv fn tag_search_page(mut catalog: SearchCatalog) -> str {
+    catalog.previous = catalog.window.len()
+    let stop = std.num.min(catalog.selected.len(), catalog.sent + SEARCH_BATCH)
+    for i in catalog.sent..stop { catalog.window.push(catalog.selected[i]) }
+    catalog.sent = stop
+    let page = TagPage {}
+    let start = 0u64
+    while start < catalog.window.len() {
+        let end = tag_group_end(catalog.window, start)
+        if end > catalog.previous && end > start + 1 {
+            let names: Vec<str> = []
+            for i in start..end { names.push(catalog.rows[catalog.window[i].index].tag.clone()) }
+            page.ties.push(move names)
+        }
+        start = end
+    }
+    if !page.ties.is_empty() {
+        page.offset = stop
+        return std.json.encode(page)
+    }
+    // search_rank extends past the requested limit only for a cutoff tie.
+    // Thus a window with no outstanding ties always contains the final rows.
+    for pick in catalog.window { page.rows.push(tag_hit(catalog.rows[pick.index], pick.group)) }
+    page.ready = true
+    let result = std.json.encode(page)
+    suggestion_save(mut catalog.cache, catalog.pendingKey, result, 0)
+    catalog.selected = []
+    catalog.window = []
+    move result
+}
+
+// Only complete, group-local permutations are valid. Validate even the
+// discarded tail before advancing so a rejected reply leaves the page intact.
+priv fn tag_rank_commit(mut catalog: SearchCatalog, req: TagSearchRequest) -> str {
+    let invalid = failure("request", "Invalid Data Forge rank order.")
+    if catalog.window.is_empty() || req.offset != catalog.sent { return invalid }
+    let winners: Vec<TagSelection> = []
+    let start = 0u64
+    let group = 0u64
+    while start < catalog.window.len() {
+        let end = tag_group_end(catalog.window, start)
+        if end > catalog.previous && end > start + 1 {
+            if group >= req.order.len() || req.order[group].len() != end - start { return invalid }
+            let seen = Set.new<u64>()
+            for at in req.order[group] {
+                if at >= end - start || !seen.insert(at) { return invalid }
+                if winners.len() < catalog.limit { winners.push(catalog.window[start + at]) }
+            }
+            group += 1
+        } else {
+            for i in start..end { winners.push(catalog.window[i]) }
+        }
+        start = end
+    }
+    if group != req.order.len() { return invalid }
+    catalog.window = move winners
+    tag_search_page(mut catalog)
+}
+
+priv fn search_rank(order: Vec<SearchRank>, rows: Vec<SearchTag>, req: TagSearchRequest) -> Vec<TagSelection> {
+    let empty = req.query.is_empty()
+    let selected: Vec<TagSelection> = []
+    let group = 0u64
+    // Finish the cutoff tie, then page it to the host for localeCompare.
+    // Empty searches instead retain CSV order among equal counts.
+    for phase in 0..2 {
+        if phase == 1 && (empty || selected.len() >= req.limit) { break }
+        let previous = SearchRank { index: 0, count: -2.0, units: 0 }
+        for rank in order {
+            let tied = !empty && rank.count == previous.count && rank.units == previous.units
+            if !tied && selected.len() >= req.limit { break }
+            let item = rows[rank.index]
+            if req.category >= 0.0 && item.category != req.category { continue }
+            if !req.includeExplicit && item.explicit { continue }
+            if req.mask != 0 && (req.mask & item.mask) == 0 { continue }
+            if !empty {
+                let prefix = item.key.starts_with(req.query)
+                if phase == 0 && !prefix { continue }
+                if phase == 1 && (prefix || !item.key.contains(req.query)) { continue }
+            }
+            if !tied { group += 1 }
+            selected.push(TagSelection { index: rank.index, group })
+            previous = rank
+        }
+    }
+    move selected
+}
+
+priv fn tag_search_request(mut catalog: SearchCatalog, input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let invalid = failure("request", "Invalid tag search request.")
+    let req = std.json.decode<TagSearchRequest>(input) ?? { return invalid }
+    if req.version.is_empty() || req.keys.len() > SEARCH_BATCH { return invalid }
+    if req.action == "open" {
+        return tag_search_open(mut catalog, req) ?? failure("io", "Could not open or read the CSV file.")
+    }
+    let stale = failure("conflict", "The tag catalog must be reloaded.")
+    if catalog.version != req.version { return stale }
+    if req.action == "fold" && !catalog.ready {
+        if req.offset != catalog.folded || req.keys.len() != std.num.min(SEARCH_BATCH, catalog.special.len() - catalog.folded) {
+            return stale
+        }
+        for key in req.keys {
+            let i = catalog.special[catalog.folded]
+            catalog.rows[i].key = key.clone()
+            catalog.folded += 1
+        }
+        return tag_finish(mut catalog)
+    }
+    if !catalog.ready { return stale }
+    if req.action.starts_with("forge-") {
+        return forge_catalog(mut catalog, req)
+    }
+    if req.action == "rank" { return tag_rank_commit(mut catalog, req) }
+    if req.limit == 0 || req.limit > 200 || req.query.len() > 2048 { return invalid }
+    if req.action == "remote-cache" {
+        return suggestion_lookup(catalog.cache, suggestion_key(req, true), std.sys.Clock.now()) ?? std.json.encode(TagPage {})
+    }
+    if req.action != "search" { return invalid }
+    catalog.sent = 0
+    catalog.selected = []
+    catalog.window = []
+    catalog.pendingKey = suggestion_key(req, false)
+    if suggestion_lookup(catalog.cache, catalog.pendingKey, 0) is .Some(result) { return move result }
+    catalog.limit = req.limit
+    if req.query.is_empty() { catalog.selected = search_rank(catalog.popular, catalog.rows, req) }
+    else { catalog.selected = search_rank(catalog.matching, catalog.rows, req) }
+    tag_search_page(mut catalog)
+}
+
+priv fn serve_tag_search_session() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let catalog = SearchCatalog {}
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(tag_search_request(mut catalog, line))?
+    }
+}
+
+test "tag spellings trim boundaries, preserve internal underscores and expand dotted I" {
+    let item = SearchTag { tag: "", key: "", units: 0, category: 0.0, count: -1.0, mask: 0, explicit: false }
+    tag_spelling(",,__İ_A \t  B_ ,", mut item)
+    assert item.tag == "İ_A_B" && item.key == "i̇_a_b" && item.units == 5
+}
+
+test "tag counts use Number while categories use a decimal prefix" {
+    assert tag_count("") == -1.0 && tag_count("-1") == -1.0 && tag_count("25x") == -1.0
+    assert tag_count("3.9") == 3.0 && tag_count("+2e2") == 200.0 && tag_count("0x20") == 32.0
+    assert csv_count("25x") == 25.0 && csv_count("2e2") == 2.0
+}
+
+test "tag classifier flags are case insensitive and deduplicated" {
+    let ids: Map<str, u64> = Map.new()
+    ids.insert("pose", 1)
+    ids.insert("gaze", 2)
+    assert tag_stored("POSE|pose;gaze,invalid", ids) == 3
+    assert tag_stored("", ids) == 0
+}
+
+test "suggestions expire exactly at the remote deadline and preserve FIFO across reads" {
+    let cache: Vec<TagSuggestion> = []
+    for i in 0..32 { suggestion_save(mut cache, "$i", "v$i", 0) }
+    assert (suggestion_lookup(cache, "0", 500) ?? "") == "v0"
+    suggestion_save(mut cache, "32", "new", 500)
+    assert cache.len() == 32 && suggestion_lookup(cache, "0", 0) is .None
+    assert (suggestion_lookup(cache, "32", 499) ?? "") == "new"
+    assert suggestion_lookup(cache, "32", 500) is .None
+    suggestion_save(mut cache, "32", "again", 600)
+    assert (suggestion_lookup(cache, "32", 501) ?? "") == "again"
+    assert cache.len() == 32 && (suggestion_lookup(cache, "1", 1000) ?? "") == "v1"
+}

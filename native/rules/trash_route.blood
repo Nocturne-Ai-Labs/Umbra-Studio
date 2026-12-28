@@ -1,0 +1,95 @@
+namespace rules
+
+// Routes: list, retention, stage, restore, empty, permanent, direct, system.
+// Read the complete body outside the transaction. After the lock is acquired,
+// either abandon the unopened operation or finish the mutation and its receipts.
+@export("trashRequest")
+pub fn trash_request(route: u32, phase: u32, aborted: u32, count: u32) -> u32 {
+    if aborted != 0 { return 499 }
+    if route > 7 || phase > 2 { return 400 }
+    if phase == 0 { return if route == 0 || route == 4 { 0 } else { 1 } }
+    if phase == 1 && route >= 5 && count == 0 { return 400 }
+    0
+}
+
+@export("trashDays")
+pub fn trash_days(value: f64, explicit: u32) -> u32 {
+    if !std.f64.is_finite(value) || value <= 0.0 { return if explicit != 0 { 0 } else { 30 } }
+    if value < 1.0 { return if explicit != 0 { 1 } else { 30 } }
+    if value >= 3650.0 { return 3650 }
+    std.f64.floor(value).to_u32()
+}
+
+// Canonical dates are handled by trash-inventory. For older manifests the
+// host supplies Date.parse milliseconds and renders the result as ISO. With
+// zero days we are only probing expiration, never changing the stored date.
+@export("trashLegacyDate")
+pub fn trash_legacy_date(value: f64, now: f64, days: u32) -> f64 {
+    if days == 0 { return if value < now { 1.0 } else { 0.0 } }
+    let base = if std.f64.is_finite(value) && value > 0.0 { value } else { now }
+    base + days.to_f64() * 86400000.0
+}
+
+// Freeze a revision for empty and permanent. Defer other index reads until
+// a validated source belongs to Trash. Only the system bin uses OS commands.
+@export("trashRemoval")
+pub fn trash_removal(route: u32, phase: u32, count: u32, failures: u32, available: u32) -> u32 {
+    if route < 4 || route > 7 { return 0 }
+    if phase == 0 {
+        if route == 4 { return 1 }
+        if route == 5 { return 2 }
+        return 0
+    }
+    if phase == 1 {
+        if failures != 0 && route == 5 { return 400 }
+        if route == 7 { return 3 }
+        if available != 0 && count != 0 { return 1 }
+        return 8
+    }
+    // Never clear the manifest after a partial result. Only confirmed
+    // removals may modify it, even when the host returned a success flag.
+    if phase == 2 {
+        if available == 0 { return 0 }
+        if route == 4 && failures == 0 { return 2 }
+        return if count != 0 { 1 } else { 0 }
+    }
+    // Path spelling, ordering, and result shape are part of the API.
+    if phase == 3 {
+        if route == 4 { return 3 } // Empty Trash reports only failures.
+        if route == 7 { return 1 }
+        if route == 6 { return 2 }
+    }
+    0
+}
+
+@export("trashTransfer")
+pub fn trash_transfer(phase: u32, count: u32, state: u32) -> u32 {
+    if phase == 0 {
+        if (state & 1) != 0 { return 1 }
+        if (state & 2) != 0 { return 2 }
+        return 0
+    }
+    if phase == 1 { return if count < 7 && state != 0 { 1 } else { 0 } }
+    if phase == 2 && state == 15 { return 1 }
+    0
+}
+
+test "Trash requests admit completed bodies and protect partial removals" {
+    assert trash_request(0, 0, 0, 0) == 0
+    assert trash_request(5, 0, 0, 0) == 1
+    assert trash_request(5, 1, 0, 0) == 400
+    assert trash_request(4, 2, 1, 0) == 499
+    assert trash_removal(4, 2, 0, 0, 1) == 2
+    assert trash_removal(4, 2, 3, 1, 1) == 1
+    assert trash_removal(4, 2, 0, 2, 1) == 0
+    assert trash_removal(5, 1, 1, 1, 1) == 400
+    assert trash_removal(7, 1, 100, 0, 1) == 3
+    assert trash_removal(4, 3, 0, 0, 0) == 3
+    assert trash_legacy_date(20.0, 20.0, 0) == 0.0
+    assert trash_legacy_date(19.0, 20.0, 0) == 1.0
+    assert trash_legacy_date(0.0, 20.0, 2) == 172800020.0
+    assert trash_transfer(1, 7, 1) == 0
+    assert trash_transfer(2, 0, 11) == 0
+    assert trash_days(0.5, 0) == 30
+    assert trash_days(0.5, 1) == 1
+}

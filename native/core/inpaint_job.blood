@@ -1,0 +1,439 @@
+namespace umbra
+
+// Transport supplies only form scalars, bounded descriptor arrays and the
+// host's fresh IDs. Image readers, upload names and graph data stay local.
+priv fn ij_copy(mut fields: Vec<BrushField>, row: std.json.Value, key: str, name: str = "") {
+    if row.get_view(key) is .Some(value) {
+        fields.push(BrushField { key: if name.is_empty() { key.clone() } else { name.clone() }, value: value.to_owned() })
+    }
+}
+
+priv fn ij_fields(row: std.json.Value, names: str) -> Vec<BrushField> {
+    let fields: Vec<BrushField> = []
+    for key in names.split(" ") { ij_copy(mut fields, row, key) }
+    move fields
+}
+
+priv fn ij_list(row: std.json.Value, key: str) -> std.json.Value {
+    if row.get_view(key) is .Some(values) && values.is_array() { return values.to_owned() }
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+priv fn ij_text(row: std.json.Value, key: str, fallback: str = "") -> str {
+    let value = trash_name(canvas_string(row, key))
+    if value.is_empty() { return fallback.clone() }
+    move value
+}
+
+priv fn ij_field(key: str, move value: std.json.Value) -> BrushField {
+    BrushField { key: key.clone(), value: move value }
+}
+
+priv fn ij_number(row: std.json.Value, key: str, fallback: f64, empty: bool = false) -> f64 {
+    let .Some(v) = row.get_view(key) else { return fallback }
+    if !empty && (v.is_null() || v.as_str() == .Some("")) { return fallback }
+    canvas_num(v, fallback)
+}
+
+// Submitted segments may contain just the text of a MOSS field. The saved
+// Power Prompter list uses captioned slots and preserves their source order.
+priv fn ij_segments(row: std.json.Value, form: bool) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let short = if form { 160u64 } else { 0xffffffffffffffffu64 }
+    let medium = if form { 320u64 } else { short }
+    let long = if form { 32000u64 } else { short }
+    if row.get_view("promptSegments") is .Some(rows) && rows is .List { items } {
+        let limit = if form { std.num.min(64, items.len()) } else { items.len() }
+        for i in 0..limit {
+            let input = items.get(i)
+            let text = canvas_text(input, "text", long)
+            let fields: Vec<BrushField> = []
+            if !form { fields.push(brush_number("order", i.to_f64())) }
+            fields.push(brush_text(if form { "id" } else { "slotId" }, canvas_text(input, "id", short, "umbra-ui-prompt-${i + 1}")))
+            fields.push(brush_text(if form { "label" } else { "slotLabel" }, canvas_text(input, "label", short, "Prompt ${i + 1}")))
+            fields.push(brush_text("slotType", canvas_text(input, "slotType", short, "umbra_ui_prompt")))
+            fields.push(brush_text("variantId", canvas_text(input, "variantId", short)))
+            fields.push(brush_text("variantName", canvas_text(input, "variantName", medium)))
+            fields.push(brush_text("text", text))
+            let moss_text = false
+            if input.get_view("moss") is .Some(moss) && (moss.is_object() || moss.is_array()) {
+                let purpose = canvas_literal(moss, "purpose")
+                let content = canvas_string(moss, "text")
+                moss_text = !trash_name(content).is_empty()
+                fields.push(ij_field("moss", brush_object([
+                    brush_flag("enabled", canvas_bool(moss, "enabled")),
+                    brush_text("purpose", if purpose == "scene" || purpose == "meta" { purpose.clone() } else { "item" }),
+                    brush_text("label", ij_text(moss, "label", "object")), brush_text("text", content)
+                ])))
+            }
+            if text.is_empty() && (!form || !moss_text) { continue }
+            if canvas_bool(input, "preserveRepeatedTerms") { fields.push(brush_flag("preserveRepeatedTerms", true)) }
+            out.push(brush_object(fields))
+        }
+    }
+    .List { items: move out }
+}
+
+priv fn ij_loras(row: std.json.Value, form: bool) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    if row.get_view("loras") is .Some(rows) && rows is .List { items } {
+        let limit = if form { std.num.min(128, items.len()) } else { items.len() }
+        for i in 0..limit {
+            let lora = items.get(i)
+            let enabled = canvas_bool(lora, "enabled", true)
+            if !form && !enabled { continue }
+            let name = ij_text(lora, "name").replace("\\", "/")
+            if name.is_empty() { continue }
+            let id = if form { canvas_text(lora, "id", 160, "umbra-ui-inpaint-lora-${i + 1}") } else { ij_text(lora, "id") }
+            let model = ij_number(lora, "strengthModel", 1.0)
+            if form {
+                model = std.num.clamp(model, -10.0, 10.0)
+                name = canvas_limit(move name, 500)
+            }
+            let clip = ij_number(lora, "strengthClip", model)
+            let fields: Vec<BrushField> = [brush_text("id", id), brush_text("name", name), brush_flag("enabled", enabled),
+                brush_number("strengthModel", model),
+                brush_number("strengthClip", if form { std.num.clamp(clip, -10.0, 10.0) } else { clip })]
+            if !form {
+                let ids = std.buf.new<std.json.Value>()
+                ids.push(std.json.Value.from_u64(1))
+                fields.push(brush_flag("queueEnabled", true))
+                fields.push(ij_field("queueSetIds", .List { items: move ids }))
+            }
+            out.push(brush_object(fields))
+        }
+    }
+    .List { items: move out }
+}
+
+priv fn ij_resources(row: std.json.Value, form: bool) -> std.json.Value {
+    let result: Vec<BrushField> = []
+    let index: Map<str, u64> = Map.new()
+    if row.get_view("workflowResources") is .Some(rows) && rows is .Object { keys, values: _ } {
+        let limit = if form { std.num.min(64, keys.len()) } else { keys.len() }
+        for i in 0..limit {
+            let key = trash_name(keys.get(i))
+            let value = ij_text(rows, keys.get(i)).replace("\\", "/")
+            if key.is_empty() || value.is_empty() { continue }
+            if form {
+                key = canvas_limit(move key, 160)
+                value = canvas_limit(move value, 500)
+            }
+            // Object.fromEntries retains the last value on a normalized key collision.
+            if (try index.get(key)) is .Ok(prior) { result[prior] = brush_text(key, value) }
+            else {
+                index.insert(key.clone(), result.len())
+                result.push(brush_text(key, value))
+            }
+        }
+    }
+    brush_object(result)
+}
+
+priv fn ij_hires(input: std.json.Value, defaults: std.json.Value) -> std.json.Value {
+    if !input.is_object() {
+        let result = defaults.clone()
+        json_replace_field(mut result, "enabled", .Bool { value: false })
+        return move result
+    }
+    let mode = std.text.lower(ij_text(input, "resizeMode"))
+    let fields: Vec<BrushField> = [
+        brush_flag("enabled", canvas_bool(input, "enabled")),
+        brush_text("resizeMode", if mode == "dimensions" { "dimensions" } else { "scale" })
+    ]
+    for key in ["upscaler", "samplerName", "scheduler"] {
+        fields.push(brush_text(key, ij_text(input, key, canvas_literal(defaults, key))))
+    }
+    for key in ["targetWidth", "targetHeight"] {
+        let value = ij_number(input, key, pf_number(defaults, key, 0.0))
+        fields.push(brush_number(key, std.num.clamp(canvas_round(value), 0.0, 16384.0)))
+    }
+    for key in ["scaleBy", "steps", "denoise", "cfg"] {
+        let value = ij_number(input, key, pf_number(defaults, key, 0.0), true)
+        if key == "steps" { value = std.f64.floor(value) }
+        let low = if key == "scaleBy" { 1.0 } else { 0.0 }
+        let high = if key == "scaleBy" { 8.0 } else if key == "steps" { 10000.0 } else if key == "cfg" { 100.0 } else { 1.0 }
+        fields.push(brush_number(key, std.num.clamp(value, low, high)))
+    }
+    brush_object(fields)
+}
+
+priv fn ij_form(req: std.json.Value) -> str {
+    let .Some(defaults) = req.get_view("defaults") else { return failure("request", "Missing inpaint defaults.") }
+    let raw = req.get("hiresFix") ?? .Null
+    let moss = canvas_literal(req, "mossLayout") == "true"
+    let color = std.text.ascii_lower_str(ij_text(req, "infillColor"))
+    let valid = color.len() == 7 && color.starts_with("#")
+    if valid {
+        for i in 1..7 {
+            let c = color.byte(i)
+            if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { valid = false }
+        }
+    }
+    let fields: Vec<BrushField> = [
+        brush_text("infillColor", if valid { color.clone() } else { "#7f7f7f" }),
+        brush_flag("mossLayout", moss),
+        brush_text("canvasProjectId", canvas_text(req, "canvasProjectId", 160)),
+        brush_text("samplerName", ij_text(req, "samplerName", "er_sde")),
+        brush_text("scheduler", ij_text(req, "scheduler", "simple")),
+        brush_text("inpaintModelName", canvas_limit(ij_text(req, "inpaintModelName").replace("\\", "/"), 500)),
+        ij_field("promptSegments", ij_segments(req, true)), ij_field("loras", ij_loras(req, true)),
+        ij_field("workflowResources", ij_resources(req, true)), ij_field("hiresFix", ij_hires(raw, defaults))
+    ]
+    let issue = ""
+    if moss {
+        if !canvas_bool(req, "canvas") { issue = "MOSS layout mode requires the Edit canvas." }
+        for key in ["generationRegionX", "generationRegionY", "generationRegionWidth", "generationRegionHeight"] {
+            if !issue.is_empty() { break }
+            if req.get_view(key) is .Some(value) && value.as_f64().is_some() { ij_copy(mut fields, req, key) }
+            else { issue = "Invalid MOSS layout frame." }
+        }
+    }
+    if issue.is_empty() && ij_text(req, "checkpointName").is_empty() { issue = "Choose a primary model for inpainting." }
+    if issue.is_empty() && ij_text(req, "prompt").is_empty() { issue = "Enter an inpaint prompt." }
+    for key in ["checkpointName", "prompt", "negativePrompt"] { fields.push(brush_text(key, ij_text(req, key))) }
+    fields.push(brush_text("issue", issue))
+    std.json.encode(brush_object(fields))
+}
+
+priv fn ij_pipeline(req: std.json.Value) -> str {
+    let moss = canvas_bool(req, "moss")
+    let source = canvas_literal(req, "source")
+    let family = canvas_literal(req, "family")
+    if !canvas_bool(req, "loaded") { return failure("request", "The selected Umbra image workflow could not be loaded.") }
+    if canvas_bool(req, "video") { return failure("request", "Video workflows cannot be used for image inpainting.") }
+    if !canvas_bool(req, "compatible") {
+        let missing = canvas_string(req, "missing", "missing nodes")
+        return failure("request", "The selected Umbra image workflow is unavailable: $missing.")
+    }
+    let feature = if moss { "txt2img" } else { "inpainting" }
+    let selected: Option<u64> = .None
+    let priority = 0.0
+    let adapter = ""
+    if req.get_view("pipelines") is .Some(pipelines) && pipelines is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            if canvas_literal(row, "feature") != feature || canvas_literal(row, "family") != family { continue }
+            let .Some(.List { items: sources }) = row.get_view("sources") else { continue }
+            let matched = for j in 0..sources.len() {
+                if sources.get(j).as_str() == .Some(source.clone()) { break true }
+            } else { false }
+            let rank = pf_number(row, "priority", 0.0)
+            if !matched || selected.is_some() && rank <= priority { continue }
+            selected = .Some(i)
+            priority = rank
+            adapter = canvas_literal(row, "adapter")
+        }
+    }
+    let index = selected ?? { return failure("request", "The selected workflow does not expose an inpainting pipeline for $source models.") }
+    if !moss && adapter != canvas_literal(req, "adapter") {
+        return failure("request", "The selected workflow inpainting adapter changed after the job was staged. Refresh the pipeline catalog and try again.")
+    }
+    std.json.encode(index)
+}
+
+// Structural projections, deliberately excluding the transient upload
+// bindings. The editor can recover layer intent without local input paths.
+priv fn ij_layers(req: std.json.Value, reference: bool) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let key = if reference { "references" } else { "controls" }
+    if req.get_view(key) is .Some(layers) && layers is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let fields = ij_fields(row, "id name weight beginStepPercent endStepPercent modelName")
+            if reference {
+                for name in ["method", "visionModelName", "crop", "strengthType", "ipAdapterWeightType",
+                    "ipAdapterCombineEmbeds", "ipAdapterEmbedsScaling"] { ij_copy(mut fields, row, name) }
+                fields.push(brush_flag("hasInfluenceMask", canvas_bool(row, "hasInfluenceMask")))
+            } else {
+                for name in ["adapterType", "controlMode", "controlType", "processorResolution",
+                    "lowThreshold", "highThreshold", "detectBody", "detectFace", "detectHands",
+                    "maxFaces", "minimumConfidence", "scoreThreshold", "distanceThreshold",
+                    "normalStrength", "backgroundThreshold", "safeMode", "processorSeed"] { ij_copy(mut fields, row, name) }
+            }
+            out.push(brush_object(fields))
+        }
+    }
+    .List { items: move out }
+}
+
+priv fn ij_region(settings: std.json.Value, prefix: str) -> std.json.Value {
+    let fields: Vec<BrushField> = []
+    ij_copy(mut fields, settings, "${prefix}RegionX", "x")
+    ij_copy(mut fields, settings, "${prefix}RegionY", "y")
+    ij_copy(mut fields, settings, "${prefix}RegionWidth", "width")
+    ij_copy(mut fields, settings, "${prefix}RegionHeight", "height")
+    brush_object(fields)
+}
+
+priv fn ij_stamp_settings(settings: std.json.Value) -> Vec<BrushField> {
+    let fields = ij_fields(settings, "modelFamily checkpointName negativePrompt seedIncrement steps cfg clipSkip samplerName scheduler tiledVae")
+    fields.push(ij_field("layoutRegions", ij_list(settings, "layoutRegions")))
+    if canvas_bool(settings, "mossLayout") { fields.push(brush_number("denoise", 1.0)) }
+    else { ij_copy(mut fields, settings, "denoise") }
+    move fields
+}
+
+priv fn ij_power(req: std.json.Value, settings: std.json.Value) -> std.json.Value {
+    let generation = ij_stamp_settings(settings)
+    generation.push(brush_text("mediaType", "image"))
+    generation.push(brush_text("outputOwner", "umbra_ui"))
+    generation.push(brush_text("outputMode", "inpainting"))
+    generation.push(brush_text("aspectRatio", "custom"))
+    generation.push(brush_flag("swapDimensions", false))
+    generation.push(brush_number("batchSize", 1.0))
+    ij_copy(mut generation, settings, "modelSource", "modelType")
+    ij_copy(mut generation, settings, "seedMode", "controlAfterGenerate")
+    ij_copy(mut generation, req, "imagePipeline")
+    for key in ["width", "height", "hiresFix"] { ij_copy(mut generation, settings, key) }
+    generation.push(ij_field("workflowResources", ij_resources(settings, false)))
+    generation.push(ij_field("loras", ij_loras(settings, false)))
+    generation.push(ij_field("detailerPipeline", ij_list(settings, "detailerPipeline")))
+    let pipeline = ij_fields(settings, "modelFamily modelSource")
+    pipeline.push(brush_text("feature", "inpainting"))
+    let family = canvas_literal(settings, "modelFamily")
+    let source = canvas_literal(settings, "modelSource")
+    let power: Vec<BrushField> = [
+        brush_number("version", 2.0), brush_text("source", "umbra_ui"),
+        brush_text("queueBackend", "umbra_ui_inpaint"), brush_number("promptSetId", 1.0),
+        brush_number("setId", 1.0), ij_field("generation", brush_object(generation)),
+        ij_field("detailerPipeline", ij_list(settings, "detailerPipeline")),
+        ij_field("pipeline", brush_object(pipeline)), brush_text("pipelineId", "inpainting:$family:$source"),
+        ij_field("segments", ij_segments(settings, false))
+    ]
+    ij_copy(mut power, req, "prompt")
+    ij_copy(mut power, settings, "negativePrompt")
+    ij_copy(mut power, settings, "modelFamily", "pipelineName")
+    ij_copy(mut power, settings, "workflowId", "apiWorkflowId")
+    ij_copy(mut power, settings, "workflowId", "apiWorkflowName")
+    brush_object(power)
+}
+
+priv fn ij_inpaint(req: std.json.Value, settings: std.json.Value) -> std.json.Value {
+    let fields = ij_stamp_settings(settings)
+    fields.push(brush_number("version", 4.0))
+    fields.push(brush_text("source", "umbra_ui_inpaint"))
+    for key in ["sourceFreeGeneration", "mossLayout", "semanticCutout"] {
+        fields.push(brush_flag(key, canvas_bool(settings, key)))
+    }
+    for key in ["canvasProjectId", "operationMode", "workflowId", "modelSource", "inpaintAdapter",
+        "adapterModelName", "promptSegments", "loras", "imagePipeline", "workflowResources",
+        "seedMode", "samples", "maskGrow", "maskFeather", "canvasMaskGrow", "canvasMaskFeather",
+        "contextPadding", "processingScaleMode", "processingWidth", "processingHeight", "coherenceMode",
+        "coherenceEdgeSize", "coherenceMinimumDenoise", "fillMode", "infillColor", "infillTileSize",
+        "inpaintModelName", "seamlessX", "seamlessY", "outputOnlyMaskedRegions", "colorMatch",
+        "differentialStrength", "softInpaintEnabled", "softInpaintPreservation",
+        "softInpaintTransitionContrast", "softInpaintMaskInfluence"] { ij_copy(mut fields, settings, key) }
+    for key in ["width", "height", "prompt", "sourceName"] { ij_copy(mut fields, req, key) }
+    let processing = ij_fields(req, "width height")
+    ij_copy(mut processing, settings, "processingScaleMode", "mode")
+    ij_copy(mut processing, settings, "processingWidth", "requestedWidth")
+    ij_copy(mut processing, settings, "processingHeight", "requestedHeight")
+    fields.push(ij_field("processing", brush_object(processing)))
+    fields.push(ij_field("generationRegion", ij_region(settings, "generation")))
+    fields.push(ij_field("submissionRegion", ij_region(settings, "submission")))
+    fields.push(ij_field("controlLayers", ij_layers(req, false)))
+    fields.push(ij_field("referenceLayers", ij_layers(req, true)))
+    brush_object(fields)
+}
+
+@derive(std.Json)
+priv struct InpaintMetadata {
+    power: std.json.Value
+    inpaint: std.json.Value
+    clients: Vec<str> = []
+    // The graph occupies two positions in the Comfy request. The host
+    // serializes the final graph once and binds it in both positions.
+    wire: Vec<str> = ["{\"client_id\":", ",\"prompt\":",
+        ",\"extra_data\":{\"extra_pnginfo\":{\"workflow\":", ",\"umbra_power_prompter\":", ",\"umbra_inpaint\":", "}}}"]
+}
+
+priv fn ij_template(req: std.json.Value) -> str {
+    let .Some(settings) = req.get_view("settings") else { return failure("request", "Missing inpaint settings.") }
+    let plan = InpaintMetadata { power: ij_power(req, settings), inpaint: ij_inpaint(req, settings) }
+    let job = canvas_literal(req, "jobId")
+    if !job.is_empty() {
+        let count = pf_number(req, "samples", 0.0)
+        if count < 1.0 || count > 8.0 || std.f64.floor(count) != count {
+            return failure("request", "Invalid inpaint sample count.")
+        }
+        for i in 0..count.to_u64() { plan.clients.push("umbra-ui-inpaint-${job}-${i + 1}") }
+    }
+    std.json.encode(plan)
+}
+
+@derive(std.Json)
+priv struct InpaintStagedItem {
+    id: str, ppuid: str, seed: u64
+    status: str = "staging", promptId: str = "", outputs: Vec<str> = [], error: str = ""
+}
+
+@derive(std.Json)
+priv struct InpaintStaged {
+    id: str, status: str = "staging", sourceName: str, workflowId: str, prompt: str
+    width: f64, height: f64, total: u64, completed: u64 = 0, failed: u64 = 0
+    createdAt: u64, updatedAt: u64, items: Vec<InpaintStagedItem> = []
+}
+
+@derive(std.Json)
+priv struct InpaintAdmission {
+    id: str, time: u64, source: str, mask: str, workflowId: str, prompt: str
+    controlNames: Vec<str> = [], referenceNames: Vec<ToolReference> = []
+    width: f64, height: f64, samples: u64, increment: u64, seed: u64
+    ids: Vec<str>
+}
+
+@derive(std.Json)
+priv struct InpaintAdmissionPlan { job: InpaintStaged, uploads: Vec<ToolUpload> }
+
+// Derive the ledger entry and every staging destination from a single
+// admission. The caller supplies entropy and filenames, never image data.
+priv fn ij_stage(input: str) -> str {
+    let invalid = failure("request", "Invalid inpaint job admission.")
+    let req = std.json.decode<InpaintAdmission>(input) ?? { return invalid }
+    if !req.id.starts_with("umbra-inpaint-") || !tool_id(req.id) {
+        return failure("request", "Invalid Inpaint staging identifier.")
+    }
+    if req.samples < 1 || req.samples > 8 || req.ids.len() != req.samples
+        || (req.increment != 1 && req.increment != 100 && req.increment != 1000)
+        || req.seed > 9007199254740991 - req.increment * (req.samples - 1) { return invalid }
+    let result = InpaintStaged {
+        id: req.id.clone(), sourceName: tool_clean_leaf(req.source, "source.png"), workflowId: trash_name(req.workflowId),
+        prompt: trash_name(req.prompt), width: req.width, height: req.height,
+        total: req.samples, createdAt: req.time, updatedAt: req.time
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..req.samples {
+        if req.ids[i].is_empty() || !seen.insert(req.ids[i].clone()) { return invalid }
+        result.items.push(InpaintStagedItem { id: "${i + 1}", ppuid: req.ids[i].clone(), seed: req.seed + i * req.increment })
+    }
+    std.json.encode(InpaintAdmissionPlan { job: move result, uploads: tool_inputs(req) })
+}
+
+test "inpaint job admission rejects duplicate sample identifiers and unsafe seed ranges" {
+    let input = r#"{"id":"umbra-inpaint-job","source":"folder/s.png","mask":"m","workflowId":"w","prompt":"ok","time":1,"width":64,"height":64,"seed":9007199254740990,"increment":1,"samples":2,"ids":["a","b"]}"#
+    let plan = std.json.decode<InpaintAdmissionPlan>(ij_stage(input))?
+    let job = plan.job
+    assert job.sourceName == "s.png" && plan.uploads[0].safeName == "source_s.png"
+    assert plan.uploads[1].subfolder == "umbra-ui-inpaint/umbra-inpaint-job"
+    assert job.items[1].seed == 9007199254740991 && job.items[1].id == "2"
+    let invalid = failure("request", "Invalid inpaint job admission.")
+    assert ij_stage(input.replace("\"b\"", "\"a\"")) == invalid
+    assert ij_stage(input.replace("40990", "40991")) == invalid
+}
+
+test "inpaint job rechecks the highest priority adapter with first match tie breaking" {
+    let req = std.json.decode<std.json.Value>(r#"{"loaded":true,"compatible":true,"family":"f","source":"s","adapter":"classic","pipelines":[{"feature":"inpainting","family":"f","sources":["s"],"adapter":"classic"},{"feature":"inpainting","family":"f","sources":["s"],"adapter":"other"}]}"#)?
+    assert ij_pipeline(req) == "0"
+}
+
+priv fn inpaint_job_command(input: str) -> str {
+    let invalid = failure("request", "Invalid inpaint job request.")
+    let action = std.json.Cursor.new(input).str_or("action", "") ?? ""
+    if action == "stage" { return ij_stage(input) }
+    let row = std.json.decode<std.json.Value>(input) ?? { return invalid }
+    if action == "pipeline" { return ij_pipeline(row) }
+    if action == "form" { return ij_form(row) }
+    if action == "template" { return ij_template(row) }
+    invalid
+}

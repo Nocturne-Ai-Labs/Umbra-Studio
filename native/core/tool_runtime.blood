@@ -1,0 +1,166 @@
+namespace umbra
+
+// The host retains the executable, lifecycle claims, endpoint admission,
+// environment, authentication and operating-system ownership checks.
+@derive(std.Json)
+priv struct ToolRuntime { action: str }
+
+@derive(std.Json)
+priv struct ToolRuntimeOwnership {
+    trackedAlive: bool
+    signaturePids: Vec<u64>
+    portPids: Vec<u64>
+    ownedPids: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct ToolRuntimeStatus {
+    externalPids: Vec<u64> = []
+    unknownPortPids: Vec<u64> = []
+    portOpen: bool
+    kind: str
+}
+
+priv fn runtime_status(req: ToolRuntimeOwnership) -> ToolRuntimeStatus {
+    let signatures: Set<u64> = Set.new()
+    let owned: Set<u64> = Set.new()
+    let status = ToolRuntimeStatus { kind: "stopped", portOpen: !req.portPids.is_empty() }
+    for pid in req.ownedPids { owned.insert(pid) }
+    for pid in req.signaturePids {
+        signatures.insert(pid)
+        if !owned.contains(pid) { status.externalPids.push(pid) }
+    }
+    let compatible = false
+    for pid in req.portPids {
+        if signatures.contains(pid) { compatible = true }
+        else { status.unknownPortPids.push(pid) }
+    }
+    if req.trackedAlive { status.kind = "owned" }
+    else if compatible { status.kind = "external-compatible" }
+    else if !status.unknownPortPids.is_empty() { status.kind = "unknown-port" }
+    move status
+}
+
+@derive(std.Json)
+priv struct ToolComfy {
+    host: str
+    port: u64
+    origin: str
+    vram: str
+    attention: str
+    sage: bool
+    supportsCorsHeader: bool = true
+    supportsDisableAutoLaunch: bool = true
+    supportsPreviewMethod: bool = true
+}
+
+priv fn runtime_comfy(req: ToolComfy) -> Vec<str> {
+    let args: Vec<str> = ["--listen", req.host.clone(), "--port", std.json.encode(req.port)]
+    if req.supportsCorsHeader { args.push("--enable-cors-header"); args.push(req.origin.clone()) }
+    if req.supportsDisableAutoLaunch { args.push("--disable-auto-launch") }
+    if req.supportsPreviewMethod { args.push("--preview-method"); args.push("auto") }
+    let memory = std.text.ascii_lower_str(csv_trim(req.vram.clone()))
+    let modes: Vec<str> = ["gpu-only","highvram","lowvram","novram","cpu"]
+    if modes.contains(memory) { args.push("--$memory") }
+    let backend = std.text.ascii_lower_str(csv_trim(req.attention.clone()))
+    if backend == "sage" || backend == "flash" { args.push("--use-$backend-attention") }
+    else if backend == "pytorch" || backend == "split" || backend == "quad" { args.push("--use-$backend-cross-attention") }
+    else if req.sage { args.push("--use-sage-attention") }
+    move args
+}
+
+@derive(std.Json)
+priv struct ToolToolkit {
+    directory: str
+    port: u64
+    node: bool
+    target: str
+    environment: str = ""
+    version: str = ""
+}
+
+@derive(std.Json)
+priv struct ToolToolkitPlan { state: str, environment: str = "", args: Vec<str> = [] }
+
+// Keep Setup's fingerprint byte-compatible, including CRLF, optional inputs
+// and the names' forward slashes on Windows. Never run dependency installers.
+priv fn toolkit_requirements(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts: Vec<str> = []
+    for name in ["requirements.txt", "requirements_base.txt", "manager/spec.py"] {
+        let path = std.path.join(root, name)
+        if !std.sys.Fs.exists(path)? {
+            if name == "requirements.txt" { return false }
+            continue
+        }
+        let body = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?)
+        parts.push("$name\n$body")
+    }
+    let marker = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, ".requirements_installed"), 65536)?
+    let hash = std.enc.hex_32(std.crypto.sha256(std.text.join(parts, "\n")))
+    csv_trim(std.text.from_utf8_lossy(marker)) == hash && std.sys.Fs.exists(std.path.join(root, ".torch_installed"))?
+}
+
+// Repeat filesystem checks after the asynchronous interpreter probe. Never
+// accept a result for a different or ambiguous environment.
+priv fn runtime_toolkit(req: ToolToolkit) -> ToolToolkitPlan needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !req.node { return ToolToolkitPlan { state: "node" } }
+    let ui = std.path.join(req.directory, "ui")
+    if !std.sys.Fs.exists(std.path.join(ui, "node_modules"))? { return ToolToolkitPlan { state: "dependencies" } }
+    if !std.sys.Fs.exists(std.path.join(ui, ".next/BUILD_ID"))? || !std.sys.Fs.exists(std.path.join(ui, "dist/cron/worker.js"))? {
+        return ToolToolkitPlan { state: "assets" }
+    }
+    let invalid = ToolToolkitPlan { state: "python" }
+    let environment = ""
+    for name in ["venv", "env", ".venv"] {
+        if !std.sys.Fs.exists(std.path.join(req.directory, name))? { continue }
+        if !environment.is_empty() { return move invalid }
+        environment = name.clone()
+    }
+    if environment.is_empty() { return move invalid }
+    let bin = if std.os.target() is .Windows { "Scripts/python.exe" } else { "bin/python" }
+    if !std.sys.Fs.exists(std.path.join(std.path.join(req.directory, environment), bin))? { return move invalid }
+    if req.environment.is_empty() { return ToolToolkitPlan { state: "probe", environment: move environment } }
+    if environment != req.environment || req.version != req.target || !toolkit_requirements(req.directory)? { return move invalid }
+    let port = req.port
+    ToolToolkitPlan { state: "launch", environment: move environment, args: [
+        "--restart-tries", "-1", "--restart-after", "1000", "-n", "WORKER,UI",
+        "node dist/cron/worker.js", "next start --hostname 127.0.0.1 --port $port"
+    ] }
+}
+
+priv fn tool_runtime_command(input: str) -> str needs { std.sys.Fs } {
+    let request = std.json.decode<ToolRuntime>(input) ?? { return failure("request", "Missing tool action.") }
+    if request.action == "versions" {
+        let req = std.json.decode<RuntimeVersions>(input) ?? { return failure("request", "Invalid tool versions.") }
+        return runtime_catalog(req)
+    }
+    if request.action == "newer" {
+        let req = std.json.decode<RuntimeUpdate>(input) ?? { return failure("request", "Invalid tool update.") }
+        return std.json.encode(runtime_newer(req))
+    }
+    if request.action == "ownership" {
+        let req = std.json.decode<ToolRuntimeOwnership>(input) ?? { return failure("request", "Invalid tool ownership.") }
+        return std.json.encode(runtime_status(req))
+    }
+    if request.action == "comfy" {
+        let req = std.json.decode<ToolComfy>(input) ?? { return failure("request", "Invalid ComfyUI plan.") }
+        if req.port == 0 || req.port > 65535 || req.host.is_empty() { return failure("request", "Invalid ComfyUI target.") }
+        return std.json.encode(runtime_comfy(req))
+    }
+    if request.action == "toolkit" {
+        let req = std.json.decode<ToolToolkit>(input) ?? { return failure("request", "Invalid Toolkit plan.") }
+        if req.port == 0 || req.port > 65535 || req.directory.is_empty() || req.target.is_empty() {
+            return failure("request", "Invalid Toolkit target.")
+        }
+        let plan = runtime_toolkit(req) ?? ToolToolkitPlan { state: "python" }
+        return std.json.encode(plan)
+    }
+    failure("request", "Unknown tool action.")
+}
+
+test "runtime never emits arbitrary memory or attention flags" {
+    let args = runtime_comfy(ToolComfy { host: "::1", port: 8188, origin: "http://localhost",
+        attention: "--unsafe", vram: "LOWVRAM", sage: true, supportsDisableAutoLaunch: false })
+    assert !args.contains("--unsafe") && args.contains("--lowvram") && args.contains("--use-sage-attention")
+    assert !args.contains("--disable-auto-launch") && args.contains("--preview-method")
+}

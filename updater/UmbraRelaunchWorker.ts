@@ -1,13 +1,14 @@
+import { matchesWorkerRequest, launchAttempts, relaunchDecision, setupArguments } from '../launcher/UpdatePolicy';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { dirname, join, resolve, sep } from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { join, resolve } from 'node:path';
 import { resolveUmbraWindowsLauncher } from '../shared/portableLauncher';
 import { launchVisibleWindowsUmbra } from '../shared/visibleUmbraLaunch';
-import { ensureUmbraRuntimeReady, UMBRA_LAUNCH_READY_TIMEOUT_MS } from '../shared/umbraRuntimeLaunch';
-import { inspectUmbraRuntimeHealth } from '../shared/umbraRuntimeHealth';
+import { ensureUmbraRuntimeReady } from '../shared/umbraRuntimeLaunch';
+import { superviseUmbraLaunch } from '../shared/umbraLaunchWatch';
+import { inspectUmbraRuntimeHealth, inspectUmbraRuntimeStatus } from '../shared/umbraRuntimeHealth';
 import { writeUpdateJsonAtomic } from '../shared/updateStateFile';
 import {
-  isUmbraUpdaterWorkspace,
   markUmbraUpdaterProcessHeartbeat,
 } from '../shared/umbraUpdaterWorkspace';
 
@@ -27,24 +28,14 @@ type UmbraLaunchHandle = {
   child?: ChildProcess;
 };
 
-const LAUNCH_READY_TIMEOUT_MS = UMBRA_LAUNCH_READY_TIMEOUT_MS;
-const LAUNCH_ATTEMPTS = 3;
-
-function readArg(name: string): string {
-  const args = Bun.argv.slice(2);
-  const index = args.indexOf(name);
-  if (index >= 0) return String(args[index + 1] || '');
-  const inline = args.find((entry) => entry.startsWith(`${name}=`));
-  return inline ? inline.slice(name.length + 1) : '';
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) return false;
+function launcherState(handle: UmbraLaunchHandle): 'running' | 'exited' | 'unknown' {
+  if (handle.child && (handle.child.exitCode !== null || handle.child.signalCode !== null)) return 'exited';
+  if (!Number.isSafeInteger(handle.pid) || handle.pid <= 0 || handle.pid === process.pid) return 'unknown';
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+    process.kill(handle.pid, 0);
+    return 'running';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'exited' : 'unknown';
   }
 }
 
@@ -65,33 +56,17 @@ function log(request: UmbraRelaunchRequest, message: string) {
   }
 }
 
-function launchWindowsUmbraStudio(
-  request: UmbraRelaunchRequest,
-  command: string,
-  args: string[],
-): UmbraLaunchHandle {
-  return launchVisibleWindowsUmbra({ runtimeRoot: request.runtimeRoot, command, args,
-    port: request.appPort, host: request.appHost, relaunch: true });
-}
-
-export function launchUmbraStudio(request: UmbraRelaunchRequest): UmbraLaunchHandle {
+export function launchUmbraStudio(request: UmbraRelaunchRequest, attempt = crypto.randomUUID()): UmbraLaunchHandle {
   const runtimeRoot = resolve(request.runtimeRoot);
-  let command = '';
-  let args: string[] = [];
   if (process.platform === 'win32') {
     const launcher = resolveUmbraWindowsLauncher(runtimeRoot);
     if (!launcher) throw new Error('Umbra Studio launcher is missing from the updated installation.');
-    command = launcher.command;
-    args = launcher.args;
-    return launchWindowsUmbraStudio(request, command, args);
-  } else {
-    const launcherPath = join(runtimeRoot, 'start-umbra.sh');
-    if (!existsSync(launcherPath)) throw new Error('Umbra Studio launcher is missing from the updated installation.');
-    command = '/bin/bash';
-    args = [launcherPath];
+    return launchVisibleWindowsUmbra({ runtimeRoot: request.runtimeRoot, command: launcher.command, args: launcher.args,
+      port: request.appPort, host: request.appHost, relaunch: true, attempt });
   }
-
-  const child = spawn(command, args, {
+  const launcherPath = join(runtimeRoot, 'start-umbra.sh');
+  if (!existsSync(launcherPath)) throw new Error('Umbra Studio launcher is missing from the updated installation.');
+  const child = spawn('/bin/bash', [launcherPath], {
     cwd: runtimeRoot,
     detached: true,
     stdio: 'ignore',
@@ -102,6 +77,7 @@ export function launchUmbraStudio(request: UmbraRelaunchRequest): UmbraLaunchHan
       UMBRA_PORT: String(request.appPort),
       UMBRA_HOST: request.appHost || '127.0.0.1',
       UMBRA_UPDATER_RELAUNCH: '1',
+      UMBRA_RELAUNCH_ATTEMPT: attempt,
       UMBRA_TERMINAL_MODE: 'visible',
       UMBRA_PAUSE_ON_EXIT: '0',
     },
@@ -110,104 +86,48 @@ export function launchUmbraStudio(request: UmbraRelaunchRequest): UmbraLaunchHan
   return { pid: child.pid, child };
 }
 
-export async function stopOwnedLauncher(handle: UmbraLaunchHandle) {
-  const pid = handle.pid || 0;
-  if (pid <= 0) return;
-  try {
-    if (process.platform === 'win32') {
-      spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-        timeout: 10_000,
-      });
-    } else {
-      // detached creates a session/process group belonging only to this attempt.
-      process.kill(-pid, 'SIGTERM');
-      await Bun.sleep(250);
-      try { process.kill(-pid, 'SIGKILL'); } catch { /* The owned group already exited. */ }
-    }
-  } catch {
-    // A launcher that exited between readiness checks needs no further cleanup.
-  }
-}
-
-async function fetchUmbraReady(request: UmbraRelaunchRequest): Promise<boolean> {
-  const host = request.appHost === '::1' ? '[::1]' : '127.0.0.1';
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1_500);
-  try {
-    const response = await fetch(`http://${host}:${request.appPort}/api/healthz/ready`, {
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (!response.ok) return false;
-    const payload = await response.json().catch(() => ({})) as { runtimeRoot?: string };
-    return resolve(String(payload.runtimeRoot || '')) === resolve(request.runtimeRoot);
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-    controller.abort();
-  }
-}
-
-async function waitForLaunchReady(
-  request: UmbraRelaunchRequest,
-  handle: UmbraLaunchHandle,
-): Promise<{ ready: boolean; detail: string }> {
-  let exitDetail = '';
-  handle.child?.once('exit', (code) => { exitDetail = `launcher exited with code ${code ?? 1}`; });
-  handle.child?.once('error', (error) => { exitDetail = `launcher failed: ${error.message}`; });
-  const deadline = Date.now() + LAUNCH_READY_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (exitDetail) return { ready: false, detail: exitDetail };
-    if (!isProcessAlive(handle.pid)) return { ready: false, detail: 'launcher exited before Umbra reported ready' };
-    if (await fetchUmbraReady(request)) return { ready: true, detail: '' };
-    await Bun.sleep(250);
-  }
-  return { ready: false, detail: `Umbra Studio did not report ready within ${LAUNCH_READY_TIMEOUT_MS / 1000} seconds` };
-}
-
 async function launchWithRetry(request: UmbraRelaunchRequest): Promise<number> {
   let lastFailure = '';
-  for (let attempt = 1; attempt <= LAUNCH_ATTEMPTS; attempt += 1) {
+  for (let attempt = 1; attempt <= launchAttempts; attempt += 1) {
     const health = await inspectUmbraRuntimeHealth(request.runtimeRoot, request.appPort, request.appHost);
-    if (health === 'owned') {
+    const plan = relaunchDecision(attempt, health);
+    if (plan === 1) {
       await ensureUmbraRuntimeReady({
         runtimeRoot: request.runtimeRoot, port: request.appPort, host: request.appHost,
         launch: () => { throw new Error('The existing Umbra Studio instance stopped before becoming ready.'); },
       });
       return 0;
     }
-    if (health === 'foreign') throw new Error(`Port ${request.appPort} is occupied by another or unverified installation. Close it or select the intended app port before launching.`);
-    const handle = launchUmbraStudio(request);
-    const result = await waitForLaunchReady(request, handle);
-    if (result.ready) {
-      handle.child?.unref();
-      return handle.pid;
-    }
-    await stopOwnedLauncher(handle);
-    lastFailure = result.detail;
-    log(request, `Launch attempt ${attempt}/${LAUNCH_ATTEMPTS} failed: ${result.detail}.`);
-    if (attempt < LAUNCH_ATTEMPTS) await Bun.sleep(attempt * 5_000);
+    if (plan !== 2) throw new Error(`Port ${request.appPort} is occupied by another or unverified installation. Close it or select the intended app port before launching.`);
+    const id = crypto.randomUUID();
+    const handle = launchUmbraStudio(request, id);
+    let launchError = '';
+    handle.child?.once('error', error => { launchError = error.message; });
+    const outcome = await superviseUmbraLaunch({
+      sourceRoot: join(request.runtimeRoot, 'resources', 'app'), attempt: id,
+      inspect: () => inspectUmbraRuntimeStatus(request.runtimeRoot, request.appPort, request.appHost),
+      processState: () => launchError ? 'unknown' : launcherState(handle),
+      warning: () => log(request, 'The launcher is still active. Continuing to wait for the same startup.'),
+    }).finally(() => handle.child?.unref());
+    const next = relaunchDecision(attempt, health, outcome);
+    if (next === 0) return handle.pid;
+    // Only a confirmed exit AND an absent listener allow another launch.
+    // Never terminate a process tree or a reused PID on a readiness timeout.
+    if (next === -2) throw new Error(launchError || 'The launcher or listener identity changed. Check the startup log before launching again.');
+    lastFailure = 'Launcher exited before Studio reported ready.';
+    log(request, 'Launch attempt ' + attempt + '/' + launchAttempts + ' failed. ' + lastFailure);
+    if (next === -3) break;
+    await Bun.sleep(next);
   }
-  throw new Error(`Umbra Studio did not remain running after ${LAUNCH_ATTEMPTS} attempts (${lastFailure}).`);
+  throw new Error(`Umbra Studio did not remain running after ${launchAttempts} attempts (${lastFailure}).`);
 }
 
 async function main() {
-  const requestPath = resolve(readArg('--request'));
-  if (!requestPath || !existsSync(requestPath)) throw new Error('A valid relaunch request is required.');
+  const raw = setupArguments(Bun.argv.slice(2)).request;
+  if (!raw || !existsSync(raw)) throw new Error('A valid relaunch request is required.');
+  const requestPath = resolve(raw);
   const request = JSON.parse(readFileSync(requestPath, 'utf8')) as UmbraRelaunchRequest;
-  if (
-    request.schemaVersion !== 1
-    || resolve(request.requestPath) !== requestPath
-    || resolve(request.workspaceRoot) !== dirname(requestPath)
-    || !isUmbraUpdaterWorkspace(request.runtimeRoot, request.workspaceRoot)
-    || resolve(request.runtimeRoot) === resolve(request.workspaceRoot)
-    || resolve(request.runtimeRoot).startsWith(`${resolve(request.workspaceRoot)}${sep}`)
-  ) {
-    throw new Error('The relaunch request failed its path safety validation.');
-  }
+  if (!matchesWorkerRequest(requestPath, request)) throw new Error('The relaunch request failed its path safety validation.');
 
   markUmbraUpdaterProcessHeartbeat(request.workspaceRoot, 'relaunch');
   const heartbeat = setInterval(() => {
@@ -219,8 +139,8 @@ async function main() {
   }, 1_000);
   heartbeat.unref();
   const statePath = join(request.workspaceRoot, 'relaunch-state.json');
-  await writeUpdateJsonAtomic(statePath, { phase: 'starting', error: '' });
   try {
+    await writeUpdateJsonAtomic(statePath, { phase: 'starting', error: '' });
     const launcherPid = await launchWithRetry(request);
     log(request, `Started stable Umbra Studio launcher PID ${launcherPid}.`);
     await writeUpdateJsonAtomic(statePath, { phase: 'ready', error: '', launcherPid });

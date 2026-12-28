@@ -1,0 +1,239 @@
+namespace rules
+
+priv fn proxy_prefix(value: [u8], head: str) -> bool {
+    value.len() >= head.len() && token(value[0..head.len()], head)
+}
+
+// The adapter sends up to 16 bytes, including the first byte after any
+// exact match. The existing ComfyUI API also recognizes prefixed names.
+@export("proxyPath")
+pub fn proxy_path(path: [u8]) -> u32 {
+    if token(path, "/longshot") || proxy_prefix(path, "/longshot/") { return 2 }
+    if token(path, "/ws") || proxy_prefix(path, "/embeddings") || proxy_prefix(path, "/extensions") ||
+        proxy_prefix(path, "/features") || proxy_prefix(path, "/free") || proxy_prefix(path, "/history") ||
+        proxy_prefix(path, "/interrupt") || proxy_prefix(path, "/models") || proxy_prefix(path, "/object_info") ||
+        proxy_prefix(path, "/prompt") || proxy_prefix(path, "/queue") || proxy_prefix(path, "/settings") ||
+        proxy_prefix(path, "/system_stats") || proxy_prefix(path, "/upload") || proxy_prefix(path, "/userdata") ||
+        proxy_prefix(path, "/view") {
+        if proxy_prefix(path, "/extensions/") { return 3 }
+        return 1
+    }
+    if proxy_prefix(path, "/assets/") { return 4 }
+    if proxy_prefix(path, "/scripts/") || proxy_prefix(path, "/api/") { return 5 }
+    0
+}
+
+// Only a bounded prefix crosses the bridge. Read the final slash separately
+// so long directory paths cannot look like files when their prefix is cut.
+@export("proxyStatic")
+pub fn proxy_static(path: [u8], directory: u32) -> u32 {
+    if directory != 0 || proxy_prefix(path, "/api/") || proxy_prefix(path, "/internal/") { return 0 }
+    if proxy_prefix(path, "/assets/") { return 2 }
+    1
+}
+
+test "Comfy static file and cache selection" {
+    assert proxy_static([47, 97, 112, 105, 47], 0) == 0
+    assert proxy_static([47, 97, 112, 105], 0) == 1
+    assert proxy_static([47, 97, 115, 115, 101, 116, 115, 47], 0) == 2
+    assert proxy_static([47, 97, 115, 115, 101, 116, 115, 47], 1) == 0
+}
+
+priv fn proxy_contains(value: [u8], name: str) -> bool {
+    if value.len() < name.len() { return false }
+    let end = value.len() - name.len() + 1
+    for i in 0..end {
+        if value[i] == name.byte(0) && token(value[i..i + name.len()], name) { return true }
+    }
+    false
+}
+
+// Modes: stream, empty, HTML, text asset, CSS, buffered, immutable,
+// unmodified Longshot markup, immutable stream. Never swallow an event stream on /api/.
+@export("proxyBody")
+pub fn proxy_body(mime: [u8], local: u32, path: u32, head: u32, status: u32, bytes: f64) -> u32 {
+    if head != 0 || status == 204 || status == 205 || status == 304 { return 1 }
+    if status == 206 || token(mime, "text/event-stream") { return 0 }
+    if token(mime, "text/html") {
+        if local == 0 && path == 2 { return 7 }
+        return 2
+    }
+    let css = token(mime, "text/css")
+    let script = proxy_contains(mime, "javascript")
+    if local != 0 {
+        if css { return 4 }
+        if script || token(mime, "application/json") || token(mime, "text/x-component") { return 3 }
+        return 0
+    }
+    // Unknown-length requests can deliver arbitrary data or stay open.
+    if !(bytes > 0.0) {
+        if path == 4 && status == 200 { return 8 }
+        return 0
+    }
+    if bytes > 20971520.0 { return 0 }
+    if path == 4 { return if status == 200 { 6 } else { 5 } }
+    if path == 3 || path == 5 || css || script || proxy_contains(mime, "json") { return 5 }
+    0
+}
+
+@export("proxyQueue")
+pub fn proxy_queue(count: f64, bytes: f64, added: f64) -> u32 {
+    if count >= 0.0 && count < 1024.0 && bytes >= 0.0 && added >= 0.0 && bytes + added <= 16777216.0 { return 1 }
+    0
+}
+
+@export("proxyDeadline")
+pub fn proxy_deadline(read: u32, stage: u32) -> u32 {
+    if stage == 1 { return 300000 }
+    if stage == 2 { return 60000 }
+    if stage == 3 { return 3000 }
+    if read == 0 { return 600000 }
+    60000
+}
+
+@export("proxyRetry")
+pub fn proxy_retry(status: u32) -> u32 {
+    if status == 405 || status == 501 { return 1 }
+    0
+}
+
+priv fn proxy_space(c: u8) -> bool { c == 32 || c == 9 }
+
+// Parse one coding, including an optional weight of 0, 1 or a decimal.
+// Empty, malformed or disabled weights never enable compression.
+priv fn proxy_weight(v: [u8], index: u64) -> bool {
+    let i = index
+    while i < v.len() && proxy_space(v[i]) { i += 1 }
+    if i == v.len() { return true }
+    if v[i] != 59 { return false }
+    i += 1
+    while i < v.len() && proxy_space(v[i]) { i += 1 }
+    if i == v.len() || v[i] != 113 { return false }
+    i += 1
+    while i < v.len() && proxy_space(v[i]) { i += 1 }
+    if i == v.len() || v[i] != 61 { return false }
+    i += 1
+    while i < v.len() && proxy_space(v[i]) { i += 1 }
+    if i == v.len() || (v[i] != 48 && v[i] != 49) { return false }
+    let one = v[i] == 49
+    let enabled = one
+    i += 1
+    if i < v.len() && v[i] == 46 {
+        i += 1
+        let first = i
+        while i < v.len() && v[i] >= 48 && v[i] <= 57 {
+            if i - first >= 3 || (one && v[i] != 48) { return false }
+            if v[i] != 48 { enabled = true }
+            i += 1
+        }
+    }
+    while i < v.len() && proxy_space(v[i]) { i += 1 }
+    enabled && i == v.len()
+}
+
+@export("proxyGzip")
+pub fn proxy_gzip(header: [u8], bytes: f64) -> u32 {
+    if bytes < 2048.0 { return 0 }
+    let i: u64 = 0
+    let allowed = false
+    while i < header.len() {
+        while i < header.len() && proxy_space(header[i]) { i += 1 }
+        let start = i
+        while i < header.len() && header[i] != 44 { i += 1 }
+        let part = header[start..i]
+        let j: u64 = 0
+        while j < part.len() && part[j] != 59 && !proxy_space(part[j]) { j += 1 }
+        if token(part[0..j], "gzip") || token(part[0..j], "x-gzip") {
+            if !proxy_weight(part, j) { return 0 }
+            allowed = true
+        }
+        i += 1
+    }
+    if allowed { 1 } else { 0 }
+}
+
+test "proxy streams, queues and no-body replies retain correct precedence" {
+    assert proxy_body([], 1, 0, 0, 204, 12.0) == 1
+    assert proxy_body([], 0, 4, 0, 206, 12.0) == 0
+    assert proxy_body([], 0, 4, 0, 200, 20971520.0) == 6
+    assert proxy_body([], 0, 5, 0, 200, 0.0) == 0
+    assert proxy_queue(1023.0, 16777215.0, 1.0) == 1
+    assert proxy_queue(0.0, 16777215.0, 2.0) == 0
+    assert proxy_retry(405) == 1
+    assert proxy_retry(500) == 0
+}
+
+// Only cookie names, the hashed prefix, attribute keys and Path enter the
+// rules module. Cookie values and the proxy token stay in the HTTP adapter.
+@export("proxyCookie")
+pub fn proxy_cookie(text: [u16], mode: u32, scope: u32) -> u32 {
+    if mode == 0 {
+        let n = scope.to_u64()
+        if n == 0 || text.len() <= n * 2 { return 0 }
+        for i in 0..n {
+            if text[i] != text[n + i] { return 0 }
+        }
+        return 1
+    }
+    if mode == 1 {
+        if text.len() == 0 { return 0 }
+        for i in 0..text.len() {
+            if migration_trim(text[i]) || text[i] == 59 || text[i] == 61 { return 0 }
+        }
+        return 1
+    }
+    if mode == 2 {
+        // Drop Domain, remap Path, preserve the other attributes verbatim.
+        let n = text.len()
+        while n > 0 && migration_trim(text[n - 1]) { n -= 1 }
+        if n == 6 && update_matches(text, 0, "domain") { return 0 }
+        if n == 4 && update_matches(text, 0, "path") { return 2 }
+        return 1
+    }
+    if mode != 3 || text.len() < 2 || text[0] != 47 { return 0 }
+    let start: u64 = 1
+    for i in 1..text.len() {
+        if text[i] == 92 { return 0 }
+        if text[i] == 47 {
+            if proxy_dot_segment(text, start, i) { return 0 }
+            start = i + 1
+        }
+    }
+    if proxy_dot_segment(text, start, text.len()) { 0 } else { 1 }
+}
+
+priv fn proxy_dot_segment(path: [u16], start: u64, end: u64) -> bool {
+    (end == start + 1 && path[start] == 46) ||
+        (end == start + 2 && path[start] == 46 && path[start + 1] == 46)
+}
+
+test "proxy cookie scope and path are confined to the selected app" {
+    assert proxy_cookie([97, 98, 97, 98, 120], 0, 2) == 1
+    assert proxy_cookie([97, 98, 97, 98], 0, 2) == 0
+    assert proxy_cookie([97, 98, 97, 99, 120], 0, 2) == 0
+    assert proxy_cookie([97, 160, 120], 1, 0) == 0
+    assert proxy_cookie([80, 65, 116, 104, 9], 2, 0) == 2
+    assert proxy_cookie([47, 97, 47, 46, 46], 3, 0) == 0
+    assert proxy_cookie([47, 97, 47, 46, 98], 3, 0) == 1
+}
+
+// Bit 0 requests a fresh read of the remote settings and session files.
+// Bit 1 marks routes that require a valid session when remote auth is on.
+// The host identifies the peer independently and rechecks before access.
+@export("proxyRoute")
+pub fn proxy_route(path: [u8], local: u32, get: u32, upgrade: u32) -> u32 {
+    let flags: u32 = 0
+    if local == 0 || upgrade != 0 || proxy_prefix(path, "/api/remote/") ||
+        token(path, "/ws") || proxy_prefix(path, "/ws/") || token(path, "/comfy/ws") {
+        flags = 1
+    }
+    if token(path, "/api/remote/auth/status") || token(path, "/api/remote/auth/login") ||
+        token(path, "/api/remote/auth/logout") || token(path, "/health") ||
+        token(path, "/api/healthz") || token(path, "/api/healthz/live") { return flags }
+    if get != 0 && !proxy_prefix(path, "/api/") && !proxy_prefix(path, "/ws/") &&
+        !token(path, "/ws") && !proxy_prefix(path, "/comfy") {
+        let kind = proxy_path(path)
+        if kind == 0 || kind > 3 { return flags }
+    }
+    flags + 2
+}

@@ -1,0 +1,124 @@
+namespace rules
+
+// OmniForge scalar ABI. The shared editor defaults provide per-pass
+// and per-watermark fallbacks. All ranges and rounding live here.
+@export("omniValue")
+pub fn omni_value(kind: u32, value: f64, fallback: f64) -> f64 {
+    if kind == 0 { return if value == 1.0 || value == 2.0 { value } else { 3.0 } }
+    if !std.f64.is_finite(value) { return fallback }
+    if kind == 1 { return number(value, fallback, 0.0, 1.0) }
+    if kind == 2 { return number(value, fallback, 0.0, 10.0) }
+    if kind == 3 { return number(value, fallback, 0.0, 100.0) }
+    if kind == 4 { return number(value, fallback, 0.0001, 0.99) }
+    if kind == 5 { return number(value, fallback, 0.01, 1.0) }
+    if kind == 6 { return number(value, fallback, 0.01, 0.5) }
+    if kind == 7 { return number(value, fallback, 0.01, 16.0) }
+    if kind == 8 { return number(value, fallback, 0.25, 512.0) }
+    if kind == 9 { return number(value, fallback, 1.0, 4.0) }
+    if kind == 10 { return number(value, fallback, 0.01, 64.0) }
+    // Director frame rates preserve fractions, unlike integer preview rates.
+    if kind == 30 { return number(value, fallback, 1.0, 240.0) }
+    let n = timeline_round(value)
+    if kind == 11 { return number(n, fallback, 0.0, 10000.0) }
+    if kind == 12 { return number(n, fallback, 1.0, 10000.0) }
+    if kind == 13 { return number(n, fallback, 1.0, 8.0) }
+    if kind == 14 { return number(n, fallback, 0.0, 8.0) }
+    if kind == 15 { return number(n, fallback, 2.0, 1000.0) }
+    if kind == 16 { return number(n, fallback, 1.0, 100.0) }
+    if kind == 17 { return number(n, fallback, 0.0, 100.0) }
+    if kind == 18 { return number(n, fallback, 0.0, 51.0) }
+    if kind == 19 { return number(n, fallback, 1.0, 240.0) }
+    if kind == 20 { return number(n, fallback, 0.0, 359.0) }
+    if kind == 21 { return number(n, fallback, 0.0, 4096.0) }
+    if kind == 22 { return number(n, fallback, 1.0, 64.0) }
+    if kind == 23 { return number(n, fallback, 0.0, 2147483647.0) }
+    if kind == 24 { return number(n, fallback, 1.0, 16384.0) }
+    if kind == 25 { return number(n, fallback, 1.0, 4096.0) }
+    if kind == 26 { return number(n, fallback, 1.0, 512.0) }
+    if kind == 27 { return number(n, fallback, 0.0, 8192.0) }
+    if kind == 28 { return number(n, fallback, 64.0, 8192.0) }
+    if kind == 29 { return number(n, fallback, 1.0, 1024.0) }
+    fallback
+}
+
+priv fn omni_match(value: [u16], options: str) -> u32 {
+    if value.len() == 0 { return 0 }
+    let start = 0u64
+    while start < options.len() {
+        let end = start
+        while end < options.len() && options.byte(end) != 124 { end += 1 }
+        if end - start == value.len() {
+            let i = 0u64
+            while i < value.len() && options.byte(start+i).to_u32() == value[i].to_u32() { i += 1 }
+            if i == value.len() { return 1 }
+        }
+        start = end + 1
+    }
+    0
+}
+
+@export("omniChoice")
+pub fn omni_choice(kind: u32, value: [u16]) -> u32 {
+    if kind == 1 { return omni_match(value, "gguf|safetensors") }
+    if kind == 2 { return omni_match(value, "maintain aspect ratio|stretch to fit|pad|pad green|crop") }
+    if kind == 3 { return omni_match(value, "Auto|AV1|VP9|H.265 (HEVC)|H.264") }
+    if kind == 4 { return omni_match(value, "Auto|WebM|MKV|MP4") }
+    if kind == 5 { return omni_match(value, "Auto|8-bit|10-bit") }
+    if kind == 6 { return omni_match(value, "Auto|AAC|Opus|MP3") }
+    if kind == 7 { return omni_match(value, "64k|96k|128k|160k|192k|256k|320k") }
+    if kind == 8 { return omni_match(value, "bottom-right|bottom-left|top-right|top-left|center") }
+    if kind == 9 { return omni_match(value, "bicubic|bilinear|nearest|area|nearest-exact") }
+    if kind == 10 { return omni_match(value, "reinhard_lab|mkl_lab|histogram") }
+    if kind == 11 { return omni_match(value, "per_frame|uniform|target_frame") }
+    if kind == 12 { return omni_match(value, "Multiplier|Target resolution") }
+    if kind == 13 { return omni_match(value, "Stretch|Fit|Fill and crop|Fit and pad|Long side with divisible crop") }
+    if kind == 14 { return omni_match(value, "Nearest|Bilinear|Bicubic|Area|Lanczos") }
+    if kind == 15 { return omni_match(value, "center|top-left|top|top-right|left|right|bottom-left|bottom|bottom-right") }
+    if kind == 16 { return omni_match(value, "fp32|fp16|bf16") }
+    if kind == 17 { return omni_match(value, "Low|Medium|High|Ultra") }
+    if kind == 18 { return omni_match(value, "Off|VSR|High Bitrate") }
+    if kind == 19 { return omni_match(value, "Keep Ratio|Manual|Preset Ratio|Scale|Same Size") }
+    if kind == 20 { return omni_match(value, "8|16|32|64|128") }
+    if kind == 21 { return omni_match(value, "1:1|4:3|3:2|16:9|21:9") }
+    if kind == 22 { return omni_match(value, "Center Crop (Fill)|Letterbox (Fit)") }
+    if kind == 23 { return omni_match(value, "nearest|bilinear") }
+    if kind == 24 { return omni_match(value, "image|text") }
+    0
+}
+
+// One bounded round trip per block of timeline rows. Strides are
+// main track (3), audio (4) and motion guidance (6).
+@export("omniTrack")
+pub fn omni_track(mut rows: [f64], width: u32) -> u32 {
+    if width != 3 && width != 4 && width != 6 { return 0 }
+    let step = width.to_u64()
+    if rows.len() % step != 0 || rows.len() > 3072 { return 0 }
+    let i = 0u64
+    while i < rows.len() {
+        rows[i] = omni_value(11, rows[i], 0.0)
+        rows[i+1] = omni_value(12, rows[i+1], 1.0)
+        if width == 3 { rows[i+2] = number(rows[i+2], 1.0, 0.0, 1.0) }
+        else {
+            rows[i+2] = omni_value(11, rows[i+2], 0.0)
+            rows[i+3] = omni_value(11, rows[i+3], 0.0)
+            if width == 6 {
+                rows[i+4] = number(rows[i+4], 1.0, 0.0, 1.0)
+                rows[i+5] = number(rows[i+5], 0.65, 0.0, 1.0)
+            }
+        }
+        i += step
+    }
+    1
+}
+
+test "OmniForge pass count, scaled settings and integer boundaries" {
+    assert omni_value(0, 1.5, 3.0) == 3.0
+    assert omni_value(1, 1.5, 0.0) == 1.0
+    assert omni_value(4, 0.0, 0.001) == 0.0001
+    assert omni_value(11, 0.49999999999999994, 1.0) == 0.0
+    assert omni_value(11, 0.5, 1.0) == 1.0
+    assert omni_value(28, -1.0, 1920.0) == 64.0
+    assert omni_value(30, 23.976, 24.0) == 23.976
+    assert omni_value(30, 0.5, 24.0) == 1.0
+    assert omni_value(30, 480.0, 24.0) == 240.0
+}

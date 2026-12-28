@@ -1,0 +1,47 @@
+namespace umbra
+
+// Offline operation only. Restore one recognized, damaged (or missing)
+// portable document. Do not roll back unrelated, healthy files.
+@derive(std.Json)
+priv struct Restoration { restored: str, backup: str }
+
+priv fn restore_preference(db: u64, req: PreferencesRequest) -> str
+    needs { std.sys.Fs, Sql } fails { std.sys.IoError, DbError } {
+    let name = req.target.clone()
+    if name != APP_FILE && name != PROMPTER_FILE && name != BUNDLE_FILE {
+        return failure("request", "Select a supported Studio settings file.")
+    }
+    let raw = scalar(db, "SELECT files FROM studio_preferences WHERE id=1")?
+    let files = std.json.decode<Preferences>(raw) ?? { return failure("missing", "No saved settings snapshot is available.") }
+    if !valid_files(files) || preferences_key(files) != scalar(db, "SELECT revision FROM studio_preferences WHERE id=1")? {
+        return failure("damaged", "The saved settings snapshot did not pass verification.")
+    }
+    let saved = if name == APP_FILE { files.app.clone() }
+        else if name == PROMPTER_FILE { files.prompter.clone() }
+        else { files.bundle.clone() }
+    if saved.is_empty() { return failure("missing", "The snapshot has no saved $name.") }
+    let path = std.path.join(req.directory, name)
+    let backup = ""
+    if std.sys.Fs.exists(path)? {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PREFERENCE_LIMIT)?
+        if (try bytes.to_str()) is .Ok(text) {
+            if valid_preference(text, name) {
+                return failure("conflict", "The existing $name is valid. Restore refused.")
+            }
+        }
+        let fingerprint = std.enc.hex_32(std.hash.blake3(bytes))
+        backup = "$name.damaged-$fingerprint.bak"
+        let copy = std.path.join(req.directory, backup)
+        if !std.sys.Fs.exists(copy)? { std.sys.Fs.write_durable(copy, bytes, .Stable)? }
+        if std.enc.hex_32(std.hash.blake3(std.sys.Fs.read_regular_bounded_nofollow(copy, PREFERENCE_LIMIT)?)) != fingerprint {
+            return failure("damaged", "Could not verify the damaged file backup. Original retained.")
+        }
+        if std.enc.hex_32(std.hash.blake3(std.sys.Fs.read_regular_bounded_nofollow(path, PREFERENCE_LIMIT)?)) != fingerprint {
+            return failure("conflict", "The file changed during recovery. Start again.")
+        }
+    }
+    std.sys.Fs.write_durable(path, saved, .Stable)?
+    let current = portable_read(req.directory, name) ?? { return preference_problem(name) }
+    if current != saved { return preference_problem(name) }
+    std.json.encode(Restoration { restored: move name, backup: move backup })
+}

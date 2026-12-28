@@ -1,0 +1,114 @@
+namespace umbra
+
+// The worker remains responsible for access checks, exact restore paths and
+// exclusive publication. Only plan leaf names within the supplied directory.
+@derive(std.Json)
+priv struct TransferInput {
+    source: str
+    automatic: bool
+}
+
+@derive(std.Json)
+priv struct TransferRequest {
+    directory: str
+    cloud: bool
+    items: Vec<TransferInput>
+    reserved: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct TransferRow { leaf: str = "", units: u64 = 1 }
+
+priv struct TransferNames {
+    used: Set<str>
+    next: Map<str, u64>
+}
+
+priv fn transfer_key(name: str) -> str {
+    if std.path.host_flavor() == .Windows { std.text.lower(name) } else { name.clone() }
+}
+
+priv fn transfer_reserve(mut names: TransferNames, directory: str, name: str, folder: bool) -> str needs { std.sys.Fs } {
+    // A dotted folder is one stem. A file keeps its last extension, except
+    // for the leading dot in a hidden filename.
+    let split = std.text.rfind(name, ".") ?? name.len()
+    if folder || split == 0 { split = name.len() }
+    let stem = name[0..split].clone()
+    let ext = name[split..name.len()].clone()
+    let series = transfer_key("$stem\0$ext")
+    let counter = names.next.get(series) ?? 0
+    loop {
+        let leaf = if counter == 0 { name.clone() } else { "$stem ($counter)$ext" }
+        counter += 1
+        let key = transfer_key(leaf)
+        if names.used.contains(key) { continue }
+        // A broken link also occupies its name. Never follow it to probe a
+        // potentially unrelated file.
+        let target = std.path.join_in(std.path.host_flavor(), directory, leaf)
+        if (try std.sys.Fs.lstat(target)) is .Ok(_) { continue }
+        names.used.insert(move key)
+        // Avoid rescanning every previous suffix for each duplicate.
+        names.next.insert(move series, counter)
+        return move leaf
+    }
+}
+
+// Files, links and empty directories each contribute one cloud progress unit.
+// Descend iteratively, including hidden files and sidecars. Recheck directories
+// without following reparse points just before opening them.
+priv fn transfer_units(source: str) -> u64 needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let pending: Vec<str> = [source.clone()]
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let units: u64 = 0
+    while pending.len() > 0 {
+        let path = pending.pop() ?? { break }
+        if FsInfo.info(path, mut fields) != 2 {
+            units += 1
+            continue
+        }
+        let entries = std.sys.Fs.list(path)?
+        if entries.len() == 0 { units += 1 }
+        for entry in entries {
+            if entry.kind == .Dir {
+                pending.push(std.path.join_in(std.path.host_flavor(), path, entry.name))
+            } else { units += 1 }
+        }
+    }
+    std.num.max(units, 1)
+}
+
+priv fn transfer_plan_command(input: str) -> str needs { std.sys.Fs, FsInfo } {
+    let req = std.json.decode<TransferRequest>(input) ?? { return failure("request", "Invalid transfer plan.") }
+    if req.directory.is_empty() || req.directory.contains("\0") { return failure("request", "Invalid transfer directory.") }
+    let names = TransferNames { used: Set.new(), next: Map.new() }
+    for name in req.reserved { names.used.insert(transfer_key(name)) }
+    let rows: Vec<TransferRow> = []
+    for item in req.items {
+        let row = TransferRow {}
+        if item.source.is_empty() || item.source.contains("\0") { rows.push(move row); continue }
+        // Missing or unreadable sources fail individually in the worker.
+        let stat = std.sys.Fs.lstat(item.source) ?? { rows.push(move row); continue }
+        let folder = stat.kind == .Dir
+        if req.cloud && folder { row.units = transfer_units(item.source) ?? 1 }
+        if item.automatic {
+            let name = std.path.file_name_in(std.path.host_flavor(), item.source) ?? ""
+            if !name.is_empty() && name != "." && name != ".." {
+                row.leaf = transfer_reserve(mut names, req.directory, name, folder)
+            }
+        }
+        rows.push(move row)
+    }
+    std.json.encode(rows)
+}
+
+test "transfer reservations preserve filename extensions and directory names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dest")?
+        let names = TransferNames { used: Set.new(), next: Map.new() }
+        for name in ["a.b.png", ".hidden", "folder.1"] { names.used.insert(name.clone()) }
+        assert transfer_reserve(mut names, "dest", "a.b.png", false) == "a.b (1).png"
+        assert transfer_reserve(mut names, "dest", "a.b.png", false) == "a.b (2).png"
+        assert transfer_reserve(mut names, "dest", ".hidden", false) == ".hidden (1)"
+        assert transfer_reserve(mut names, "dest", "folder.1", true) == "folder.1 (1)"
+    }
+}

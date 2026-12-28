@@ -1,0 +1,274 @@
+namespace umbra
+
+// Snapshots travel only with the originating host request. A stateless
+// policy lane can serve other clients between two checks of the same batch.
+@derive(std.Json)
+priv struct RemoteSpec {
+    runtimeRoot: str
+    sourceRoot: str
+    builtinRoots: Vec<str>
+    allowedRoots: Vec<str>
+    protectedRoots: Vec<str>
+    contentAncestorRoots: Vec<str>
+    comfyRoots: Vec<str>
+    mediaPreviewRoots: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RemoteGuard {
+    logical: str
+    physical: str
+    nestedSource: bool
+    contentAncestor: bool
+}
+
+@derive(std.Json)
+priv struct RemoteTool {
+    root: str
+    content: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RemoteGrant {
+    logical: str
+    physical: str
+    internal: bool
+    previewOnly: bool
+}
+
+@derive(std.Json)
+priv struct RemoteInventory {
+    runtime: str
+    toolsDir: str
+    grants: Vec<RemoteGrant> = []
+    guards: Vec<RemoteGuard> = []
+    tools: Vec<RemoteTool> = []
+}
+
+@derive(std.Json)
+priv struct RemoteRequest {
+    initialize: Option<RemoteLayout> = .None
+    navigation: Option<RemoteNavigation> = .None
+    inventory: Option<RemoteInventory> = .None
+    paths: Vec<str> = []
+    previews: Vec<str> = []
+    restrict: bool = false
+    roots: Vec<str> = []
+}
+
+priv fn remote_key(path: str) -> str {
+    if std.path.host_flavor() == .Windows { return std.text.lower(path.replace("/", "\\")) }
+    path.clone()
+}
+
+priv fn remote_inside(root: str, path: str) -> bool {
+    if root.is_empty() || !path.starts_with(root) { return false }
+    if path.len() == root.len() { return true }
+    let sep: u8 = if std.path.host_flavor() == .Windows { 92 } else { 47 }
+    root.byte(root.len() - 1) == sep || path.byte(root.len()) == sep
+}
+
+// Resolve exactly the nearest existing ancestor, appending only missing
+// components. A dangling link exists under lstat and must never be treated
+// as a missing name. Denials, non-directories and loops all fail closed.
+priv fn remote_physical(path: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if path.contains("\0") || !std.path.is_abs_in(flavor, path) { return .None }
+    if !std.path.is_root_in(flavor, path) && !file_task_target(path, flavor) { return .None }
+    let parent = path.clone()
+    let missing = Vec.new<str>()
+    loop {
+        match try std.sys.Fs.lstat(parent) {
+            .Ok(_) => {
+                // Blood stat and lstat both inspect the link itself. Resolve
+                // first, then require a real target. resolve() can return a
+                // folded path even when a link target is missing.
+                let result = std.sys.Fs.resolve(parent) ?? { return .None }
+                if !std.path.is_abs_in(flavor, result) { return .None }
+                let existing = std.sys.Fs.lstat(result) ?? { return .None }
+                if existing.kind == .Symlink || (!missing.is_empty() && existing.kind != .Dir) { return .None }
+                while missing.len() > 0 {
+                    let leaf = missing.pop() ?? { return .None }
+                    result = std.path.join_in(flavor, result, leaf)
+                }
+                return .Some(move result)
+            },
+            .Err(error) => {
+                if !(error.kind is .NotFound) || std.path.is_root_in(flavor, parent) { return .None }
+                missing.push(std.path.file_name_in(flavor, parent) ?? { return .None })
+                let next = std.path.parent_in(flavor, parent) ?? { return .None }
+                if next.len() >= parent.len() { return .None }
+                parent = move next
+            },
+        }
+    }
+}
+
+priv fn remote_scan(dir: str, exceptions: Vec<str>, mut protected: Vec<str>) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.list(dir) {
+        .Ok(entries) => {
+            for entry in entries {
+                if !exceptions.contains(remote_key(entry.name)) {
+                    protected.push(std.path.join_in(std.path.host_flavor(), dir, entry.name))
+                }
+            }
+            true
+        },
+        .Err(error) => error.kind is .NotFound,
+    }
+}
+
+priv fn remote_inventory(spec: RemoteSpec) -> Option<RemoteInventory> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let runtime = remote_key(remote_physical(spec.runtimeRoot) ?? { return .None })
+    let source = remote_key(remote_physical(spec.sourceRoot) ?? { return .None })
+    let user = remote_key(remote_physical(std.path.join_in(flavor, spec.runtimeRoot, "User")) ?? { return .None })
+    let tools = std.path.join_in(flavor, spec.runtimeRoot, "Tools")
+    let scope = RemoteInventory { runtime: runtime.clone(), toolsDir: remote_key(tools) }
+    let protected = spec.protectedRoots.clone()
+    if !remote_scan(spec.runtimeRoot, [remote_key("User"), remote_key("Tools")], mut protected)
+        || !remote_scan(tools, [remote_key("ComfyUI")], mut protected) { return .None }
+    let names: Vec<str> = ["input", "output", "temp"]
+    for root in spec.comfyRoots {
+        if !remote_scan(root, names, mut protected) { return .None }
+        let content = Vec.new<str>()
+        for name in names {
+            let folder = std.path.join_in(flavor, root, name)
+            content.push(remote_key(remote_physical(folder) ?? { return .None }))
+        }
+        let physical = remote_key(remote_physical(root) ?? { return .None })
+        scope.tools.push(RemoteTool { root: move physical, content: move content })
+    }
+    if spec.mediaPreviewRoots.len() > spec.allowedRoots.len() { return .None }
+    let previewStart = spec.allowedRoots.len() - spec.mediaPreviewRoots.len()
+    for i in 0..spec.allowedRoots.len() {
+        let root = spec.allowedRoots[i]
+        let physical = remote_key(remote_physical(root) ?? { return .None })
+        let internal = spec.builtinRoots.contains(root) || (physical != user && remote_inside(user, physical))
+        scope.grants.push(RemoteGrant { logical: root.clone(), physical: move physical, internal: internal, previewOnly: i >= previewStart })
+    }
+    let ancestors = Set.new<str>()
+    for root in spec.contentAncestorRoots { ancestors.insert(remote_key(root)) }
+    let nested = source != runtime && remote_inside(source, runtime)
+    for root in protected {
+        let logical = remote_key(root)
+        let physical = remote_key(remote_physical(root) ?? { return .None })
+        scope.guards.push(RemoteGuard {
+            logical: logical.clone(), physical: move physical,
+            nestedSource: nested && logical == remote_key(spec.sourceRoot),
+            contentAncestor: ancestors.contains(logical),
+        })
+    }
+    .Some(move scope)
+}
+
+// Only ordinary, colocated preview artifacts have an exception. Use the
+// model index's snapshot budget and validate JSON without materializing it.
+priv fn remote_preview(scope: RemoteInventory, path: str, candidate: str, name: str) -> str needs { std.sys.Fs } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") { return "" }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.parent_in(flavor, path) ?? { return "" }
+    if (std.path.file_name_in(flavor, dir) ?? "") != ".umbra" { return "" }
+    let parent = std.path.parent_in(flavor, dir) ?? { return "" }
+    let model = std.path.join_in(flavor, parent, name)
+    let snapshot = std.path.join_in(flavor, dir, "$name.umbra-model.json")
+    for grant in scope.grants {
+        if !grant.previewOnly || !remote_inside(grant.physical, candidate) { continue }
+        if (std.sys.Fs.lstat(grant.logical) ?? { continue }).kind != .Dir { continue }
+        if (std.sys.Fs.lstat(dir) ?? { return "" }).kind != .Dir
+            || (std.sys.Fs.lstat(path) ?? { return "" }).kind != .File
+            || (std.sys.Fs.lstat(model) ?? { return "" }).kind != .File
+            || (std.sys.Fs.lstat(snapshot) ?? { return "" }).kind != .File { return "" }
+        let modelPath = remote_key(remote_physical(model) ?? { return "" })
+        let snapshotPath = remote_key(remote_physical(snapshot) ?? { return "" })
+        if !remote_inside(grant.physical, modelPath) || !remote_inside(grant.physical, snapshotPath) { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(snapshot, 67108864) ?? { return "" }
+        let doc = std.json.Cursor.new(bytes)
+        if (doc.kind() ?? { return "" }) != .Object { return "" }
+        doc.skip_value() ?? { return "" }
+        if !doc.at_end() { return "" }
+        return remote_key(grant.logical)
+    }
+    ""
+}
+
+// A matching lexical root cannot silently move while the request is running.
+// Resolving candidate links afresh catches replacements below those roots.
+priv fn remote_allowed(scope: RemoteInventory, path: str, candidate: str, preview: str, mut checked: Set<str>) -> bool needs { std.sys.Fs } {
+    let inside = remote_inside(scope.runtime, candidate)
+    let granted = false
+    let declared = !preview.is_empty()
+    for grant in scope.grants {
+        let exception = !preview.is_empty() && remote_key(grant.logical) == preview
+        if (grant.previewOnly || (inside && !grant.internal)) && !exception { continue }
+        if !remote_inside(grant.physical, candidate) { continue }
+        if !granted && !checked.contains(grant.logical) {
+            let current = remote_physical(grant.logical) ?? { return false }
+            if remote_key(current) != grant.physical { return false }
+            checked.insert(grant.logical.clone())
+        }
+        granted = true
+        if remote_inside(scope.runtime, grant.physical) { declared = true }
+    }
+    if !granted { return false }
+    for tool in scope.tools {
+        if !remote_inside(tool.root, candidate) || !preview.is_empty() { continue }
+        let content = for root in tool.content {
+            if remote_inside(root, candidate) { break true }
+        } else { false }
+        if !content { return false }
+    }
+    let logical = remote_key(path)
+    for guard in scope.guards {
+        if inside && declared && (guard.contentAncestor || guard.nestedSource) { continue }
+        if !preview.is_empty() && (preview == guard.logical ||
+            (remote_inside(scope.toolsDir, guard.logical) && remote_inside(guard.logical, preview))) { continue }
+        if remote_inside(guard.physical, candidate) || remote_inside(candidate, guard.physical)
+            || remote_inside(guard.logical, logical) || remote_inside(logical, guard.logical) { return false }
+    }
+    true
+}
+
+priv fn remote_paths_command(input: str) -> str needs { std.sys.Fs } {
+    let bad = failure("request", "Invalid remote path request")
+    let req = std.json.decode<RemoteRequest>(input) ?? { return bad }
+    if req.initialize is .Some(layout) {
+        let spec = remote_layout(layout)
+        let result = remote_inventory(spec) ?? { return failure("forbidden", "Remote filesystem inventory unavailable") }
+        let roots = std.json.encode(spec)
+        let inventory = std.json.encode(result)
+        return "{\"spec\":$roots,\"inventory\":$inventory}"
+    }
+    if req.navigation is .Some(nav) { return remote_branches(nav) }
+    let .Some(scope) = req.inventory else { return bad }
+    if req.paths.len() > 512 || req.paths.len() != req.previews.len() || scope.runtime.is_empty() { return bad }
+    let roots = Vec.new<str>()
+    if req.restrict {
+        for root in req.roots {
+            if remote_physical(root) is .Some(physical) { roots.push(remote_key(physical)) }
+        }
+    }
+    let results = Vec.new<str>()
+    let checked = Set.new<str>()
+    for i in 0..req.paths.len() {
+        let path = req.paths[i]
+        let physical = remote_physical(path) ?? { results.push(""); continue }
+        let key = remote_key(physical)
+        let allowed = !req.restrict
+        for root in roots {
+            if remote_inside(root, key) { allowed = true; break }
+        }
+        let preview = remote_preview(scope, path, key, req.previews[i])
+        if allowed && remote_allowed(scope, path, key, preview, mut checked) {
+            results.push(move physical)
+        } else { results.push("") }
+    }
+    std.json.encode(results)
+}
+
+test "remote grants are bounded by path components" {
+    assert remote_inside("/media", "/media")
+    assert !remote_inside("/media", "/media-secret")
+    assert !remote_inside("", "/media")
+}
+

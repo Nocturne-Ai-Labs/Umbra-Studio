@@ -1,108 +1,47 @@
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'path';
+import type { ModelDownloadJob, ModelDownloadWorkerRequest, ModelDownloadWorkerResponse } from './ModelDownloadWorkerService';
+import { downloadRemovals, downloadTransition, removeDownloadSlot, takeDownloadSlots } from './native/DownloadRuntime';
+import { once } from 'node:events';
+import { sameEntry, FileCheck } from './native/FileWorker';
+import { downloadSnapshotTime, serializeDownloadSnapshot, streamModelDownload, transferFolder, transferReplay, transferGuard, transferFinish, publicationPhase, publishModelDownload } from './native/ModelTransfer';
+import { readDownloadRequests, withDownloadReader } from './native/DownloadLifecycle';
+import { basename, dirname, isAbsolute, join } from 'path';
+import { isInsidePhysicalRoot } from './CanonicalCandidate';
 import * as fs from 'fs/promises';
+import { modelRecord, modelDownloadIdentity, checkModelDownloadReplay, modelDownloadOutcome, modelPreviewUrl } from './native/ModelArtifacts';
+import { generationRules } from './native/GenerationRules';
+import {
+  downloadResponse, assertDownloadAdmission, downloadJobAction, downloadLength,
+  downloadThumbnailExtension,
+} from './native/DownloadRules';
 import { randomUUID } from 'node:crypto';
 import { copyFileExclusive } from './FsTransferCopy';
 import { fetchModelDownload } from './ModelDownloadHttp';
 import { fetchModelMedia } from './ModelManagerMediaHttp';
 import { ModelDownloadJournal, downloadFileIdentity, type DownloadReceipt } from './ModelDownloadJournal';
-import { MODEL_ARTIFACT_DIR, MODEL_SNAPSHOT_SUFFIX, reserveUniqueModelDownloadPath } from './ModelDownloadDestination';
+import { describeModelDownload, MODEL_ARTIFACT_DIR, MODEL_SNAPSHOT_SUFFIX, reserveUniqueModelDownloadPath } from './ModelDownloadDestination';
 
-type ModelDownloadJobStatus = 'queued' | 'downloading' | 'completed' | 'failed' | 'cancelled';
-
-type ModelDownloadJob = {
-  jobId: string;
-  status: ModelDownloadJobStatus;
-  downloadUrl: string;
-  fileName: string;
-  modelType: string;
-  destinationRoot: string;
-  useExactDestination: boolean;
-  destinationFolder: string;
-  destinationPath: string;
-  bytesTotal: number;
-  bytesDownloaded: number;
-  progress: number;
-  error?: string;
-  startedAt: number;
-  finishedAt: number;
-  cancelledAt: number;
-  createdAt: number;
-};
-
-type ModelDownloadWorkerRequest =
-  | { id: string; type: 'list'; payload: Record<string, never> }
-  | { id: string; type: 'dismiss'; payload: { jobIds: string[] } }
-  | {
-      id: string;
-      type: 'start';
-      payload: {
-        jobId: string;
-        downloadUrl: string;
-        fileName: string;
-        modelType: string;
-        destinationRoot: string;
-        allowedRootRealPath: string;
-        useExactDestination?: boolean;
-        civitaiToken?: string;
-        snapshot?: unknown;
-      };
-    }
-  | {
-      id: string;
-      type: 'status';
-      payload: {
-        jobId: string;
-      };
-    }
-  | {
-      id: string;
-      type: 'cancel';
-      payload: {
-        jobId: string;
-      };
-    };
-
-type ModelDownloadWorkerResponse =
-  | { id: string; ok: true; result: unknown }
-  | { id: string; ok: false; error: string; stack?: string };
-
-const jobs = new Map<string, ModelDownloadJob>();
 const jobControllers = new Map<string, AbortController>();
 const reservedDestinations = new Set<string>();
-const MAX_JOBS = 512;
-const MAX_CONCURRENT_DOWNLOADS = 3;
-const MAX_PENDING_DOWNLOADS = 128;
-const DOWNLOAD_IDLE_TIMEOUT_MS = 120_000;
+const DOWNLOAD_IDLE_TIMEOUT_MS = generationRules().downloadWorker(6, 0, 0, 0, 0, 0, 0, 0, 0);
 const MODEL_THUMB_SUFFIX = '.umbra-model-thumb';
-const THUMB_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/bmp', 'image/x-ms-bmp', 'image/avif']);
-const BINARY_MODEL_EXTENSIONS = new Set(['.safetensors', '.ckpt', '.pt', '.pth', '.bin', '.onnx', '.gguf', '.engine']);
-const journal = new ModelDownloadJournal(process.env.UMBRA_ROOT || '');
+const journal = new ModelDownloadJournal(process.env.UMBRA_ROOT || '', () => {
+  // No file mutation is safe once the recovery guard has been lost.
+  console.error('[ModelDownloadWorker] Download journal connection lost. Recovery required.');
+  process.exit(1);
+});
 const receipts = new Map<string, DownloadReceipt>();
-const downloadQueue: Array<{ jobId: string; allowedRootRealPath: string; civitaiToken: string; snapshot: unknown }> = [];
+const downloadQueue: Array<{ jobId: string; generation: string; allowedRootRealPath: string; civitaiToken: string; snapshot: unknown }> = [];
 let activeDownloads = 0;
-
-function getModelArtifactDir(destinationPath: string): string {
-  return join(dirname(destinationPath), MODEL_ARTIFACT_DIR);
-}
-
-function getModelArtifactBaseName(destinationPath: string): string {
-  return basename(destinationPath);
-}
-
-function isInsideRoot(root: string, path: string): boolean {
-  const offset = relative(root, path);
-  return offset === '' || (!isAbsolute(offset) && offset !== '..' && !offset.startsWith(`..${sep}`));
-}
 
 async function assertDestinationAllowed(path: string, allowedRootRealPath: string): Promise<string> {
   const actualPath = await fs.realpath(path);
-  if (!isInsideRoot(allowedRootRealPath, actualPath)) throw new Error('Download destination moved outside its model root');
+  if (!isInsidePhysicalRoot(allowedRootRealPath, actualPath)) throw new Error('Download destination moved outside its model root');
   return actualPath;
 }
 
 async function ensureModelArtifactDir(destinationPath: string, allowedRootRealPath: string): Promise<string> {
   await assertDestinationAllowed(dirname(destinationPath), allowedRootRealPath);
-  const artifactDir = getModelArtifactDir(destinationPath);
+  const artifactDir = join(dirname(destinationPath), MODEL_ARTIFACT_DIR);
   await fs.mkdir(artifactDir, { recursive: true });
   const stat = await fs.lstat(artifactDir);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Model artifact folder is not a regular directory');
@@ -110,72 +49,8 @@ async function ensureModelArtifactDir(destinationPath: string, allowedRootRealPa
   return artifactDir;
 }
 
-function writeResponse(response: ModelDownloadWorkerResponse) {
-  process.stdout.write(`${JSON.stringify(response)}\n`);
-}
-
-function toRecord(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  return value as Record<string, unknown>;
-}
-
-function pickString(value: unknown): string {
-  if (typeof value === 'string') return value.trim();
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  return '';
-}
-
-function extractSnapshotImageUrl(snapshot: Record<string, unknown>): string {
-  const candidates: unknown[] = [];
-  const primaryImage = toRecord(snapshot.primaryImage);
-  if (primaryImage.url) candidates.push(primaryImage.url);
-
-  const file = toRecord(snapshot.file);
-  const filePreviewImage = toRecord(file.previewImage);
-  if (filePreviewImage.url) candidates.push(filePreviewImage.url);
-
-  const version = toRecord(snapshot.version);
-  const versionImages = Array.isArray(version.images) ? version.images : [];
-  for (const entry of versionImages) {
-    const image = toRecord(entry);
-    if (image.url) {
-      candidates.push(image.url);
-      break;
-    }
-  }
-
-  const model = toRecord(snapshot.model);
-  const modelImages = Array.isArray(model.images) ? model.images : [];
-  for (const entry of modelImages) {
-    const image = toRecord(entry);
-    if (image.url) {
-      candidates.push(image.url);
-      break;
-    }
-  }
-
-  for (const candidate of candidates) {
-    const text = pickString(candidate);
-    if (text) return text;
-  }
-  return '';
-}
-
-function inferThumbExtension(urlValue: string, contentType: string): string {
-  const ct = String(contentType || '').toLowerCase();
-  if (ct.includes('png')) return '.png';
-  if (ct.includes('webp')) return '.webp';
-  if (ct.includes('gif')) return '.gif';
-  if (ct.includes('bmp')) return '.bmp';
-  if (ct.includes('avif')) return '.avif';
-  if (ct.includes('jpeg') || ct.includes('jpg')) return '.jpg';
-
-  const lower = String(urlValue || '').toLowerCase();
-  const knownExts = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'];
-  for (const ext of knownExts) {
-    if (lower.includes(ext)) return ext === '.jpeg' ? '.jpg' : ext;
-  }
-  return '.jpg';
+async function writeResponse(response: ModelDownloadWorkerResponse) {
+  if (!process.stdout.write(`${JSON.stringify(response)}\n`)) await once(process.stdout, 'drain');
 }
 
 async function saveSnapshotThumbnail(
@@ -185,19 +60,18 @@ async function saveSnapshotThumbnail(
   civitaiToken?: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const normalizedUrl = pickString(imageUrl);
-  if (!normalizedUrl) return '';
-
   try {
-    const { bytes, mimeType } = await fetchModelMedia(normalizedUrl, civitaiToken, {
-      maxBytes: 8 * 1024 * 1024,
-      timeoutMs: 5000,
+    const rules = generationRules();
+    const { bytes, mimeType } = await fetchModelMedia(imageUrl, civitaiToken, {
+      maxBytes: rules.modelMediaControl(4, 2, 0, 0),
+      timeoutMs: rules.modelMediaControl(4, 3, 0, 0),
       signal,
     });
-    if (!THUMB_MIME_TYPES.has(mimeType)) return '';
-    const extension = inferThumbExtension(normalizedUrl, mimeType);
+    const extension = downloadThumbnailExtension(mimeType);
+    if (!extension) return '';
     const artifactDir = await ensureModelArtifactDir(destinationPath, allowedRootRealPath);
-    const thumbPath = join(artifactDir, `${getModelArtifactBaseName(destinationPath)}${MODEL_THUMB_SUFFIX}${extension}`);
+    const thumbPath = join(artifactDir, `${basename(destinationPath)}${MODEL_THUMB_SUFFIX}${extension}`);
+    signal?.throwIfAborted();
     await fs.writeFile(thumbPath, bytes, { flag: 'wx' });
     return thumbPath;
   } catch {
@@ -212,17 +86,19 @@ async function persistModelSnapshot(
   civitaiToken?: string,
   signal?: AbortSignal,
 ) {
-  const snapshot = toRecord(snapshotRaw);
-  if (Object.keys(snapshot).length <= 0) return;
+  const snapshot = modelRecord(snapshotRaw);
+  const savedAt = Date.now();
+  const capturedAt = downloadSnapshotTime(snapshot, savedAt);
+  if (!capturedAt) return;
 
-  const imageUrl = extractSnapshotImageUrl(snapshot);
+  const imageUrl = await modelPreviewUrl(snapshot, 'download');
   const payload: Record<string, unknown> = {
     ...snapshot,
-    file: { ...toRecord(snapshot.file), downloadUrl: undefined },
+    file: modelRecord(snapshot.file),
     snapshotVersion: 1,
     source: 'civitai',
-    capturedAt: Number(snapshot.capturedAt || Date.now()),
-    savedAt: Date.now(),
+    capturedAt,
+    savedAt,
     download: {
       destinationPath: job.destinationPath,
       destinationFolder: job.destinationFolder,
@@ -230,243 +106,200 @@ async function persistModelSnapshot(
       fileName: basename(job.destinationPath),
       bytesTotal: job.bytesTotal,
       bytesDownloaded: job.bytesDownloaded,
-      completedAt: Date.now(),
+      completedAt: savedAt,
     },
   };
 
   const artifactDir = await ensureModelArtifactDir(job.destinationPath, allowedRootRealPath);
-  const snapshotPath = join(artifactDir, `${getModelArtifactBaseName(job.destinationPath)}${MODEL_SNAPSHOT_SUFFIX}`);
+  const snapshotPath = join(artifactDir, `${basename(job.destinationPath)}${MODEL_SNAPSHOT_SUFFIX}`);
   const thumbnailPath = imageUrl
     ? await saveSnapshotThumbnail(imageUrl, job.destinationPath, allowedRootRealPath, civitaiToken, signal)
     : '';
-  if (thumbnailPath) payload.localThumbnailPath = thumbnailPath;
+
   await assertDestinationAllowed(artifactDir, allowedRootRealPath);
-  await fs.writeFile(snapshotPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', flag: 'wx' });
+  await fs.writeFile(snapshotPath, serializeDownloadSnapshot(payload, thumbnailPath), { encoding: 'utf8', flag: 'wx' });
 }
 
-function sanitizeFileName(input: string): string {
-  const value = basename(String(input || '').trim()) || 'model';
-  // Dot-only names resolve to the destination directory or its parent. Windows
-  // also strips trailing dots/spaces and reserves device names even with an extension.
-  const normalized = value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().replace(/[. ]+$/, '') || 'model';
-  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(normalized) ? `_${normalized}` : normalized;
-}
-
-function normalizeCivitaiType(input: string): string {
-  const value = String(input || '').trim().toLowerCase();
-  if (value.includes('checkpoint')) return 'Checkpoints';
-  if (value.includes('lora')) return 'Lora';
-  if (value.includes('lycoris')) return 'Lycoris';
-  if (value.includes('textual') || value.includes('embedding')) return 'TextualInversion';
-  if (value === 'vae' || value.includes('vae')) return 'VAE';
-  if (value.includes('control')) return 'ControlNet';
-  if (value.includes('upscaler')) return 'Upscaler';
-  if (value.includes('hypernetwork')) return 'Hypernetwork';
-  return 'Other';
-}
-
-function toPublicJob(job: ModelDownloadJob) {
+function toPublicJob({ job, generation }: DownloadReceipt) {
   return {
     ...job,
+    generation,
     downloadUrl: '',
-    progress: Math.max(
-      0,
-      Math.min(
-        100,
-        Number.isFinite(job.progress)
-          ? Math.round(job.progress)
-          : (
-            job.bytesTotal > 0
-              ? Math.round((job.bytesDownloaded / job.bytesTotal) * 100)
-              : 0
-          ),
-      ),
-    ),
+    progress: generationRules().transferProgress(job.progress, job.bytesDownloaded, job.bytesTotal),
   };
 }
 
-async function runDownload(jobId: string, allowedRootRealPath: string, civitaiToken?: string, snapshotRaw?: unknown) {
-  const job = jobs.get(jobId);
-  if (!job) return;
-
+async function runDownload(receipt: DownloadReceipt, allowedRootRealPath: string, civitaiToken?: string, snapshotRaw?: unknown) {
+  if (!downloadTransition(receipt, 'start')) return;
+  const { job } = receipt;
+  const { jobId } = job;
   const controller = new AbortController();
   jobControllers.set(jobId, controller);
-  job.status = 'downloading';
-  job.startedAt = Date.now();
+  const current = () => receipts.get(jobId) === receipt && jobControllers.get(jobId) === controller;
   job.error = '';
 
   let targetPath = '';
   let tempPath = '';
+  let failure: Error | undefined;
   let committed = false;
+  let durable = false;
   let downloadTimedOut = false;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  const receipt = receipts.get(jobId)!;
   const stopIdleTimer = () => { if (idleTimer) clearTimeout(idleTimer); idleTimer = undefined; };
+  controller.signal.addEventListener('abort', stopIdleTimer, { once: true });
   const waitForNetwork = () => {
+    controller.signal.throwIfAborted();
     stopIdleTimer();
     idleTimer = setTimeout(() => {
+      if (controller.signal.aborted) return;
       downloadTimedOut = true;
       controller.abort(new Error('Model download stalled: no network data for two minutes.'));
     }, DOWNLOAD_IDLE_TIMEOUT_MS);
   };
   try {
-    const requestedDir = job.useExactDestination ? job.destinationRoot : join(job.destinationRoot, normalizeCivitaiType(job.modelType));
-    if (job.useExactDestination) {
-      const exactStat = await fs.stat(requestedDir);
-      if (!exactStat.isDirectory()) throw new Error('Download destination is no longer a folder');
-    } else {
+    const plan = await describeModelDownload(job.fileName, job.modelType);
+    controller.signal.throwIfAborted();
+    const requestedDir = job.useExactDestination ? job.destinationRoot : join(job.destinationRoot, plan.folder);
+    const exactStat = job.useExactDestination ? await fs.stat(requestedDir) : null;
+    if (transferFolder(!!job.useExactDestination, !!exactStat?.isDirectory()) === 2) {
       await assertDestinationAllowed(job.destinationRoot, allowedRootRealPath);
       await fs.mkdir(requestedDir, { recursive: true });
     }
     controller.signal.throwIfAborted();
     const destinationDir = await assertDestinationAllowed(requestedDir, allowedRootRealPath);
     job.destinationFolder = destinationDir;
-    targetPath = reserveUniqueModelDownloadPath(join(destinationDir, sanitizeFileName(job.fileName || 'model.safetensors')), reservedDestinations);
+    targetPath = await reserveUniqueModelDownloadPath(join(destinationDir, plan.name), reservedDestinations);
+    controller.signal.throwIfAborted();
     tempPath = `${targetPath}.${randomUUID()}.part`;
     job.destinationPath = targetPath;
     receipt.partial = tempPath;
-    receipt.directory = await fs.realpath(destinationDir);
-    journal.save(receipt);
+    receipt.directory = await assertDestinationAllowed(destinationDir, allowedRootRealPath);
+    await journal.save(receipt);
     waitForNetwork();
-    const response = await fetchModelDownload(job.downloadUrl, civitaiToken, controller.signal);
-    stopIdleTimer();
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error(`CivitAI download failed (${response.status})`);
-    }
+    const response = await fetchModelDownload(job.downloadUrl, civitaiToken, controller.signal).finally(stopIdleTimer);
     const contentType = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    const isDocument = contentType === 'text/html' || contentType === 'application/xhtml+xml';
-    const isTextForBinaryModel = BINARY_MODEL_EXTENSIONS.has(extname(job.fileName).toLowerCase())
-      && (contentType.startsWith('text/') || contentType === 'application/json'
-        || contentType.endsWith('+json') || contentType === 'application/xml' || contentType.endsWith('+xml'));
-    if (isDocument || isTextForBinaryModel) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error(`CivitAI returned a ${contentType || 'document'} response instead of a model file`);
-    }
-
-    const totalHeader = Number(response.headers.get('content-length') || '0');
-    const contentEncoding = response.headers.get('content-encoding')?.trim().toLowerCase();
-    if ((!contentEncoding || contentEncoding === 'identity') && Number.isFinite(totalHeader) && totalHeader > 0) {
-      job.bytesTotal = Math.floor(totalHeader);
-    }
-
-    const reader = response.body?.getReader();
-    if (!reader) {
+    const rejected = downloadResponse(contentType, plan.binary, response.ok, !!response.body);
+    if (rejected) {
+      void response.body?.cancel().catch(() => undefined);
+      if (rejected === 1) throw new Error('CivitAI download failed (' + response.status + ')');
+      if (rejected === 2) throw new Error('CivitAI returned a ' + (contentType || 'document') + ' response instead of a model file');
       throw new Error('Download stream unavailable');
     }
-
-    await assertDestinationAllowed(destinationDir, allowedRootRealPath);
-    const fileHandle = await fs.open(tempPath, 'wx');
-    try {
-      receipt.partialIdentity = downloadFileIdentity(await fileHandle.stat({ bigint: true }));
-      journal.save(receipt);
-      let lastSaved = Date.now();
-      while (true) {
+    job.bytesTotal = downloadLength(response.headers.get('content-length'), response.headers.get('content-encoding'));
+    const partialStat = await withDownloadReader(response.body!, controller.signal, async reader => {
+      await assertDestinationAllowed(destinationDir, allowedRootRealPath);
+      controller.signal.throwIfAborted();
+      const fileHandle = await fs.open(tempPath, 'wx');
+      try {
+        receipt.partialIdentity = downloadFileIdentity(await fileHandle.stat({ bigint: true }));
+        await journal.save(receipt);
+        await streamModelDownload(job, {
+          signal: controller.signal,
+          wait: waitForNetwork,
+          stop: stopIdleTimer,
+          read: () => reader.read(),
+          write: (value, offset, length) => fileHandle.write(value, offset, length),
+          checkpoint: () => journal.save(receipt),
+        });
         controller.signal.throwIfAborted();
-        waitForNetwork();
-        const chunk = await reader.read();
-        stopIdleTimer();
-        if (chunk.done) break;
-        const value = chunk.value;
-        if (!value || value.byteLength <= 0) continue;
-        let offset = 0;
-        while (offset < value.byteLength) {
-          const { bytesWritten } = await fileHandle.write(value, offset, value.byteLength - offset);
-          if (!bytesWritten) throw new Error('Download destination stopped accepting data');
-          offset += bytesWritten;
-        }
-        job.bytesDownloaded += value.byteLength;
-        if (job.bytesTotal > 0) {
-          job.progress = Math.max(0, Math.min(100, (job.bytesDownloaded / job.bytesTotal) * 100));
-        }
-        if (Date.now() - lastSaved >= 2000) { journal.save(receipt); lastSaved = Date.now(); }
+        await fileHandle.sync();
+        const stat = await fileHandle.stat({ bigint: true });
+        receipt.phase = publicationPhase(receipt.phase, current(), 'synced', stat.size === BigInt(job.bytesDownloaded));
+        receipt.partialIdentity = downloadFileIdentity(stat);
+        await journal.save(receipt);
+        return stat;
+      } finally {
+        await fileHandle.close();
       }
-      if (job.bytesTotal > 0 && job.bytesDownloaded !== job.bytesTotal) throw new Error('Incomplete model download');
-      if (!job.bytesDownloaded) throw new Error('Empty model download');
-      await fileHandle.sync();
-      receipt.partialIdentity = downloadFileIdentity(await fileHandle.stat({ bigint: true }));
-      receipt.phase = 'ready';
-      journal.save(receipt);
-    } finally {
-      await fileHandle.close();
-      await reader.cancel().catch(() => undefined);
-    }
+    });
 
-    controller.signal.throwIfAborted();
-    await assertDestinationAllowed(destinationDir, allowedRootRealPath);
     // A hard link publishes the finished file without replacing a late arrival.
     // Filesystems without link support use an exclusive copy instead.
-    while (true) {
-      try {
-        try { await fs.link(tempPath, targetPath); }
-        catch (error: any) {
-          if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS'].includes(error?.code)) throw error;
-          await copyFileExclusive(tempPath, targetPath, () => controller.signal.throwIfAborted(), (stat) => {
-            receipt.phase = 'copying';
-            receipt.targetIdentity = downloadFileIdentity(stat);
-            journal.save(receipt);
-          });
-        }
-        break;
-      } catch (error: any) {
-        if (error?.code !== 'EEXIST') throw error;
-        reservedDestinations.delete(targetPath.toLowerCase());
-        targetPath = reserveUniqueModelDownloadPath(targetPath, reservedDestinations);
-        job.destinationPath = targetPath;
-        receipt.phase = 'ready';
-        receipt.targetIdentity = undefined;
-        journal.save(receipt);
+    const expected = await publishModelDownload({
+      signal: controller.signal,
+      guard: async () => {
+        await assertDestinationAllowed(destinationDir, allowedRootRealPath);
+        const currentFile = await fs.lstat(tempPath, { bigint: true });
+        transferGuard(current(), sameEntry(currentFile, partialStat, FileCheck.Snapshot), controller.signal);
+      },
+      link: async () => {
+        await fs.link(tempPath, targetPath);
+        return partialStat;
+      },
+      copy: () => copyFileExclusive(tempPath, targetPath, () => controller.signal.throwIfAborted(), async stat => {
+        receipt.phase = publicationPhase(receipt.phase, current(), 'created', true);
+        receipt.targetIdentity = downloadFileIdentity(stat);
+        await journal.save(receipt);
+      }, partialStat),
+      created: () => receipt.phase === 'copying',
+      reserve: async () => {
+        const previous = targetPath;
+        reservedDestinations.delete(previous.toLowerCase());
+        targetPath = '';
+        targetPath = await reserveUniqueModelDownloadPath(previous, reservedDestinations);
         controller.signal.throwIfAborted();
-      }
-    }
+        job.destinationPath = targetPath;
+        receipt.phase = publicationPhase(receipt.phase, current(), 'renamed', true);
+        receipt.targetIdentity = undefined;
+        await journal.save(receipt);
+      },
+    });
     committed = true;
-    receipt.targetIdentity = downloadFileIdentity(await fs.lstat(targetPath, { bigint: true }));
-    receipt.phase = 'published';
-    journal.save(receipt);
+    const installed = await fs.lstat(targetPath, { bigint: true });
+    receipt.phase = publicationPhase(receipt.phase, current(), 'installed', sameEntry(installed, expected, FileCheck.Snapshot));
+    receipt.targetIdentity = downloadFileIdentity(installed);
+    await journal.save(receipt);
     await persistModelSnapshot(job, snapshotRaw, allowedRootRealPath, civitaiToken, controller.signal).catch((error) => {
       job.error = `Model saved, but metadata could not be saved: ${(error as Error).message}`;
     });
-    job.status = 'completed';
-    job.progress = 100;
-    job.finishedAt = Date.now();
+    // Thumbnail work can yield for a long time. If another writer replaced
+    // the model meanwhile, leave the durable receipt and partial for recovery.
+    await journal.verifyPublication(receipt);
+    durable = true;
   } catch (error: any) {
-    const isAbort = !downloadTimedOut && (controller.signal.aborted || String(error?.name || '').toLowerCase() === 'aborterror');
-    if (committed) {
-      job.status = 'completed';
-      job.progress = 100;
-      job.finishedAt = Date.now();
-    } else if (isAbort) {
-      job.status = 'cancelled';
-      job.cancelledAt = Date.now();
-      job.error = 'Cancelled';
-    } else {
-      job.status = 'failed';
-      job.error = downloadTimedOut ? 'Model download stalled: no network data for two minutes.' : String(error?.message || 'Download failed');
-      job.finishedAt = Date.now();
-    }
+    failure = error;
   } finally {
     stopIdleTimer();
+    const aborted = controller.signal.aborted || String(failure?.name || '').toLowerCase() === 'aborterror';
     controller.abort();
+    job.downloadUrl = '';
     try {
+      const copying = receipt.phase === 'copying';
+      const target = copying && await fs.lstat(targetPath).then(() => true, error => error.code !== 'ENOENT');
+      const action = transferFinish(current(), committed, durable, copying, target);
+      if (action < 0) throw new Error('Download job changed before settlement');
+      if (action === 2) throw new Error('Publication needs recovery');
+      const outcome = await modelDownloadOutcome(action === 1, aborted, downloadTimedOut);
+      if (!current()) throw new Error('Download job changed before settlement');
+      downloadTransition(receipt, 'settle', outcome.status);
+      if (job.status !== 'completed') job.error = outcome.message || String(failure?.message || 'Download failed');
       await journal.cleanup(receipt);
       receipt.recoveryPending = false;
     } catch (error) {
+      // If the planner was lost, retain the receipt and both files. Recovery
+      // checks publication identity before deciding what can be removed.
       receipt.recoveryPending = true;
-      job.error = `${job.error || 'Model saved.'} Partial cleanup needs attention: ${(error as Error).message}`;
+      if (downloadTransition(receipt, 'fault')) {
+        job.error = 'Download state requires recovery. Check the destination before retrying.';
+      } else {
+        job.error = (job.error || 'Model saved.') + ' Partial cleanup needs attention: ' + (error as Error).message;
+      }
     }
-    try { journal.save(receipt); }
-    catch { console.error('[ModelDownloadWorker] Could not persist final download status; recovery record retained.'); }
+    try { if (current()) await journal.save(receipt); }
+    catch {
+      receipt.recoveryPending = true;
+      console.error('[ModelDownloadWorker] Could not persist final download status; recovery record retained.');
+    }
     if (targetPath) reservedDestinations.delete(targetPath.toLowerCase());
-    jobControllers.delete(jobId);
+    if (jobControllers.get(jobId) === controller) jobControllers.delete(jobId);
   }
 }
 
 function drainDownloadQueue() {
-  while (activeDownloads < MAX_CONCURRENT_DOWNLOADS && downloadQueue.length > 0) {
-    const next = downloadQueue.shift()!;
-    if (jobs.get(next.jobId)?.status !== 'queued') continue;
+  for (const next of takeDownloadSlots(downloadQueue, activeDownloads, receipts)) {
+    const receipt = receipts.get(next.jobId)!;
     activeDownloads += 1;
-    void runDownload(next.jobId, next.allowedRootRealPath, next.civitaiToken, next.snapshot)
+    void runDownload(receipt, next.allowedRootRealPath, next.civitaiToken, next.snapshot)
       .finally(() => {
         activeDownloads -= 1;
         drainDownloadQueue();
@@ -474,47 +307,37 @@ function drainDownloadQueue() {
   }
 }
 
-function pruneJobs() {
-  if (jobs.size <= MAX_JOBS) return;
-  const removable = Array.from(jobs.values())
-    .filter((job) => job.status !== 'queued' && job.status !== 'downloading' && !receipts.get(job.jobId)?.recoveryPending)
-    .sort((a, b) => a.createdAt - b.createdAt);
-  while (jobs.size > MAX_JOBS && removable.length > 0) {
-    const next = removable.shift();
-    if (!next) break;
-    jobs.delete(next.jobId);
-    receipts.delete(next.jobId);
-    journal.remove(next.jobId);
+async function pruneJobs(incoming = false, requested?: string[]) {
+  const removed: string[] = [];
+  const selected = downloadRemovals(receipts, jobControllers, incoming, requested);
+  for (const receipt of selected) {
+    const id = receipt.job.jobId;
+    if (receipts.get(id) !== receipt) continue;
+    await journal.remove(id);
+    if (receipts.get(id) === receipt) receipts.delete(id);
+    removed.push(id);
   }
+  return removed;
 }
 
 async function handleRequest(request: ModelDownloadWorkerRequest) {
   switch (request.type) {
-    case 'list': return { jobs: Array.from(jobs.values(), toPublicJob) };
-    case 'dismiss': {
-      const removed: string[] = [];
-      for (const id of request.payload.jobIds.slice(0, MAX_JOBS)) {
-        const job = jobs.get(id);
-        if (!job || job.status === 'queued' || job.status === 'downloading' || jobControllers.has(id)) continue;
-        const receipt = receipts.get(id);
-        if (receipt?.recoveryPending) continue;
-        journal.remove(id);
-        receipts.delete(id);
-        jobs.delete(id);
-        removed.push(id);
-      }
-      return { removed };
-    }
+    case 'list': return { jobs: Array.from(receipts.values(), toPublicJob) };
+    case 'dismiss': return { removed: await pruneJobs(false, request.payload.jobIds) };
     case 'start': {
       const payload = request.payload;
       const jobId = String(payload.jobId || '').trim();
-      if (!jobId) {
-        throw new Error('Missing jobId');
+      if (!jobId) throw new Error('Missing jobId');
+      const identity = modelDownloadIdentity(payload);
+      const prior = receipts.get(jobId);
+      if (prior) {
+        await checkModelDownloadReplay(identity, prior.identity);
+        if (transferReplay(receipts.get(jobId) === prior, prior.job.status === 'completed', false)) {
+          await journal.verifyPublication(prior);
+          transferReplay(receipts.get(jobId) === prior, true, true);
+        }
+        return { job: toPublicJob(prior) };
       }
-      if (jobs.has(jobId)) {
-        return { job: toPublicJob(jobs.get(jobId)!) };
-      }
-      const now = Date.now();
       const job: ModelDownloadJob = {
         jobId,
         status: 'queued',
@@ -532,52 +355,46 @@ async function handleRequest(request: ModelDownloadWorkerRequest) {
         startedAt: 0,
         finishedAt: 0,
         cancelledAt: 0,
-        createdAt: now,
+        createdAt: Date.now(),
       };
 
-      if (!job.downloadUrl) throw new Error('Missing download URL');
-      if (!job.destinationRoot) throw new Error('Missing destination root');
       const allowedRootRealPath = String(payload.allowedRootRealPath || '').trim();
-      if (!isAbsolute(allowedRootRealPath)) throw new Error('Missing canonical model root');
-      if (downloadQueue.length >= MAX_PENDING_DOWNLOADS) throw new Error('Too many model downloads are waiting');
+      assertDownloadAdmission(job, isAbsolute(allowedRootRealPath), downloadQueue.length);
 
-      const receipt: DownloadReceipt = { job, phase: 'downloading', recoveryPending: true };
-      journal.save(receipt);
+      await pruneJobs(true);
+      const receipt: DownloadReceipt = { job, identity, generation: randomUUID(), phase: 'downloading', recoveryPending: true };
+      await journal.save(receipt);
       receipts.set(jobId, receipt);
-      jobs.set(jobId, job);
-      pruneJobs();
-      downloadQueue.push({ jobId, allowedRootRealPath, civitaiToken: String(payload.civitaiToken || '').trim(), snapshot: payload.snapshot });
+      downloadQueue.push({ jobId, generation: receipt.generation!, allowedRootRealPath, civitaiToken: String(payload.civitaiToken || '').trim(), snapshot: payload.snapshot });
       drainDownloadQueue();
-      return { job: toPublicJob(job) };
+      return { job: toPublicJob(receipt) };
     }
     case 'status': {
-      const jobId = String(request.payload.jobId || '').trim();
-      const job = jobs.get(jobId);
-      if (!job) return { job: null };
-      return { job: toPublicJob(job) };
+      const receipt = receipts.get(String(request.payload.jobId || '').trim());
+      return { job: receipt ? toPublicJob(receipt) : null };
     }
     case 'cancel': {
       const jobId = String(request.payload.jobId || '').trim();
-      const job = jobs.get(jobId);
-      if (!job) {
-        return { success: false, error: 'Job not found' };
-      }
+      const receipt = receipts.get(jobId);
+      if (!receipt) return { success: false, error: 'Job not found' };
+      const { job } = receipt;
       const controller = jobControllers.get(jobId);
-      if (controller && !controller.signal.aborted) {
-        controller.abort();
-      } else if (job.status === 'queued') {
-        const queueIndex = downloadQueue.findIndex(entry => entry.jobId === jobId);
-        if (queueIndex >= 0) downloadQueue.splice(queueIndex, 1);
-        job.status = 'cancelled';
-        job.cancelledAt = Date.now();
+      const action = downloadJobAction(job.status, controller, receipt.recoveryPending);
+      if (action === 'abort') {
+        controller!.abort();
+      } else if (action === 'dequeue' && downloadTransition(receipt, 'dequeue')) {
+        removeDownloadSlot(downloadQueue, receipt);
         job.error = 'Cancelled';
-        const receipt = receipts.get(jobId);
-        if (receipt) {
-          receipt.recoveryPending = false;
-          journal.save(receipt);
+        job.downloadUrl = '';
+        receipt.recoveryPending = false;
+        try { await journal.save(receipt); }
+        catch (error) {
+          // Keep unacknowledged cancellations protected until restart.
+          receipt.recoveryPending = true;
+          throw error;
         }
       }
-      return { success: true, job: toPublicJob(job) };
+      return { success: true, job: toPublicJob(receipt) };
     }
     default:
       throw new Error('Unsupported request type');
@@ -585,62 +402,36 @@ async function handleRequest(request: ModelDownloadWorkerRequest) {
 }
 
 async function processLine(line: string) {
-  const trimmed = String(line || '').trim();
-  if (!trimmed) return;
-
-  let parsed: ModelDownloadWorkerRequest;
+  // readDownloadRequests already trims and skips blank frames.
+  let request: ModelDownloadWorkerRequest;
   try {
-    parsed = JSON.parse(trimmed) as ModelDownloadWorkerRequest;
+    request = JSON.parse(line);
   } catch (error: any) {
-    writeResponse({
-      id: 'unknown',
-      ok: false,
-      error: `Invalid JSON: ${error?.message || 'parse error'}`,
-    });
-    return;
+    return writeResponse({ id: 'unknown', ok: false, error: 'Invalid JSON: ' + (error?.message || 'parse error') });
   }
-
+  const id = request?.id || 'unknown';
   try {
-    const result = await handleRequest(parsed);
-    writeResponse({
-      id: parsed.id,
-      ok: true,
-      result,
-    });
+    return writeResponse({ id, ok: true, result: await handleRequest(request) });
   } catch (error: any) {
-    writeResponse({
-      id: parsed.id,
-      ok: false,
-      error: error?.message || 'Model download worker error',
-      stack: error?.stack,
-    });
+    return writeResponse({ id, ok: false, error: error?.message || 'Model download worker error', stack: error?.stack });
   }
 }
 
-const decoder = new TextDecoder();
-let buffer = '';
-for (const receipt of await journal.recover()) {
+let recovered: DownloadReceipt[];
+try {
+  recovered = await journal.recover();
+} catch (error) {
+  console.error('[ModelDownloadWorker]', error instanceof Error ? error.message : 'Unable to open recovery records');
+  await journal.close();
+  process.exit(2);
+}
+for (const receipt of recovered) {
+  receipt.job.useExactDestination = true;
   receipts.set(receipt.job.jobId, receipt);
-  jobs.set(receipt.job.jobId, { ...receipt.job, useExactDestination: true });
-  receipt.job = jobs.get(receipt.job.jobId)!;
 }
-pruneJobs();
+await pruneJobs();
 
-process.stdin.on('data', (chunk: Buffer) => {
-  buffer += decoder.decode(chunk, { stream: true });
-  while (true) {
-    const newlineIndex = buffer.indexOf('\n');
-    if (newlineIndex === -1) break;
-    const line = buffer.slice(0, newlineIndex);
-    buffer = buffer.slice(newlineIndex + 1);
-    void processLine(line);
-  }
-});
-
-process.stdin.on('end', () => {
-  const tail = decoder.decode();
-  if (tail) buffer += tail;
-  if (buffer.trim()) {
-    void processLine(buffer);
-  }
-});
+await readDownloadRequests(process.stdin, processLine);
+// Keep the last durable receipt if an in-flight transfer was interrupted.
+if (!activeDownloads) await journal.close();
+process.exit(0);

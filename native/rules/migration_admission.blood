@@ -1,0 +1,66 @@
+namespace rules
+
+// Live server ownership is separate from the migration journal. A new
+// process must be able to resume an interrupted move. An old callback may
+// neither release another owner's claim nor undo an acknowledged launch.
+@export("migrationAdmission")
+pub fn migration_admission(event: u32, flags: u32) -> u32 {
+    let busy = flags & 1 != 0
+    let stopping = flags & 2 != 0
+    let current = flags & 4 != 0
+    let launched = flags & 8 != 0
+    let same_file = flags & 16 != 0
+    if event == 0 { // acquire
+        if busy || launched { return 2 }
+        return if stopping { 3 } else { 1 }
+    }
+    if !current || launched { return 0 }
+    if event == 1 { return if stopping { 3 } else { 1 } } // complete after preferences
+    if event == 2 { return 1 } // release on error or successful fresh start
+    if event == 3 && same_file { return 1 } // restore pre-launch state
+    0
+}
+
+// Check each stage before doing I/O for the next. Physical evidence is
+// obtained by the host using the shared path and release-version helpers.
+// 1..5 are the existing diagnostics, in their original priority order.
+@export("migrationSource")
+pub fn migration_source(stage: u32, flags: u32) -> u32 {
+    if stage == 0 { return if flags & 3 == 3 { 0 } else { 1 } }
+    if stage == 1 {
+        if flags & 1 != 0 { return 2 } // same physical identity
+        if flags & 2 != 0 { return 3 } // destination beneath source
+        if flags & 4 != 0 && flags & 8 == 0 { return 4 } // unversioned nested source
+        return 0
+    }
+    if stage == 2 && flags & 1 != 0 && flags & 6 != 0 { return 0 } // launcher plus User or Tools
+    5
+}
+
+test "migration admission closes the delayed-shutdown window and ignores stale releases" {
+    assert migration_admission(0,0) == 1
+    assert migration_admission(0,1) == 2
+    assert migration_admission(0,2) == 3
+    assert migration_admission(1,5) == 1
+    assert migration_admission(1,7) == 3
+    assert migration_admission(2,1) == 0
+    assert migration_admission(2,5) == 1
+    assert migration_admission(2,13) == 0
+    assert migration_admission(3,21) == 1
+    assert migration_admission(3,5) == 0
+    assert migration_admission(3,17) == 0
+    assert migration_admission(3,29) == 0
+}
+
+test "migration source permits release subtrees and either portable payload" {
+    assert migration_source(0,2) == 1
+    assert migration_source(0,3) == 0
+    assert migration_source(1,15) == 2
+    assert migration_source(1,6) == 3
+    assert migration_source(1,4) == 4
+    assert migration_source(1,12) == 0
+    assert migration_source(2,1) == 5
+    assert migration_source(2,3) == 0
+    assert migration_source(2,5) == 0
+    assert migration_source(2,6) == 5
+}

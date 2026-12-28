@@ -1,0 +1,240 @@
+namespace umbra
+
+// Only the native lane retains file identities. No caller can submit paths to
+// delete, and a lost or superseded inventory cannot be used to evict entries.
+@derive(std.Json)
+priv struct ThumbnailRequest {
+    action: str
+    directory: str
+    token: str = ""
+    prefixes: Vec<str> = []
+    limitBytes: u64 = 2147483648
+}
+
+@derive(std.Json, Copy)
+priv struct ThumbnailStats { count: u64, sizeBytes: u64, sizeMB: u64, maxSizeMB: u64, percentUsed: u64 }
+
+priv struct ThumbnailFile { name: str, stat: std.sys.Stat }
+priv struct ThumbnailPlan {
+    directory: str = ""
+    root: Option<std.sys.FileId> = .None
+    token: str = ""
+    outstanding: u64 = 0
+    entries: Vec<ThumbnailFile> = []
+}
+
+priv fn thumbnail_hash(value: str) -> bool {
+    for c in value.chars() {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn thumbnail_prefix(value: str) -> bool {
+    value.len() == 13 && std.text.is_ascii(value) && value.ends_with("_") && thumbnail_hash(value[0..12])
+}
+
+// The cache root can be configured. Never treat unrelated files or temporary
+// writes in a shared directory as thumbnails, even on a full cache clear.
+priv fn thumbnail_owned(name: str) -> bool {
+    if name.len() < 27 || name.len() > 96 || !std.text.is_ascii(name) || !thumbnail_prefix(name[0..13]) { return false }
+    if name.len() == 96 && name.ends_with("_derived.webp.cache") { return thumbnail_hash(name[13..77]) }
+    if !thumbnail_hash(name[13..25]) || name.byte(25) != 95 { return false }
+    let suffix = name[26..name.len()]
+    let split = std.text.find(suffix, ".") ?? { return false }
+    let kind = suffix[0..split]
+    let tail = suffix[split..suffix.len()]
+    if kind == "small" || kind == "medium" || kind == "large" {
+        return tail == ".webp.cache" || tail == ".jpeg.cache" || tail == ".webm.cache"
+    }
+    if kind.starts_with("grid-") && (tail == ".webp.cache" || tail == ".jpeg.cache") {
+        let pixels = std.num.parse_u64(kind[5..kind.len()]) ?? { return false }
+        return pixels >= 128 && pixels <= 2048 && kind == "grid-$pixels"
+    }
+    let quality = std.text.strip_prefix(kind, "viewer-original-q") ?? { return false }
+    let q = std.num.parse_u64(quality) ?? { return false }
+    tail == ".webp.cache" && q >= 1 && q <= 100 && quality == "$q"
+}
+
+// Failed atomic writes normally remove their exclusive staging file. The
+// process may also have been terminated. Match only Studio's two exact
+// staging layouts, including the previous JavaScript UUID convention.
+priv fn thumbnail_staging(name: str) -> bool {
+    if name.len() > 160 || !std.text.is_ascii(name) { return false }
+    if name.starts_with(".") {
+        let split = std.text.find(name, ".blood-tmp-") ?? { return false }
+        if split < 2 || !thumbnail_owned(name[1..split]) { return false }
+        let parts = name[split + 11..name.len()].clone().split("-")
+        if parts.len() != 2 { return false }
+        let pid = std.num.parse_u64(parts[0]) ?? { return false }
+        let seed = std.num.parse_u64(parts[1]) ?? { return false }
+        return pid > 0 && pid <= 2147483647 && parts[0] == "$pid" && parts[1] == "$seed"
+    }
+    if !name.ends_with(".tmp") || name.len() <= 41 { return false }
+    let end = name.len() - 41
+    name.byte(end) == 46 && archive_uuid(name[end + 1..end + 37]) && thumbnail_owned(name[0..end])
+}
+
+priv fn thumbnail_remove(dir: str, root: Option<std.sys.FileId>, item: ThumbnailFile) -> bool needs { std.sys.Fs } {
+    let parent = std.sys.Fs.lstat(dir) ?? { return false }
+    if parent.kind != .Dir || root is .None || parent.file_id() != root { return false }
+    let path = std.path.join(dir, item.name)
+    let current = std.sys.Fs.lstat(path) ?? { return false }
+    if current.kind != .File || current.file_id() is .None || current != item.stat { return false }
+    std.sys.Fs.remove(path) ?? { return false }
+    true
+}
+
+@derive(std.Json, Copy)
+priv struct ThumbnailTrim { removed: u64, more: bool }
+
+priv fn thumbnail_trim(mut plan: ThumbnailPlan, req: ThumbnailRequest) -> str needs { std.sys.Fs } {
+    if req.token.is_empty() || plan.token != req.token || plan.directory != req.directory {
+        return failure("conflict", "Thumbnail inventory has expired.")
+    }
+    // Yield the host's publication queue between batches. Disappearing,
+    // rewritten and locked files do not count toward the reclaimed bytes.
+    let removed: u64 = 0
+    for _ in 0..128 {
+        if plan.outstanding == 0 { break }
+        let item = plan.entries.pop() ?? { break }
+        if thumbnail_remove(plan.directory, plan.root, item) {
+            plan.outstanding -= std.num.min(plan.outstanding, item.stat.len)
+            removed += 1
+        }
+    }
+    let more = plan.outstanding > 0 && !plan.entries.is_empty()
+    if !more { plan = ThumbnailPlan {} }
+    std.json.encode(ThumbnailTrim { removed: removed, more: more })
+}
+
+priv fn thumbnail_inventory(mut plan: ThumbnailPlan, req: ThumbnailRequest) -> str needs { std.sys.Fs, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    let scan = req.action == "scan"
+    let clearing = req.action == "clear" || req.action == "clear-paths"
+    if !scan && !clearing && req.action != "stats" || scan && req.token.is_empty() || req.limitBytes == 0 {
+        return failure("request", "Invalid thumbnail operation.")
+    }
+    let prefixes: Set<str> = Set.new()
+    if req.action == "clear-paths" {
+        for key in req.prefixes {
+            if !thumbnail_prefix(key) { return failure("request", "Invalid thumbnail prefix.") }
+            prefixes.insert(key.clone())
+        }
+    }
+    if !std.sys.Fs.exists(req.directory)? && !portable_directory(req.directory)? {
+        return failure("io", "Invalid thumbnail directory.")
+    }
+    let root = std.sys.Fs.lstat(req.directory)?
+    if root.kind != .Dir { return failure("io", "Invalid thumbnail directory.") }
+    let entries: Vec<ThumbnailFile> = []
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let items = std.sys.Fs.list(req.directory)?
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let clean = scan || req.action == "clear"
+    let cutoff = std.sys.Clock.wall().ns.saturating_sub(86400000000000)
+    for item in items {
+        if item.kind != .File { continue }
+        if !thumbnail_owned(item.name) {
+            if clean && thumbnail_staging(item.name) {
+                let stat = std.sys.Fs.lstat(std.path.join(req.directory, item.name)) ?? { continue }
+                if stat.kind == .File && stat.modified.ns < cutoff {
+                    let abandoned = ThumbnailFile { name: item.name.clone(), stat: stat }
+                    let _ = thumbnail_remove(req.directory, root.file_id(), abandoned)
+                }
+            }
+            continue
+        }
+        if req.action == "clear-paths" && !prefixes.contains(item.name[0..13]) { continue }
+        let path = std.path.join(req.directory, item.name)
+        if !clearing {
+            if FsInfo.info(path, mut fields) == 1 && fields[0] >= 0 {
+                count += 1
+                bytes = bytes.saturating_add(fields[0].to_u64())
+            }
+            continue
+        }
+        let stat = std.sys.Fs.lstat(path) ?? { continue }
+        if stat.kind != .File { continue }
+        let candidate = ThumbnailFile { name: item.name.clone(), stat: stat }
+        if thumbnail_remove(req.directory, root.file_id(), candidate) {
+            count += 1
+            // A path-specific clear may run between trim batches. Credit
+            // those bytes so the trim does not evict extra previews.
+            if plan.directory == req.directory && plan.root == root.file_id() {
+                plan.outstanding -= std.num.min(plan.outstanding, stat.len)
+            }
+        }
+    }
+    if clearing { return std.json.encode(count) }
+    if scan {
+        plan = ThumbnailPlan {}
+        if bytes > req.limitBytes {
+            // Only an over-budget cache needs handles for precise identities
+            // and nanosecond timestamps. Recount files that still exist.
+            bytes = 0
+            count = 0
+            for item in items {
+                if item.kind != .File || !thumbnail_owned(item.name) { continue }
+                let stat = std.sys.Fs.lstat(std.path.join(req.directory, item.name)) ?? { continue }
+                if stat.kind != .File { continue }
+                count += 1
+                bytes = bytes.saturating_add(stat.len)
+                entries.push(ThumbnailFile { name: item.name.clone(), stat: stat })
+            }
+        }
+        if bytes > req.limitBytes {
+            // Pop oldest first, with a reproducible tie-break on equal mtimes.
+            entries.sort_by { a, b =>
+                if a.stat.modified.ns == b.stat.modified.ns { std.text.cmp(b.name, a.name) }
+                else { b.stat.modified.ns.cmp(a.stat.modified.ns) }
+            }
+            plan = ThumbnailPlan {
+                directory: req.directory.clone(), token: req.token.clone(), root: root.file_id(),
+                outstanding: bytes - req.limitBytes, entries: move entries,
+            }
+        }
+    }
+    std.json.encode(ThumbnailStats {
+        count: count, sizeBytes: bytes,
+        sizeMB: (bytes.to_f64() / 1048576.0).round().to_u64(),
+        maxSizeMB: (req.limitBytes.to_f64() / 1048576.0).round().to_u64(),
+        percentUsed: (bytes.to_f64() / req.limitBytes.to_f64() * 100.0).round().to_u64(),
+    })
+}
+
+priv fn thumbnail_root(path: str) -> bool {
+    if path.contains("\0") || !std.path.OsPath.from_str(path).is_absolute() { return false }
+    let normalized = if std.os.windows() { path.replace("\\", "/") } else { path.clone() }
+    for part in normalized.split("/") {
+        if part == ".." || part == "." { return false }
+    }
+    true
+}
+
+priv fn thumbnail_request(mut plan: ThumbnailPlan, input: str) -> str needs { std.sys.Fs, std.sys.Clock, FsInfo } {
+    let req = std.json.decode<ThumbnailRequest>(input) ?? { return failure("request", "Invalid thumbnail request.") }
+    if !thumbnail_root(req.directory) || !portable_directory_safe(req.directory) { return failure("request", "Invalid thumbnail root.") }
+    if req.action == "trim" { return thumbnail_trim(mut plan, req) }
+    thumbnail_inventory(mut plan, req) ?? failure("io", "Thumbnail directory unavailable.")
+}
+
+priv fn serve_thumbnail_session() -> u8 needs { std.sys.Fs, std.sys.Clock, FsInfo, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = ThumbnailPlan {}
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(thumbnail_request(mut plan, line))?
+    }
+}
+
+test "thumbnail ownership requires canonical cache and staging names" {
+    let leaf = "000000000001_123456789abc_medium.webp.cache"
+    assert thumbnail_owned(leaf)
+    assert !thumbnail_owned("000000000001_123456789abc_grid-0128.webp.cache")
+    assert !thumbnail_owned("000000000001_123456789abc_viewer-original-q00.webp.cache")
+    assert thumbnail_staging(".$leaf.blood-tmp-42-3")
+    assert thumbnail_staging("$leaf.639eb74f-76fc-40e8-a0c4-ebab87a0d4d2.tmp")
+    assert !thumbnail_staging(".$leaf.blood-tmp-4-")
+    assert !thumbnail_staging("$leaf.write.tmp")
+    assert !thumbnail_staging("..blood-tmp-42-3")
+}

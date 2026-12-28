@@ -109,14 +109,16 @@ async function main(): Promise<void> {
     })];
     return mask;
   });
-  const accents = Array.from({ length: 5 }, (_, index) => createUmbraCanvasShapeEntity(index % 2 ? 'ellipse' : 'rectangle', {
-    name: `Vector Accent ${index + 1}`,
+  const accents = Array.from({ length: 5 }, (_, index) => ({
+  ...createUmbraCanvasShapeEntity(index % 2 ? 'ellipse' : 'rectangle', {
     x: index * 160,
     y: index * 120,
     width: 320,
     height: 240,
-  }));
-  expanded.entities = [storedRaster, ...rasters, ...accents, ...masks];
+  }),
+  name: `Vector Accent ${index + 1}`,
+}));
+expanded.entities = [storedRaster, ...rasters, ...accents, ...masks];
   expanded.activeEntityId = rasters.at(-1)?.id || storedRaster.id;
   expanded.revision += 1;
   expanded.updatedAt = Date.now();

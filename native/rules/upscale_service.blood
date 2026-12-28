@@ -1,0 +1,123 @@
+namespace rules
+
+// Job views and cancellation remain synchronous with the owning service.
+// 1 = live (cancellable), 2 = active item, 4 = expired. The six-hour
+// retention period only starts to matter after a terminal state.
+@export("upscaleLifecycle")
+pub fn upscale_lifecycle(job: u32, item: u32, age_ms: f64) -> u32 {
+    if job_live(job) { return if job_live(item) { 3 } else { 1 } }
+    if job >= JOB_DONE && job <= JOB_STOP && age_ms > 21600000.0 { return 4 }
+    0
+}
+
+// Mode 0 prunes, 1 also ranks recent jobs, 2 marks active jobs. Carry
+// twenty (one-based ordinal, createdAt) pairs across pages. Equal dates
+// stay in insertion order. A row's phase becomes its host action.
+@export("upscaleInventory")
+pub fn upscale_inventory(mut page: [f64], mode: u32, offset: u32, now: f64) -> u32 {
+    if page.len() < 40 || (page.len()-40) % 4 != 0 || mode > 2 { return 1 }
+    let live = (1u32 << JOB_STAGE) | (1u32 << JOB_QUEUE) | (1u32 << JOB_RUN)
+    let count = (page.len()-40)/4
+    for i in 0..count {
+        let at = 40 + 4*i
+        let flags = upscale_lifecycle(page[at].to_u32(), 0, now - page[at+1])
+        page[at] = 0.0
+        if (flags & 4) != 0 {
+            page[at] = -1.0
+            continue
+        }
+        if mode == 2 && (flags & 1) != 0 && (page[at+3].to_u32() & live) != 0 {
+            page[at] = 1.0
+        }
+        if mode != 1 { continue }
+        let created = page[at+2]
+        let pos = 40u64
+        while pos > 0 {
+            if page[pos-2] != 0.0 && page[pos-1] >= created { break }
+            if pos < 40 {
+                page[pos] = page[pos-2]
+                page[pos+1] = page[pos-1]
+            }
+            pos -= 2
+        }
+        if pos < 40 {
+            page[pos] = offset.to_f64()+i.to_f64()+1.0
+            page[pos+1] = created
+        }
+    }
+    0
+}
+
+// Events: read complete, before dispatch, HTTP response, prompt binding,
+// targeted cancel acknowledgement and automatic output placement.
+// Keep 4xx rejections definitive even if the body cannot be read or the
+// diagnostics worker fails. All other indeterminate replies retain inputs.
+@export("upscaleProgress")
+pub fn upscale_progress(event: u32, value: f64, first: u32, second: u32) -> u32 {
+    if event == 0 || event == 1 {
+        if first != 0 { return 1 }
+        if event == 0 {
+            if value <= 0.0 { return 2 }
+            if value > 536870912.0 { return 3 }
+        }
+        return 0
+    }
+    if event == 2 {
+        if first != 0 { return 0 }
+        if value >= 400.0 && value < 500.0 { return 4 }
+        return 5
+    }
+    if event == 3 {
+        if value == 0.0 { return 6 }
+        if first != 0 { return 7 }
+        if second != 0 { return 8 }
+        return 0
+    }
+    if event == 4 { return if first != 0 && second != 0 { 9 } else { 0 } }
+    if event == 5 { return if first != 0 { 10 } else if second != 0 { 11 } else { 12 } }
+    0
+}
+
+priv const UPSCALE_LIMIT: u32 = 512
+
+// Roles: staged multipart upload, resolved path, direct multipart file,
+// remaining folder budget, submitted inputs, discovered sources. Resolve
+// paths and enforce host permissions before passing file facts here.
+@export("upscaleSource")
+pub fn upscale_source(role: u32, count: u32, index: f64, bytes: f64, present: u32,
+    supported: u32, seen: u32, staged: u32) -> u32 {
+    if role == 3 { return if count >= UPSCALE_LIMIT { 0 } else { UPSCALE_LIMIT - count } }
+    if role == 4 { return if count == 0 { 10 } else { 0 } }
+    if role == 5 { return if count == 0 { 11 } else { 0 } }
+    if role == 0 {
+        if present == 0 || bytes <= 0.0 { return 1 }
+        if bytes > 536870912.0 { return 2 }
+        if supported == 0 { return 3 }
+        if !std.f64.is_finite(index) || index < 0.0 || index >= 512.0 || std.f64.floor(index) != index { return 4 }
+        return 0
+    }
+    if role == 1 || role == 2 {
+        if present == 0 { return 5 }
+        if supported == 0 { return 3 }
+        // An alias of an admitted file still fits when the batch is full.
+        if role == 1 && seen != 0 { return 6 }
+        if count >= UPSCALE_LIMIT { return 4 }
+        if role == 1 && staged != 0 { return 7 }
+        return 0
+    }
+    5
+}
+
+test "upscale service only expires settled jobs and honors ambiguous replies" {
+    assert upscale_lifecycle(JOB_DONE, 0, 21600000.0) == 0
+    assert upscale_lifecycle(JOB_FAIL, 0, 21600001.0) == 4
+    assert upscale_lifecycle(JOB_RUN, JOB_STAGE, 21600001.0) == 3
+    assert upscale_lifecycle(JOB_RUN, JOB_DONE, 21600001.0) == 1
+    assert upscale_progress(0, 0.0, 1, 0) == 1
+    assert upscale_progress(2, 499.0, 0, 0) == 4
+    assert upscale_progress(2, 500.0, 0, 0) == 5
+    assert upscale_progress(3, 1.0, 1, 1) == 7
+    assert upscale_source(1, 512, 0.0, 0.0, 1, 1, 1, 1) == 6
+    assert upscale_source(1, 512, 0.0, 0.0, 1, 1, 0, 1) == 4
+    assert upscale_source(0, 0, 511.5, 1.0, 1, 1, 0, 0) == 4
+}

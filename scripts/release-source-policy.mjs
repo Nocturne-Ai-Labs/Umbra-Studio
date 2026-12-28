@@ -58,3 +58,34 @@ export function findPrivatePackagedSource(appRoot, managedEntries) {
   }
   return found;
 }
+
+// File dates are unreliable after restoring a folder or switching branches.
+// Compare managed files exactly, stopping at the first changed block. Reuse
+// bounded buffers across the synchronous copy pass, including large binaries.
+let sourceChunk, targetChunk;
+export function sameManagedFile(source, target, sourceStats) {
+  if (!fs.existsSync(target)) return false;
+  const previous = fs.statSync(target);
+  if (!previous.isFile() || previous.size !== sourceStats.size) return false;
+  // A byte-identical Linux runtime may still need its executable bits restored.
+  if ((previous.mode & 0o111) !== (sourceStats.mode & 0o111)) return false;
+  if (!previous.size) return true;
+
+  sourceChunk ??= Buffer.allocUnsafe(64 * 1024);
+  targetChunk ??= Buffer.allocUnsafe(sourceChunk.length);
+  const from = fs.openSync(source, 'r');
+  let to;
+  try {
+    to = fs.openSync(target, 'r');
+    for (let offset = 0; offset < previous.size; offset += sourceChunk.length) {
+      const size = Math.min(sourceChunk.length, previous.size - offset);
+      if (fs.readSync(from, sourceChunk, 0, size, offset) !== size
+        || fs.readSync(to, targetChunk, 0, size, offset) !== size
+        || sourceChunk.compare(targetChunk, 0, size, 0, size) !== 0) return false;
+    }
+    return true;
+  } finally {
+    fs.closeSync(from);
+    if (to !== undefined) fs.closeSync(to);
+  }
+}

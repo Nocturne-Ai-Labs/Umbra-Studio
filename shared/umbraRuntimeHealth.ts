@@ -1,6 +1,10 @@
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 
 export type UmbraRuntimeHealth = 'absent' | 'owned' | 'foreign';
+export type UmbraRuntimeStatus = {
+  health: UmbraRuntimeHealth; ready: boolean; retryable?: boolean;
+  serverPid?: number; launcherPid?: number; launchAttempt?: string;
+};
 
 export async function inspectUmbraRuntimeHealth(
   runtimeRoot: string,
@@ -15,8 +19,14 @@ export async function inspectUmbraRuntimeStatus(
   runtimeRoot: string,
   port: number,
   bindHost = '127.0.0.1',
-): Promise<{ health: UmbraRuntimeHealth; ready: boolean; retryable?: boolean }> {
+): Promise<UmbraRuntimeStatus> {
   return inspectUmbraRuntimeEndpoint(runtimeRoot, port, bindHost, '/api/healthz/ready');
+}
+
+// Only the launcher supplies the precise local origin from its bind settings.
+// Setup and the detached updater keep their loopback-only probes.
+export async function inspectLauncherStatus(runtimeRoot: string, localOrigin: string) {
+  return inspectUmbraRuntimeEndpoint(runtimeRoot, 0, '', '/api/healthz/ready', localOrigin);
 }
 
 async function inspectUmbraRuntimeEndpoint(
@@ -24,20 +34,31 @@ async function inspectUmbraRuntimeEndpoint(
   port: number,
   bindHost: string,
   endpoint: '/api/healthz' | '/api/healthz/ready',
-): Promise<{ health: UmbraRuntimeHealth; ready: boolean; retryable?: boolean }> {
+  origin?: string,
+): Promise<UmbraRuntimeStatus> {
   const host = bindHost === '::1' ? '[::1]' : '127.0.0.1';
   try {
-    const response = await fetch(`http://${host}:${port}${endpoint}`, {
-      cache: 'no-store', signal: AbortSignal.timeout(1_500),
+    const response = await fetch((origin || `http://${host}:${port}`) + endpoint, {
+      cache: 'no-store', redirect: 'manual', signal: AbortSignal.timeout(1_500),
     });
-    const payload = await response.json().catch(() => null) as { runtimeRoot?: unknown } | null;
-    if (!payload || typeof payload.runtimeRoot !== 'string' || !payload.runtimeRoot) return { health: 'foreign', ready: false };
+    const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+    if (response.status >= 300 && response.status < 400 || !payload
+        || typeof payload.runtimeRoot !== 'string' || !isAbsolute(payload.runtimeRoot)) return { health: 'foreign', ready: false };
     const normalize = (path: string) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
     const health = normalize(payload.runtimeRoot) === normalize(runtimeRoot) ? 'owned' : 'foreign';
-    return { health, ready: health === 'owned' && response.ok };
+    if (endpoint === '/api/healthz') return { health, ready: health === 'owned' && response.ok };
+    const pid = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : 0;
+    return {
+      health, ready: health === 'owned' && response.ok && payload.ok === true && payload.live === true && payload.ready === true,
+      serverPid: pid(payload.serverPid), launcherPid: pid(payload.launcherPid),
+      launchAttempt: typeof payload.launchAttempt === 'string' ? payload.launchAttempt : '',
+    };
   } catch (error) {
     // A hung listener is not evidence that the endpoint is safe to shut down.
-    if ((error as Error).name === 'TimeoutError' || (error as Error).name === 'AbortError') return { health: 'foreign', ready: false, retryable: true };
-    return { health: 'absent', ready: false };
+    const failure = error as { code?: string; cause?: { code?: string } };
+    if (['ECONNREFUSED', 'ConnectionRefused'].includes(failure.code || failure.cause?.code || '')) {
+      return { health: 'absent', ready: false };
+    }
+    return { health: 'foreign', ready: false, retryable: true };
   }
 }

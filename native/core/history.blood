@@ -1,0 +1,153 @@
+namespace umbra
+
+// A run keeps one immutable portable snapshot. Only its small manifest
+// changes during generation. Serialize compare and replace across processes
+// so stale progress cannot resurrect deleted runs.
+@derive(std.Json)
+priv struct HistoryRequest {
+    directory: str
+    action: str
+    id: str = ""
+    expected: str = ""
+    summary: str = ""
+    snapshot: str = ""
+    nonce: str = ""
+}
+
+priv fn history_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." { return false }
+    for ch in id.chars() {
+        if !(ch >= 48 && ch <= 57 || ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122
+            || ch == 46 || ch == 45 || ch == 95 || ch == 32) { return false }
+    }
+    true
+}
+
+priv fn history_nonce(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn history_snapshot_name(id: str, filename: str) -> bool {
+    let tail = std.text.strip_prefix(filename, "$id.") ?? { return false }
+    let nonce = std.text.strip_suffix(tail, ".ppsnapshot.json") ?? { return false }
+    history_nonce(nonce)
+}
+
+priv struct HistoryRecord { revision: str, file: str, summary: str, legacy: str }
+
+priv fn history_record(path: str, id: str) -> Option<HistoryRecord> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? { return .None }
+    let revision = std.enc.hex_32(std.hash.blake3(bytes))
+    let text = bytes.to_str() ?? { return .None }
+    let data = std.json.decode<std.json.Value>(text) ?? { return .None }
+    if !data.is_object() { return .None }
+    if (try data.get("storageVersion")) is .Ok(version) {
+        if std.json.encode(version) != "2" { return .None }
+        let reference = data.get("snapshotFile") ?? { return .None }
+        let file = reference.as_str() ?? { return .None }
+        if !history_snapshot_name(id, file) { return .None }
+        let summary = data.get("summary") ?? { return .None }
+        let key = summary.get("id") ?? { return .None }
+        if key.as_str() != .Some(id.clone()) { return .None }
+        return .Some(HistoryRecord { revision: move revision, file: move file, summary: std.json.encode(summary), legacy: "" })
+    }
+    .Some(HistoryRecord { revision: move revision, file: "", summary: "", legacy: move text })
+}
+
+priv fn history_list(directory: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<str> = []
+    let legacy: Vec<str> = []
+    let total: u64 = 0
+    for item in std.sys.Fs.list(directory)? {
+        if item.kind != .File { continue }
+        let id = std.text.strip_suffix(item.name, ".pphistory.json") ?? { continue }
+        if !history_id(id) { continue }
+        let .Some(row) = history_record(std.path.join(directory, item.name), id) else { continue }
+        if row.file.is_empty() { legacy.push(id.clone()) }
+        else {
+            total += row.summary.len() + 1
+            if total > 67108864 { return failure("large", "Queue history listing is too large.") }
+            rows.push(move row.summary)
+        }
+    }
+    let items = std.text.join(rows, ",")
+    "{\"items\":[$items],\"legacy\":${std.json.encode(legacy)}}"
+}
+
+priv fn history_run(req: HistoryRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if req.action != "list" && !history_id(req.id) { return failure("request", "Invalid queue history ID.") }
+    if !std.sys.Fs.exists(req.directory)? {
+        if req.action == "list" { return r#"{"items":[],"legacy":[]}"# }
+        if req.action == "commit" { std.sys.Fs.make_dir_all(req.directory)? }
+        else { return "null" }
+    }
+    if req.action == "list" { return history_list(req.directory)? }
+    let lock = portable_lock(std.path.join(req.directory, "umbra-history"))? ?? { return failure("busy", "Queue history is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let path = std.path.join(req.directory, "${req.id}.pphistory.json")
+    let record = HistoryRecord { revision: "", file: "", summary: "", legacy: "" }
+    if std.sys.Fs.exists(path)? {
+        record = history_record(path, req.id) ?? { return failure("damaged", "Invalid queue history manifest. The original was preserved.") }
+    }
+    if req.action == "summary" || req.action == "load" {
+        if record.revision.is_empty() { return "null" }
+        if !record.legacy.is_empty() {
+            return "{\"revision\":\"${record.revision}\",\"legacy\":${std.json.encode(record.legacy)}}"
+        }
+        let snapshot = ""
+        if req.action == "load" {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(req.directory, record.file), 67108864)?
+            snapshot = bytes.to_str() ?? { return failure("damaged", "Invalid queue history snapshot.") }
+        }
+        return "{\"revision\":\"${record.revision}\",\"summary\":${record.summary},\"snapshot\":${std.json.encode(snapshot)}}"
+    }
+    if record.revision != req.expected { return failure("conflict", "Queue history changed. Reload before saving.") }
+    if req.action == "delete" {
+        if record.revision.is_empty() { return "false" }
+        std.sys.Fs.remove(path)?
+        if !record.file.is_empty() { std.sys.Fs.remove(std.path.join(req.directory, record.file)) ?? () }
+        return "true"
+    }
+    if req.action != "commit" { return failure("request", "Invalid queue history operation.") }
+    let invalid = failure("request", "Invalid queue history document.")
+    let summary = std.json.decode<std.json.Value>(req.summary) ?? { return invalid }
+    let key = summary.get("id") ?? { return invalid }
+    if key.as_str() != .Some(req.id.clone()) { return invalid }
+    let file = record.file.clone()
+    if !req.snapshot.is_empty() {
+        if !history_nonce(req.nonce) { return invalid }
+        file = "${req.id}.${req.nonce}.ppsnapshot.json"
+        let destination = std.path.join(req.directory, file)
+        if std.sys.Fs.exists(destination)? { return failure("conflict", "Queue snapshot already exists.") }
+        std.sys.Fs.write_durable(destination, req.snapshot, .Stable)?
+    }
+    if file.is_empty() { return invalid }
+    let manifest = "{\"storageVersion\":2,\"summary\":${req.summary},\"snapshotFile\":${std.json.encode(file)}}"
+    // A failed durable rename can leave either version in place. Keep
+    // both immutable snapshots until the manifest commit is confirmed.
+    std.sys.Fs.write_durable(path, manifest, .Stable)?
+    if !record.file.is_empty() && record.file != file {
+        std.sys.Fs.remove(std.path.join(req.directory, record.file)) ?? ()
+    }
+    "{\"revision\":\"${std.enc.hex_32(std.hash.blake3(manifest))}\"}"
+}
+
+priv fn history_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<HistoryRequest>(input) ?? { return failure("request", "Invalid queue history request.") }
+    history_run(req) ?? failure("io", "Could not access Power Prompter queue history.")
+}
+
+test "queue history references cannot target a sibling or a directory" {
+    assert history_id("run-1_test.a")
+    assert !history_id("..")
+    assert !history_id("..\\outside")
+    assert history_snapshot_name("run", "run.12345678-0000-0000-0000-123456789abc.ppsnapshot.json")
+    assert !history_snapshot_name("run", "run.other.12345678-0000-0000-0000-123456789abc.ppsnapshot.json")
+}

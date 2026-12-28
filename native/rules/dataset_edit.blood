@@ -1,0 +1,188 @@
+namespace rules
+
+// Dataset names use JS's single UTF-16-unit replacement rule. Concept
+// labels keep their Unicode spelling. The caller supplies the first four
+// units of the trimmed label and space for a decimal prefix plus "reg_".
+@export("datasetEditName")
+pub fn dataset_edit_name(mut text: [u16], concept: u32, repeats: f64, reg: u32) -> i32 {
+    if concept == 0 {
+        for c in mut text {
+            if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+                || c == 45 || c == 95 { continue }
+            c = 95
+        }
+        return text.len().to_i32()
+    }
+    if !std.f64.is_finite(repeats) || repeats < 1.0 || repeats > MAX_SAFE || repeats != std.f64.floor(repeats) { return -1 }
+    if text.len() < 21 { return -3 }
+    if reg == 0 && boot_path(text, "reg_", true) { return -2 }
+    let value = repeats.to_u64()
+    let end = 0u64
+    while value != 0 {
+        text[end] = 48 + (value % 10).to_u16()
+        end += 1
+        value /= 10
+    }
+    for i in 0..end / 2 {
+        let temp = text[i]
+        text[i] = text[end - i - 1]
+        text[end - i - 1] = temp
+    }
+    text[end] = 95
+    end += 1
+    if reg != 0 {
+        text[end] = 114
+        text[end + 1] = 101
+        text[end + 2] = 103
+        text[end + 3] = 95
+        end += 4
+    }
+    end.to_i32()
+}
+
+// Method 1 GET, 2 POST, 3 PUT, 4 DELETE. Match raw components before
+// decoding. The legacy parent/concept POST also creates a flat root.
+// DELETE of an arbitrary single segment remains the folder operation.
+@export("datasetEditPolicy")
+pub fn dataset_edit_policy(path: [u16], method: u32) -> u32 {
+    if boot_path(path, "/api/datasets") { return if method == 2 { 1 } else { 0 } }
+    if !boot_path(path, "/api/datasets/", true) { return 0 }
+    let start = 14u64
+    let end = start
+    while end < path.len() && path[end] != 47 { end += 1 }
+    if end == start { return 0 }
+    if end == path.len() {
+        if method == 4 { return 3 }
+        if method != 2 { return 0 }
+        let leaf = path[start..end]
+        if boot_path(leaf, "concept") { return 5 }
+        if boot_path(leaf, "move-images") { return 9 }
+        if boot_path(leaf, "delete-images") { return 10 }
+        return 0
+    }
+    let rest = path[end+1..path.len()]
+    if method == 2 {
+        if boot_path(rest, "archive") { return 2 }
+        if boot_path(rest, "rename") { return 4 }
+        if boot_path(rest, "concept") { return 5 }
+        return 0
+    }
+    if !boot_path(rest, "concept/", true) { return 0 }
+    end = 8
+    while end < rest.len() && rest[end] != 47 { end += 1 }
+    if end == 8 { return 0 }
+    if end == rest.len() { return if method == 4 { 6 } else { 0 } }
+    let action = rest[end+1..rest.len()]
+    if method == 1 && boot_path(action, "images") { return 7 }
+    if (method == 1 || method == 3) && boot_path(action, "settings") { return 8 }
+    0
+}
+
+@export("datasetArchiveMetric")
+pub fn dataset_archive_metric(source: f64, archive: f64, percentage: u32) -> f64 {
+    let saved = std.num.max(0.0, source - archive)
+    if percentage == 0 { return saved }
+    if source <= 0.0 { return 0.0 }
+    let scaled = (saved / source) * 1000.0
+    let whole = std.f64.floor(scaled)
+    (if scaled - whole >= 0.5 { whole + 1.0 } else { whole }) / 10.0
+}
+
+test "Dataset name units, repeat prefix and archive rounding" {
+    let data: Vec<u16> = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    assert dataset_edit_name(mut data, 1, 0.5, 1) == -1
+    assert dataset_edit_name(mut data, 1, 120.0, 1) == 8
+    assert data[0] == 49 && data[2] == 48 && data[3] == 95 && data[4] == 114 && data[7] == 95
+    let name: Vec<u16> = [45,233,97,32]
+    assert dataset_edit_name(mut name, 0, 0.0, 0) == 4
+    assert name[0] == 45 && name[1] == 95 && name[2] == 97 && name[3] == 95
+    assert dataset_archive_metric(0.0, 22.0, 1) == 0.0
+    assert dataset_archive_metric(3.0, 2.0, 1) == 33.3
+}
+
+// Operation ids are dataset_edit_policy results. Admission returns the
+// request reader (none, JSON, settings, selection), plus URL components
+// required before reading the body (4 dataset, 8 concept).
+@export("datasetEditPlan")
+pub fn dataset_edit_plan(operation: u32, phase: u32, facts: u32) -> i32 {
+    let move_images = operation == 9
+    let selection = move_images || operation == 10
+    if phase == 0 {
+        if operation == 1 || operation == 5 { return 1 }
+        if operation == 2 || operation == 3 { return 4 }
+        if operation == 4 { return 5 }
+        if operation == 6 { return 12 }
+        if operation == 8 { return if facts == 1 { 12 } else { 14 } }
+        if selection { return 3 }
+        return -1
+    }
+    // URL/body segment validity: dataset, concept, destination dataset,
+    // destination concept. A flat concept creation ignores its URL parent.
+    if phase == 1 {
+        if operation == 6 || operation == 8 || selection {
+            if facts & 3 != 3 || (move_images && facts & 12 != 12) { return -2 }
+        } else if facts & 1 == 0 { return -3 }
+        return 0
+    }
+    // Object, name, newName, dataset, images, from, to, concept.
+    if phase == 2 {
+        if operation == 1 && facts & 2 == 0 { return -4 }
+        if operation == 4 && facts & 4 == 0 { return -5 }
+        if operation == 8 && facts & 1 == 0 { return -6 }
+        if move_images {
+            if facts & 1 == 0 { return -7 }
+            if facts & 120 != 120 { return -8 }
+        }
+        if operation == 10 {
+            if facts & 1 == 0 { return -9 }
+            if facts & 152 != 152 { return -10 }
+        }
+        return 0
+    }
+    // Authorized primary, secondary and equal paths. Return the number of
+    // lock targets. A parent used to authorize deletion is not itself edited.
+    if phase == 3 {
+        if facts & 1 == 0 {
+            if operation == 1 { return -3 }
+            if operation == 5 || operation == 6 || operation == 8 || operation == 10 { return -11 }
+            return -12
+        }
+        if operation == 6 {
+            if facts & 2 == 0 { return -12 }
+            if facts & 4 != 0 { return -13 }
+        }
+        if operation == 4 || move_images {
+            if facts & 2 == 0 { return if move_images { -12 } else { -3 } }
+            return 2
+        }
+        return 1
+    }
+    // Host body limit and lock contention have distinct outcomes. A file
+    // collision during a move has always been a 400, even for core conflicts.
+    if phase == 4 {
+        if facts == 1 { return 413 }
+        if facts == 2 { return 409 }
+        if move_images { return 400 }
+        if facts == 413 || facts == 409 { return facts.to_i32() }
+        if facts == 0 || operation == 8 || (operation == 10 && facts >= 500) { return 500 }
+        return facts.to_i32()
+    }
+    -1
+}
+
+test "Dataset edits require both move paths and reject root concept deletion" {
+    assert dataset_edit_plan(8, 0, 1) == 12
+    assert dataset_edit_plan(8, 0, 0) == 14
+    assert dataset_edit_plan(9, 1, 7) == -2
+    assert dataset_edit_plan(9, 2, 121) == 0
+    assert dataset_edit_plan(10, 2, 137) == -10
+    assert dataset_edit_plan(6, 3, 7) == -13
+    assert dataset_edit_plan(6, 3, 3) == 1
+    assert dataset_edit_plan(4, 3, 3) == 2
+    assert dataset_edit_plan(9, 3, 1) == -12
+    assert dataset_edit_plan(9, 3, 3) == 2
+    assert dataset_edit_plan(9, 4, 409) == 400
+    assert dataset_edit_plan(9, 4, 2) == 409
+    assert dataset_edit_plan(9, 4, 1) == 413
+    assert dataset_edit_plan(10, 4, 413) == 413
+}

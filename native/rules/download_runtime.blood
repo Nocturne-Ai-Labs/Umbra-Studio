@@ -1,0 +1,189 @@
+namespace rules
+
+// One worker owns the journal guard. Reuse a pipe only while both the
+// process and its writable end are live. Every asynchronous event carries
+// an owner check, including the timer for a failed worker's next launch.
+@export("downloadWorker")
+pub fn download_worker(event: u32, disposed: u32, current: u32, present: u32, running: u32,
+        killed: u32, writable: u32, waiting: u32, exit_code: i32) -> i32 {
+    let live = present != 0 && running != 0 && killed == 0
+    if event == 0 {
+        if disposed != 0 { return -1 }
+        if live && writable != 0 { return 1 }
+        if present == 0 { return 2 }
+        return if live { 4 } else { 3 }
+    }
+    if event == 5 { return if live { 2500 } else { 0 } }
+    if event == 6 { return 120000 }
+    if current == 0 { return 0 }
+    if event == 1 { return if disposed == 0 { 1 } else { 0 } }
+    if event == 2 {
+        // A guard or recovery error is not transient. Retry only after
+        // a new request. A superseded timer cannot bypass that decision.
+        if disposed != 0 || exit_code == 2 || waiting != 0 { return 1 }
+        return 300
+    }
+    if event == 3 { return if live { 2 } else { 1 } }
+    if event == 4 && disposed == 0 && present == 0 { return 1 }
+    0
+}
+
+// Scan the FIFO prefix that can advance now, skipping stale generations.
+// Input bits: 1 queued, 2 current generation. Return the consumed prefix
+// and compact its runnable indices in place. Cancellation instead returns
+// one plus the exact matching position, or zero when already retired.
+@export("downloadQueue")
+pub fn download_queue(mut slots: [u32], active: u32, cancel: u32) -> u32 {
+    let count = 0u32
+    let consumed = 0u32
+    for i in 0..slots.len() {
+        let bits = slots[i]
+        if cancel != 0 {
+            if bits == 3 { return i.to_u32()+1 }
+            continue
+        }
+        let action = download_slot(active+count,(bits & 1).to_i32(),(bits & 2).to_i32())
+        if action == 0 { break }
+        if action == 2 {
+            slots[count.to_u64()] = i.to_u32()
+            count += 1
+        }
+        consumed += 1
+    }
+    (consumed << 8) | count
+}
+
+// Creation times, eligibility flags, then two columns for a stable merge.
+// A user dismissal keeps request order. An admission must reserve enough
+// history space before any durable row is removed. Missing jobs, active
+// controllers and pending recovery all protect their slots.
+@export("downloadHistory")
+pub fn download_history(mut rows: [f64], mode: u32) -> i32 {
+    if rows.len() % 4 != 0 { return -1 }
+    let n = rows.len()/4
+    let required = transfer_window(n.to_u32(),mode)
+    if mode != 2 && required == 0 { return 0 }
+    let count = 0u64
+    for i in 0..n {
+        let flags = rows[n+i].to_u64().to_u32()
+        let status = flags & 7
+        if status == 0 { continue }
+        let queued = if status == 1 { 1i32 } else { 0i32 }
+        let running = if status == 2 { 1i32 } else { 0i32 }
+        if download_job(queued,running,(flags & 8).to_i32(),(flags & 16).to_i32(),(flags & 32).to_i32()) != 3 { continue }
+        rows[2*n+count] = i.to_f64()
+        count += 1
+    }
+    if mode == 2 { return count.to_i32() }
+    if mode == 1 && count < required.to_u64() { return -1 }
+    let keep = std.num.min(count,required.to_u64())
+    // Normally just one slot is needed. Avoid sorting the entire history.
+    if keep == 1 {
+        let first = rows[2*n].to_u64()
+        for i in 1..count {
+            let index = rows[2*n+i].to_u64()
+            if rows[index] < rows[first] { first = index }
+        }
+        rows[2*n] = first.to_f64()
+        return 1
+    }
+    let span = 1u64
+    while span < count {
+        let start = 0u64
+        while start < count {
+            let middle = std.num.min(start+span,count)
+            let end = std.num.min(middle+span,count)
+            let left = start
+            let right = middle
+            for i in start..end {
+                if right == end || (left < middle && !(rows[rows[2*n+left].to_u64()] > rows[rows[2*n+right].to_u64()])) {
+                    rows[3*n+i] = rows[2*n+left]
+                    left += 1
+                } else {
+                    rows[3*n+i] = rows[2*n+right]
+                    right += 1
+                }
+            }
+            start = end
+        }
+        for i in 0..count { rows[2*n+i] = rows[3*n+i] }
+        span *= 2
+    }
+    keep.to_i32()
+}
+
+// One scalar call per fully written chunk. Progress is always nonnegative,
+// so its sign bit can request a checkpoint without losing any precision.
+// In particular -0 means an unknown length at the checkpoint boundary.
+@export("downloadChunk")
+pub fn download_chunk(read: f64, total: f64, elapsed: f64) -> f64 {
+    let progress = download_progress(read,total)
+    if download_stream(read,total,elapsed,0) == 1 { -progress } else { progress }
+}
+
+// Filesystem identifiers reach this rule as equality facts, never as
+// lossy JS numbers. An open partial may grow. Once ready, any content
+// change blocks removal. A replay must match a published target.
+@export("downloadGuard")
+pub fn download_guard(mode: u32, phase: u32, valid: u32, identity: u32,
+        content: u32, canonical: u32, alias: u32) -> u32 {
+    if mode == 4 { return if canonical != 0 && alias == 0 { 1 } else { 0 } }
+    if valid == 0 || identity == 0 { return 0 }
+    if mode == 0 { return 1 }
+    if mode == 2 && canonical != 0 && alias == 0 && phase == 0 { return 1 }
+    if content == 0 { return 0 }
+    if mode == 1 { return 1 }
+    if mode == 2 && canonical != 0 && alias == 0 { return 1 }
+    if mode == 3 && phase == 3 && canonical != 0 { return 1 }
+    0
+}
+
+// Statuses: queued 1, downloading 2, completed 3, failed 4, cancelled 5.
+// Return zero for no transition. Rows are progress, startedAt, finishedAt,
+// cancelledAt. Recovery preserves an earlier finish or cancellation time.
+@export("downloadFinish")
+pub fn download_finish(mut fields: [f64], event: u32, status: u32, result: u32, now: f64) -> u32 {
+    if fields.len() != 4 { return 0 }
+    let active = status == 1 || status == 2
+    if event == 0 { return if active || result != 0 { 1 } else { 0 } }
+    if event == 1 && status == 1 {
+        fields[1] = now
+        return 2
+    }
+    if event == 2 && status == 1 {
+        fields[3] = now
+        return 5
+    }
+    if event == 3 && result >= 3 && result <= 5 {
+        if result == 3 { fields[0] = 100.0 }
+        if result == 5 { fields[3] = now } else { fields[2] = now }
+        return result
+    }
+    if event == 4 && status == 2 {
+        fields[2] = now
+        return 4
+    }
+    if event == 5 {
+        if result == 1 { fields[0] = 100.0; return 3 }
+        if result == 2 || (result == 3 && active) { return 4 }
+    }
+    0
+}
+
+// Only scheme/origin, credential presence and response facts cross this
+// boundary. No URL, token or HTTP body is copied into the policy module.
+@export("downloadHttp")
+pub fn download_http(stage: u32, scheme: u32, original: u32, trusted: u32, unsafe: u32,
+        hops: u32, status: u32, location: u32) -> i32 {
+    if stage == 0 {
+        if hops > 5 { return -2 }
+        if scheme == 0 || unsafe != 0 { return -1 }
+        return if original != 0 && trusted != 0 && scheme == 2 { 2 } else { 1 }
+    }
+    if stage == 1 {
+        if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return 0 }
+        return if location != 0 { 1 } else { -3 }
+    }
+    if stage == 2 && original == 2 && scheme != 2 { return -4 }
+    0
+}

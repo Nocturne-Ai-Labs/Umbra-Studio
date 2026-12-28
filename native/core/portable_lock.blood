@@ -1,0 +1,18 @@
+namespace umbra
+
+// Keep file contention bounded for each independent native worker.
+priv fn portable_lock(path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    portable_lock_until(path, std.sys.Clock.now() + 4000000000)?
+}
+
+// Share a deadline with callers that also need to acquire a SQLite writer.
+// A zero budget still permits one immediate, nonblocking attempt.
+priv fn portable_lock_until(path: str, deadline: u64) -> Option<std.sys.Fs.Lock>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        if std.sys.Fs.try_lock_path(path)? is .Some(guard) { return .Some(move guard) }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(10000000, deadline - now)))
+    }
+}

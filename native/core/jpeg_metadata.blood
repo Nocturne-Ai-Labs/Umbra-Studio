@@ -1,0 +1,259 @@
+namespace umbra
+
+// APP1 holds EXIF, standard XMP, or a portion of an Extended XMP packet.
+// Keep only the first Umbra packet, but validate every segment's framing.
+// Never allocate the length claimed by an untrusted extended packet.
+priv struct JpegExtended {
+    total: u64
+    pieces: Map<u64, std.bytes.Bytes>
+}
+
+priv struct JpegTags {
+    packet: str = ""
+    extended: Map<str, JpegExtended>
+}
+
+priv fn jpeg_u16(tiff: [u8], pos: u64, little: bool) -> u64 {
+    if little { return std.bytes.load_u16_le(tiff, pos).to_u64() }
+    std.bytes.load_u16_be(tiff, pos).to_u64()
+}
+
+priv fn jpeg_u32(tiff: [u8], pos: u64, little: bool) -> u64 {
+    if little { return std.bytes.load_u32_le(tiff, pos).to_u64() }
+    std.bytes.load_u32_be(tiff, pos).to_u64()
+}
+
+priv fn jpeg_exif(tiff: [u8], mut chunks: Map<str, str>) -> str {
+    let little = std.bytes.starts_with(tiff, "II")
+    if tiff.len() < 8 || (!little && !std.bytes.starts_with(tiff, "MM")) { return "Invalid JPEG EXIF header" }
+    if jpeg_u16(tiff, 2, little) != 42 { return "Invalid JPEG EXIF signature" }
+    let directory = jpeg_u32(tiff, 4, little)
+    if directory + 2 > tiff.len() { return "JPEG EXIF directory is truncated" }
+    let count = jpeg_u16(tiff, directory, little)
+    if directory + 2 + count * 12 > tiff.len() { return "JPEG EXIF entries are truncated" }
+    for i in 0..count {
+        let entry = directory + 2 + i * 12
+        if jpeg_u16(tiff, entry, little) != 0x010e || jpeg_u16(tiff, entry + 2, little) != 2 { continue }
+        let length = jpeg_u32(tiff, entry + 4, little)
+        let start = if length <= 4 { entry + 8 } else { jpeg_u32(tiff, entry + 8, little) }
+        let end = start + length
+        if end > tiff.len() { return "JPEG EXIF text is truncated" }
+        while end > start && tiff[end - 1] == 0 { end -= 1 }
+        if !chunks.contains("parameters") {
+            let text = metadata_latin1(tiff[start..end])
+            if text.starts_with("Steps: ") || text.contains("\nSteps: ") || text.contains("\rSteps: ") {
+                chunks.insert("parameters", move text)
+            }
+        }
+        break
+    }
+    ""
+}
+
+priv fn jpeg_guid(bytes: [u8]) -> bool {
+    if bytes.len() != 32 { return false }
+    for i in 0..32 {
+        let c = bytes[i]
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 70) { return false }
+    }
+    true
+}
+
+priv fn jpeg_piece(data: [u8], mut tags: JpegTags) -> str {
+    if data.len() < 40 { return "Extended XMP header is truncated" }
+    let total = std.bytes.load_u32_be(data, 32).to_u64()
+    let start = std.bytes.load_u32_be(data, 36).to_u64()
+    let body = data[40..data.len()]
+    let invalid = "Invalid extended XMP bounds"
+    if total > META_BYTES || start + body.len() > total || !jpeg_guid(data[0..32]) { return invalid }
+    let guid = std.text.from_utf8_slice(data[0..32]) ?? { return invalid }
+    let series = tags.extended.remove(guid) ?? JpegExtended { total: total, pieces: Map.new() }
+    let conflict = "Conflicting extended XMP portions"
+    if series.total != total { return conflict }
+    if series.pieces.get_view(start) is .Some(prior) {
+        if !std.bytes.eq(prior.view_of(), body) { return conflict }
+    } else {
+        let part = std.bytes.Bytes.with_capacity(body.len())
+        part.push_bytes(body)
+        series.pieces.insert(start, move part)
+    }
+    tags.extended.insert(move guid, move series)
+    ""
+}
+
+priv fn jpeg_app1(data: [u8], mut tags: JpegTags, mut chunks: Map<str, str>) -> str {
+    let xmp = "http://ns.adobe.com/xap/1.0/\u{0}"
+    let extension = "http://ns.adobe.com/xmp/extension/\u{0}"
+    if std.bytes.starts_with(data, extension) {
+        return jpeg_piece(data[extension.len()..data.len()], mut tags)
+    }
+    if std.bytes.starts_with(data, "Exif\u{0}\u{0}") {
+        return jpeg_exif(data[6..data.len()], mut chunks)
+    }
+    if tags.packet.is_empty() && std.bytes.starts_with(data, xmp)
+        && std.bytes.find(data, xmp.len(), data.len(), "urn:umbra-studio:generation-metadata:1") < data.len() {
+        tags.packet = std.text.from_utf8_slice(data[xmp.len()..data.len()]) ?? { return "Invalid JPEG XMP UTF-8" }
+    }
+    ""
+}
+
+// Only recognize the two exact tags used by the exporter. Never evaluate
+// entities, processing instructions, or links from a metadata document.
+priv fn jpeg_element(xml: str, open: str, close: str, guid: bool) -> Option<str> {
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let tag = std.text.find_from(xml, open, pos) ?? { break }
+        let start = tag + open.len()
+        let end = start
+        while end < xml.len() {
+            let c = xml.byte(end)
+            if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 43 || c == 47) { break }
+            end += 1
+        }
+        if !guid {
+            for _ in 0..2 {
+                if end < xml.len() && xml.byte(end) == 61 { end += 1 }
+            }
+        }
+        pos = end
+        if !std.text.matches_at(xml, end, close) { continue }
+        let value = xml[start..end]
+        if !guid || jpeg_guid(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn jpeg_assemble(guid: str, mut tags: JpegTags) -> str {
+    let series = tags.extended.remove(guid) ?? { return "Extended XMP is missing" }
+    let starts = series.pieces.keys()
+    starts.sort_by { a, b => a.cmp(b) }
+    let joined = std.bytes.Bytes.new()
+    for start in starts {
+        if joined.len() != start { return "Extended XMP has missing or overlapping portions" }
+        let part = series.pieces.remove(start) ?? { return "Extended XMP is missing" }
+        joined.push_bytes(part)
+    }
+    if joined.len() != series.total { return "Extended XMP is truncated" }
+    if std.enc.hex_str_in(std.crypto.md5(joined), .Upper) != guid { return "Extended XMP content mismatch" }
+    tags.packet = std.bytes.Bytes.into_str(move joined) ?? { return "Invalid extended XMP UTF-8" }
+    ""
+}
+
+// Validate the envelope without constructing trees for ignored JSON values.
+// Empty strings clear an EXIF fallback. A non-string is absent, as in the
+// generic metadata command, even if an earlier duplicate key held a string.
+priv fn jpeg_record(data: [u8], mut chunks: Map<str, str>) -> str {
+    if !std.bytes.is_valid_utf8(data) { return "Invalid JPEG metadata UTF-8" }
+    let start: u64 = if std.bytes.starts_with(data, "\u{feff}") { 3 } else { 0 }
+    let fields = std.json.Cursor.new(data[start..data.len()])
+    let bad = "Invalid Umbra XMP record"
+    let exif = chunks.get("parameters") ?? ""
+    loop {
+        let field = (fields.next_field() ?? { return bad }) ?? { break }
+        let key = field.key_str() ?? { return bad }
+        if !metadata_keyword(key) { continue }
+        let _ = chunks.remove(key)
+        if (field.value.kind() ?? { return bad }) == .Str {
+            let text = field.value.as_str() ?? { return bad }
+            if !text.is_empty() { chunks.insert(move key, move text) }
+        } else if key == "parameters" && !exif.is_empty() {
+            chunks.insert("parameters", exif.clone())
+        }
+    }
+    if !fields.at_end() { return bad }
+    ""
+}
+
+priv fn jpeg_decode(mut tags: JpegTags, mut chunks: Map<str, str>) -> str {
+    if tags.packet.is_empty() { return "" }
+    if jpeg_element(tags.packet, "<xmpNote:HasExtendedXMP>", "</xmpNote:HasExtendedXMP>", true) is .Some(guid) {
+        let issue = jpeg_assemble(guid, mut tags)
+        if !issue.is_empty() { return move issue }
+    }
+    let invalid = "Invalid Umbra XMP metadata"
+    let limit = "JPEG metadata exceeds the decoded limit"
+    let encoded = jpeg_element(tags.packet, "<umbra:chunks>", "</umbra:chunks>", false) ?? { return invalid }
+    if encoded.is_empty() || encoded.len() % 4 != 0 { return invalid }
+    if encoded.len() > ((META_BYTES + 2) / 3) * 4 { return limit }
+    let decoded = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) ?? { return invalid }
+    if decoded.len() > META_BYTES { return limit }
+    jpeg_record(decoded, mut chunks)
+}
+
+// Bound read-ahead on marker chains. Jump over unrelated segments by offset,
+// and stop at the start of the first scan without decoding image data.
+priv struct JpegWindow {
+    bytes: std.bytes.Bytes
+    limit: u64
+    base: u64 = 0
+    pos: u64 = 0
+}
+
+priv fn jpeg_take(fd: std.os.Fd, mut w: JpegWindow, n: u64) -> Option<u64> needs { std.sys.Fs } {
+    if w.pos + n > w.limit { return .None }
+    if w.pos + n > w.base + w.bytes.len() {
+        w.base = w.pos
+        w.bytes.clear()
+        let size = std.num.min(std.num.max(n, 4096), w.limit - w.pos)
+        if (std.sys.Fs.read_at(fd, w.pos, size, mut w.bytes) ?? 0) < n { return .None }
+    }
+    let index = w.pos - w.base
+    w.pos += n
+    .Some(index)
+}
+
+priv fn jpeg_scan(fd: std.os.Fd, mut w: JpegWindow, mut chunks: Map<str, str>) -> str needs { std.sys.Fs } {
+    let tags = JpegTags { extended: Map.new() }
+    let wire = META_BYTES
+    let markers: u64 = 0
+    let truncated = "JPEG metadata is truncated"
+    let invalid = "Invalid JPEG marker"
+    while markers < 100000 {
+        let prefix = jpeg_take(fd, mut w, 1) ?? { return invalid }
+        if w.bytes.byte(prefix) != 255 { return invalid }
+        let marker: u8 = 255
+        while marker == 255 {
+            markers += 1
+            if markers > 100000 { return "JPEG exceeds the marker limit" }
+            let index = jpeg_take(fd, mut w, 1) ?? { return truncated }
+            marker = w.bytes.byte(index)
+        }
+        if marker == 0xd9 { return jpeg_decode(mut tags, mut chunks) }
+        if marker == 0 || marker == 0xd8 { return invalid }
+        if marker == 1 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        let index = jpeg_take(fd, mut w, 2) ?? { return truncated }
+        let length = std.bytes.load_u16_be(w.bytes, index).to_u64()
+        if length < 2 || w.pos + length - 2 > w.limit { return truncated }
+        if marker == 0xda { return jpeg_decode(mut tags, mut chunks) }
+        if marker != 0xe1 { w.pos += length - 2; continue }
+        if length > wire { return "JPEG metadata exceeds the wire limit" }
+        wire -= length
+        let start = jpeg_take(fd, mut w, length - 2) ?? { return truncated }
+        let issue = jpeg_app1(w.bytes.view_range(start, start + length - 2), mut tags, mut chunks)
+        if !issue.is_empty() { return move issue }
+    }
+    "JPEG metadata exceeds the marker limit"
+}
+
+priv fn jpeg_metadata_command(request: MetadataRequest) -> str needs { std.sys.Fs } {
+    let io = failure("io", "Unable to read JPEG metadata")
+    let fd = std.sys.Fs.open(request.path, .ReadNonBlockNoFollow) ?? { return io }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd) ?? { return io }
+    if stat.kind != .File { return io }
+    let w = JpegWindow { bytes: std.bytes.Bytes.new(), limit: stat.len }
+    let _ = jpeg_take(fd, mut w, 8) ?? { return failure("io", "JPEG metadata is truncated") }
+    let chunks: Map<str, str> = Map.new()
+    if std.bytes.load_u64_be(w.bytes, 0) == 0x89504e470d0a1a0a {
+        // A PNG in a .jpg file is authoritative, even if it has no tags.
+        return metadata_png_file(request.path, request.strict, true)
+    }
+    if std.bytes.load_u16_be(w.bytes, 0) == 0xffd8 {
+        w.pos = 2
+        let issue = jpeg_scan(fd, mut w, mut chunks)
+        if !issue.is_empty() { return failure("io", issue) }
+        let metadata = std.json.encode(tag_fields(chunks))
+        if metadata != "{}" { return move metadata }
+    } else if request.strict { return failure("io", "Invalid JPEG signature") }
+    metadata_sidecar(request)
+}

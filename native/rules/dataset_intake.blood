@@ -1,0 +1,201 @@
+namespace rules
+
+// Keep the unmodified source spelling for the response, including invalid
+// paths. Pack trimmed start/end and NUL discovery for each UTF-16 window.
+@export("datasetImportText")
+pub fn dataset_import_text(value: [u16], mode: u32) -> u32 {
+    if value.is_empty() || value.len() > 16384 { return 0 }
+    if mode == 0 {
+        let first = value.len()
+        let last = 0u64
+        let flags = 0u32
+        for i in 0..value.len() {
+            if value[i] == 0 { flags = 1073741824 }
+            if !migration_trim(value[i]) {
+                if last == 0 { first = i }
+                last = i + 1
+            }
+        }
+        return if last == 0 { 0 } else { flags | first.to_u32() | (last.to_u32() << 15) }
+    }
+    // A publication stem must be a portable component. An existing
+    // sidecar source needs only the leaf and its last extension boundary.
+    let dot = 0u32
+    for i in 0..value.len() {
+        let c = value[i]
+        if c == 0 || c == 47 || c == 92 { return 0 }
+        if mode == 1 && (c < 32 || c == 58 || (c == 46 && (value.len() == 1 || (i > 0 && value[i-1] == 46)))) { return 0 }
+        if c == 46 { dot = (i+1).to_u32() }
+    }
+    if mode == 1 { 1 } else { dot }
+}
+
+// Admission follows the HTTP precedence of the two endpoints. The batch
+// limit applies after blank paths are removed, not to the raw array size.
+@export("datasetImportBatch")
+pub fn dataset_import_batch(mode: u32, count: u32, flags: u32, size: f64) -> u32 {
+    if mode == 0 {
+        if flags & 1 == 0 { return 1 }
+        if count == 0 || flags & 2 == 0 { return 2 }
+        if count > 1024 { return 3 }
+        if flags & 4 == 0 { return 4 }
+    } else if mode == 1 {
+        if flags & 7 != 7 { return 5 }
+    } else if mode == 2 {
+        if flags & 1 == 0 { return 6 }
+        if flags & 2 == 0 { return 7 }
+        if flags & 4 != 0 && !(size > 0.0 && size <= 268435456.0) { return 8 }
+    } else if mode == 3 {
+        if flags & 1 == 0 { return 9 }
+        if flags & 2 == 0 { return 10 }
+    } else if mode == 4 {
+        // High half = HTTP status. Low half = successes so far.
+        let total = count + (flags & 1)
+        return ((if total == 0 { 400u32 } else { 200u32 }) << 16) | total
+    } else if mode == 5 {
+        if flags & 1 != 0 { return 499 }
+        if flags & 2 != 0 { return 413 }
+        return if flags & 4 != 0 { 400 } else { 500 }
+    }
+    0
+}
+
+// Prefer gallery-dl full-name captions, then the stem caption. Both JSON
+// metadata files remain distinct, even if a higher-priority caption won.
+@export("datasetImportSidecar")
+pub fn dataset_import_sidecar(index: u32, caption: u32) -> u32 {
+    if index >= 4 || (index == 1 && caption != 0) { 0 } else { index+1 }
+}
+
+priv fn intake_prefix(text: [u16], prefix: [u16]) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() { if text[i] != prefix[i] { return false } }
+    true
+}
+
+priv fn intake_extension(suffix: [u16]) -> bool {
+    if suffix.len() < 4 || suffix.len() > 5 || suffix[0] != 46 { return false }
+    let format = local_image_format(suffix)
+    format != 0 && (suffix.len() == 4 || format == 3 || format == 6 || format == 7)
+}
+
+priv fn intake_blocks(rest: [u16], ext: [u16], kind: u32) -> bool {
+    if kind == 1 { return dataset_equals(rest, ".lock") }
+    if kind == 2 { return intake_prefix(rest, ext) && dataset_equals(rest[ext.len()..rest.len()], ".booru.json") }
+    if dataset_equals(rest, ".txt") || dataset_equals(rest, ".json") { return true }
+    if intake_prefix(rest, ext) {
+        let side = rest[ext.len()..rest.len()]
+        if dataset_equals(side, ".txt") || dataset_equals(side, ".json") { return true }
+    }
+    let end = rest.len()
+    if dataset_suffix(rest, ".umbra-caption.json") { end -= 19 }
+    intake_extension(rest[0..end])
+}
+
+priv fn intake_mark(name: [u16], bare: [u16], numbered: [u16], ext: [u16], kind: u32, mut busy: [u16]) {
+    if intake_prefix(name, bare) && intake_blocks(name[bare.len()..name.len()], ext, kind) { busy[0] = 1 }
+    if !intake_prefix(name, numbered) { return }
+    let at = numbered.len()
+    if at == name.len() || name[at] == 48 { return }
+    let n = 0u64
+    while at < name.len() && name[at] >= 48 && name[at] <= 57 {
+        n = n*10 + (name[at]-48).to_u64()
+        if n >= busy.len() { return }
+        at += 1
+    }
+    if n != 0 && intake_blocks(name[at..name.len()], ext, kind) { busy[n] = 1 }
+}
+
+// Frames contain three prefix lengths, then the folded unnumbered stem,
+// numbered prefix and extension, then length-prefixed directory names.
+// The bitmap survives frame boundaries. No directory-size WASM allocation.
+@export("datasetImportSlot")
+pub fn dataset_import_slot(frame: [u16], mut busy: [u16], start: u32) -> i32 {
+    if busy.len() != 10000 || frame.len() < 3 || start > 10000 { return -1 }
+    let a = 3 + frame[0].to_u64()
+    let b = a + frame[1].to_u64()
+    let c = b + frame[2].to_u64()
+    if a == 3 || b == a || c > frame.len() { return -1 }
+    let bare = frame[3..a]
+    let numbered = frame[a..b]
+    let ext = frame[b..c]
+    if !intake_extension(ext) { return -1 }
+    let i = c
+    while i < frame.len() {
+        let end = i + 1 + frame[i].to_u64()
+        if end > frame.len() { return -1 }
+        let name = frame[i+1..end]
+        intake_mark(name, bare, numbered, ext, 0, mut busy)
+        if !name.is_empty() && name[0] == 46 {
+            intake_mark(name[1..name.len()], bare, numbered, ext, 2, mut busy)
+            if update_matches(name, 0, ".import-") {
+                intake_mark(name[8..name.len()], bare, numbered, ext, 1, mut busy)
+            }
+        }
+        i = end
+    }
+    for j in start.to_u64()..busy.len() { if busy[j] == 0 { return j.to_i32() } }
+    -2
+}
+
+// A suggestion can be retried on occupancy, never on lost ownership.
+// The post-link pass ignores only our own reservation and published leaf.
+// Changed or missing outputs belong to another writer and must survive.
+@export("datasetImportCommit")
+pub fn dataset_import_commit(phase: u32, flags: u32, planned: u32, selected: u32) -> i32 {
+    if phase == 0 {
+        if flags & 1 == 0 { return -2 }
+        if flags & 2 == 0 { return -3 }
+        return 1
+    }
+    if flags & 1 == 0 { return -1 }
+    if phase == 1 { return 1 }
+    // A cooperative scan may have yielded to writers. Never act on a
+    // changed revision, and never keep retrying a continuously busy folder.
+    if phase == 5 {
+        if flags & 2 != 0 { return 1 }
+        return if planned < 31 { 2 } else { -7 }
+    }
+    if phase == 4 { return if flags & 2 == 0 { -6 } else { 1 } }
+    if flags & 2 == 0 { return -3 }
+    if phase == 2 && flags & 4 == 0 { return -4 }
+    if phase == 3 && flags & 4 == 0 { return -5 }
+    if planned != selected { 2 } else { 1 }
+}
+
+test "dataset intake admission, trim and commit" {
+    let path: Vec<u16> = [32, 97, 0, 98, 65279]
+    assert dataset_import_text(path, 0) == (1073741824 | (4 << 15) | 1)
+    assert dataset_import_text(path, 1) == 0
+    assert dataset_import_batch(0, 1024, 7, 0.0) == 0
+    assert dataset_import_batch(0, 1025, 7, 0.0) == 3
+    assert dataset_import_batch(2, 0, 7, 268435457.0) == 8
+    assert dataset_import_sidecar(1, 1) == 0
+    assert dataset_import_commit(2, 7, 2, 3) == 2
+    assert dataset_import_commit(3, 3, 2, 3) == -5
+    assert dataset_import_commit(5, 1, 0, 0) == 2
+    assert dataset_import_commit(5, 1, 31, 0) == -7
+}
+
+test "dataset intake protects image stems, metadata and reservations" {
+    let bare: Vec<u16> = [120]
+    let numbered: Vec<u16> = [120, 95]
+    let ext: Vec<u16> = [46, 112, 110, 103]
+    let busy: Vec<u16> = [0, 0, 0, 0, 0, 0, 0]
+    let row0: Vec<u16> = [120, 46, 106, 112, 103] // x.jpg
+    intake_mark(row0, bare, numbered, ext, 0, mut busy)
+    let row1: Vec<u16> = [120, 95, 49, 46, 116, 120, 116] // x_1.txt
+    intake_mark(row1, bare, numbered, ext, 0, mut busy)
+    let row2: Vec<u16> = [120, 95, 50, 46, 112, 110, 103, 46, 106, 115, 111, 110] // x_2.png.json
+    intake_mark(row2, bare, numbered, ext, 0, mut busy)
+    let row3: Vec<u16> = [120, 95, 51, 46, 112, 110, 103, 46, 98, 111, 111, 114, 117, 46, 106, 115, 111, 110] // x_3.png.booru.json
+    intake_mark(row3, bare, numbered, ext, 2, mut busy)
+    let row4: Vec<u16> = [120, 95, 52, 46, 97, 118, 105, 102, 46, 117, 109, 98, 114, 97, 45, 99, 97, 112, 116, 105, 111, 110, 46, 106, 115, 111, 110] // x_4.avif.umbra-caption.json
+    intake_mark(row4, bare, numbered, ext, 0, mut busy)
+    let row5: Vec<u16> = [120, 95, 53, 46, 108, 111, 99, 107] // x_5.lock
+    intake_mark(row5, bare, numbered, ext, 1, mut busy)
+    let row6: Vec<u16> = [120, 95, 54, 46, 119, 101, 98, 112, 46, 116, 120, 116] // x_6.webp.txt
+    intake_mark(row6, bare, numbered, ext, 0, mut busy)
+    for i in 0..6 { assert busy[i] == 1 }
+    assert busy[6] == 0
+}

@@ -1,0 +1,184 @@
+namespace umbra
+
+// Pin folder and per-file revisions before a model runs. Only the writer
+// may publish, even when an optional legacy helper writes its own .txt files.
+@derive(std.Json)
+priv struct AutoCaptionRow {
+    filename: str
+    expected: str
+    caption: str = ""
+    error: str = ""
+    before: str = ""
+    after: str = ""
+}
+
+@derive(std.Json)
+priv struct AutoCaptionTarget { filename: str, expected: str, size: u64 }
+
+@derive(std.Json)
+priv struct AutoCaptionPlan {
+    owner: str
+    method: str
+    args: Vec<str> = []
+    targets: Vec<AutoCaptionTarget> = []
+}
+
+@derive(std.Json)
+priv struct AutoCaptionReport { failed: Vec<CaptionIssue> = [], updated: u64 = 0 }
+
+priv fn autotag_owner(directory: str) -> str needs { std.sys.Fs } {
+    let folder = std.sys.Fs.lstat(directory) ?? { return "" }
+    if folder.kind != .Dir || !portable_directory_safe(directory) { return "" }
+    "${folder.dev}:${folder.inode}:${folder.inode_hi}"
+}
+
+priv fn autotag_current(directory: str, owner: str) -> bool needs { std.sys.Fs } {
+    !owner.is_empty() && autotag_owner(directory) == owner
+}
+
+// A successful page needs no second copy of its text.
+priv fn caption_write_issue(item: CaptionRequest, files: FolderIndex, stem: str, owner: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let output = caption_indexed(item, true, files, stem, true, owner) ?? { return "Could not access the dataset caption." }
+    if output.is_empty() { return "" }
+    let result = std.json.decode<std.json.Value>(output) ?? .Null
+    let problem = concept_value(result, "error")
+    if problem.is_empty() { return "Caption update failed" }
+    move problem
+}
+
+// A dotted image name can claim another image's specific sidecar.
+// Guard only the actual destination, so independent .txt files still work.
+priv fn autotag_shared(files: FolderIndex, name: str, stem: str, leaf: str) -> bool {
+    if leaf == "$name.txt" { return (files.stems.get(std.text.lower(name)) ?? 0) > 0 }
+    image_stem(stem) is .Some(_) && files.names.contains(std.text.lower(stem))
+}
+
+priv fn autotag_flat(req: CaptionPolicy, owner: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let method = req.method
+    let prepend = method == "prepend"
+    if !prepend && method != "florence" && method != "qwen" && method != "joycaption" {
+        return failure("request", "Unsupported caption method. Use: florence, qwen, joycaption, or prepend")
+    }
+    if prepend && req.prefix.is_empty() { return failure("request", "Prepend tags required for prepend method") }
+    if !prepend && req.active >= 2 { return failure("busy", "Too many caption jobs. Try again shortly.") }
+    let plan = AutoCaptionPlan { owner: owner.clone(), method: method.clone() }
+    let files = index_folder(req.directory)?
+    let seen = Set.new<str>()
+    let present = Set.new<str>()
+    let names = Vec.new<str>()
+    let selected = req.explicit && (prepend || !req.names.is_empty())
+    if selected {
+        for name in files.images { present.insert(name.clone()) }
+        for name in req.names {
+            if seen.contains(name) { continue }
+            if !present.contains(name) || (!prepend && (name.contains(",") || name.starts_with("-"))) {
+                if prepend { continue }
+                return failure("request", "Invalid image selection")
+            }
+            names.push(name.clone())
+            seen.insert(name.clone())
+        }
+    } else {
+        for name in files.images { names.push(name.clone()) }
+    }
+    if !prepend && names.len() > 256 {
+        return failure("large", "Select up to 256 images and 512 MiB for legacy captioning.")
+    }
+    let total = 0u64
+    let outputs = Set.new<str>()
+    for name in names {
+        let stem = image_stem(name) ?? { continue }
+        let row = inspect_image(req.directory, name, stem, files, true)? ?? {
+            if prepend { continue }
+            return failure("conflict", "Image changed during captioning. Retry this image.")
+        }
+        let leaf = choose_leaf(req.directory, name, stem, true)?
+        if row.ambiguous || row.captionRevision.is_empty() || autotag_shared(files, name, stem, leaf) {
+            if prepend { continue }
+            return failure("conflict", "A selected image has ambiguous or unreadable captions.")
+        }
+        if prepend && (row.missing || row.caption.starts_with(req.prefix)
+            || req.prefix.len() + row.caption.len() + 2 > CAPTION_LIMIT) { continue }
+        let image = std.sys.Fs.lstat(std.path.join(req.directory, name))?
+        if image.kind != .File { return failure("conflict", "Image changed during captioning. Retry this image.") }
+        if !prepend {
+            if image.len > 536870912 - total {
+                return failure("large", "Select up to 256 images and 512 MiB for legacy captioning.")
+            }
+            // Optional helpers may use either naming convention. Do not
+            // let one helper output satisfy two different selected images.
+            let folded_name = std.text.lower(name)
+            let folded_stem = std.text.lower(stem)
+            if outputs.contains(folded_name) || outputs.contains(folded_stem) {
+                return failure("conflict", "A selected image has ambiguous or unreadable captions.")
+            }
+            outputs.insert(move folded_name)
+            outputs.insert(move folded_stem)
+            total += image.len
+        }
+        plan.targets.push(AutoCaptionTarget { filename: name.clone(), expected: row.captionRevision.clone(), size: image.len })
+    }
+    if !prepend {
+        if plan.targets.is_empty() { return failure("request", "No images found to caption") }
+        plan.args = ["--model", method.clone(), "--extension", ".txt", "--overwrite"]
+        if selected {
+            plan.args.push("--files")
+            plan.args.push(std.text.join(names, ","))
+        }
+        if !req.prefix.is_empty() {
+            plan.args.push("--prepend")
+            plan.args.push(req.prefix.clone())
+        }
+    }
+    std.json.encode(plan)
+}
+
+priv fn autotag_issue(req: CaptionPolicy, row: AutoCaptionRow, files: FolderIndex)
+    -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !row.error.is_empty() { return row.error.clone() }
+    let stem = image_stem(row.filename) ?? { return "Invalid image filename." }
+    if row.expected.is_empty() { return "Image not found." }
+    if (req.method == "model" || req.method == "legacy") && (row.before.is_empty() || row.after != row.before) {
+        return "Image changed during captioning. Retry this image."
+    }
+    let text = row.caption.clone()
+    let flat = req.method == "prepend" || req.method == "legacy"
+    if req.method == "prepend" {
+        let current = inspect_image(req.directory, row.filename, stem, files, true)? ?? { return "Image not found." }
+        if current.missing || current.captionRevision != row.expected { return "Caption changed during captioning." }
+        if req.prefix.is_empty() || current.caption.starts_with(req.prefix) { return "Caption already contains these tags." }
+        text = "${req.prefix}, ${current.caption}"
+    } else if req.method == "legacy" {
+        let leaf = choose_leaf(req.workspace, row.filename, stem, true)?
+        let path = std.path.join(req.workspace, leaf)
+        text = read_caption_file(path) ?? { return "Caption helper returned no readable caption." }
+        if std.text.trim(text).is_empty() { return "Caption helper returned an empty caption." }
+    }
+    let item = CaptionRequest { directory: req.directory.clone(), filename: row.filename.clone(),
+        imageFirst: flat, expected: row.expected.clone(), caption: move text }
+    caption_write_issue(item, files, stem, req.owner)
+}
+
+priv fn autotag_command(req: CaptionPolicy) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let owner = autotag_owner(req.directory)
+    if owner.is_empty() { return failure("conflict", "Invalid or redirected dataset folder.") }
+    if req.action == "autotag-owner" { return std.json.encode(owner) }
+    if req.action == "autotag-flat" { return autotag_flat(req, owner)? }
+    if req.action != "autotag-save" || (req.method != "model" && req.method != "preserve"
+        && req.method != "legacy" && req.method != "prepend") {
+        return failure("request", "Invalid automatic caption operation.")
+    }
+    if req.owner != owner { return failure("conflict", "Dataset folder changed during captioning.") }
+    if req.work.len() > 64 { return failure("large", "Save fewer captions at once.") }
+    if req.method == "legacy" && (!autotag_current(req.workspace, req.workspaceOwner) || req.workspaceOwner == owner) {
+        return failure("conflict", "Invalid caption helper workspace.")
+    }
+    let report = AutoCaptionReport {}
+    let files = index_folder(req.directory)?
+    for row in req.work {
+        let message = autotag_issue(req, row, files) ?? "Could not access the dataset caption."
+        if message.is_empty() { report.updated += 1 }
+        else { report.failed.push(CaptionIssue { filename: row.filename.clone(), error: move message }) }
+    }
+    std.json.encode(report)
+}

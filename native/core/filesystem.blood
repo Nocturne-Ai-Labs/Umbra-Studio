@@ -1,0 +1,228 @@
+namespace umbra
+
+// Only the owning worker supplies roots and paths. No operation on this
+// service mutates a file or follows a link found while walking a directory.
+priv extern service FsInfo {
+    fn info(path: [u8], mut fields: [i64]) -> i32 = "studio_fs_info"
+    fn realpath(path: [u8], mut output: [u8]) -> i32 = "studio_fs_realpath"
+}
+
+@derive(std.Json)
+priv struct FsRequest {
+    action: str
+    directory: str = ""
+    filter: str = ""
+    recursive: bool = false
+    depth: u64 = 0
+    paths: Vec<str> = []
+    descending: bool = false
+    trashTarget: str = ""
+    trashMetadata: str = ""
+    trashRoot: bool = false
+    windows: bool = false
+}
+
+priv fn fs_classify(name: str) -> str {
+    let pos = std.text.rfind(name, ".") ?? { return "other" }
+    let ext = std.text.ascii_lower_str(name[pos + 1..name.len()].clone())
+    if ext == "gif" { return "gif" }
+    if ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "bmp"
+        || ext == "avif" || ext == "heic" || ext == "heif" || ext == "jxl" || ext == "tiff"
+        || ext == "tif" || ext == "svg" || ext == "apng" { return "image" }
+    if ext == "mp4" || ext == "webm" || ext == "mov" || ext == "avi" || ext == "mkv"
+        || ext == "m4v" || ext == "flv" || ext == "wmv" { return "video" }
+    if ext == "txt" || ext == "md" || ext == "json" || ext == "yaml"
+        || ext == "yml" || ext == "csv" || ext == "log" { return "text" }
+    if ext == "ttf" || ext == "otf" || ext == "ttc" || ext == "otc"
+        || ext == "woff" || ext == "woff2" { return "font" }
+    "other"
+}
+
+@derive(std.Json, Copy)
+priv struct FsCounts {
+    subfolderCount: u64 = 0
+    imageCount: u64 = 0
+    gifCount: u64 = 0
+    videoCount: u64 = 0
+}
+
+priv fn fs_accept(mut counts: FsCounts, category: str, filter: str) -> bool {
+    if filter == "all" { return true }
+    if filter == "text" || filter == "font" { return category == filter }
+    if category == "image" { counts.imageCount += 1 }
+    else if category == "gif" { counts.gifCount += 1 }
+    else if category == "video" { counts.videoCount += 1 }
+    else { return false }
+    true
+}
+
+@derive(std.Json)
+priv struct FsSeed { entries: Vec<GalleryScanEntry>, counts: FsCounts }
+
+// Emit the Gallery inventory format directly. Preserve the worker convention
+// of counting GIFs separately but returning them as images.
+// Fast name-only path. Do not stat every file just to populate the sidebar
+// or produce a first page sorted by name.
+priv fn fs_seed(directory: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<GalleryScanEntry> = []
+    let counts = FsCounts {}
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.name.starts_with(".") { continue }
+        if entry.kind == .Dir {
+            counts.subfolderCount += 1
+            entries.push(GalleryScanEntry { name: entry.name.clone(), kind: "folder" })
+        } else if entry.kind == .File {
+            let kind = fs_classify(entry.name)
+            if fs_accept(mut counts, kind, "") {
+                entries.push(GalleryScanEntry { name: entry.name.clone(), kind: if kind == "video" { "video" } else { "image" } })
+            }
+        }
+    }
+    std.json.encode(FsSeed { entries: move entries, counts: move counts })
+}
+
+@derive(std.Json, Copy)
+priv struct FsFileInfo { index: u64, size: i64, createdMs: f64, modifiedMs: f64 }
+
+priv fn fs_milliseconds(ns: i64) -> f64 {
+    // Converting a Unix timestamp directly to a double before division
+    // loses low bits and can round a cache revision to the wrong millisecond.
+    (ns / 1000000000).to_f64() * 1000.0 + (ns % 1000000000).to_f64() / 1000000.0
+}
+
+priv fn fs_details(index: u64, fields: Vec<i64>) -> FsFileInfo {
+    let created = if fields[1] > 0 { fields[1] } else if fields[2] > 0 { fields[2] } else { fields[3] }
+    FsFileInfo { index: index, size: fields[0], createdMs: fs_milliseconds(created), modifiedMs: fs_milliseconds(fields[3]) }
+}
+
+priv fn fs_order_dates(mut rows: Vec<FsFileInfo>, created: bool, descending: bool) {
+    // The worker already applied its locale's numeric name ordering to
+    // this seed, so the original index is the exact tie-breaker.
+    rows.sort_by { left, right =>
+        let a = if created { left.createdMs } else { left.modifiedMs }
+        let b = if created { right.createdMs } else { right.modifiedMs }
+        if a < b { .Less } else if a > b { .Greater } else { left.index.cmp(right.index) }
+    }
+    if descending { rows.reverse() }
+}
+
+priv fn fs_stat(req: FsRequest) -> str needs { FsInfo } {
+    let rows: Vec<FsFileInfo> = []
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let dated = req.action != "stat"
+    for i in 0..req.paths.len() {
+        let name = req.paths[i]
+        if name.is_empty() { continue }
+        let path = if dated { std.path.join(req.directory, name) } else { name.clone() }
+        let status = FsInfo.info(path, mut fields)
+        if status < 0 && dated { return failure("io", "Could not inspect Gallery media.") }
+        if status == 1 { rows.push(fs_details(i, fields)) }
+    }
+    if dated {
+        let created = req.action == "created"
+        fs_order_dates(mut rows, created, req.descending)
+    }
+    std.json.encode(rows)
+}
+
+@derive(std.Json)
+priv struct FsListEntry {
+    name: str
+    relative: str
+    kind: str
+    info: Option<FsFileInfo>
+    @std.Json(omit_empty)
+    trash: Option<TrashDisplay>
+}
+
+@derive(std.Json)
+priv struct FsListing { entries: Vec<FsListEntry>, counts: FsCounts }
+
+priv fn fs_list(req: FsRequest) -> str needs { std.sys.Fs, FsInfo } {
+    let entries: Vec<FsListEntry> = []
+    let index = TrashIndex { rows: [], paths: Map.new() }
+    let trashBytes: u64 = 0
+    if !req.trashTarget.is_empty() { trash_load(mut index, req.trashMetadata, req.windows) }
+    let counts = FsCounts {}
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let stack: Vec<str> = [""]
+    while stack.len() != 0 {
+        let relative = stack.pop() ?? { break }
+        let dir = std.path.join(req.directory, relative)
+        // Recheck the type immediately before descending. A directory
+        // observed in its parent may have been replaced by a link.
+        if !relative.is_empty() && FsInfo.info(dir, mut fields) != 2 { continue }
+        let children = std.sys.Fs.list(dir) ?? { continue }
+        for entry in children {
+            if entry.name.starts_with(".") || (entry.kind != .File && entry.kind != .Dir) { continue }
+            let path = if relative.is_empty() { entry.name.clone() } else { std.path.join(relative, entry.name) }
+            let kind = if entry.kind == .Dir { "folder" } else { fs_classify(entry.name) }
+            if entry.kind == .Dir {
+                if req.recursive {
+                    stack.push(move path)
+                    continue
+                }
+                counts.subfolderCount += 1
+            } else if !fs_accept(mut counts, kind, req.filter) { continue }
+            let status = FsInfo.info(std.path.join(dir, entry.name), mut fields)
+            let info: Option<FsFileInfo> = if status > 0 { .Some(fs_details(0, fields)) } else { .None }
+            let trash: Option<TrashDisplay> = .None
+            if !req.trashTarget.is_empty() {
+                let meta = trash_display(index, req.trashTarget, path, entry.name, req.trashRoot, req.windows)
+                // A single long original path may be inherited by many children.
+                trashBytes += meta.displayName.len() + meta.originalPath.len() + meta.deletedAt.len() + meta.expiresAt.len()
+                if trashBytes > 67108864 { return failure("large", "Trash listing exceeds 64 MiB.") }
+                trash = .Some(move meta)
+            }
+            entries.push(FsListEntry { name: entry.name.clone(), relative: move path, kind: move kind, info: move info, trash: move trash })
+        }
+    }
+    std.json.encode(FsListing { entries: move entries, counts: move counts })
+}
+
+@derive(std.Json)
+priv struct FsTreeNode { parent: u64, name: str, boundary: bool }
+
+priv struct FsTreePending { parent: u64, path: str, depth: u64 }
+
+priv fn fs_tree(req: FsRequest) -> str needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let nodes: Vec<FsTreeNode> = []
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let stack: Vec<FsTreePending> = [FsTreePending { path: req.directory.clone(), parent: 0, depth: 0 }]
+    while stack.len() != 0 {
+        let current = stack.pop() ?? { break }
+        if current.parent != 0 && FsInfo.info(current.path, mut fields) != 2 { continue }
+        let boundary = current.depth >= std.num.min(req.depth, 8)
+        for entry in std.sys.Fs.list(current.path)? {
+            if entry.kind != .Dir || entry.name.starts_with(".") { continue }
+            nodes.push(FsTreeNode { parent: current.parent, name: entry.name.clone(), boundary: boundary })
+            if !boundary {
+                stack.push(FsTreePending { parent: nodes.len(), path: std.path.join(current.path, entry.name), depth: current.depth + 1 })
+            }
+        }
+    }
+    std.json.encode(nodes)
+}
+
+priv fn filesystem_command(input: str) -> str needs { std.sys.Fs, FsInfo } {
+    let req = std.json.decode<FsRequest>(input) ?? { return failure("request", "Invalid filesystem request.") }
+    if req.action == "stat" { return fs_stat(req) }
+    if req.directory.is_empty() { return failure("request", "No filesystem directory supplied.") }
+    if req.action == "created" || req.action == "modified" { return fs_stat(req) }
+    if req.action == "seed" { return fs_seed(req.directory) ?? failure("io", "Could not list Gallery folder.") }
+    if req.action == "tree" { return fs_tree(req) ?? failure("io", "Could not list Gallery folders.") }
+    if req.action == "list" { return fs_list(req) }
+    failure("request", "Unknown filesystem operation.")
+}
+
+test "media extension handling and summary counts" {
+    assert fs_milliseconds(1700000000050000000) == 1700000000050.0
+    let counts = FsCounts {}
+    assert fs_accept(mut counts, fs_classify("雲.JpEg"), "")
+    assert fs_accept(mut counts, fs_classify("a.gif"), "")
+    assert fs_accept(mut counts, fs_classify("a.WMV"), "")
+    assert !fs_accept(mut counts, fs_classify("a.txt"), "")
+    assert fs_accept(mut counts, fs_classify("a.woff2"), "font")
+    assert fs_accept(mut counts, fs_classify("a.json"), "text")
+    assert counts.imageCount == 1 && counts.gifCount == 1 && counts.videoCount == 1
+}

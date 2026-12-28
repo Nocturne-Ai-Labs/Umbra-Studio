@@ -1,117 +1,140 @@
-import { readFile, writeFile } from 'fs/promises';
+import { isUtf8 } from 'node:buffer';
+import { crc32, inflateSync } from 'node:zlib';
+import { open } from 'node:fs/promises';
+import { generationRules } from './native/GenerationRules';
+import { MAX_METADATA_TEXT_BYTES } from './native/ImageMetadataRules';
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const PNG_CHUNK_HEADER_BYTES = 8;
-const PNG_CHUNK_CRC_BYTES = 4;
-const MAX_PNG_CHUNK_BYTES = 256 * 1024 * 1024;
-
-let crcTable: Uint32Array | null = null;
-
-function getCrcTable(): Uint32Array {
-  if (crcTable) return crcTable;
-  const table = new Uint32Array(256);
-  for (let index = 0; index < 256; index += 1) {
-    let value = index;
-    for (let bit = 0; bit < 8; bit += 1) {
-      value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0);
-    }
-    table[index] = value >>> 0;
-  }
-  crcTable = table;
-  return table;
-}
-
-function crc32(bytes: Uint8Array): number {
-  const table = getCrcTable();
-  let value = 0xffffffff;
-  for (const byte of bytes) {
-    value = (value >>> 8) ^ table[(value ^ byte) & 0xff];
-  }
-  return (value ^ 0xffffffff) >>> 0;
-}
-
-function readKeyword(type: string, data: Buffer): string {
-  if (type !== 'tEXt' && type !== 'iTXt' && type !== 'zTXt') return '';
-  const separator = data.indexOf(0);
-  if (separator <= 0) return '';
-  return data.subarray(0, separator).toString('latin1');
-}
-
-function createChunk(type: string, data: Buffer): Buffer {
-  if (type.length !== 4) throw new Error(`Invalid PNG chunk type: ${type}`);
-  const typeBytes = Buffer.from(type, 'ascii');
-  const lengthBytes = Buffer.allocUnsafe(4);
-  lengthBytes.writeUInt32BE(data.length, 0);
-  const crcBytes = Buffer.allocUnsafe(4);
-  crcBytes.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 0);
-  return Buffer.concat([lengthBytes, typeBytes, data, crcBytes]);
-}
 
 function createInternationalTextChunk(keyword: string, value: string): Buffer {
   const normalizedKeyword = String(keyword || '').trim();
   if (!normalizedKeyword || normalizedKeyword.length > 79 || /[^\x20-\x7e]/.test(normalizedKeyword)) {
     throw new Error('PNG metadata keyword must be 1-79 printable ASCII characters.');
   }
-  const data = Buffer.concat([
-    Buffer.from(normalizedKeyword, 'latin1'),
-    Buffer.from([0, 0, 0, 0, 0]),
-    Buffer.from(String(value ?? ''), 'utf8'),
-  ]);
-  return createChunk('iTXt', data);
+  // Write the final iTXt layout directly. Length excludes the type and
+  // CRC, while the CRC covers the type plus data without a second copy.
+  const text = String(value ?? '');
+  const textStart = 8 + normalizedKeyword.length + 5;
+  const payload = Buffer.byteLength(text, 'utf8');
+  const chunk = Buffer.allocUnsafe(textStart + payload + 4);
+  chunk.writeUInt32BE(chunk.length - 12, 0);
+  chunk.write('iTXt', 4, 'ascii');
+  chunk.write(normalizedKeyword, 8, 'ascii');
+  chunk.fill(0, 8 + normalizedKeyword.length, textStart);
+  chunk.write(text, textStart, payload, 'utf8');
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+  return chunk;
 }
 
-export function upsertPngTextMetadataBuffer(
-  pngBytes: Uint8Array,
-  keyword: string,
-  value: string,
-): Buffer {
-  const input = Buffer.from(pngBytes);
-  if (input.length < PNG_SIGNATURE.length || !input.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
-    throw new Error('The selected file is not a PNG image.');
+// Insert the canvas chunks at IHDR in the same order as two prepends.
+// Only the small metadata chunks are allocated. Pixel bytes remain views
+// on the upload until the asynchronous file write completes.
+export function canvasPngParts(png: Buffer, metadata: string, parameters: string): Buffer[] {
+  const first = png.readUInt32BE(8);
+  const details = createInternationalTextChunk('umbra_inpaint', metadata);
+  const settings = createInternationalTextChunk('parameters', parameters);
+  const offset = generationRules().canvasExportChunks(png.length, first, details.length);
+  if (offset < 0) {
+    const split = -offset;
+    return [png, details.subarray(0, split), settings, details.subarray(split)];
   }
-
-  const chunks: Buffer[] = [input.subarray(0, PNG_SIGNATURE.length)];
-  const replacementChunk = createInternationalTextChunk(keyword, value);
-  let offset = PNG_SIGNATURE.length;
-  let foundEnd = false;
-
-  while (offset + PNG_CHUNK_HEADER_BYTES + PNG_CHUNK_CRC_BYTES <= input.length) {
-    const dataLength = input.readUInt32BE(offset);
-    if (dataLength > MAX_PNG_CHUNK_BYTES) throw new Error('PNG chunk is too large to process safely.');
-    const chunkEnd = offset + PNG_CHUNK_HEADER_BYTES + dataLength + PNG_CHUNK_CRC_BYTES;
-    if (chunkEnd > input.length) throw new Error('PNG metadata is truncated.');
-
-    const type = input.subarray(offset + 4, offset + 8).toString('ascii');
-    const data = input.subarray(offset + PNG_CHUNK_HEADER_BYTES, offset + PNG_CHUNK_HEADER_BYTES + dataLength);
-    if (type === 'IEND') {
-      chunks.push(replacementChunk);
-      chunks.push(input.subarray(offset, chunkEnd));
-      foundEnd = true;
-      offset = chunkEnd;
-      break;
-    }
-
-    if (!((type === 'tEXt' || type === 'iTXt' || type === 'zTXt') && readKeyword(type, data) === keyword)) {
-      chunks.push(input.subarray(offset, chunkEnd));
-    }
-    offset = chunkEnd;
-  }
-
-  if (!foundEnd) throw new Error('PNG is missing its IEND chunk.');
-  if (offset < input.length) chunks.push(input.subarray(offset));
-  return Buffer.concat(chunks);
+  return [png.subarray(0, offset), settings, details, png.subarray(offset)];
 }
 
-export async function upsertPngTextMetadata(
-  filePath: string,
-  keyword: string,
-  value: string,
-): Promise<{ bytesBefore: number; bytesAfter: number }> {
-  const input = await readFile(filePath);
-  const output = upsertPngTextMetadataBuffer(input, keyword, value);
-  await writeFile(filePath, output);
-  return {
-    bytesBefore: input.length,
-    bytesAfter: output.length,
+export async function writeCanvasPng(path: string, parts: readonly Buffer[]) {
+  const file = await open(path, 'w');
+  try {
+    for (const part of parts) if (part.length) await file.writeFile(part);
+  } finally {
+    await file.close();
+  }
+}
+
+// Only retained text consumes the export budget. Keep the encoded source
+// as a view. No caller needs a second copy of its key or decoded strings.
+function retainedTextBytes(type: number, data: Buffer, separator: number, remaining: number) {
+  let start = separator + 1;
+  const mode = generationRules().pngTextHeader(type, separator, data[start] ?? 256, data[start + 1] ?? 256);
+  if (mode === -1) throw new Error('Invalid PNG metadata keyword');
+  if (mode === -2) throw new Error('Unsupported PNG metadata compression method');
+  if (mode < 0) throw new Error('Invalid PNG metadata compression header');
+  if (mode & 2) {
+    start += 2;
+    for (let field = 0; field < 2; field++) {
+      const end = data.indexOf(0, start);
+      if (end < 0) throw new Error('PNG metadata header is truncated');
+      start = end + 1;
+    }
+  } else if (mode & 1) start++;
+  let payload = data.subarray(start);
+  if (mode & 1) {
+    const options = { maxOutputLength: Math.max(1, remaining), info: true };
+    const result = inflateSync(payload, options) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
+    if (result.engine.bytesWritten !== payload.length) throw new Error('PNG metadata compression contains trailing data');
+    payload = result.buffer;
+  }
+  if (payload.length > remaining) throw new Error('PNG metadata exceeds the decoded read limit');
+  if ((mode & 2) && !isUtf8(payload)) throw new TypeError('The encoded data was not valid for encoding utf-8');
+  return payload.length;
+}
+
+// Scan once and retain slices of the source. An export may replace several
+// fields, but the pixels are copied only once, when the output is assembled.
+export function replacePngMetadata(input: Buffer, fields: ReadonlyMap<string,string>, exporting = false): Buffer {
+  if (!fields.size) return input;
+  if (!input.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+    throw new Error(exporting ? 'Invalid PNG export signature' : 'The selected file is not a PNG image.');
+  }
+  const rules = generationRules();
+  let wire = 0, decoded = 0;
+  const allowance = () => {
+    const left = rules.pngAllowance(wire, decoded, MAX_METADATA_TEXT_BYTES);
+    if (left < 0) throw new Error('PNG metadata exceeds the export limit');
+    return left;
   };
+  if (exporting) {
+    for (const [key, value] of fields) {
+      const bytes = Buffer.byteLength(value);
+      wire += Buffer.byteLength(key) + 5 + bytes;
+      decoded += bytes;
+    }
+    allowance();
+  }
+  const parts: Buffer[] = [];
+  let offset = PNG_SIGNATURE.length, start = 0;
+  for (let index = 0; ; index++) {
+    const available = input.length - offset;
+    const length = available >= 12 ? input.readUInt32BE(offset) : 0;
+    const type = available >= 12 ? input.readUInt32BE(offset + 4) & 0x7f7f7f7f : 0;
+    const record = rules.pngRecord(type, length, available, index, +exporting);
+    if (record === 5) throw new Error('PNG export is missing IEND or exceeds the chunk limit');
+    if (record === 4) {
+      if (exporting) throw new Error('PNG export metadata is truncated');
+      throw new Error(available < 12 ? 'PNG is missing its IEND chunk.' : 'PNG metadata is truncated.');
+    }
+    if (record === 3) throw new Error(exporting && length + 12 > available
+      ? 'PNG export metadata is truncated' : 'PNG chunk is too large to process safely.');
+    if (record === 2) {
+      parts.push(input.subarray(start, offset));
+      for (const [key, value] of fields) parts.push(createInternationalTextChunk(key, value));
+      parts.push(input.subarray(offset));
+      return Buffer.concat(parts);
+    }
+    const end = offset + 12 + length;
+    if (record === 1) {
+      const data = input.subarray(offset + 8, end - 4);
+      // A valid keyword ends within 80 bytes. Never allocate a string
+      // the size of an untrusted chunk just to check a replacement key.
+      const separator = data.subarray(0, 80).indexOf(0);
+      const key = separator <= 0 ? '' : data.toString('latin1', 0, separator);
+      if (fields.has(key)) {
+        parts.push(input.subarray(start, offset));
+        start = end;
+      } else if (exporting) {
+        wire += length;
+        decoded += retainedTextBytes(type, data, separator, allowance());
+      }
+    }
+    offset = end;
+  }
 }

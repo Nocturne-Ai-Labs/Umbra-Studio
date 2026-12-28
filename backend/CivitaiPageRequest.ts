@@ -1,7 +1,40 @@
-export const CIVITAI_PAGE_TIMEOUT_MS = 45_000;
-export const CIVITAI_METADATA_TIMEOUT_MS = 5_000;
+import { catalogPrefix, catalogRetryDelay, catalogTimeout, catalogRetry } from './native/ModelIntake';
 
-type PageResult<T> = { ok: boolean; status: number; data: T; details: string };
+type PageResult<T> = { ok: boolean; status: number; data: T; details: string; fallback?: boolean };
+
+// Failed pages can be arbitrarily large HTML documents. Only a bounded
+// prefix is returned to Studio. Release the unread stream promptly.
+async function errorPrefix(response: Response, signal: AbortSignal) {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  const limit = catalogPrefix('search');
+  let remaining = limit * 4 + 4;
+  const stop = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', stop, { once: true });
+  let complete = false;
+  try {
+    while (text.length < limit && remaining > 0) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) { complete = true; break; }
+      if (!value.byteLength) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        continue;
+      }
+      const chunk = value.subarray(0, remaining);
+      remaining -= chunk.length;
+      text += decoder.decode(chunk, { stream: true });
+    }
+    return (text + decoder.decode()).slice(0, limit);
+  } finally {
+    signal.removeEventListener('abort', stop);
+    if (!complete && !signal.aborted) stop();
+    reader.releaseLock();
+  }
+}
 
 export async function requestCivitaiPage<T>(
   url: URL,
@@ -14,41 +47,54 @@ export async function requestCivitaiPage<T>(
     fetcher?: typeof fetch;
   } = {},
 ): Promise<PageResult<T>> {
-  const budget = AbortSignal.timeout(options.timeoutMs ?? CIVITAI_PAGE_TIMEOUT_MS);
+  const budget = AbortSignal.timeout(options.timeoutMs ?? catalogTimeout('search'));
   const overall = options.signal ? AbortSignal.any([budget, options.signal]) : budget;
   const fetcher = options.fetcher ?? fetch;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
     overall.throwIfAborted();
-    const signal = AbortSignal.any([overall, AbortSignal.timeout(options.attemptTimeoutMs ?? 30_000)]);
-    let retryDelay = options.retryDelayMs ?? 750;
+    const signal = AbortSignal.any([overall, AbortSignal.timeout(options.attemptTimeoutMs ?? catalogTimeout('attempt'))]);
+    let failed: PageResult<T> | undefined;
+    let networkError: unknown;
+    let after = 0;
     try {
       const response = await fetcher(url, { headers, signal });
-      const details = response.ok ? '' : (await response.text()).slice(0, 320);
-      const data = response.ok ? await response.json() as T : {} as T;
-      if (response.ok || attempt > 0 || !(response.status === 429 || response.status >= 500)) {
-        return { ok: response.ok, status: response.status, data, details };
+      if (signal.aborted) {
+        void response.body?.cancel().catch(() => {});
+        throw signal.reason;
       }
-      const retryAfter = response.headers.get('Retry-After');
-      if (retryAfter) {
-        const seconds = Number(retryAfter);
-        const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
-        // Do not hold the page open or retry earlier than a long rate-limit window.
-        if (delay > 5_000) return { ok: false, status: response.status, data, details };
-        if (Number.isFinite(delay)) retryDelay = Math.max(retryDelay, delay);
+      if (response.ok) {
+        const data = await response.json() as T;
+        // A provider may finish decoding after this attempt has expired.
+        signal.throwIfAborted();
+        return { ok: true, status: response.status, data, details: '' };
+      }
+      const details = await errorPrefix(response, signal);
+      failed = { ok: false, status: response.status, data: {} as T, details };
+      const hint = response.headers.get('Retry-After');
+      if (hint) {
+        const seconds = Number(hint);
+        after = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(hint) - Date.now();
       }
     } catch (error) {
       if (overall.aborted) throw overall.reason;
-      if (attempt > 0 || error instanceof SyntaxError) throw error;
+      if (error instanceof SyntaxError) throw error;
+      networkError = error;
+    }
+    const rule = await catalogRetry(attempt, failed?.status ?? null, options.retryDelayMs ?? catalogRetryDelay(), after);
+    overall.throwIfAborted();
+    if (!rule.retry) {
+      if (!failed) throw networkError;
+      if (rule.fallback) failed.fallback = true;
+      return failed;
     }
     await new Promise<void>((resolve, reject) => {
       const finish = () => { overall.removeEventListener('abort', abort); resolve(); };
-      const timer = setTimeout(finish, retryDelay);
+      const timer = setTimeout(finish, rule.delay);
       const abort = () => { clearTimeout(timer); overall.removeEventListener('abort', abort); reject(overall.reason); };
       overall.addEventListener('abort', abort, { once: true });
       if (overall.aborted) abort();
     });
   }
-  throw new Error('CivitAI page request failed');
 }
 
 export function civitaiPageError(error: unknown): string {

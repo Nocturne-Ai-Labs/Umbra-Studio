@@ -1,8 +1,11 @@
+import { workerPlan, workerLines } from './native/FileWorker';
+import { ScanDispatch } from './native/FileWorkerRules';
+import type { RecycleTarget } from './native/SystemRecycle';
 import { join } from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import type { GalleryUploadRequest } from './GalleryUploadService';
 
-type FsWorkerRequest =
+export type FsWorkerRequest =
   | { id: string; type: 'upload'; payload: GalleryUploadRequest }
   | { id: string; type: 'gallery-transfer'; payload: { mode: 'move' | 'copy'; pairs: Array<{ sourcePath: string; targetPath: string }> } }
   | {
@@ -118,6 +121,7 @@ type FsWorkerRequest =
         oldFullPath: string;
         newFullPath: string;
         replaceExisting?: boolean;
+        expectedRevision?: string;
       };
     }
   | {
@@ -131,18 +135,12 @@ type FsWorkerRequest =
     }
   | {
       id: string;
-      type: 'read';
-      payload: {
-        fullPath: string;
-      };
-    }
-  | {
-      id: string;
       type: 'delete';
       payload: {
         items: Array<{
           path: string;
           fullPath: string;
+          stamp?: string;
         }>;
         force?: boolean;
       };
@@ -150,12 +148,10 @@ type FsWorkerRequest =
   | {
       id: string;
       type: 'system-trash';
-      payload: {
-        fullPath: string;
-      };
+      payload: RecycleTarget;
     };
 
-type FsWorkerResponse =
+export type FsWorkerResponse =
   | { id: string; ok: true; result: unknown }
   | { id: string; ok: false; error: string; stack?: string }
   | { id: string; event: 'progress'; progress: unknown };
@@ -173,16 +169,12 @@ type PendingRequest = {
   writeCompletedAt: number | null;
 };
 
-const WORKER_REQUEST_TIMEOUT_MS = 60_000;
-const MUTATING_REQUESTS = new Set(['move', 'copy', 'delete', 'system-trash', 'mkdir', 'rename', 'write', 'upload', 'gallery-transfer']);
-export function fsWorkerRequestTimeoutMs(type: FsWorkerRequest['type']): number | undefined {
-  return MUTATING_REQUESTS.has(type) ? undefined : WORKER_REQUEST_TIMEOUT_MS;
-}
+export type FsPayload<T extends FsWorkerRequest['type']> = Extract<FsWorkerRequest, { type: T }>['payload'];
+
 type RequestWithoutId = FsWorkerRequest extends infer R ? R extends { id: string } ? Omit<R, 'id'> : never : never;
 
 export class FsWorkerService {
   private child: ChildProcess | null = null;
-  private buffer = '';
   private nextRequestId = 1;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly workerScriptPath: string;
@@ -190,7 +182,6 @@ export class FsWorkerService {
   private readonly env: NodeJS.ProcessEnv;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
-  private lastEnsureSpawned = false;
 
   constructor(options: {
     sourceRoot: string;
@@ -220,8 +211,9 @@ export class FsWorkerService {
     return this.sendRequest({ type: 'invalidate', payload }).catch(() => undefined);
   }
 
-  async listProgressive(payload: Extract<FsWorkerRequest, { type: 'list-progressive' }>['payload']) {
-    return this.sendRequest({ type: 'list-progressive', payload });
+  async listProgressive(payload: Extract<FsWorkerRequest, { type: 'list-progressive' }>['payload'], signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    return this.sendRequest({ type: 'list-progressive', payload }, { signal });
   }
 
   async tree(payload: Extract<FsWorkerRequest, { type: 'tree' }>['payload']) {
@@ -262,16 +254,13 @@ export class FsWorkerService {
     return this.sendRequest({ type: 'rename', payload });
   }
 
+  // File reads bypass worker IPC. Writes and uploads stay in the mutation queue.
   async write(payload: Extract<FsWorkerRequest, { type: 'write' }>['payload']) {
     return this.sendRequest({ type: 'write', payload });
   }
 
   async upload(payload: GalleryUploadRequest): Promise<{ path?: string; skipped?: boolean }> {
     return this.sendRequest({ type: 'upload', payload });
-  }
-
-  async read(payload: Extract<FsWorkerRequest, { type: 'read' }>['payload']) {
-    return this.sendRequest({ type: 'read', payload });
   }
 
   async delete(payload: Extract<FsWorkerRequest, { type: 'delete' }>['payload']) {
@@ -313,7 +302,6 @@ export class FsWorkerService {
       throw new Error('Filesystem worker service has been disposed');
     }
     if (this.child && !this.child.killed && this.child.exitCode === null && this.child.signalCode === null && this.child.stdin && !this.child.stdin.destroyed) {
-      this.lastEnsureSpawned = false;
       return this.child;
     }
 
@@ -332,19 +320,13 @@ export class FsWorkerService {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
-    this.lastEnsureSpawned = true;
-    this.buffer = '';
+    const pendingLines: string[] = [];
 
-    child.stdout?.on('data', (chunk: Buffer | string) => {
+    // Preserve names when a UTF-8 scalar crosses a pipe boundary.
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
       if (this.child !== child) return;
-      this.buffer += String(chunk);
-      while (true) {
-        const newlineIndex = this.buffer.indexOf('\n');
-        if (newlineIndex === -1) break;
-        const line = this.buffer.slice(0, newlineIndex).trim();
-        this.buffer = this.buffer.slice(newlineIndex + 1);
-        if (!line) continue;
-
+      for (const line of workerLines(pendingLines, chunk)) {
         try {
           const response = JSON.parse(line) as FsWorkerResponse;
           const pending = this.pending.get(response.id);
@@ -393,7 +375,6 @@ export class FsWorkerService {
       const workerExitedError = new Error(`Filesystem worker exited (code=${String(code)} signal=${String(signal)})`);
       this.failPending(workerExitedError);
       this.child = null;
-      this.buffer = '';
       if (!this.disposed) {
         this.restartTimer = setTimeout(() => {
           this.restartTimer = null;
@@ -425,20 +406,36 @@ export class FsWorkerService {
     options?: { onProgress?: (progress: any) => void; signal?: AbortSignal },
   ): Promise<any> {
     const ensureStartedAt = Date.now();
+    const previous = this.child;
     const child = this.ensureWorker();
     const ensureMs = Date.now() - ensureStartedAt;
-    const spawned = this.lastEnsureSpawned;
+    const spawned = child !== previous;
     const id = `fsw_${Date.now()}_${this.nextRequestId++}`;
     const payload = JSON.stringify({ ...request, id }) + '\n';
 
     return new Promise((resolve, reject) => {
       const writeStartedAt = Date.now();
-      // Mutations must remain tracked until their actual result or worker exit.
-      const timeoutMs = fsWorkerRequestTimeoutMs(request.type);
-      const timeout = timeoutMs === undefined ? undefined : setTimeout(() => {
+      const { flags, timeoutMs } = workerPlan(request.type);
+      const notify = (type: 'cancel-listing' | 'cancel-transfer') => {
+        // A broken pipe already has its own exit/error handler. A signal
+        // arriving during teardown must not throw from an abort listener.
+        if (this.child !== child || !child.stdin?.writable) return;
+        try { child.stdin.write(JSON.stringify({ type, requestId: id }) + '\n'); }
+        catch { /* The listener for this child still owns pending transfers. */ }
+      };
+      const fail = (reason: unknown, cancelListing = false) => {
+        const task = this.pending.get(id);
+        if (!task) return;
         this.pending.delete(id);
-        reject(new Error(`Filesystem worker request timed out (${request.type})`));
-      }, timeoutMs);
+        clearTimeout(task.timeout);
+        task.disposeAbort?.();
+        if (cancelListing && (flags & ScanDispatch.Progressive)) notify('cancel-listing');
+        task.reject(reason);
+      };
+      // Mutations remain tracked until their actual result or worker exit.
+      const timeout = timeoutMs ? setTimeout(() => {
+        fail(new Error('Filesystem worker request timed out (' + request.type + ')'), true);
+      }, timeoutMs) : undefined;
 
       this.pending.set(id, {
         resolve,
@@ -452,22 +449,26 @@ export class FsWorkerService {
         writeCompletedAt: null,
       });
 
-      child.stdin?.write(payload, (error) => {
-        const pending = this.pending.get(id);
-        if (!pending) return;
-        pending.writeCompletedAt = Date.now();
-        if (!error) return;
-        this.pending.delete(id);
-        clearTimeout(pending.timeout);
-        pending.disposeAbort?.();
-        pending.reject(error);
-      });
-      if (options?.signal) {
-        const signal = options.signal;
-        const cancel = () => child.stdin?.write(JSON.stringify({ type: 'cancel-transfer', requestId: id }) + '\n');
+      try {
+        if (!child.stdin?.writable) throw new Error('Filesystem worker input is unavailable');
+        child.stdin.write(payload, (error) => {
+          if (error) return fail(error);
+          const pending = this.pending.get(id);
+          if (pending) pending.writeCompletedAt = Date.now();
+        });
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      const signal = options?.signal;
+      const task = this.pending.get(id);
+      if (signal && task) {
+        const cancel = () => {
+          if (flags & ScanDispatch.Transfer) notify('cancel-transfer');
+          else if (flags & ScanDispatch.Progressive) fail(signal.reason ?? new DOMException('Listing cancelled', 'AbortError'), true);
+        };
         signal.addEventListener('abort', cancel, { once: true });
-        const pending = this.pending.get(id);
-        if (pending) pending.disposeAbort = () => signal.removeEventListener('abort', cancel);
+        task.disposeAbort = () => signal.removeEventListener('abort', cancel);
         if (signal.aborted) cancel();
       }
     });

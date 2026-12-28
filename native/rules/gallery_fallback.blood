@@ -1,0 +1,137 @@
+namespace rules
+
+// Gallery locale order can depend on the host's ICU version. For a wide
+// directory the host supplies only comparison signs against one pivot.
+// Stable three-way partitions retain the enumeration order of locale ties.
+// Frame layout: signed comparisons, output ordinals.
+@export("galleryFallbackPartition")
+pub fn gallery_fallback_partition(mut rows: [i32]) -> u32 {
+    if rows.len() % 2 != 0 || rows.len() > 4096 { return 0 }
+    let n = rows.len() / 2
+    let before = 0u64
+    let equal = 0u64
+    for i in 0..n {
+        if rows[i] < 0 { before += 1 }
+        else if rows[i] == 0 { equal += 1 }
+    }
+    let low = n
+    let same = low + before
+    let high = same + equal
+    for i in 0..n {
+        let id = i.to_i32()
+        let cmp = rows[i]
+        if cmp < 0 { rows[low] = id; low += 1 }
+        else if cmp == 0 { rows[same] = id; same += 1 }
+        else { rows[high] = id; high += 1 }
+    }
+    before.to_u32() | (equal.to_u32() << 16)
+}
+
+// Phase 0 is Array.slice's end, including fractional and negative limits.
+// Phase 1 picks a stable leaf, a bounded merge fallback for pathological
+// pivots or another partition. Phase 2 only schedules branches needed for
+// the visible prefix. A caller may also stop consuming after any page.
+@export("galleryFallbackWindow")
+pub fn gallery_fallback_window(phase: u32, a: f64, b: f64, c: f64) -> u32 {
+    if phase == 0 {
+        if a <= 0.0 || b != b { return 0 }
+        if b <= -1.0 { return std.num.max(0.0, a - std.f64.floor(-b)).to_u32() }
+        return std.num.clamp(b, 0.0, a).to_u32()
+    }
+    if phase == 1 {
+        if a <= 0.0 || b <= 0.0 { return 0 }
+        // Fully requested subruns can use a larger stable ICU leaf. The
+        // top level and partial prefixes still split above one page.
+        if a <= 128.0 || (c > 0.0 && a <= 512.0 && b >= a) { return 1 }
+        if c >= 24.0 { return 2 }
+        return 3
+    }
+    if phase == 2 {
+        if a <= b { return 1 }
+        if a <= b + c { return 2 }
+        return 3
+    }
+    // Folder policy. Matching Gallery roots remain eligible past the
+    // visible limit. Album identity uses exact spelling. All editor
+    // candidates require a final Unicode check, including root labels.
+    if phase == 3 {
+        let flags = a.to_u32()
+        if (flags & 7) == 7 { return 2 }
+        if b >= c { return 4 }
+        if (flags & 5) == 5 { return 1 }
+        if (flags & 9) == 0 { return 3 }
+    }
+    0
+}
+
+// Input consists of discovered albums followed by the parent of every
+// authorized tagged file. Exact path IDs distinguish case on every OS.
+// Retain the discovered name and only add the first new parent per ID.
+// Image pagination happens after this pass, so even a file beyond the
+// returned tag page contributes to the album results.
+@export("galleryFallbackAlbums")
+pub fn gallery_fallback_albums(mut rows: [u32], discovered: u32) -> u32 {
+    if rows.len() % 2 != 0 { return 0 }
+    let n = rows.len() / 2
+    if discovered.to_u64() > n { return 0 }
+    for i in n..rows.len() { rows[i] = 0 }
+    let count = 0u64
+    for i in 0..n {
+        let id = rows[i].to_u64()
+        if id >= n { return 0 }
+        if i < discovered.to_u64() || rows[n + id] == 0 {
+            rows[n + id] = 1
+            rows[count] = i.to_u32()
+            count += 1
+        }
+    }
+    count.to_u32()
+}
+
+// Query followed by pairs of folded fields, with two absolute end
+// offsets per row. Never allow a match across a path/name boundary.
+// Reuse one prefix table for the entire page, including non-ASCII media.
+@export("galleryFallbackMatch")
+pub fn gallery_fallback_match(units: [u16], width: u32, gallery: u32, mut ends: [u32], mut prefix: [u32]) -> u32 {
+    let n = width.to_u64()
+    if n > units.len() || ends.len() % 2 != 0 || prefix.len() < n { return 0 }
+    let query = units[0..n]
+    let tokens = gallery != 0 && n < 3
+    let valid = discovery_prepare(query, tokens, mut prefix)
+    let start = n
+    for i in 0..(ends.len() / 2) {
+        let middle = ends[2 * i].to_u64()
+        let end = ends[2 * i + 1].to_u64()
+        if start > middle || middle > end || end > units.len() { return 0 }
+        let hit = valid && (discovery_hit(query, units[start..middle], tokens, prefix)
+            || discovery_hit(query, units[middle..end], tokens, prefix))
+        ends[i] = if hit { 1 } else { 0 }
+        start = end
+    }
+    (ends.len() / 2).to_u32()
+}
+
+test "fallback order retains equal names and stops at the visible prefix" {
+    let rows: [i32; 10] = [0, -1, 1, 0, -1, 0, 0, 0, 0, 0]
+    assert gallery_fallback_partition(mut rows) == 131074
+    assert rows[5] == 1 && rows[6] == 4 && rows[7] == 0 && rows[8] == 3 && rows[9] == 2
+    assert gallery_fallback_window(0, 5.0, 2.7, 0.0) == 2
+    assert gallery_fallback_window(0, 5.0, -1.5, 0.0) == 4
+    assert gallery_fallback_window(1, 40.0, 1.0, 0.0) == 1
+    assert gallery_fallback_window(1, 180.0, 5.0, 24.0) == 2
+    assert gallery_fallback_window(1, 512.0, 512.0, 2.0) == 1
+    assert gallery_fallback_window(1, 512.0, 10.0, 2.0) == 3
+    assert gallery_fallback_window(2, 3.0, 1.0, 2.0) == 2
+    assert gallery_fallback_window(3, 7.0, 2.0, 1.0) == 2
+}
+
+test "fallback album identity and field boundaries" {
+    let ids: [u32; 12] = [0, 1, 1, 2, 0, 3, 0, 0, 0, 0, 0, 0]
+    assert gallery_fallback_albums(mut ids, 2) == 4
+    assert ids[0] == 0 && ids[1] == 1 && ids[2] == 3 && ids[3] == 5
+    let text: [u16; 11] = [99, 97, 99, 97, 99, 97, 116, 108, 111, 99, 97]
+    let ends: [u32; 6] = [3, 4, 7, 7, 7, 11]
+    let table: [u32; 2] = [0, 0]
+    assert gallery_fallback_match(text, 2, 1, mut ends, mut table) == 3
+    assert ends[0] == 0 && ends[1] == 1 && ends[2] == 0
+}

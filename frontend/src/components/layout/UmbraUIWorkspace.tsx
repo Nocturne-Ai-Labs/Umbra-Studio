@@ -76,10 +76,7 @@ import {
 import { UmbraVideoQueuePanel, UmbraVideoWorkspacePreview } from '@/components/umbra-ui/UmbraVideoQueuePanel';
 import { UmbraOfficialVideoWorkflowPanel } from '@/components/umbra-ui/UmbraOfficialVideoWorkflowPanel';
 import { normalizeVideoRoutePolicy } from '../../../../shared/umbra-ui/videoRoutePolicy';
-import { UmbraExtrasWorkspace } from '@/components/umbra-ui/UmbraExtrasWorkspace';
-import { UmbraInpaintWorkspace } from '@/components/umbra-ui/UmbraInpaintWorkspace';
-import { UmbraCanvasWorkspace } from '@/features/canvas/UmbraCanvasWorkspace';
-import { PowerPrompter } from '@/components/layout/PowerPrompter';
+import { lazyWorkspace } from '@/lib/lazyWorkspace';
 import { PowerPrompterSearchPanel } from '@/components/layout/PowerPrompterSearchPanel';
 import { UmbraCheckpointControls } from '@/components/umbra-ui/UmbraCheckpointControls';
 import { UmbraWorkflowResourceControls } from '@/components/umbra-ui/UmbraWorkflowResourceControls';
@@ -201,6 +198,21 @@ import {
   readImg2ImgReplacementIntents,
   writeImg2ImgReplacementIntents,
 } from '@/lib/umbraImg2ImgReplacementIntents';
+
+// Each mode gets its own boundary. A pending import must leave the other
+// mounted modes (including queue processing and unsaved drafts) untouched.
+const UmbraExtrasWorkspace = lazyWorkspace('extras', async () => ({
+  default: (await import('@/components/umbra-ui/UmbraExtrasWorkspace')).UmbraExtrasWorkspace,
+}));
+const UmbraInpaintWorkspace = lazyWorkspace('inpaint', async () => ({
+  default: (await import('@/components/umbra-ui/UmbraInpaintWorkspace')).UmbraInpaintWorkspace,
+}));
+const UmbraCanvasWorkspace = lazyWorkspace('canvas', async () => ({
+  default: (await import('@/features/canvas/UmbraCanvasWorkspace')).UmbraCanvasWorkspace,
+}));
+const PowerPrompter = lazyWorkspace('power-prompter', async () => ({
+  default: (await import('@/components/layout/PowerPrompter')).PowerPrompter,
+}));
 
 type UmbraGenerationMode = 'prompter' | 'queue' | 'image' | 'img2img' | 'inpaint' | 'canvas' | 'edit' | 'video' | 'extras' | 'comfyui';
 
@@ -3272,6 +3284,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
             className={prompterSurfaceActive ? 'h-full min-h-0 min-w-0 flex-1 overflow-hidden' : 'hidden'}
             aria-hidden={!prompterSurfaceActive}
           >
+            <React.Suspense fallback={null}>
             <PowerPrompter
               overlayMode={false}
               isActive={prompterSurfaceActive}
@@ -3279,10 +3292,12 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
               onOpenQueueManager={openQueueManager}
               onOpenPrompter={openPrompter}
             />
+            </React.Suspense>
           </div>
         ) : null}
         {canvasEnabled && (modeIsMounted('canvas') || modeIsMounted('edit')) ? (
           <div className={activeMode === 'canvas' || activeMode === 'edit' ? 'contents' : 'hidden'} aria-hidden={activeMode !== 'canvas' && activeMode !== 'edit'}>
+            <React.Suspense fallback={null}>
             <UmbraCanvasWorkspace
               onCatalogTriggerContainerChange={setCanvasCatalogTriggerContainer}
               active={activeMode === 'canvas' || activeMode === 'edit'}
@@ -3407,10 +3422,12 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
                 setTiledVae(settings.tiledVae as unknown as PowerPrompterTiledVaeControls);
               }}
             />
+            </React.Suspense>
           </div>
         ) : null}
         {modeIsMounted('extras') ? (
           <div className={activeMode === 'extras' ? 'contents' : 'hidden'} aria-hidden={activeMode !== 'extras'}>
+            <React.Suspense fallback={null}>
             <UmbraExtrasWorkspace
               active={activeMode === 'extras'}
               remoteMode={remoteMode}
@@ -3422,10 +3439,12 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
               comfyConnected={comfyConnected}
               queueSummary={queueSummary}
             />
+            </React.Suspense>
           </div>
         ) : null}
         {modeIsMounted('inpaint') ? (
           <div className={inpaintWorkspaceActive ? 'contents' : 'hidden'} aria-hidden={!inpaintWorkspaceActive}>
+            <React.Suspense fallback={null}>
             <UmbraInpaintWorkspace
             active={inpaintWorkspaceActive}
             phoneMode={remoteMode === 'phone'}
@@ -3539,6 +3558,7 @@ export function UmbraUIWorkspace({ renderComfyWorkspace }: { renderComfyWorkspac
             comfyConnected={comfyConnected}
               showToast={showToast}
             />
+            </React.Suspense>
           </div>
         ) : null}
         {modeIsMounted('image') || modeIsMounted('img2img') ? (

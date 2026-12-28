@@ -1,0 +1,112 @@
+namespace rules
+
+// Bounded intrusive LRU. The host maps file names to slots and owns JS
+// payloads. A cache read updates two links without deleting and reinserting
+// a string key. Slot 0 is the sentinel with links to the tail and head.
+// Header: retired count, bytes, size, free slot, highest slot issued.
+// Each node stores previous, next and byte charge. Evicted slot numbers
+// are written from the end of the buffer, including a replaced thumbnail.
+@export("galleryCacheWords")
+pub fn gallery_cache_words(kind: u32) -> u32 {
+    if kind > 3 { return 0 }
+    8 + 4 * gallery_cache_limit(kind)
+}
+
+fn cache_node(slot: u32) -> u64 { 5 + 3 * slot.to_u64() }
+
+// Read 1, put 2, forget 3. Nonzero results name live slots; zero is
+// a miss. The invalid value is distinct from both a slot and a miss.
+@export("galleryCacheStep")
+pub fn gallery_cache_step(mut words: [u32], kind: u32, op: u32, requested: u32,
+    age: f64, current: u32, bytes: f64) -> u32 {
+    let limit = gallery_cache_limit(kind)
+    if kind > 3 || words.len() != gallery_cache_words(kind).to_u64() || op == 0 || op > 3
+        || requested > words[4] || words[4] > limit { return 4294967295 }
+    words[0] = 0
+    if requested == 0 && op != 2 { return 0 }
+    let charge = if kind == 3 && op == 2 { bytes } else { 0.0 }
+    if !std.f64.is_finite(charge) || charge < 0.0 || std.f64.floor(charge) != charge { return 4294967295 }
+    if requested != 0 && words[cache_node(requested)] == requested { return 4294967295 }
+
+    // Validators for a thumbnail miss leave the previous version alone.
+    // Tree and metadata replacements maintain their prior insertion order.
+    if op == 1 && kind == 3 && current == 0 { return 0 }
+    if op == 2 && requested != 0 && (kind == 1 || kind == 2) { return requested }
+    let hit = op == 1 && gallery_cache_state(kind, age, current, 0.0, 0.0) == 0
+    if hit && words[5] == requested { return requested }
+
+    let remove = requested
+    loop {
+        if remove != 0 {
+            let at = cache_node(remove)
+            let prior = words[at]
+            let next = words[at + 1]
+            if prior > limit || next > limit || words[0] >= limit || words[2] == 0 { return 4294967295 }
+            words[cache_node(prior) + 1] = next
+            words[cache_node(next)] = prior
+            if hit { break }
+            words[1] -= words[at + 2]
+            words[2] -= 1
+            words[at] = remove
+            words[at + 1] = words[3]
+            words[3] = remove
+            words[0] += 1
+            words[words.len() - words[0].to_u64()] = remove
+        }
+        if op != 2 { return 0 }
+        if gallery_cache_state(kind, 0.0, 1, words[2].to_f64() + 1.0, words[1].to_f64() + charge) == 0 { break }
+        remove = words[6]
+        // An item larger than the budget leaves the cache empty.
+        if remove == 0 { return 0 }
+    }
+
+    let slot = requested
+    if !hit {
+        if words[3] != 0 {
+            slot = words[3]
+            if slot > limit { return 4294967295 }
+            words[3] = words[cache_node(slot) + 1]
+        } else {
+            if words[4] >= limit { return 4294967295 }
+            words[4] += 1
+            slot = words[4]
+        }
+        words[cache_node(slot) + 2] = charge.to_u32()
+        words[1] += charge.to_u32()
+        words[2] += 1
+    }
+    let tail = words[5]
+    words[cache_node(slot)] = tail
+    words[cache_node(slot) + 1] = 0
+    words[cache_node(tail) + 1] = slot
+    words[5] = slot
+    slot
+}
+
+// Count live scans, advance on invalidation, admit results only in the
+// original generation, and retire state when the last scan leaves.
+@export("galleryScanStep")
+pub fn gallery_scan_step(action: u32, count: f64, generation: f64, started: f64) -> f64 {
+    if action == 0 { return count + 1.0 }
+    if action == 1 { return generation + 1.0 }
+    if action == 2 { return if count > 0.0 && generation == started { 1.0 } else { 0.0 } }
+    std.num.max(0.0, count - 1.0)
+}
+
+// 0 skip, 1 cached, 2 join forced, 3 normal scan, 4 fresh scan,
+// 5 prewarm. A scan invalidated by another request cannot satisfy a
+// visible read merely because its shared worker promise completed.
+@export("gallerySummaryStep")
+pub fn gallery_summary_step(mode: u32, cached: u32, forced: u32) -> u32 {
+    if mode == 2 { return if forced != 0 || cached != 0 { 0 } else { 5 } }
+    if mode != 1 && cached != 0 { return 1 }
+    if mode == 0 { return 3 }
+    if forced != 0 { 2 } else { 4 }
+}
+
+test "Gallery bounded index lifecycle" {
+    assert gallery_cache_words(0) == 4104 && gallery_cache_words(3) == 2008
+    assert gallery_scan_step(2, 1.0, 2.0, 1.0) == 0.0
+    assert gallery_summary_step(2, 0, 1) == 0
+    assert gallery_summary_step(3, 0, 1) == 2
+}

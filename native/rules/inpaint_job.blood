@@ -1,0 +1,48 @@
+namespace rules
+
+// These gates run synchronously. A history callback must never wait on
+// another process between checking a claim and reserving the output.
+@export("inpaintSeed")
+pub fn inpaint_seed(requested: f64, increment: f64, samples: f64) -> f64 {
+    if !std.f64.is_finite(requested) || requested < 0.0 { return -1.0 }
+    let maximum = 9007199254740991.0 - increment * std.num.max(0.0, samples - 1.0)
+    std.num.min(maximum, std.f64.floor(requested))
+}
+
+// 0 active, 1 finished, 2 finished and past the retention horizon.
+@export("inpaintPhase")
+pub fn inpaint_phase(state: u32, now: f64, updated: f64) -> u32 {
+    if state < 4 || state > 7 { return 0 }
+    if updated < now - 21600000.0 { 2 } else { 1 }
+}
+
+// ComfyUI event 1 has an 8-byte header and sometimes a 24-byte prefix.
+// Event 4 uses length-prefixed optional JSON. Reject payloads which cannot
+// fit the 8 MiB preview before allocating any base64 strings.
+@export("inpaintBudget")
+pub fn inpaint_budget(length: f64, mime: f64) -> u32 {
+    if length <= 0.0 || !std.f64.is_finite(length) || mime < 0.0 { return 0 }
+    if 13.0 + mime + 4.0 * std.f64.ceil(length / 3.0) <= 8388608.0 { 1 } else { 0 }
+}
+
+@export("inpaintFrame")
+pub fn inpaint_frame(event: u32, header: u32, size: f64, embedded: u32) -> f64 {
+    let offset = if event == 1 {
+        if size > 32.0 && embedded != 0 { 32.0 } else { 8.0 }
+    } else if event == 4 { 8.0 + header.to_f64() } else { return 0.0 }
+    if inpaint_budget(size - offset, 0.0) == 0 { return 0.0 }
+    offset
+}
+
+test "inpaint job seed leaves room for all samples" {
+    assert inpaint_seed(9007199254740991.0, 100.0, 8.0) == 9007199254740291.0
+}
+
+test "inpaint job preview and retention boundaries" {
+    assert inpaint_phase(4, 21600000.0, 0.0) == 1
+    assert inpaint_phase(6, 21600001.0, 0.0) == 2
+    assert inpaint_phase(2, 21600001.0, 0.0) == 0
+    assert inpaint_frame(4, 4294967295, 256.0, 0) == 0.0
+    assert inpaint_frame(1, 2, 35.0, 1) == 32.0
+    assert inpaint_budget(6291456.0, 10.0) == 0
+}

@@ -1,0 +1,134 @@
+namespace rules
+
+// The host interns requested workflow IDs in declaration order. Each page
+// starts with the previous state for its slots, followed by (slot, fact)
+// pairs in catalog order. Only small integers cross this boundary.
+// Official workflows keep the first row even when its evidence is missing.
+// API state packs found (bit 0), seen (bits 1..3), then at most three
+// first-occurrence groups of graph, node and resource findings.
+@export("managedCatalog")
+pub fn managed_catalog(mut page: [u32], official: u32, slots: u32) -> u32 {
+    let count = slots.to_u64()
+    if official > 1 || count == 0 || count > page.len() || (page.len() - count) % 2 != 0 { return 0 }
+    let i = count
+    while i < page.len() {
+        let slot = page[i].to_u64()
+        let fact = page[i + 1]
+        i += 2
+        if slot >= count { return 0 }
+        let value = page[slot]
+        if official != 0 {
+            if fact == 0 { return 0 }
+            if value == 0 { page[slot] = fact }
+        } else {
+            if fact > 63 || value >= 8192 { return 0 }
+            let seen = (value / 2) % 8
+            let fresh = managed_pipeline(seen, fact % 2, (fact / 2) % 2,
+                (fact / 4) % 2, (fact / 8) % 2, (fact / 16) % 2, fact / 32)
+            let next: u32 = if value < 16 { 16 } else if value < 128 { 128 } else { 1024 }
+            page[slot] = (if value == 0 { 1 } else { value }) + fresh * (next + 2)
+        }
+    }
+    1
+}
+
+priv fn managed_boundary(byte: u8) -> bool {
+    byte == 32 || byte == 34 || byte == 39
+}
+
+// Rows contain five canonical host-path matches plus a NUL-terminated
+// argument pattern. The host folds case, path separators and whitespace.
+// Scan once for a main.py token, including quoted and relative paths.
+// An unrelated executable merely referencing a different main.py is safe.
+// Empty or malformed observations cannot prove shutdown.
+@export("managedProcessList")
+pub fn managed_process_list(rows: [u8]) -> u32 {
+    let i: u64 = 0
+    let observed = false
+    while i < rows.len() {
+        let flags = rows[i].to_u32()
+        if flags > 31 { return 0 }
+        i += 1
+        let start = i
+        let argument: u32 = 0
+        while i < rows.len() && rows[i] != 0 {
+            if rows[i] != 32 { observed = true }
+            if rows[i] == 109 && i + 7 < rows.len()
+                && (i == start || rows[i - 1] == 47 || managed_boundary(rows[i - 1]))
+                && rows[i + 1] == 97 && rows[i + 2] == 105 && rows[i + 3] == 110
+                && rows[i + 4] == 46 && rows[i + 5] == 112 && rows[i + 6] == 121
+                && (rows[i + 7] == 0 || managed_boundary(rows[i + 7])) {
+                argument = 1
+            }
+            i += 1
+        }
+        if i >= rows.len() || managed_repair_idle(3, flags % 2, argument,
+            (flags / 2) % 2, (flags / 4) % 2, (flags / 8) % 2, flags / 16) != 0 { return 0 }
+        i += 1
+    }
+    if observed { 1 } else { 0 }
+}
+
+priv fn managed_integer(value: f64, limit: f64) -> bool {
+    std.f64.is_finite(value) && value > 0.0 && value <= limit && std.f64.floor(value) == value
+}
+
+// Stages 0..2 bracket preflight with a fresh healthy owner. Numeric
+// identities use f64 so different PIDs cannot alias through i32 coercion.
+// Stage 3 admits local HTTP only. Stage 4 requires both loopback
+// families to have checked the same selected port.
+// Stage 5 guards a marker PID before the host checks process liveness.
+@export("managedShutdown")
+pub fn managed_shutdown(stage: u32, flags: u32, first: f64, second: f64, third: f64, fourth: f64) -> u32 {
+    if stage <= 2 {
+        // (pid, port, original pid, original port)
+        let valid: u32 = if managed_integer(first, 9007199254740991.0) && managed_integer(second, 65535.0) { 1 } else { 0 }
+        let same: u32 = if valid != 0 && first == third && second == fourth { 1 } else { 0 }
+        return managed_bridge(stage, flags % 2, (flags / 2) % 2, (flags / 4) % 2,
+            (flags / 8) % 2, (flags / 16) % 2, valid, same)
+    }
+    if stage == 3 {
+        if !managed_integer(second, 65535.0) { return 0 }
+        return managed_repair_idle(2, flags % 2, (flags / 2) % 2, 1, 0, 0, 0)
+    }
+    if stage == 4 {
+        // (IPv4 port, expected port, IPv6 port, probe count)
+        if flags != 3 || !managed_integer(second, 65535.0) { return 0 }
+        return if first == second && third == second && fourth == 2.0 { 1 } else { 0 }
+    }
+    if stage == 5 && managed_integer(first, 2147483647.0) { return 1 }
+    0
+}
+
+// Keep the immutable declaration and the mutable inspection separate.
+// Package pins may legitimately appear after optional validation. Core
+// and node pins, including all required commits and both version minima,
+// cannot change behind an approval. If a checkout moves while awaiting
+// idle, do not authorize an installation against the new source. A fresh
+// verification may skip work; the install itself may move the checkout.
+@export("managedConsent")
+pub fn managed_consent(stage: u32, same: u32, present: u32, kind: u32, package: u32,
+    all: u32, verified: u32, files: u32, python: u32, pins: u32, commits: u32,
+    versions: u32, checkout: u32) -> u32 {
+    let decision = managed_repair_step(stage, same, present, kind, package, all, verified, files, python)
+    if present == 0 { return decision }
+    // A validation-only package review must not turn into a pinned install
+    // while waiting. Successful verification can report newly filled pins.
+    if package != 0 && decision != 4 && decision != 5 { return decision }
+    if pins == 0 || commits == 0 || versions == 0 { return 0 }
+    if package == 0 && stage == 1 && checkout == 0 && (decision == 4 || decision == 5) { return 0 }
+    decision
+}
+
+test "Managed verification holds uncertain owners and changed sources" {
+    assert managed_shutdown(0, 28, 42.0, 8188.0, 0.0, 0.0) == 1
+    assert managed_shutdown(1, 28, 4294967338.0, 8188.0, 42.0, 8188.0) == 0
+    assert managed_shutdown(2, 24, 42.0, 8188.0, 42.0, 8188.0) == 0
+    assert managed_shutdown(4, 3, 8188.0, 8188.0, 8189.0, 2.0) == 0
+    assert managed_shutdown(5, 0, 4294967295.0, 0.0, 0.0, 0.0) == 0
+    assert managed_consent(1, 1, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1) == 0
+    assert managed_consent(2, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 1) == 3
+    assert managed_consent(1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 0) == 0
+    assert managed_consent(1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 1) == 4
+    assert managed_consent(2, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0) == 3
+}

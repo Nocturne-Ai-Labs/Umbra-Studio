@@ -1,0 +1,267 @@
+namespace umbra
+
+// The UI supplies local civil time for DOS headers and epoch seconds for
+// the extended timestamp. Keep file offsets in u64 throughout publication.
+@derive(std.Json)
+priv struct GalleryPack { path: str, count: u64 }
+
+@derive(std.Json)
+priv struct GalleryMember {
+    name: str, expected: i64 = -1, stamp: i64, year: i32, month: u32, day: u32
+    hour: u32, minute: u32, second: u32
+    path: str = "", revision: str = ""
+}
+
+@derive(Copy)
+priv struct GalleryPayload { size: u64 = 0, crc: u32 = 0xffffffff }
+
+priv fn zip_short(mut out: std.bytes.Bytes, n: u32) {
+    out.push_byte((n & 255).to_u8())
+    out.push_byte(((n >> 8) & 255).to_u8())
+}
+
+priv fn zip_quad(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u32_le((n & 0xffffffff).to_u32())
+    out.push_u32_le((n >> 32).to_u32())
+}
+
+priv fn zip_header(entry: GalleryMember, payload: GalleryPayload, offset: u64, central: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let wide = central && (payload.size >= 0xffffffff || offset >= 0xffffffff)
+    let date = if entry.year < 1980 { 33u32 } else if entry.year > 2107 { 65439u32 }
+        else { ((entry.year - 1980).to_u32() << 9) | (entry.month << 5) | entry.day }
+    let time = if entry.year < 1980 { 0u32 } else if entry.year > 2107 { 49021u32 }
+        else { (entry.hour << 11) | (entry.minute << 5) | (entry.second / 2) }
+    out.push_u32_le(if central { 0x02014b50 } else { 0x04034b50 })
+    if central { zip_short(mut out, 0x033f) }
+    zip_short(mut out, if wide { 45 } else { 20 })
+    out.push_u32_le(0x0808)
+    zip_short(mut out, time)
+    zip_short(mut out, date)
+    out.push_u32_le(if central { payload.crc ^ 0xffffffff } else { 0 })
+    let length = if wide { 0xffffffff } else if central { payload.size.to_u32() } else { 0 }
+    out.push_u32_le(length)
+    out.push_u32_le(length)
+    zip_short(mut out, entry.name.len().to_u32())
+    zip_short(mut out, if !central { 0 } else if wide { 37 } else { 9 })
+    if central {
+        out.push_u32_le(0)
+        zip_short(mut out, 0)
+        out.push_u32_le(0x81b40000)
+        out.push_u32_le(if wide { 0xffffffff } else { offset.to_u32() })
+    }
+    out.push_str(entry.name)
+    if central {
+        out.push_u32_le(0x00055455)
+        out.push_byte(3)
+        let stamp = std.num.clamp(entry.stamp, -2147483648, 2147483647)
+        out.push_u32_le((if stamp < 0 { 4294967296 + stamp } else { stamp }).to_u32())
+        if wide {
+            out.push_u32_le(0x00180001)
+            zip_quad(mut out, payload.size)
+            zip_quad(mut out, payload.size)
+            zip_quad(mut out, offset)
+        }
+    }
+    move out
+}
+
+priv fn zip_descriptor(payload: GalleryPayload, offset: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x08074b50)
+    out.push_u32_le(payload.crc ^ 0xffffffff)
+    for _ in 0..2 {
+        if payload.size >= 0xffffffff || offset >= 0xffffffff { zip_quad(mut out, payload.size) }
+        else { out.push_u32_le(payload.size.to_u32()) }
+    }
+    move out
+}
+
+priv fn zip_trailer(count: u64, length: u64, offset: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let wide = offset >= 0xffffffff
+    if wide {
+        out.push_u32_le(0x06064b50)
+        zip_quad(mut out, 44)
+        zip_short(mut out, 0x033f)
+        zip_short(mut out, 45)
+        zip_quad(mut out, 0)
+        zip_quad(mut out, count)
+        zip_quad(mut out, count)
+        zip_quad(mut out, length)
+        zip_quad(mut out, offset)
+        out.push_u32_le(0x07064b50)
+        out.push_u32_le(0)
+        zip_quad(mut out, length + offset)
+        out.push_u32_le(1)
+    }
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    zip_short(mut out, count.to_u32())
+    zip_short(mut out, count.to_u32())
+    out.push_u32_le(length.to_u32())
+    out.push_u32_le(if wide { 0xffffffff } else { offset.to_u32() })
+    zip_short(mut out, 0)
+    move out
+}
+
+priv fn gallery_crc_table() -> Vec<u32> {
+    let table = Vec.new<u32>()
+    for i in 0..256 {
+        let v = i.to_u32()
+        for _ in 0..8 { v = if (v & 1) == 1 { (v >> 1) ^ 0xedb88320 } else { v >> 1 } }
+        table.push(v)
+    }
+    move table
+}
+
+priv fn gallery_pack_block(fd: std.os.Fd, data: [u8], table: Vec<u32>, mut payload: GalleryPayload)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let crc = payload.crc
+    for byte in data { crc = (crc >> 8) ^ table[((crc ^ byte.to_u32()) & 255).to_u64()] }
+    std.sys.Fs.write_all(fd, data)?
+    payload.crc = crc
+    payload.size += data.len()
+}
+
+priv fn gallery_pack_source(fd: std.os.Fd, entry: GalleryMember, table: Vec<u32>, mut payload: GalleryPayload)
+    -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    let scratch = std.bytes.Bytes.zeroed(131072)
+    if (h3_physical(entry.path, mut scratch) ?? "") != entry.path { return false }
+    let input = std.sys.Fs.open(entry.path, .ReadNonBlockNoFollow) ?? { return false }
+    defer { std.sys.Fs.close_quiet(move input) }
+    let before = std.sys.Fs.stat_fd(input)?
+    if before.kind != .File || model_file_revision(before) != entry.revision || entry.expected != before.len.to_i64() { return false }
+    let bytes = std.bytes.Bytes.new()
+    let next = 0u64
+    while payload.size < before.len {
+        bytes.clear()
+        let count = std.num.min(1048576u64, before.len - payload.size)
+        if std.sys.Fs.read_at(input, payload.size, count, mut bytes)? != count { return false }
+        gallery_pack_block(fd, bytes.view_of(), table, mut payload)?
+        let now = std.sys.Clock.now()
+        if payload.size < before.len && now >= next {
+            next = now + 150000000
+            if !copy_ack("\"progress\"")? { return false }
+        }
+    }
+    std.sys.Fs.stat_fd(input)? == before && (std.sys.Fs.lstat(entry.path) ?? { return false }) == before
+        && (h3_physical(entry.path, mut scratch) ?? "") == entry.path
+}
+
+priv fn gallery_pack_stream(fd: std.os.Fd, expected: i64, table: Vec<u32>, mut payload: GalleryPayload)
+    -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    loop {
+        write_session_reply("\"next\"")?
+        frame.clear()
+        while frame.len() < 4 {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return false }
+        }
+        let count = std.bytes.load_u32_le(frame.view_of(), 0).to_u64()
+        if count > 131072 || (expected >= 0 && count + payload.size > expected.to_u64()) { return false }
+        while frame.len() < count + 4 {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return false }
+        }
+        if frame.len() != count + 4 { return false }
+        if count == 0 { return expected < 0 || payload.size == expected.to_u64() }
+        gallery_pack_block(fd, frame.view_of()[4..count + 4], table, mut payload)?
+    }
+}
+
+priv fn gallery_pack(req: GalleryPack, table: Vec<u32>) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid archive record")
+    let changed = failure("conflict", "Archive source changed during export. Select the files again.")
+    let leaf = std.path.file_name_in(std.path.host_flavor(), req.path) ?? { return invalid }
+    if req.count > 1000 || !gallery_seal_leaf(leaf) || !migration_stage_safe(req.path) { return invalid }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(req.path), .ReadWriteCreateNew, 438u32)?
+    let original = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); return changed }
+    let retained = false
+    defer {
+        if !retained && migration_stage_safe(req.path) {
+            if (try std.sys.Fs.lstat(req.path)) is .Ok(current) && migration_same_object(original, current) {
+                std.sys.Fs.remove(req.path) ?? ()
+            }
+        }
+    }
+    {
+        defer { std.sys.Fs.close_quiet(move fd) }
+        // Give the host a removal guard before any long write. It can now
+        // clean up even if a timeout kills this process without running defer.
+        if !copy_ack(std.json.encode(migration_identity(original)))? { return changed }
+        let rows = Vec.new<GallerySealRow>()
+        let digest = std.crypto.Sha256.new()
+        let directory = std.bytes.Bytes.new()
+        let offset = 0u64
+        for _ in 0..req.count {
+            write_session_reply("\"member\"")?
+            let line = read_session_request()? ?? { return changed }
+            let entry = std.json.decode<GalleryMember>(line) ?? { return invalid }
+            if entry.name.is_empty() || entry.name.len() > 65535 { return failure("request", "Archive entry filename is too long.") }
+            if entry.expected < -1 || entry.expected > 9007199254740991 { return invalid }
+            let payload = GalleryPayload {}
+            let local = zip_header(entry, payload, offset, false)
+            digest.update(local)
+            std.sys.Fs.write_all(fd, local.view_of())?
+            if !entry.path.is_empty() {
+                if !gallery_pack_source(fd, entry, table, mut payload)? { return changed }
+            } else if !gallery_pack_stream(fd, entry.expected, table, mut payload)? {
+                return failure("conflict", "unexpected number of bytes in archive entry")
+            }
+            let descriptor = zip_descriptor(payload, offset)
+            digest.update(descriptor)
+            std.sys.Fs.write_all(fd, descriptor.view_of())?
+            let row = zip_header(entry, payload, offset, true)
+            directory.push_bytes(row.view_of())
+            rows.push(GallerySealRow { width: entry.name.len(), size: payload.size })
+            offset += local.len() + payload.size + descriptor.len()
+            if offset > 9007199254740991 { return invalid }
+        }
+        if !copy_ack("\"finish\"")? { return changed }
+        let end = zip_trailer(req.count, directory.len(), offset)
+        directory.push_bytes(end.view_of())
+        digest.update(directory)
+        std.sys.Fs.write_all(fd, directory.view_of())?
+        let info = std.sys.Fs.stat_fd(fd)?
+        let stamp = transfer_batch_stamp(info)
+        let manifest = GallerySealRequest {
+            path: req.path.clone(), device: stamp.device, inode: stamp.inode, modified: stamp.modified,
+            bytes: offset + directory.len(), rows: move rows, digest: std.enc.hex_32(digest.finish())
+        }
+        if !migration_same_object(info, original) || info.nlink != 1 || info.len != manifest.bytes
+            || !gallery_seal_records(fd, manifest) || std.sys.Fs.stat_fd(fd)? != info
+            || (std.sys.Fs.lstat(req.path) ?? { return changed }) != info { return changed }
+        retained = true
+        return std.json.encode(migration_identity(info))
+    }
+}
+
+priv fn serve_gallery_pack() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    let table = gallery_crc_table()
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<GalleryPack>(line) ?? { return 1 }
+        let reply = gallery_pack(req, table) ?? failure("io", "Could not write gallery archive.")
+        write_session_reply(reply)?
+    }
+}
+
+test "gallery ZIP64 sizes and offsets without large media" {
+    let entry = GalleryMember { name: "a", stamp: 0, year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
+    let payload = GalleryPayload { size: 4294967299, crc: 0x21524110 }
+    let descriptor = zip_descriptor(payload, 0)
+    assert std.bytes.load_u64_le(descriptor.view_of(), 8) == payload.size
+    let row = zip_header(entry, payload, 0, true)
+    assert row.byte(6) == 45
+    assert std.bytes.load_u32_le(row.view_of(), 20) == 0xffffffff
+    assert std.bytes.load_u64_le(row.view_of(), 60) == payload.size
+    let offset = 31u64 + payload.size + descriptor.len()
+    let second = zip_header(entry, GalleryPayload {}, offset, true)
+    assert std.bytes.load_u64_le(second.view_of(), 76) == offset
+    let trailer = zip_trailer(2, 168, offset + 55)
+    assert trailer.len() == 98
+    assert std.bytes.load_u64_le(trailer.view_of(), 48) == offset + 55
+    assert std.bytes.load_u64_le(trailer.view_of(), 64) == offset + 55 + 168
+    assert std.bytes.load_u32_le(trailer.view_of(), 92) == 0xffffffff
+}

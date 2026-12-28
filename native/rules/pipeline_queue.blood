@@ -1,0 +1,226 @@
+namespace rules
+
+// Header: accumulated duration and first invalid row (one-based).
+// Rows: LTX family, extended kind, matching session, clip count, index,
+// duration. Preserve the exact floating-point sum across scratch pages.
+@export("pipelineSequence")
+pub fn pipeline_sequence(mut words: [f64], offset: u32, size: u32, count: f64,
+                         declared: f64, limit: f64) -> u32 {
+    if words.len() < 2 || (words.len() - 2) % 6 != 0 { return 0 }
+    if offset == 0 {
+        words[0] = 0.0
+        words[1] = 0.0
+    }
+    if count != size.to_f64() || size == 0 { return 2 }
+    let rows = (words.len() - 2) / 6
+    if rows == 0 || rows + offset.to_u64() > size.to_u64() { return 0 }
+    for i in 0..rows {
+        let at = 2 + i * 6
+        let index = offset.to_u64() + i
+        words[1] = index.to_f64() + 1.0
+        if words[at] == 0.0 { return 3 }
+        if words[at + 1] == 0.0 || words[at + 2] == 0.0 || words[at + 3] != count ||
+           words[at + 4] != index.to_f64() || !std.f64.is_finite(words[at + 5]) || words[at + 5] <= 0.0 { return 4 }
+        words[0] += words[at + 5]
+    }
+    if offset.to_u64() + rows < size.to_u64() { return 1 }
+    if words[0] > limit { return 5 }
+    let difference = words[0] - declared
+    if !std.f64.is_finite(declared) || difference > 0.01 || difference < -0.01 { return 6 }
+    1
+}
+
+// 1 route selection, 2 per-clip continuation plan, 3 final assembly.
+// A single clip does not need a continuation pipeline or a join.
+@export("pipelineClip")
+pub fn pipeline_clip(stage: u32, size: u32, position: u32, feature: u32, frame: u32) -> u32 {
+    if size == 0 { return 0 }
+    if stage == 1 {
+        if feature > 2 { return 1 }
+        if size == 1 { return 0 }
+        return if feature == 2 { 2 } else { 3 }
+    }
+    if stage == 2 {
+        if position >= size { return 4 }
+        if position == 0 { return if size > 1 { 5 } else { 0 } }
+        if frame == 0 { return 6 }
+        return if position + 1 < size { 7 } else { 8 }
+    }
+    if stage == 3 {
+        if position != size { return 4 }
+        return if size == 1 { 9 } else { 10 }
+    }
+    0
+}
+
+// A matching preview node wins over the first PNG even across pages.
+// The video scan selects the first eligible saved video independently.
+@export("pipelineMedia")
+pub fn pipeline_media(mut words: [u32], offset: u32, video: u32) -> u32 {
+    if words.len() < 2 || (words.len() - 2) % 4 != 0 { return 0 }
+    if offset == 0 {
+        words[0] = 0
+        words[1] = 0
+    }
+    for i in 0..((words.len() - 2) / 4) {
+        let at = 2 + i * 4
+        let index = offset + i.to_u32() + 1
+        if video != 0 {
+            if words[at + 3] != 0 {
+                words[0] = index
+                break
+            }
+        } else if words[at] != 0 {
+            words[0] = index
+            break
+        } else if words[1] == 0 && words[at + 1] != 0 && words[at + 2] != 0 {
+            words[1] = index
+        }
+    }
+    if words[0] != 0 { 2 } else { 1 }
+}
+
+// Batch preflight is repeated synchronously after validation. The host
+// interns opaque IDs into first-occurrence indices and maps the returned
+// row offsets back to the original strings for diagnostics.
+@export("pipelineBatch")
+pub fn pipeline_batch(mut words: [u32], offset: u32, prepare: u32) -> u32 {
+    if words.len() % 7 != 0 { return 0 }
+    for i in 0..(words.len() / 7) {
+        let at = i * 7
+        if prepare != 0 {
+            words[at] = if words[at] == 0 || words[at + 1] == 0 { 1 } else { 0 }
+        }
+        else if words[at + 6] == 0 { words[at] = 2 }
+        else if words[at + 3] != 0 { words[at] = 3 }
+        else if words[at + 4] != 0 { words[at] = 4 }
+        else if words[at + 5] != 0 { words[at] = 5 }
+        else if words[at + 2] < offset + i.to_u32() { words[at] = 6 }
+        else { words[at] = 0 }
+    }
+    1
+}
+
+// A batch reserves no queue IDs until all workflows have loaded and
+// passed sequential readiness checks against a single fresh context.
+// Return the next load window, 9 for context, 10 for readiness, 11
+// for admission. Cancellation and inconsistent cursors fail closed.
+@export("pipelineResolve")
+pub fn pipeline_resolve(total: u32, loaded: u32, context: u32, checked: u32, canceled: u32) -> u32 {
+    if canceled != 0 || total == 0 || loaded > total || checked > loaded { return 0 }
+    if loaded < total {
+        if context != 0 || checked != 0 { return 0 }
+        let remaining = total - loaded
+        if remaining > 8 { return 8 }
+        return remaining
+    }
+    if context == 0 {
+        if checked != 0 { return 0 }
+        return 9
+    }
+    if checked < total { return 10 }
+    11
+}
+
+test "Pipeline validation is bounded and ordered across windows" {
+    assert pipeline_resolve(300, 0, 0, 0, 0) == 8
+    assert pipeline_resolve(9, 8, 0, 0, 0) == 1
+    assert pipeline_resolve(9, 9, 0, 0, 0) == 9
+    assert pipeline_resolve(9, 9, 1, 0, 0) == 10
+    assert pipeline_resolve(9, 9, 1, 9, 0) == 11
+    assert pipeline_resolve(9, 9, 1, 9, 1) == 0
+    assert pipeline_resolve(9, 8, 1, 0, 0) == 0
+}
+
+// Commands: cancel before admission, choose batch acknowledgment, decide
+// whether the persisted set may be acknowledged, and settle delivery.
+// A cancellation already published by the token owner suppresses replies.
+@export("pipelineAdmission")
+pub fn pipeline_admission(stage: u32, previous: u32, named: u32, success: u32,
+                          failed: u32, canceled: u32, rejected: u32, connected: u32,
+                          expected: u32, accepted: u32, sent: u32) -> u32 {
+    if stage == 1 { return if named != 0 && previous == 0 { 1 } else { 0 } }
+    if stage == 2 {
+        if previous == 3 { return 0 }
+        return if success != 0 { 2 } else { 3 }
+    }
+    if stage == 3 {
+        if canceled != 0 || previous == 3 { return 4 }
+        if failed != 0 || rejected != 0 || connected == 0 || expected == 0 || accepted != expected { return 5 }
+        return 6
+    }
+    if stage == 4 { return if sent != 0 { 7 } else { 8 } }
+    0
+}
+
+// Pure execution commands. The owner performs the actual waits, resource
+// probes, graph compilation, session claim and HTTP operations.
+priv fn pipeline_command(stage: u32, pp: u32, position: u32, official: u32, policy: u32,
+                        video: u32, provenance: u32, session: u32, pinned: u32,
+                        running: i32, pending: i32, same: u32, verified: u32) -> u32 {
+    if stage == 1 {
+        if pp != 0 { return if position == 0 { 1 } else { 2 } }
+        return if position == 0 { 0 } else { 3 }
+    }
+    if stage == 2 {
+        if policy != 0 { return 4 }
+        return if official != 0 { 5 } else { 6 }
+    }
+    if stage == 3 {
+        if video == 0 { return 7 }
+        return if provenance != 0 { 0 } else { 8 }
+    }
+    if stage == 4 {
+        if session != 0 && pinned == 0 { return 9 }
+        return if pinned != 0 { 10 } else { 0 }
+    }
+    if stage == 5 { return if running == 0 && pending == 0 { 11 } else { 12 } }
+    if stage == 6 { return if same != 0 && verified != 0 { 13 } else { 14 } }
+    6
+}
+
+// Reuse the existing queue receipt policy. Neither transport errors nor
+// malformed acknowledgments authorize a retry. After a confirmed ID, cancel
+// the precise returned prompt before allowing any success publication.
+@export("pipelineSettle")
+pub fn pipeline_settle(stage: u32, ok: u32, status: u32, known: u32, duplicate: u32,
+                       canceled: u32, aborted: u32, stop_all: u32, interrupted: u32,
+                       extended: u32, available: u32, preview: u32, failed: u32, stale: u32) -> u32 {
+    if stage == 1 {
+        let reply = queue_receipt(1, ok, status, 0, 0, 0, 0, 0, 0, 0)
+        if reply == 1 { return 1 }
+        return if reply == 2 { 2 } else { 0 }
+    }
+    if stage == 2 {
+        let receipt = queue_receipt(2, ok, status, known, duplicate, canceled, aborted, stop_all, interrupted, 0)
+        if receipt == 0 { return 0 }
+        if receipt == 3 { return 3 }
+        if receipt == 4 || stale != 0 { return 4 }
+        if receipt == 5 { return 5 }
+        return 6
+    }
+    if stale != 0 || canceled != 0 || aborted != 0 { return 7 }
+    if stage == 3 { return if interrupted != 0 { 8 } else { 9 } }
+    if stage == 4 { return if interrupted != 0 { 10 } else { 11 } }
+    if stage == 8 { return if extended != 0 && failed == 0 { 16 } else { 15 } }
+    if interrupted != 0 { return 10 }
+    if stage == 5 && extended != 0 { return 12 }
+    if stage == 6 {
+        if available == 0 { return 13 }
+        if preview != 0 { return 14 }
+    }
+    15
+}
+
+test "extended pipeline continuation, partial admission and uncertain reply" {
+    assert pipeline_clip(1, 3, 0, 1, 0) == 3
+    assert pipeline_clip(2, 3, 1, 0, 0) == 6
+    assert pipeline_clip(2, 3, 1, 0, 1) == 7
+    assert pipeline_clip(3, 3, 2, 0, 0) == 4
+    assert pipeline_admission(3, 0, 1, 0, 0, 0, 0, 1, 3, 2, 0) == 5
+    assert pipeline_admission(3, 3, 1, 0, 0, 0, 0, 1, 3, 3, 0) == 4
+    assert pipeline_command(5, 0, 0, 0, 0, 0, 0, 0, 1, -1, 0, 1, 1) == 12
+    assert pipeline_settle(1, 0, 502, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 0
+    assert pipeline_settle(2, 1, 200, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0) == 4
+    assert pipeline_settle(5, 1, 200, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0) == 10
+}

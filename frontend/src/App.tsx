@@ -4,7 +4,7 @@ import { comfyToolActions } from '@/lib/toolActionController';
  * Migrated from Next.js app router to standard React + React Router
  */
 
-import { Suspense, lazy, useEffect } from 'react';
+import { Suspense, useEffect } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
 import { StudioShell } from '@/components/layout/StudioShell';
 import { DebugErrorBoundary } from '@/components/debug/DebugErrorBoundary';
@@ -14,71 +14,25 @@ import { Toaster } from '@/components/ui/Toaster';
 import { NotificationCenter } from '@/components/ui/NotificationCenter';
 import { ThemeProvider } from '@/components/ui/ThemeProvider';
 import { IdleFrameCap } from '@/components/ui/IdleFrameCap';
-import { PowerPrompter } from '@/components/layout/PowerPrompter';
+import { lazyWorkspace } from '@/lib/lazyWorkspace';
 import { RemoteAuthGate } from '@/components/layout/RemoteAuthGate';
 import { RemoteTelemetryProbe } from '@/components/perf/RemoteTelemetryProbe';
 
-const LAZY_CHUNK_RELOAD_PREFIX = 'umbra.lazyChunkReload.';
-
-async function importWithChunkRecovery<T>(key: string, importer: () => Promise<T>): Promise<T> {
-  try {
-    if (typeof window !== 'undefined') {
-      try {
-        window.sessionStorage.removeItem(`${LAZY_CHUNK_RELOAD_PREFIX}${key}`);
-      } catch {
-        // ignore sessionStorage access failures
-      }
-    }
-    return await importer();
-  } catch (error: any) {
-    const message = String(error?.message || error || '');
-    const isChunkLoadFailure = /Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk/i.test(message);
-    if (typeof window !== 'undefined' && isChunkLoadFailure) {
-      const storageKey = `${LAZY_CHUNK_RELOAD_PREFIX}${key}`;
-      let alreadyRetried = false;
-      try {
-        alreadyRetried = window.sessionStorage.getItem(storageKey) === '1';
-      } catch {
-        alreadyRetried = false;
-      }
-      if (!alreadyRetried) {
-        try {
-          window.sessionStorage.setItem(storageKey, '1');
-        } catch {
-          // ignore sessionStorage access failures
-        }
-        window.location.reload();
-        return new Promise<T>(() => undefined);
-      }
-      try {
-        window.sessionStorage.removeItem(storageKey);
-      } catch {
-        // ignore sessionStorage access failures
-      }
-    }
-    throw error;
-  }
-}
-
-const Workspace = lazy(async () => {
-  const module = await importWithChunkRecovery('workspace', () => import('@/components/layout/Workspace'));
-  return { default: module.Workspace };
-});
-
-const ConsoleViewer = lazy(async () => {
-  const module = await importWithChunkRecovery('console-viewer', () => import('@/components/modals/ConsoleViewer'));
-  return { default: module.ConsoleViewer };
-});
-
-const ReactGalleryWorkspace = lazy(async () => {
-  const module = await importWithChunkRecovery('react-gallery', () => import('@/components/layout/ReactGalleryWorkspace'));
-  return { default: module.ReactGalleryWorkspace };
-});
-
-const MangaStudio = lazy(async () => {
-  const module = await importWithChunkRecovery('manga-studio', () => import('@/features/manga/MangaStudio'));
-  return { default: module.MangaStudio };
-});
+const Workspace = lazyWorkspace('workspace', async () => ({
+  default: (await import('@/components/layout/Workspace')).Workspace,
+}));
+const ConsoleViewer = lazyWorkspace('console-viewer', async () => ({
+  default: (await import('@/components/modals/ConsoleViewer')).ConsoleViewer,
+}));
+const ReactGalleryWorkspace = lazyWorkspace('react-gallery', async () => ({
+  default: (await import('@/components/layout/ReactGalleryWorkspace')).ReactGalleryWorkspace,
+}));
+const MangaStudio = lazyWorkspace('manga-studio', async () => ({
+  default: (await import('@/features/manga/MangaStudio')).MangaStudio,
+}));
+const PowerPrompter = lazyWorkspace('power-prompter', async () => ({
+  default: (await import('@/components/layout/PowerPrompter')).PowerPrompter,
+}));
 
 const AppLoadingFallback = ({ fullscreen = false }: { fullscreen?: boolean }) => (
   <div className={fullscreen ? 'h-screen w-screen bg-[var(--umbra-bg)]' : 'absolute inset-0 bg-[var(--umbra-bg)]'} />

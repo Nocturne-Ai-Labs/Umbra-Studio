@@ -1,0 +1,119 @@
+namespace umbra
+
+// Activity comes from successful publishers. Only probe known paths, never
+// enumerate folders or infer notifications from the files currently on disk.
+@derive(std.Json)
+priv struct MediaActivityFolder { key: str, path: str, updatedAt: f64, count: u64 }
+
+@derive(std.Json)
+priv struct MediaActivityRequest {
+    action: str
+    paths: Vec<str>
+    folders: Vec<MediaActivityFolder> = []
+    windows: bool = false
+    available: bool = false
+}
+
+@derive(std.Json)
+priv struct MediaActivityBadge { id: str, count: u64, direct: bool }
+
+@derive(std.Json)
+priv struct MediaActivitySnapshot { folders: Vec<Vec<MediaActivityBadge>>, recent: Vec<u64> }
+
+@derive(Copy)
+priv struct MediaActivityDate { index: u64, updated: f64 }
+
+// Canonicalize in one batch off the server loop. Missing components retain
+// the resolved prefix, including outputs under a junction or symbolic link.
+priv fn media_activity_resolve(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    let resolved: Vec<str> = []
+    for path in paths {
+        resolved.push(std.sys.Fs.resolve(path) ?? path.clone())
+    }
+    std.json.encode(resolved)
+}
+
+// A root may include the trailing separator ("/", "c:\", UNC shares).
+// Compare whole components only. Backslashes are legal Linux filename bytes.
+priv fn media_activity_end(key: str, windows: bool) -> u64 {
+    let end = key.len()
+    let separator = if windows { 92 } else { 47 }
+    while end > 0 && key.byte(end - 1) == separator { end -= 1 }
+    end
+}
+
+priv fn media_activity_removed(paths: Vec<str>, folders: Vec<MediaActivityFolder>, windows: bool) -> Vec<u64> {
+    let roots: Set<str> = Set.new()
+    for path in paths { roots.insert(path[0..media_activity_end(path, windows)].clone()) }
+    let removed: Vec<u64> = []
+    let separator = if windows { "\\" } else { "/" }
+    for i in 0..folders.len() {
+        let key = folders[i].key
+        let end = media_activity_end(key, windows)
+        loop {
+            if roots.contains(key[0..end]) {
+                removed.push(i)
+                break
+            }
+            end = std.text.rfind(key[0..end], separator) ?? { break }
+        }
+    }
+    move removed
+}
+
+priv fn media_activity_snapshot(req: MediaActivityRequest) -> str needs { std.sys.Fs } {
+    let requested: Map<str, u64> = Map.new()
+    let badges: Vec<Vec<MediaActivityBadge>> = []
+    // The host coalesces aliases before the request and expands them back
+    // into the original order on return.
+    for key in req.paths {
+        let end = media_activity_end(key, req.windows)
+        requested.insert(key[0..end].clone(), badges.len())
+        badges.push([])
+    }
+    let dates: Vec<MediaActivityDate> = []
+    let separator = if req.windows { "\\" } else { "/" }
+    let hits: u64 = 0
+    for i in 0..req.folders.len() {
+        let folder = req.folders[i]
+        dates.push(MediaActivityDate { index: i, updated: folder.updatedAt })
+        if req.paths.is_empty() { continue }
+        let end = media_activity_end(folder.key, req.windows)
+        let direct = true
+        let id = ""
+        loop {
+            if (try requested.get(folder.key[0..end])) is .Ok(index) {
+                if id.is_empty() { id = std.enc.hex_32(std.crypto.sha256(folder.key)) }
+                hits += 1
+                if hits > 500000 { return failure("large", "Too many folder activity matches.") }
+                badges[index].push(MediaActivityBadge { id: id.clone(), count: folder.count, direct: direct })
+            }
+            end = std.text.rfind(folder.key[0..end], separator) ?? { break }
+            direct = false
+        }
+    }
+    dates.sort_by { a, b =>
+        if a.updated > b.updated { .Less } else if a.updated < b.updated { .Greater } else { a.index.cmp(b.index) }
+    }
+    let recent: Vec<u64> = []
+    for date in dates {
+        if req.available {
+            // Keep missing entries in history, but skip them before applying
+            // the navigation limit. An output root can itself be a link.
+            let path = req.folders[date.index].path
+            let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? { continue }
+            if stat.kind != .Dir { continue }
+        }
+        recent.push(date.index)
+        if req.available && recent.len() == 8 { break }
+    }
+    std.json.encode(MediaActivitySnapshot { folders: move badges, recent: move recent })
+}
+
+priv fn media_activity_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<MediaActivityRequest>(input) ?? { return failure("request", "Invalid media activity request.") }
+    if req.action == "resolve" { return media_activity_resolve(req.paths) }
+    if req.action == "forget" { return std.json.encode(media_activity_removed(req.paths, req.folders, req.windows)) }
+    if req.action == "snapshot" { return media_activity_snapshot(req) }
+    failure("request", "Unknown media activity operation.")
+}

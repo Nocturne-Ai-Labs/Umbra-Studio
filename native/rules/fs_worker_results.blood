@@ -1,0 +1,290 @@
+namespace rules
+
+// Input holds UTF-8 bytes, not percent escapes. Component URLs preserve
+// !'()~ and escape a space as %20. Thumbnail queries escape those five
+// characters and use + for a space. A literal + or % is escaped in both.
+priv fn worker_hex(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+priv fn worker_escape(mut out: [u8], at: u64, byte: u8) -> u64 {
+    out[at] = 37
+    out[at + 1] = worker_hex(byte >> 4)
+    out[at + 2] = worker_hex(byte & 15)
+    at + 3
+}
+
+priv fn worker_path_plain(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        || c == 42 || c == 45 || c == 46 || c == 95
+}
+
+// Two words per path. Input is [exclusive end, wants thumbnail]. Output
+// is [component end, form end]. An empty component reuses the input.
+// An empty form reuses the component. The caller can concatenate complete
+// encoded components, including a shared directory, without double escaping.
+@export("fsWorkerPaths")
+pub fn fs_worker_paths(input: [u8], mut slots: [u32], mut out: [u8]) -> u32 {
+    if slots.len() > 4096 || slots.len() % 2 != 0 || input.len() > 131072
+        || out.len() < input.len() * 6 { return 0 }
+    let from = 0u64
+    let at = 0u64
+    for i in 0..slots.len() / 2 {
+        let end = slots[2 * i].to_u64()
+        if end < from || end > input.len() { return 0 }
+        let start = at
+        let form = false
+        let escaped = false
+        for j in from..end {
+            let c = input[j]
+            if worker_path_plain(c) {
+                out[at] = c
+                at += 1
+            } else if c == 33 || c == 39 || c == 40 || c == 41 || c == 126 {
+                form = true
+                out[at] = c
+                at += 1
+            } else {
+                if c == 32 { form = true }
+                escaped = true
+                at = worker_escape(mut out, at, c)
+            }
+        }
+        if !escaped { at = start }
+        slots[2 * i] = at.to_u32()
+        if form && slots[2 * i + 1] != 0 {
+            for j in from..end {
+                let c = input[j]
+                if worker_path_plain(c) || c == 32 {
+                    out[at] = if c == 32 { 43 } else { c }
+                    at += 1
+                } else {
+                    at = worker_escape(mut out, at, c)
+                }
+            }
+        }
+        slots[2 * i + 1] = at.to_u32()
+        from = end
+    }
+    if from != input.len() { return 0 }
+    at.to_u32() + 1
+}
+
+test "worker URLs preserve form escapes, byte boundaries and reused components" {
+    let input = std.bytes.of_str("a.png/+ !~")
+    let pairs: Vec<u32> = [5,1,7,1,10,1]
+    let out: Vec<u8> = []
+    for _ in 0..60 { out.push(0) }
+    assert fs_worker_paths(input.view_of(), mut pairs, mut out) == 19
+    assert pairs[0] == 0 && pairs[1] == 0 && pairs[2] == 6 && pairs[3] == 6
+    assert pairs[4] == 11 && pairs[5] == 18
+    assert out[0] == 37 && out[2] == 70 && out[5] == 66 && out[11] == 43 && out[17] == 69
+    pairs[0] = 6
+    pairs[1] = 1
+    pairs[2] = 3
+    assert fs_worker_paths(input.view_of(), mut pairs, mut out) == 0
+    let short: Vec<u32> = [10]
+    assert fs_worker_paths(input.view_of(), mut short, mut out) == 0
+    let small: Vec<u8> = [0]
+    assert fs_worker_paths(input.view_of(), mut pairs, mut small) == 0
+}
+
+// Bounded page of seven doubles per row:
+// flags, bytes, created, modified, deletion time, and two reusable words.
+// Progressive input pairs the requested media index with the returned stat
+// index. On output the pair carries either precise stat dates or a legacy
+// revision. The low seven flag bits describe the row, the rest identify
+// its one-based URL slot. Return 0 for a bad frame, 1 for an inconsistent
+// listing, or 2 + the number of paths to encode for this block.
+// Keep fractional dates and large byte counts intact across the WASM boundary.
+// Flags identify folder/video/GIF/stat/trash/position. Route bits identify
+// progressive/root/simple/font/deletion-order, respectively.
+@export("fsWorkerRows")
+pub fn fs_worker_rows(mut rows: [f64], route: u32, now: f64) -> u32 {
+    if rows.len() > 14336 || rows.len() % 7 != 0 { return 0 }
+    let progressive = route & 1 != 0
+    let simple = route & 4 != 0
+    let links = 0u32
+    for i in 0..rows.len() / 7 {
+        let p = i * 7
+        let flags = rows[p].to_u32()
+        let folder = flags & 1 != 0
+        let stat = flags & 8 != 0
+        if progressive && stat && rows[p + 5] != rows[p + 6] { return 1 }
+        let trash = flags & 16 != 0
+        let deleted = rows[p + 4]
+        let dated = trash && std.f64.is_finite(deleted)
+        let bytes = rows[p + 1]
+        let modified = rows[p + 3]
+        let shape = 0u32
+        if folder {
+            if route & 2 == 0 { shape = 1 }
+        } else if simple {
+            shape = if route & 8 != 0 { 3 } else { 2 }
+        } else {
+            shape = if flags & 2 != 0 { 6 } else if progressive && flags & 4 != 0 { 5 } else { 4 }
+            if progressive {
+                if stat {
+                    rows[p + 5] = rows[p + 2]
+                    rows[p + 6] = modified
+                    shape += 32
+                }
+                rows[p + 2] = 0.0
+                rows[p + 3] = 0.0
+                if flags & 32 != 0 { shape += 64 }
+            } else if stat {
+                // A Trash display date may override both visible dates.
+                // Thumbnails must still version the actual file on disk.
+                rows[p + 5] = if bytes > 0.0 { std.f64.floor(bytes) } else { 0.0 }
+                rows[p + 6] = if modified > 0.0 { std.f64.floor(modified) } else { 0.0 }
+                shape += 8
+            }
+        }
+        if !progressive {
+            if trash && (folder || !simple) { shape = shape | 16 }
+            if dated || !stat {
+                let time = if dated { deleted } else { now }
+                rows[p + 2] = time
+                rows[p + 3] = time
+            }
+        }
+        if !stat { rows[p + 1] = 0.0 }
+        rows[p + 4] = if dated && route & 16 != 0 { deleted } else { 0.0 }
+        if (shape & 7) >= 3 {
+            links += 1
+            shape = shape | (links << 7)
+        }
+        rows[p] = shape.to_f64()
+    }
+    links + 2
+}
+
+// Stage 0 assigns the request. A pinned cursor never consults the current
+// inventory. A custom sort depends on mutable database positions and must
+// not reuse an unrelated lookup. Only identical concurrent reads can join.
+// Stage 1 cancels a producer when the last subscriber leaves. Stage 2
+// handles an invalidated build; caller cancellation always wins over retry.
+// Stage 3 chooses what happens to the native index after materialization.
+@export("fsWorkerCursor")
+pub fn fs_worker_cursor(stage: u32, flags: u32, count: u32) -> u32 {
+    if stage == 0 {
+        if flags & 1 != 0 { return 0 }
+        if flags & 2 != 0 { return 1 }
+        if flags & 12 == 4 { return 3 }
+        return 2
+    }
+    if stage == 1 { return if count == 0 { 1 } else { 0 } }
+    if stage == 2 {
+        if flags & 1 != 0 { return 1 }
+        if flags & 2 == 0 { return 0 }
+        return if count < 2 { 2 } else { 3 }
+    }
+    if stage == 3 {
+        if flags & 1 != 0 { return 1 }
+        if flags & 2 != 0 { return 2 }
+    }
+    0
+}
+
+// The host keeps exact bigint identities and catches OS failures. Never
+// narrow a device, inode or nanosecond timestamp to a float. Suppress only
+// identical adjacent byte reports; do not coalesce per-unit settlements.
+@export("fsWorkerProgress")
+pub fn fs_worker_progress(stage: u32, flags: u32) -> u32 {
+    if stage == 0 {
+        // Valid kind, same kind/device/inode/mtime, regular file, same size.
+        if flags & 31 != 31 { return 0 }
+        return if flags & 96 == 32 { 0 } else { 1 }
+    }
+    if stage == 1 {
+        if flags & 1 != 0 { return 2 }
+        return if flags & 30 == 30 { 0 } else { 1 }
+    }
+    if stage == 2 {
+        // A cancelled batch that has not touched a path needs no
+        // filesystem work. Settle its rows without a progress storm.
+        if flags & 1 != 0 { return 0 }
+        return 1
+    }
+    0
+}
+
+test "worker projection keeps real versions, display dates and progressive order independent" {
+    let rows: Vec<f64> = [24.0,9.0,2.25,4.8,0.0,0.0,0.0, 1.0,0.0,2.0,3.0,4.0,0.0,0.0]
+    assert fs_worker_rows(mut rows,16,13.0) == 3
+    assert rows[0] == 156.0 && rows[2] == 0.0 && rows[3] == 0.0
+    assert rows[5] == 9.0 && rows[6] == 4.0 && rows[9] == 13.0
+    let page: Vec<f64> = [1.0,0.0,0.0,0.0,0.0,0.0,0.0,
+        44.0,9.0,-2.25,4.8,0.0,7.0,6.0, 2.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    assert fs_worker_rows(mut page,1,2.0) == 1
+    page[13] = 7.0
+    assert fs_worker_rows(mut page,1,2.0) == 4
+    assert page[0] == 1.0 && page[7] == 229.0 && page[14] == 262.0
+    assert page[9] == 0.0 && page[10] == 0.0 && page[12] == -2.25 && page[13] == 4.8
+    let partial: Vec<f64> = [0.0]
+    assert fs_worker_rows(mut partial,0,0.0) == 0
+}
+
+test "worker cursor admission bounds invalidation and preserves independent owners" {
+    assert fs_worker_cursor(0,7,0) == 0 && fs_worker_cursor(0,6,0) == 1
+    assert fs_worker_cursor(0,4,0) == 3 && fs_worker_cursor(0,12,0) == 2
+    assert fs_worker_cursor(1,0,1) == 0 && fs_worker_cursor(1,0,0) == 1
+    assert fs_worker_cursor(2,3,0) == 1 && fs_worker_cursor(2,2,1) == 2
+    assert fs_worker_cursor(2,2,2) == 3 && fs_worker_cursor(3,3,0) == 1
+    assert fs_worker_cursor(3,2,0) == 2 && fs_worker_cursor(3,0,0) == 0
+    assert fs_worker_progress(0,31) == 1 && fs_worker_progress(0,63) == 0
+    assert fs_worker_progress(0,127) == 1 && fs_worker_progress(0,126) == 0
+    assert fs_worker_progress(1,31) == 2 && fs_worker_progress(1,30) == 0
+    assert fs_worker_progress(1,28) == 1 && fs_worker_progress(2,1) == 0
+}
+
+// [count, total units, assigned, succeeded, credited, closed, 4 lane balances].
+// A balance of zero still belongs to a running cloud job until commit.
+// Idle lanes carry -1. Cancellation closes admission without settling owners.
+@export("fsTransferBatch")
+pub fn fs_transfer_batch(mut state: [f64], event: u32, lane: u32, units: f64) -> f64 {
+    if state.len() != 10 || lane >= 4 { return -1.0 }
+    let slot = 6u64 + lane.to_u64()
+    if event == 0 || event == 1 {
+        if state[slot] != -1.0 { return -1.0 }
+        if event == 1 { state[5] = 1.0 }
+        if state[5] != 0.0 || state[2] >= state[0] { return 0.0 }
+        if !(units >= 1.0 && units <= state[1]) { return -1.0 }
+        state[slot] = units
+        state[2] += 1.0
+        return state[2]
+    }
+    if event == 5 {
+        for i in 6..10 { if state[i] != -1.0 { return -1.0 } }
+        if state[2] >= state[0] { return 0.0 }
+        if state[5] == 0.0 { return -1.0 }
+        let tail = state[1] - state[4]
+        state[4] = state[1]
+        return tail
+    }
+    if state[slot] < 0.0 || event > 4 { return -1.0 }
+    let delta = fs_advance(state[slot], if event == 2 { units } else { state[slot] })
+    state[4] += delta
+    if event == 2 { state[slot] -= delta }
+    else {
+        state[slot] = -1.0
+        if event == 4 { state[3] += 1.0 }
+    }
+    delta
+}
+
+test "transfer cancellation settles owners before the untouched tail" {
+    let state: Vec<f64> = [4.0,7.0,0.0,0.0,0.0,0.0,-1.0,-1.0,-1.0,-1.0]
+    assert fs_transfer_batch(mut state,0,0,3.0) == 1.0
+    assert fs_transfer_batch(mut state,0,1,2.0) == 2.0
+    assert fs_transfer_batch(mut state,2,1,9.0) == 2.0
+    assert fs_transfer_batch(mut state,1,2,1.0) == 0.0
+    assert fs_transfer_batch(mut state,0,3,1.0) == 0.0
+    assert fs_transfer_batch(mut state,5,0,0.0) == -1.0
+    assert fs_transfer_batch(mut state,4,1,0.0) == 0.0
+    assert fs_transfer_batch(mut state,2,0,1.0) == 1.0
+    assert fs_transfer_batch(mut state,3,0,0.0) == 2.0
+    assert fs_transfer_batch(mut state,5,0,0.0) == 2.0
+    assert fs_transfer_batch(mut state,5,0,0.0) == 0.0
+    assert state[2] == 2.0 && state[3] == 1.0 && state[4] == 7.0
+}

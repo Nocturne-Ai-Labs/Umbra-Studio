@@ -1,0 +1,142 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct WorkflowFilesRequest {
+    action: str
+    directory: str
+    source: str = ""
+    name: str = ""
+    content: str = ""
+}
+
+@derive(std.Json)
+priv struct WorkflowSeed {
+    copied: Vec<str>
+    preserved: Vec<str>
+    sourceAvailable: bool
+}
+
+priv fn workflow_name(name: str) -> bool {
+    !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+        && (!(std.os.target() is .Windows) || !name.contains(":"))
+        && std.text.ascii_lower_str(name).ends_with(".json")
+}
+
+priv fn workflow_names(directory: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    if !std.sys.Fs.exists(directory)? { return move names }
+    for item in std.sys.Fs.list(directory)? {
+        if item.kind == .File && workflow_name(item.name) { names.push(item.name.clone()) }
+    }
+    move names
+}
+
+priv fn workflow_seed(source: str, target: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if source.is_empty() || source.contains("\0") { return failure("request", "Missing bundled workflow source.") }
+    let result = WorkflowSeed { copied: [], preserved: [], sourceAvailable: std.sys.Fs.exists(source)? }
+    if !portable_directory(target)? { return failure("io", "Invalid workflow directory.") }
+    if !result.sourceAvailable { return std.json.encode(result) }
+    for name in workflow_names(source)? {
+        let destination = std.path.join(target, name)
+        if (try std.sys.Fs.lstat(destination)) is .Ok(_) {
+            result.preserved.push(name.clone())
+            continue
+        }
+        let from_path = std.path.join(source, name)
+        let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+        let _copied = std.sys.Fs.copy_file_with(from_path, destination, options) ?? {
+            // Another Studio instance may have published this exact leaf.
+            if (try std.sys.Fs.lstat(destination)) is .Ok(_) {
+                result.preserved.push(name.clone())
+                continue
+            }
+            return failure("io", "Could not install a bundled workflow.")
+        }
+        result.copied.push(name.clone())
+    }
+    std.json.encode(result)
+}
+
+// Only embed a single, fully validated JSON value into the response.
+// Keep the original spelling of large numbers and escaped keys.
+priv fn json_one_document(bytes: [u8]) -> bool {
+    let raw = std.json.Cursor.new(bytes).raw() ?? { return false }
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && json_file_space(bytes[start]) { start += 1 }
+    while end > start && json_file_space(bytes[end - 1]) { end -= 1 }
+    raw.len() == end - start
+}
+
+priv fn json_file_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn workflow_read(directory: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !workflow_name(name) { return failure("request", "Invalid workflow filename.") }
+    let path = std.path.join(directory, name)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? { return "null" }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File { return "null" }
+    if stat.len > 67108608 { return failure("large", "Workflow exceeds the native response limit.") }
+    let data = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, stat.len, mut data)? != stat.len { return failure("io", "Incomplete workflow read.") }
+    let after = std.sys.Fs.stat_fd(fd)?
+    if stat.len != after.len || stat.modified.ns != after.modified.ns { return failure("conflict", "Workflow changed during inspection.") }
+    if !json_one_document(data) { return failure("request", "Invalid workflow JSON.") }
+    let raw = data.to_str() ?? { return failure("request", "Invalid workflow text.") }
+    let modified = fs_milliseconds(stat.modified.ns)
+    "{\"size\":${stat.len},\"mtimeMs\":$modified,\"document\":$raw}"
+}
+
+// Stage once and publish with the same exclusive copy used by bundled
+// workflows. Concurrent imports cannot truncate the other caller's file.
+priv fn workflow_import(req: WorkflowFilesRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if req.name.is_empty() || !workflow_name("${req.name}.json") || !json_one_document(req.content) {
+        return failure("request", "Invalid workflow import.")
+    }
+    if !portable_directory(req.directory)? { return failure("io", "Invalid workflow directory.") }
+    let (pid, seed) = std.sys.Fs.temp_seed(req.name)
+    let stage = std.path.join(req.directory, ".workflow-$pid-$seed.tmp")
+    let fd = std.sys.Fs.open(stage, .CreateNew)?
+    defer { std.sys.Fs.remove(stage) ?? () }
+    let result = try std.sys.Fs.write_all(fd, req.content)
+    std.sys.Fs.close(move fd)?
+    if result is .Err(_) { return failure("io", "Unable to stage the imported workflow.") }
+    let index = 0u64
+    loop {
+        let name = if index == 0 { "${req.name}.json" } else { "${req.name} ($index).json" }
+        let destination = std.path.join(req.directory, name)
+        index += 1
+        if (try std.sys.Fs.lstat(destination)) is .Ok(_) { continue }
+        let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+        let _copied = std.sys.Fs.copy_file_with(stage, destination, options) ?? {
+            if (try std.sys.Fs.lstat(destination)) is .Ok(_) { continue }
+            return failure("io", "Unable to publish the imported workflow.")
+        }
+        return std.json.encode(name)
+    }
+}
+
+priv fn workflow_files_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<WorkflowFilesRequest>(input) ?? { return failure("request", "Invalid workflow request.") }
+    if req.directory.is_empty() || req.directory.contains("\0") { return failure("request", "Invalid workflow directory.") }
+    if req.action == "seed" { return workflow_seed(req.source, req.directory) ?? failure("io", "Could not seed workflow directory.") }
+    if req.action == "import" { return workflow_import(req) ?? failure("io", "Could not import workflow.") }
+    if req.action == "read" { return workflow_read(req.directory, req.name) ?? failure("io", "Could not read workflow.") }
+    if req.action == "list" {
+        let names = workflow_names(req.directory) ?? { return failure("io", "Could not list workflows.") }
+        return std.json.encode(names)
+    }
+    failure("request", "Unsupported workflow file operation.")
+}
+
+test "workflow values cannot append fields to the native response" {
+    assert json_one_document(" \n {\"input\":1}  \r\n")
+    assert !json_one_document("{}{}")
+    assert !json_one_document("{},\"excess\":5")
+    assert !json_one_document("[1,2")
+    assert !workflow_name("../bad.json") && !workflow_name("bad\\win.json")
+    assert workflow_name("夜.JSON")
+}

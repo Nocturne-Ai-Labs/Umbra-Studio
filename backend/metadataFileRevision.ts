@@ -1,8 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { basename, dirname, extname, join } from 'node:path';
 import { mediaFileRevision } from './mediaFileRevision';
-
-const VIDEO_METADATA_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.avi', '.mkv', '.m4v', '.flv', '.wmv', '.gif']);
+import { videoMetadataExtension } from './native/MediaWorkers';
 
 export function metadataSidecarPath(filePath: string): string | null {
   const extension = extname(filePath);
@@ -21,6 +20,6 @@ export async function metadataFileRevision(filePath: string, sourceRevision: str
     sidecarRevision = null;
   }
   // Re-index videos previously scanned without their native container tags.
-  const parserRevision = VIDEO_METADATA_EXTENSIONS.has(extname(filePath).toLowerCase()) ? 'metadata-video-v3' : 'metadata-v1';
+  const parserRevision = videoMetadataExtension(extname(filePath).toLowerCase()) ? 'metadata-video-v3' : 'metadata-v1';
   return JSON.stringify([parserRevision, sourceRevision, sidecarRevision]);
 }

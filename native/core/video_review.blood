@@ -1,0 +1,190 @@
+namespace umbra
+
+// Return host indexes for the heavy, already normalized generation controls.
+// Only review fields and file descriptors need to cross the wire.
+@derive(std.Json)
+priv struct VrOutput {
+    id: str, name: str, path: str, mediaKind: str, type: str
+}
+
+@derive(std.Json)
+priv struct VrJob {
+    version: u64 = 1
+    id: str, requestId: str, promptIndex: f64
+    promptId: str, prompt: str, negativePrompt: str, status: str, error: str
+    apiWorkflowId: str, apiWorkflowName: str
+    outputs: Vec<VrOutput> = []
+    createdAt: f64, updatedAt: f64
+    @std.Json(omit_empty) startedAt: Option<f64> = .None
+    @std.Json(omit_empty) completedAt: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct VrEntry { index: u64, job: VrJob }
+
+@derive(std.Json)
+priv struct VrChange {
+    order: Vec<u64> = []
+    @std.Json(omit_empty) job: Option<VrJob> = .None
+    record: bool = false
+}
+
+priv fn vr_kind(name: str, windows: bool) -> str {
+    let ext = archive_extension(trash_basename(name, windows))
+    if (ext == "avi" || ext == "m4v" || ext == "mkv" || ext == "mov" || ext == "mp4" || ext == "webm") { return "video" }
+    if (ext == "aac" || ext == "flac" || ext == "m4a" || ext == "mp3" || ext == "ogg" || ext == "opus" || ext == "wav") { return "audio" }
+    if (ext == "avif" || ext == "bmp" || ext == "gif" || ext == "jpeg" || ext == "jpg" || ext == "png" || ext == "tif" || ext == "tiff" || ext == "webp") { return "image" }
+    "file"
+}
+
+priv fn vr_outputs(mut outputs: Vec<VrOutput>, mut seen: Map<str, u64>, row: std.json.Value, windows: bool, unique: bool) {
+    let .Some(.List { items }) = row.get_view("outputs") else { return }
+    for i in 0..items.len() {
+        let value = items.get(i)
+        let raw = canvas_string(value, "path", canvas_string(value, "fullpath", canvas_string(value, "fullPath")))
+        let path = trash_name(raw).replace("\\", "/")
+        if path.is_empty() { continue }
+        let name = trash_name(canvas_string(value, "name", canvas_string(value, "filename", trash_basename(path, windows))))
+        if name.is_empty() { continue }
+        let kind = vr_kind(name, windows)
+        let id = trash_name(canvas_string(value, "id"))
+        let media = trash_name(canvas_string(value, "mediaKind", canvas_string(value, "kind")))
+        let output = VrOutput {
+            id: if id.is_empty() { "$path:$name" } else { id.clone() },
+            name: move name, path: path.clone(), type: kind.clone(),
+            mediaKind: if media.is_empty() { kind.clone() } else { media.clone() }
+        }
+        // Live updates preserve first position and use the latest descriptor.
+        if unique && (try seen.get(path)) is .Ok(index) { outputs[index] = move output }
+        else {
+            if unique { seen.insert(move path, outputs.len()) }
+            outputs.push(move output)
+        }
+    }
+}
+
+priv fn vr_number(row: std.json.Value, key: str, fallback: f64 = 0.0) -> f64 {
+    let .Some(value) = row.get_view(key) else { return fallback }
+    let n = canvas_num(value, 0.0)
+    if n == 0.0 { fallback } else { n }
+}
+
+priv fn vr_time(row: std.json.Value, prior: std.json.Value, key: str, live: bool) -> Option<f64> {
+    let value = vr_number(row, key)
+    if live && value == 0.0 { value = vr_number(prior, key) }
+    if live && value != 0.0 { return .Some(value) }
+    if value > 0.0 { .Some(std.f64.floor(value)) } else { .None }
+}
+
+priv fn vr_job(row: std.json.Value, now: f64, windows: bool, live: bool) -> Option<VrJob> {
+    let request = trash_name(canvas_string(row, "requestId"))
+    if request.is_empty() || canvas_literal(row, "mediaType") != "video"
+        || canvas_literal(row, "owner") != "umbra_ui" || !canvas_bool(row, "hasVideo") { return .None }
+    let index = std.num.max(0.0, std.f64.floor(vr_number(row, "promptIndex")))
+    let encoded = std.json.encode(index)
+    let suffix = if encoded.ends_with(".0") { encoded[0..encoded.len() - 2].clone() } else { encoded.clone() }
+    let id = "$request:$suffix"
+    let status = std.text.lower(trash_name(canvas_string(row, "status")))
+    if !(status == "pending" || status == "submitting" || status == "running" || status == "completed" || status == "canceled" || status == "interrupted" || status == "failed") {
+        status = "pending"
+    }
+    let prior = row.get("prior") ?? .Null
+    let created = vr_number(row, "createdAt", now)
+    let updated = vr_number(row, "updatedAt")
+    let workflow = canvas_string(row, "apiWorkflowId")
+    let label = canvas_string(row, "apiWorkflowName")
+    let prompt_id = canvas_string(row, "promptId")
+    if live {
+        created = vr_number(prior, "createdAt", created)
+        updated = std.num.max(now, updated)
+        if prompt_id.is_empty() { prompt_id = canvas_string(prior, "promptId") }
+    } else {
+        created = std.num.max(0.0, std.f64.floor(created))
+        updated = std.num.max(created, std.f64.floor(updated))
+        workflow = trash_name(workflow)
+        label = trash_name(label)
+        prompt_id = trash_name(prompt_id)
+    }
+    let job = VrJob {
+        id: move id, requestId: if live { canvas_literal(row, "requestId") } else { request.clone() },
+        promptIndex: index, promptId: move prompt_id, prompt: canvas_string(row, "prompt"),
+        negativePrompt: canvas_string(row, "negativePrompt", canvas_string(row, "fallbackNegative")),
+        status: move status, error: canvas_string(row, "error"),
+        apiWorkflowId: move workflow, apiWorkflowName: move label,
+        createdAt: created, updatedAt: updated,
+        startedAt: vr_time(row, prior, "startedAt", live), completedAt: vr_time(row, prior, "completedAt", live)
+    }
+    let seen: Map<str, u64> = Map.new()
+    if live && (canvas_bool(row, "append") || row.get_view("outputs").is_none()) {
+        vr_outputs(mut job.outputs, mut seen, prior, windows, true)
+    }
+    vr_outputs(mut job.outputs, mut seen, row, windows, live)
+    .Some(move job)
+}
+
+priv fn vr_load(req: std.json.Value, now: f64, windows: bool) -> str {
+    let history: Vec<VrEntry> = []
+    if req.get_view("rows") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if vr_job(items.get(i), now, windows, false) is .Some(job) {
+                history.push(VrEntry { index: i, job: move job })
+            }
+        }
+    }
+    history.sort_by { a, b =>
+        if a.job.createdAt == b.job.createdAt { a.index.cmp(b.index) } else { b.job.createdAt.cmp(a.job.createdAt) }
+    }
+    while history.len() > 200 { let _ = history.pop() ?? { break } }
+    std.json.encode(history)
+}
+
+priv fn video_review(req: std.json.Value, action: str) -> str {
+    let now = vr_number(req, "now")
+    let windows = canvas_bool(req, "windows")
+    if action == "video-load" { return vr_load(req, now, windows) }
+    let result = VrChange {}
+    if action == "video-clear" { return std.json.encode(result) }
+    let .Some(.List { items }) = req.get_view("rows") else { return failure("request", "Invalid video review history.") }
+    if action == "video-list" || action == "video-remove" {
+        let raw = trash_name(canvas_literal(req, "limit"))
+        let limit = if raw == "Infinity" || raw == "+Infinity" { 200u64 } else if raw == "-Infinity" { 1u64 }
+            else { std.num.clamp(std.f64.floor(vr_number(req, "limit", 100.0)), 1.0, 200.0).to_u64() }
+        let id = trash_name(canvas_string(req, "id"))
+        for i in 0..items.len() {
+            if action == "video-list" && i >= limit { break }
+            if action == "video-remove" && canvas_literal(items.get(i), "id") == id { continue }
+            result.order.push(i)
+        }
+        return std.json.encode(result)
+    }
+    if action != "video-upsert" { return failure("request", "Invalid video review action.") }
+    let invalid = failure("request", "Invalid video review prompt.")
+    let .Some(entry) = req.get_view("entry") else { return invalid }
+    let .Some(job) = vr_job(entry, now, windows, true) else { return invalid }
+    let placed = false
+    // Rows are already sorted. A new row wins ties. Index rows.length
+    // denotes that new row wherever it lands inside the history limit.
+    for i in 0..items.len() {
+        let row = items.get(i)
+        if canvas_literal(row, "id") == job.id { continue }
+        if !placed && job.createdAt >= vr_number(row, "createdAt") {
+            result.order.push(items.len())
+            placed = true
+        }
+        if result.order.len() >= 200 { break }
+        result.order.push(i)
+        if result.order.len() >= 200 { break }
+    }
+    if !placed && result.order.len() < 200 { result.order.push(items.len()) }
+    result.record = canvas_bool(entry, "capture") && !job.outputs.is_empty()
+    result.job = .Some(move job)
+    std.json.encode(result)
+}
+
+test "video review preserves stable path deduplication and extension classes" {
+    let row = std.json.decode<std.json.Value>(r#"{"requestId":" r ","mediaType":"video","owner":"umbra_ui","hasVideo":true,"outputs":[{"path":"x\\a.MOV"},{"path":"x/b.WAV"},{"path":"x/a.MOV","kind":"final"}]}"#)?
+    let .Some(job) = vr_job(row, 100.0, false, true) else { assert false; return }
+    assert job.id == "r:0" && job.outputs.len() == 2
+    assert job.outputs[0].type == "video" && job.outputs[0].mediaKind == "final"
+    assert job.outputs[1].type == "audio"
+}

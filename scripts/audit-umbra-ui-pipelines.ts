@@ -1,10 +1,9 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { drainBloodSessions } from '../backend/native/BloodSession';
 import {
-  listUmbraUiImg2ImgPipelineGraphIssues,
-  listUmbraUiRef2ImgPipelineGraphIssues,
-  listUmbraUiInpaintPipelineGraphIssues,
-  listUmbraUiVid2VidPipelineGraphIssues,
+  listUmbraUiPipelineGraphIssues,
+  type PipelineGraphDescriptor,
 } from '../backend/UmbraUiPipelineCapabilities';
 import {
   normalizeUmbraUiPipelineFeature,
@@ -65,6 +64,7 @@ for (const fileName of files) {
   });
   if (rawPipelines.length <= 0) failures.push(`${fileName}: no Umbra UI pipeline descriptor`);
 
+  const checks: (PipelineGraphDescriptor & { label: string })[] = [];
   for (const rawPipeline of rawPipelines) {
     if (!rawPipeline || typeof rawPipeline !== 'object' || Array.isArray(rawPipeline)) continue;
     descriptorCount += 1;
@@ -85,22 +85,11 @@ for (const fileName of files) {
       if (previous) failures.push(`${fileName}: pipeline slot ${slot} is already declared by ${previous}`);
       else pipelineSlots.set(slot, fileName);
     }
-    if (feature === 'ref2img') {
-      for (const issue of listUmbraUiRef2ImgPipelineGraphIssues(graph)) failures.push(`${fileName}: Reference2IMG: ${issue}`);
-    }
-    if (feature === 'img2img') {
-      img2imgCount += 1;
-      for (const issue of listUmbraUiImg2ImgPipelineGraphIssues(graph)) {
-        failures.push(`${fileName}: ${family || 'unknown'} IMG2IMG: ${issue}`);
-      }
-      continue;
-    }
-    if (feature === 'vid2vid') {
-      vid2vidCount += 1;
-      for (const issue of listUmbraUiVid2VidPipelineGraphIssues(graph)) {
-        failures.push(`${fileName}: ${family || 'unknown'} VID2VID: ${issue}`);
-      }
-      continue;
+    if (feature === 'ref2img') checks.push({ feature, label: 'Reference2IMG' });
+    if (feature === 'img2img' || feature === 'vid2vid') {
+      if (feature === 'img2img') img2imgCount += 1;
+      else vid2vidCount += 1;
+      checks.push({ feature, label: (family || 'unknown') + ' ' + feature.toUpperCase() });
     }
     if (feature !== 'inpainting') continue;
     inpaintCount += 1;
@@ -112,16 +101,15 @@ for (const fileName of files) {
     const defaults = pipeline.defaults && typeof pipeline.defaults === 'object' && !Array.isArray(pipeline.defaults)
       ? pipeline.defaults as UmbraUiPipelineDefaults
       : undefined;
-    for (const issue of listUmbraUiInpaintPipelineGraphIssues(graph, {
-      modelSources,
-      inpaintAdapter: adapter,
-      defaults,
-    })) {
-      failures.push(`${fileName}: ${family || 'unknown'} inpainting: ${issue}`);
-    }
+    checks.push({ feature, inpaintAdapter: adapter, defaults, label: (family || 'unknown') + ' inpainting' });
+  }
+  const diagnostics = await listUmbraUiPipelineGraphIssues(graph, checks);
+  for (const [i, check] of checks.entries()) {
+    for (const issue of diagnostics[i]) failures.push(`${fileName}: ${check.label}: ${issue}`);
   }
 }
 
+await drainBloodSessions();
 if (failures.length > 0) {
   console.error(`Umbra UI pipeline audit failed with ${failures.length} issue(s):`);
   for (const failure of failures) console.error(`- ${failure}`);

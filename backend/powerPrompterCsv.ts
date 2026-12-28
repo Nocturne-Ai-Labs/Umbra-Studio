@@ -1,3 +1,6 @@
+import { join } from 'node:path';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { closeBloodLane, runBlood } from './native/BloodSession';
 import {
   classifyDanbooruTag,
   hasExplicitDanbooruClassifier,
@@ -21,158 +24,126 @@ export interface PowerPrompterCsvItem {
   type: PowerPrompterCsvItemType;
 }
 
-export function parseCsvRows(content: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = '';
-  let quoted = false;
+interface CsvPage {
+  done: boolean;
+  rows: string[][];
+  items: {
+    tag: string;
+    character: boolean;
+    category: string;
+    count: number;
+    classifiers: string;
+    extra?: string;
+    displayTag?: string;
+    searchAliases?: string;
+  }[];
+}
 
-  for (let index = 0; index < content.length; index += 1) {
-    const char = content[index];
-    if (quoted) {
-      if (char === '"' && content[index + 1] === '"') {
-        cell += '"';
-        index += 1;
-      } else if (char === '"') {
-        quoted = false;
-      } else {
-        cell += char;
-      }
-      continue;
-    }
+// Each concurrent load owns a scanner. Never reuse a partially consumed page
+// after an error or let another consumer switch the file under its cursor.
+class CsvScanner {
+  readonly lane = crypto.randomUUID();
 
-    if (char === '"') {
-      quoted = true;
-    } else if (char === ',') {
-      row.push(cell.trim());
-      cell = '';
-    } else if (char === '\n' || char === '\r') {
-      if (char === '\r' && content[index + 1] === '\n') index += 1;
-      row.push(cell.trim());
-      if (row.some((value) => value.length > 0)) rows.push(row);
-      row = [];
-      cell = '';
-    } else {
-      cell += char;
+  request<T>(request: object) {
+    return runBlood<T>('tag-csv', request, { lane: this.lane, keepAlive: true, timeoutMs: 120_000 });
+  }
+
+  async *pages(path: string, mode: 'preview' | PowerPrompterCsvItemType) {
+    let page = await this.request<CsvPage>({ action: 'open', path, mode });
+    while (true) {
+      yield page;
+      if (page.done) return;
+      page = await this.request<CsvPage>({ action: 'next' });
     }
   }
-
-  row.push(cell.trim());
-  if (row.some((value) => value.length > 0)) rows.push(row);
-  if (rows[0]?.[0]) rows[0][0] = rows[0][0].replace(/^\uFEFF/, '');
-  return rows;
 }
 
-function getSourceId(type: PowerPrompterCsvItemType, fileName: string): string {
-  return `${type}:${String(fileName || '').trim()}`;
-}
-
-function getHeaderIndex(headers: string[], ...names: string[]): number {
-  for (const name of names) {
-    const index = headers.indexOf(name);
-    if (index >= 0) return index;
+export async function withCsvScanner<T>(read: (scanner: CsvScanner) => Promise<T>) {
+  const scanner = new CsvScanner();
+  try {
+    return await read(scanner);
+  } finally {
+    await closeBloodLane('tag-csv', scanner.lane);
   }
-  return -1;
 }
 
-function readCell(row: string[], index: number): string {
-  return index >= 0 ? String(row[index] || '').trim() : '';
-}
-
-export function parsePowerPrompterCsv(
-  content: string,
-  type: PowerPrompterCsvItemType,
-  fileName: string,
-): PowerPrompterCsvItem[] {
-  const rows = parseCsvRows(content);
-  if (rows.length === 0) return [];
-
-  const expectedHeader = type === 'tag' ? 'tag' : 'character';
-  const headers = rows[0].map((value) => value.trim().toLowerCase());
-  const combined = headers.includes('tag') && headers.includes('type') && headers.includes('attributes');
-  const hasHeader = combined || headers.includes(expectedHeader);
-  const dataRows = hasHeader ? rows.slice(1) : rows;
-  const sourceId = getSourceId(type, fileName);
-
-  if (!hasHeader) {
-    return dataRows.flatMap<PowerPrompterCsvItem>((row) => {
-      const tag = readCell(row, 0);
-      if (!tag) return [];
-      if (type === 'tag') {
-        const category = Number.parseInt(readCell(row, 1), 10) || 0;
-        const classifiers = classifyDanbooruTag(tag, category);
-        return [{
-          tag,
-          category,
-          classifiers,
-          explicit: hasExplicitDanbooruClassifier(classifiers),
-          source: fileName,
-          sourceId,
-          type,
-        }];
+// Blood sorts by descending count and original index. Break ties with the
+// platform's localeCompare. Large headerless catalogs can be one giant tie,
+// so use small stable sorted runs and yield during their merge.
+export async function sortLocaleRuns<T>(browse: T[], compare: (a: T, b: T) => number,
+  sameGroup?: (a: T, b: T) => boolean) {
+  const run = 1024;
+  let yielded = 0;
+  let comparisons = 0;
+  for (let start = 0; start < browse.length;) {
+    let end = start + 1;
+    if (!sameGroup) end = browse.length;
+    else while (end < browse.length && sameGroup(browse[start], browse[end])) {
+      if (++end % 8192 === 0) await yieldTurn();
+    }
+    if (end > start + 1) {
+      for (let offset = start; offset < end; offset += run) {
+        const batch = browse.slice(offset, Math.min(offset + run, end)).sort(compare);
+        for (let i = 0; i < batch.length; i++) browse[offset + i] = batch[i];
+        if (offset + run < end) await yieldTurn();
       }
-      return [{
-        tag,
-        category: 4,
-        classifiers: [],
-        explicit: false,
-        extra: row.slice(1).map((value) => value.trim()).filter(Boolean).join(', '),
-        source: fileName,
-        sourceId,
-        type,
-      }];
-    });
+      for (let size = run; size < end - start; size *= 2) {
+        for (let left = start; left + size < end; left += size * 2) {
+          const mid = left + size;
+          const last = Math.min(left + 2 * size, end);
+          const first = browse.slice(left, mid);
+          let i = 0;
+          let j = mid;
+          for (let at = left; i < first.length; at++) {
+            browse[at] = j === last || compare(first[i], browse[j]) <= 0 ? first[i++] : browse[j++];
+            if (++comparisons % 4096 === 0) await yieldTurn();
+          }
+        }
+      }
+    }
+    start = end;
+    if (end - yielded >= 4096) {
+      await yieldTurn();
+      yielded = end;
+    }
   }
+}
 
-  const tagIndex = getHeaderIndex(headers, combined ? 'tag' : expectedHeader);
-  const typeIndex = getHeaderIndex(headers, 'type');
-  const categoryIndex = getHeaderIndex(headers, 'category');
-  const attributesIndex = getHeaderIndex(headers, 'attributes');
-  const postCountIndex = getHeaderIndex(headers, 'post_count', 'post count', 'postcount', 'count');
-  const displayIndex = getHeaderIndex(headers, 'localized_name', 'localized_character');
-  const aliasesIndex = getHeaderIndex(headers, 'localized_aliases', 'aliases', 'alias');
-  const localizedAttributesIndex = getHeaderIndex(headers, 'localized_attributes');
-  const classifiersIndex = getHeaderIndex(headers, 'classifiers', 'classifier');
+export function listPowerPrompterCsvFiles(path: string) {
+  return runBlood<string[]>('tag-csv', { action: 'list', path }, { lane: 'catalog-list' });
+}
 
-  return dataRows.flatMap((row) => {
-    const itemType: PowerPrompterCsvItemType = combined
-      ? readCell(row, typeIndex) === 'character' ? 'character' : 'tag'
-      : type;
-    const tag = readCell(row, tagIndex);
-    if (!tag) return [];
-    const displayTag = readCell(row, displayIndex);
-    const rawPostCount = readCell(row, postCountIndex);
-    const parsedPostCount = rawPostCount === '' ? null : Number.parseInt(rawPostCount, 10);
-    const category = itemType === 'character'
-      ? 4
-      : Number.parseInt(readCell(row, categoryIndex), 10) || 0;
-    const storedClassifiers = itemType === 'tag'
-      ? parseDanbooruTagClassifiers(readCell(row, classifiersIndex))
-      : [];
-    const classifiers = itemType === 'tag' && storedClassifiers.length === 0
-      ? classifyDanbooruTag(tag, category)
-      : storedClassifiers;
-    const searchAliases = [
-      readCell(row, aliasesIndex),
-      readCell(row, localizedAttributesIndex),
-    ].filter(Boolean).join(', ');
-
-    return [{
-      tag,
-      category,
-      classifiers,
-      explicit: hasExplicitDanbooruClassifier(classifiers),
-      ...(parsedPostCount !== null && Number.isFinite(parsedPostCount) && parsedPostCount >= 0
-        ? { count: parsedPostCount }
-        : {}),
-      ...(itemType === 'character' && readCell(row, attributesIndex)
-        ? { extra: readCell(row, attributesIndex) }
-        : {}),
-      ...(displayTag ? { displayTag } : {}),
-      ...(searchAliases ? { searchAliases } : {}),
-      source: fileName,
-      sourceId,
-      type: itemType,
-    }];
+export async function loadPowerPrompterCatalog(tagsDir: string, charactersDir: string) {
+  const index: PowerPrompterCsvItem[] = [];
+  const browse: PowerPrompterCsvItem[] = [];
+  await withCsvScanner(async scanner => {
+    for (const [dir, mode] of [[tagsDir, 'tag'], [charactersDir, 'character']] as const) {
+      for (const source of await listPowerPrompterCsvFiles(dir)) {
+        const sourceId = mode + ':' + source.trim();
+        for await (const page of scanner.pages(join(dir, source), mode)) {
+          for (const row of page.items) {
+            const category = row.character ? 4 : Number.parseInt(row.category, 10) || 0;
+            let classifiers = row.character ? [] : parseDanbooruTagClassifiers(row.classifiers);
+            if (!row.character && !classifiers.length) classifiers = classifyDanbooruTag(row.tag, category);
+            const item: PowerPrompterCsvItem = {
+              tag: row.tag, category, classifiers, explicit: hasExplicitDanbooruClassifier(classifiers),
+              source, sourceId, type: row.character ? 'character' : 'tag',
+            };
+            if (row.count >= 0) item.count = row.count;
+            if (row.extra !== undefined) item.extra = row.extra;
+            if (row.displayTag) item.displayTag = row.displayTag;
+            if (row.searchAliases) item.searchAliases = row.searchAliases;
+            index.push(item);
+          }
+        }
+      }
+    }
+    while (browse.length < index.length) {
+      const positions = await scanner.request<number[]>({ action: 'browse' });
+      if (!positions.length) throw new Error('Incomplete CSV browse index.');
+      for (const position of positions) browse.push(index[position]);
+    }
   });
+  await sortLocaleRuns(browse, (a, b) => a.tag.localeCompare(b.tag), (a, b) => a.count === b.count);
+  return { index, browse };
 }

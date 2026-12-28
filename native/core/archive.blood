@@ -1,0 +1,176 @@
+namespace umbra
+
+// One manifest per directory lets Studio recheck the physical boundary
+// before descending and keep its platform-specific numeric locale ordering.
+@derive(std.Json)
+priv struct ArchiveRequest {
+    action: str
+    directory: str
+    // Gallery supplies the output stem only for its top-level directory.
+    label: str = ""
+    relative: str = ""
+}
+
+@derive(std.Json)
+priv struct ArchiveEntry {
+    name: str
+    directory: bool
+    size: i64
+    mtimeMs: f64
+    store: bool
+    stamp: str
+}
+
+@derive(std.Json)
+priv struct ArchiveFolder {
+    entries: Vec<ArchiveEntry>
+    mtimeMs: f64
+    files: u64 = 0
+    bytes: i64 = 0
+    skippedLinks: u64 = 0
+}
+
+priv fn archive_digits(value: str, hex: bool) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 48 && c <= 57 || hex && c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn archive_uuid(value: str) -> bool {
+    if value.len() != 36 || value.byte(14) != 52 { return false }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 97 && variant != 98 { return false }
+    for i in 0..36 {
+        let c = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return false }
+        } else if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+// Exclude only Studio's exact staging names. In particular, unrelated .tmp
+// files and non-empty import reservation lookalikes are user data.
+priv fn archive_staged(leaf: str) -> bool {
+    if !leaf.starts_with(".") { return false }
+    let name = std.text.ascii_lower_str(leaf)
+    if name.starts_with(".download-") && name.ends_with(".part") && name.len() == 51 {
+        return archive_uuid(name[10..46])
+    }
+    if !name.ends_with(".tmp") { return false }
+    if (name.starts_with(".import-") || name.starts_with(".source-")) && name.len() == 48 {
+        if archive_uuid(name[8..44]) { return true }
+    }
+    if name.starts_with(".caption-") && name.len() == 49 {
+        if archive_uuid(name[9..45]) { return true }
+    }
+    // .<nonempty stem>.(txt|json).<pid>.<13-digit epoch>.<8 hex>.tmp
+    let parts = std.text.split(name, ".")
+    let n = parts.len()
+    if n < 7 || (n == 7 && parts[1].is_empty()) { return false }
+    if parts[n - 5] != "txt" && parts[n - 5] != "json" { return false }
+    for c in name.chars() {
+        if c == 10 || c == 13 || c == 8232 || c == 8233 { return false }
+    }
+    parts[n - 2].len() == 8 && archive_digits(parts[n - 2], true)
+        && parts[n - 3].len() == 13 && archive_digits(parts[n - 3], false)
+        && archive_digits(parts[n - 4], false)
+}
+
+priv fn archive_extension(name: str) -> str {
+    let at = std.text.rfind(name, ".") ?? { return "" }
+    if at == 0 { return "" }
+    std.text.ascii_lower_str(name[at + 1..name.len()].clone())
+}
+
+priv fn archive_store(ext: str, dataset: bool) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "avif"
+        || ext == "mp4" || ext == "webm" || ext == "gif" || ext == "zip" || ext == "7z"
+        || dataset && (ext == "bz2" || ext == "gz" || ext == "lz" || ext == "lz4" || ext == "xz" || ext == "zst" || ext == "rar")
+}
+
+priv fn archive_previous(name: str, label: str) -> bool {
+    if label.is_empty() || !name.starts_with(label) { return false }
+    let tail = std.text.ascii_lower_str(name[label.len()..name.len()].clone())
+    if tail == ".zip" { return true }
+    tail.len() >= 8 && tail.starts_with(" (") && tail.ends_with(").zip")
+        && archive_digits(tail[2..tail.len() - 5], false)
+}
+
+priv fn archive_command(input: str) -> str needs { std.sys.Fs, FsInfo } {
+    let req = std.json.decode<ArchiveRequest>(input) ?? { return failure("request", "Invalid archive request.") }
+    let dataset = req.action == "dataset"
+    let listing = req.action == "list"
+    if (!dataset && !listing && req.action != "gallery") || !std.path.is_abs_in(std.path.host_flavor(), req.directory) {
+        return failure("request", "Invalid archive folder or operation.")
+    }
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    if FsInfo.info(req.directory, mut fields) != 2 { return failure("io", "Archive folder changed or is unavailable.") }
+    if dataset && !portable_directory_safe(req.directory) { return failure("conflict", "Archive folder changed.") }
+    let children = std.sys.Fs.list(req.directory) ?? { return failure("io", "Could not read archive folder.") }
+    let result = ArchiveFolder { entries: [], mtimeMs: fs_milliseconds(fields[3]) }
+    for child in children {
+        let name = child.name
+        if listing {
+            if child.kind != .File || archive_extension(name) != "zip" { continue }
+        } else if !dataset {
+            if name.starts_with(".umbra-archive-") && name.ends_with(".partial") { continue }
+            if child.kind == .File && archive_previous(name, req.label) { continue }
+        } else if child.kind == .File && archive_staged(name) { continue }
+        if child.kind == .Symlink { result.skippedLinks += 1; continue }
+        if child.kind != .File && child.kind != .Dir { continue }
+        let reservation = dataset && child.kind == .File && name.len() > 13 && name.starts_with(".import-")
+            && name.ends_with(".lock") && !name.contains("\\")
+        let path = std.path.join(req.directory, name)
+        let status = FsInfo.info(path, mut fields)
+        if status == 0 && (listing || reservation) { continue }
+        if status != (if child.kind == .Dir { 2 } else { 1 }) {
+            return failure("io", "Archive source changed or could not be inspected: $name")
+        }
+        let directory = status == 2
+        let size = if directory { 0 } else { fields[0] }
+        if reservation && size == 0 { continue }
+        if dataset && size > 4294967295 {
+            let relative = if req.relative.is_empty() { name.clone() } else { "${req.relative}/$name" }
+            return failure("large", "Dataset file exceeds the portable ZIP limit: $relative")
+        }
+        // Bind the identity to this scan, before JS sorts or descends.
+        // Keep FsInfo's Win32 reparse filter and reservation handling.
+        let stamp = ""
+        if dataset {
+            if !file_task_target(path, std.path.host_flavor()) { return failure("request", "Invalid dataset archive manifest.") }
+            let changed = failure("conflict", "Source changed while packing: $name")
+            let info = std.sys.Fs.lstat(path) ?? { return changed }
+            if (directory && info.kind != .Dir) || (!directory && (info.kind != .File
+                    || info.len != size.to_u64() || info.modified.ns != fields[3])) { return changed }
+            stamp = dataset_zip_stamp(info)
+        }
+        if !directory {
+            result.files += 1
+            result.bytes += size
+        }
+        result.entries.push(ArchiveEntry { name: name.clone(), directory: directory, size: size,
+            mtimeMs: fs_milliseconds(fields[3]), stamp: move stamp, store: directory || archive_store(archive_extension(name), dataset) })
+    }
+    std.json.encode(result)
+}
+
+test "archive staging exclusions only match exact names" {
+    assert archive_staged(".import-12345678-1234-4ffe-B789-0123456789aB.tmp")
+    assert archive_staged(".source-12345678-1234-4ffe-a789-0123456789ab.tmp")
+    assert archive_staged(".caption-12345678-1234-4ffe-8789-0123456789ab.tmp")
+    assert archive_staged(".download-12345678-1234-4ffe-9789-0123456789ab.part")
+    assert !archive_staged(".import-12345678-1234-3ffe-B789-0123456789aB.tmp")
+    assert !archive_staged(".source-12345678-1234-4ffe-c789-0123456789ab.tmp")
+    assert archive_staged(".é›ª.one.json.123.1234567890123.12ABcd34.tmp")
+    assert !archive_staged("..txt.123.1234567890123.12ABcd34.tmp")
+    assert !archive_staged(".x.txt.123.123456789012.12ABcd34.tmp")
+    assert archive_previous("é›ª (201).ZIP", "é›ª")
+    assert !archive_previous("é›ª (x).zip", "é›ª")
+    assert !archive_previous("é›ª.zip", "")
+    assert archive_extension(".zip") == ""
+    assert archive_store("zst", true) && !archive_store("zst", false)
+}

@@ -1,0 +1,380 @@
+namespace umbra
+
+// The project and its media index travel with the user's portable tree.
+// Only the two server-owned fields are generated here. Leave draft extensions,
+// prompts and numeric literals exactly as serialized by the editor.
+priv const VIDEO_MAX_BYTES: u64 = 16777216
+
+@derive(std.Json)
+priv struct VideoOutput { path: str, name: str, type: str }
+
+@derive(std.Json)
+priv struct VideoLedger { captures: Vec<str>, outputs: Vec<VideoOutput> }
+
+@derive(std.Json)
+priv struct VideoRequest {
+    directory: str
+    action: str
+    id: str = ""
+    revision: u64 = 0
+    captureId: str = ""
+    outputs: Vec<VideoOutput> = []
+}
+
+@derive(std.Json)
+priv struct VideoReference {
+    id: str
+    kind: str
+    filename: str
+    name: std.json.Value = .Null
+    prompt: str
+    startSeconds: f64
+    durationSeconds: f64
+}
+
+@derive(std.Json)
+priv struct VideoDraft {
+    prompt: str
+    seed: str
+    mode: str
+    width: f64
+    height: f64
+    durationSeconds: f64
+    frameRate: f64
+    values: std.json.Value
+    references: Vec<VideoReference>
+}
+
+@derive(std.Json)
+priv struct VideoShot {
+    id: str
+    name: str
+    workflowId: str
+    lastJobId: std.FieldPatch<str> = .Unchanged
+    draft: VideoDraft
+}
+
+@derive(std.Json)
+priv struct VideoDocument {
+    id: str
+    name: str
+    version: f64
+    revision: f64
+    updatedAt: f64
+    overallPrompt: str
+    activeShotId: str
+    media: Vec<VideoReference>
+    shots: Vec<VideoShot>
+}
+
+@derive(std.Json)
+priv struct VideoSummary { id: str, name: str, revision: u64, updatedAt: f64, shotCount: u64 }
+
+priv fn video_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for c in id.chars() {
+        if !(c == 45 || c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn video_capture(raw: str) -> bool {
+    let prefix = "official-dasiwa-"
+    if raw.len() >= 200 || raw.len() < prefix.len() + 38 { return false }
+    let id = std.text.ascii_lower_str(raw)
+    let dash = id.len() - 37
+    if !id.starts_with(prefix) || id.byte(dash) != 45 || id.byte(dash + 9) != 45 { return false }
+    for i in prefix.len()..id.len() {
+        let c = id.byte(i)
+        if c >= 48 && c <= 57 || c >= 97 && c <= 102 { continue }
+        if i < dash && c >= 103 && c <= 122 { continue }
+        if c == 45 && (i <= dash || i >= dash + 9) { continue }
+        return false
+    }
+    true
+}
+
+priv fn video_reference(ref: VideoReference) -> bool {
+    if !video_id(ref.id) || !(ref.kind == "image" || ref.kind == "video" || ref.kind == "audio")
+        || ref.startSeconds < 0.0 || ref.durationSeconds <= 0.0 || !preset_fits(ref.prompt, 50000)
+        || ref.filename.is_empty() || !preset_fits(ref.filename, 1024)
+        || ref.filename.starts_with("/") || ref.filename.starts_with("\\") { return false }
+    for c in ref.filename.chars() { if c < 32 || c == 58 { return false } }
+    for part in ref.filename.replace("\\", "/").split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+// Match shared/umbra-ui/videoStudioProject.ts even when reading an older
+// file for a summary, a capture or a compare-and-swap.
+priv fn video_validate(doc: VideoDocument, id: str) -> str {
+    if doc.id != id { return "Project identity mismatch." }
+    let named = for c in doc.name.chars() { if c != 65279 && (c == 133 || !std.text.is_whitespace(c)) { break true } } else { false }
+    if doc.version != 1.0 || !named || !preset_fits(doc.name, 200) || doc.revision < 0.0
+        || doc.revision > 9007199254740991.0 || doc.revision != std.f64.floor(doc.revision)
+        || !preset_fits(doc.overallPrompt, 50000) || doc.shots.is_empty() || doc.shots.len() > 1000
+        || doc.media.len() > 2000 { return "Invalid Video Studio project." }
+    let ids: Set<str> = Set.new()
+    for shot in doc.shots {
+        let bad = "Invalid project shot."
+        if !video_id(shot.id) || ids.contains(shot.id) || !preset_fits(shot.name, 200)
+            || !(shot.workflowId == "h3-26" || shot.workflowId == "h3-vsa" || shot.workflowId == "ltx23-50") { return bad }
+        ids.insert(shot.id.clone())
+        if shot.lastJobId is .Clear { return bad }
+        if shot.lastJobId is .Set(job) {
+            if job.is_empty() || job.len() > 200 { return bad }
+            for c in job.chars() {
+                if !(c == 45 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) { return bad }
+            }
+        }
+        let draft = shot.draft
+        let invalid = "Invalid shot settings."
+        if !preset_fits(draft.prompt, 50000) || !preset_fits(draft.seed, 40) || !preset_fits(draft.mode, 40)
+            || draft.width <= 0.0 || draft.height <= 0.0 || draft.durationSeconds <= 0.0
+            || draft.frameRate <= 0.0 || draft.references.len() > 128 { return invalid }
+        let .Object { values, .. } = draft.values else { return invalid }
+        for i in 0..values.len() {
+            let v = values.get(i)
+            if !v.is_str() && !v.is_bool() && v.as_f64() is .None { return invalid }
+        }
+        for ref in draft.references { if !video_reference(ref) { return "Invalid project media." } }
+    }
+    if !ids.contains(doc.activeShotId) { return "The selected shot is missing." }
+    let media: Set<str> = Set.new()
+    for item in doc.media {
+        if !video_reference(item) { return "Invalid project media." }
+        let invalid = "Invalid project media identity."
+        let .Some(name) = item.name.as_str_view() else { return invalid }
+        if media.contains(item.id) || !preset_fits(name, 1024) { return invalid }
+        media.insert(item.id.clone())
+    }
+    ""
+}
+
+priv fn video_document(raw: [u8], id: str) -> Option<VideoDocument> {
+    let doc = std.json.decode_bytes<VideoDocument>(raw) ?? { return .None }
+    if !video_validate(doc, id).is_empty() { return .None }
+    .Some(move doc)
+}
+
+priv fn video_file(directory: str, id: str, suffix: str) -> str {
+    std.path.join(directory, "$id$suffix")
+}
+
+priv fn video_list(directory: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let list: Vec<VideoSummary> = []
+    for entry in std.sys.Fs.list(directory)? {
+        let id = std.text.strip_suffix(entry.name, ".json") ?? { continue }
+        if !video_id(id) { continue }
+        let path = std.path.join(directory, entry.name)
+        let invalid = failure("request", "Invalid project file.")
+        if !portable_leaf(path) { return invalid }
+        if !std.sys.Fs.exists(path)? { continue }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, VIDEO_MAX_BYTES) ?? { return invalid }
+        let doc = video_document(raw, id) ?? { return invalid }
+        list.push(VideoSummary { id: id.clone(), name: doc.name.clone(), revision: doc.revision.to_u64(),
+            updatedAt: doc.updatedAt, shotCount: doc.shots.len() })
+    }
+    list.sort_by { a, b =>
+        if a.updatedAt > b.updatedAt { .Less } else if a.updatedAt < b.updatedAt { .Greater } else { a.id.cmp(b.id) }
+    }
+    std.json.encode(list)
+}
+
+priv fn video_save(req: VideoRequest, path: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid Video Studio project.")
+    let raw = (std.json.Cursor.new(input).field("project") ?? { return invalid }).raw() ?? { return invalid }
+    if raw.len() < 3 || raw[0] != 123 || req.revision >= 9007199254740991 { return invalid }
+    let prefix = std.text.from_utf8_slice(raw[0..raw.len() - 1]) ?? { return invalid }
+    let guard = portable_lock(path)? ?? { return failure("busy", "Video project is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(req.directory) || !portable_leaf(path) { return invalid }
+    let current = 0u64
+    if std.sys.Fs.exists(path)? {
+        let saved = std.sys.Fs.read_regular_bounded_nofollow(path, VIDEO_MAX_BYTES) ?? { return invalid }
+        let old = video_document(saved, req.id) ?? { return invalid }
+        current = old.revision.to_u64()
+    }
+    if current != req.revision {
+        return failure("conflict", "This project changed in another window. Reopen it before saving.")
+    }
+    let revision = current + 1
+    let stamp = std.sys.Clock.wall().ns.to_u64() / 1000000
+    let data = "$prefix,\"revision\":$revision,\"updatedAt\":$stamp}"
+    if data.len() > VIDEO_MAX_BYTES { return failure("request", "Project exceeds the 16 MB limit.") }
+    let doc = video_document(data, req.id) ?? { return invalid }
+    if doc.revision != revision.to_f64() || doc.updatedAt != stamp.to_f64() { return invalid }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    "{\"revision\":$revision,\"updatedAt\":$stamp}"
+}
+
+priv fn video_ledger(path: str) -> Option<VideoLedger> needs { std.sys.Fs } {
+    if !portable_leaf(path) { return .None }
+    if !(std.sys.Fs.exists(path) ?? { return .None }) { return .Some(VideoLedger { captures: [], outputs: [] }) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, VIDEO_MAX_BYTES) ?? { return .None }
+    let data = std.json.decode_bytes<VideoLedger>(bytes) ?? { return .None }
+    for id in data.captures { if !video_capture(id) { return .None } }
+    .Some(move data)
+}
+
+priv fn video_merge(mut index: Map<str, u64>, mut result: Vec<VideoOutput>, values: Vec<VideoOutput>) {
+    for output in values {
+        if (try index.get(output.path)) is .Ok(i) { result[i] = output.clone() }
+        else {
+            index.insert(output.path.clone(), result.len())
+            result.push(output.clone())
+        }
+    }
+}
+
+priv fn video_update(req: VideoRequest, path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let guard = portable_lock(path)? ?? { return failure("busy", "Project media index is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    let invalid = failure("request", "Invalid project media index.")
+    if !portable_directory_safe(req.directory) { return invalid }
+    let data = video_ledger(path) ?? { return invalid }
+    if req.action == "capture" {
+        if data.captures.contains(req.captureId) { return "true" }
+        data.captures.push(req.captureId.clone())
+    } else {
+        if !data.captures.contains(req.captureId) { return "true" }
+        let index: Map<str, u64> = Map.new()
+        let result: Vec<VideoOutput> = []
+        video_merge(mut index, mut result, data.outputs)
+        video_merge(mut index, mut result, req.outputs)
+        data.outputs = move result
+    }
+    let serialized = std.json.encode(data)
+    if serialized.len() > VIDEO_MAX_BYTES { return failure("request", "Project media index exceeds the 16 MB limit.") }
+    std.sys.Fs.write_durable(path, serialized, .Stable)?
+    "true"
+}
+
+priv fn video_outputs(req: VideoRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !video_capture(req.captureId) || req.outputs.is_empty() { return "true" }
+    for entry in std.sys.Fs.list(req.directory)? {
+        let id = std.text.strip_suffix(entry.name, ".media.json") ?? { continue }
+        if !video_id(id) { continue }
+        let path = std.path.join(req.directory, entry.name)
+        let data = video_ledger(path) ?? { return failure("request", "Invalid project media index.") }
+        if !data.captures.contains(req.captureId) { continue }
+        // Re-read matching ledgers under lock so parallel completions merge.
+        let reply = video_update(req, path)?
+        if reply != "true" { return move reply }
+    }
+    "true"
+}
+
+priv fn video_run(req: VideoRequest, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let directory = req.directory
+    if !std.path.OsPath.from_str(directory).is_absolute() || !directory.ends_with("/UmbraUI/VideoStudioProjects")
+        || directory.contains("\\") || directory.contains("/../") || directory.contains("\0")
+        || !portable_directory(directory)? { return failure("request", "Redirected project folders are not supported.") }
+    if req.action == "list" { return video_list(directory)? }
+    if req.action == "outputs" { return video_outputs(req)? }
+    if !video_id(req.id) { return failure("request", "Invalid project id.") }
+    let path = video_file(directory, req.id, ".json")
+    if req.action == "save" { return video_save(req, path, input)? }
+    let invalid = failure("request", "Invalid project file.")
+    if !portable_leaf(path) { return invalid }
+    if !std.sys.Fs.exists(path)? {
+        if req.action == "read" { return "null" }
+        if req.action == "capture" { return failure("request", "Invalid project capture.") }
+        return failure("request", "Project not found.")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, VIDEO_MAX_BYTES) ?? { return invalid }
+    let doc = std.json.decode_bytes<VideoDocument>(raw) ?? { return invalid }
+    let problem = video_validate(doc, req.id)
+    if !problem.is_empty() { return failure("request", problem) }
+    if req.action == "read" {
+        let text = raw.to_str() ?? { return invalid }
+        return "{\"project\":$text}"
+    }
+    let ledger = video_file(directory, req.id, ".media.json")
+    if req.action == "capture" {
+        if !video_capture(req.captureId) { return failure("request", "Invalid project capture.") }
+        return video_update(req, ledger)?
+    }
+    if req.action == "media" { return video_inventory(directory, doc, ledger) }
+    failure("request", "Unknown project operation.")
+}
+
+priv fn video_projects_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<VideoRequest>(input) ?? { return failure("request", "Invalid Video Studio request.") }
+    video_run(req, input) ?? failure("io", "Could not access Video Studio projects.")
+}
+
+
+@derive(std.Json)
+priv struct VideoInput { name: str, filename: str, type: str, path: str, shots: Vec<str> }
+
+@derive(std.Json)
+priv struct VideoInventory { inputs: Vec<VideoInput>, outputs: Vec<VideoOutput> }
+
+// Keep the path the editor knows, but check a physical file's containment
+// after expanding both the root and any symlinks inside it.
+priv fn video_existing(root: str, resolved: str, name: str, staged: bool = false) -> Option<str> needs { std.sys.Fs } {
+    if resolved.is_empty() || name.contains("\0") { return .None }
+    let flavor = std.path.host_flavor()
+    let path = std.path.normalize_in(flavor, std.path.join_in(flavor, root, name))
+    if !std.path.OsPath.from_str(path).is_absolute() { return .None }
+    let target = std.sys.Fs.resolve(path) ?? { return .None }
+    let rel = std.path.relative_in(flavor, resolved, target)
+    // Director staging rejects either parent separator even on Unix.
+    if rel.is_empty() || rel == ".." || rel.starts_with("../") || ((staged || flavor == .Windows) && rel.starts_with("..\\"))
+        || std.path.OsPath.from_str(rel).is_absolute() { return .None }
+    let stat = std.sys.Fs.lstat(target) ?? { return .None }
+    if stat.kind != .File { return .None }
+    .Some(move path)
+}
+
+priv fn video_source(mut index: Map<str, u64>, mut inputs: Vec<VideoInput>, ref: VideoReference, tray: bool) -> u64 {
+    let name = if tray { ref.name.as_str() ?? ref.filename.clone() } else { ref.filename.clone() }
+    if (try index.get(ref.filename)) is .Ok(i) {
+        if tray {
+            inputs[i].name = move name
+            inputs[i].type = ref.kind.clone()
+        }
+        return i
+    }
+    let i = inputs.len()
+    index.insert(ref.filename.clone(), i)
+    inputs.push(VideoInput { name: move name, filename: ref.filename.clone(), type: ref.kind.clone(), path: "", shots: [] })
+    i
+}
+
+priv fn video_inventory(directory: str, doc: VideoDocument, ledger: str) -> str needs { std.sys.Fs } {
+    let data = video_ledger(ledger) ?? { return failure("request", "Invalid project media index.") }
+    let runtime = directory[0..directory.len() - "/UmbraUI/VideoStudioProjects".len()].clone()
+    let root = std.path.parent(runtime) ?? { return failure("request", "Invalid project directory.") }
+    let input_root = std.path.join(root, "Tools/ComfyUI/input")
+    let input_base = std.sys.Fs.resolve(input_root) ?? ""
+    let output_base = std.sys.Fs.resolve(root) ?? ""
+    let index: Map<str, u64> = Map.new()
+    let sources: Vec<VideoInput> = []
+    for item in doc.media { video_source(mut index, mut sources, item, true) }
+    for shot in doc.shots {
+        let used: Set<u64> = Set.new()
+        for ref in shot.draft.references {
+            let i = video_source(mut index, mut sources, ref, false)
+            if used.contains(i) { continue }
+            used.insert(i)
+            sources[i].shots.push(shot.name.clone())
+        }
+    }
+    let inventory = VideoInventory { inputs: [], outputs: [] }
+    for item in sources {
+        if video_existing(input_root, input_base, item.filename) is .Some(path) {
+            let next = item.clone()
+            next.path = move path
+            inventory.inputs.push(move next)
+        }
+    }
+    for output in data.outputs {
+        if video_existing(root, output_base, output.path) is .Some(path) {
+            inventory.outputs.push(VideoOutput { path: move path, name: output.name.clone(), type: output.type.clone() })
+        }
+    }
+    std.json.encode(inventory)
+}

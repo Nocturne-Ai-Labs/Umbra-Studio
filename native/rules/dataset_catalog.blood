@@ -1,0 +1,89 @@
+namespace rules
+
+// Concept folder syntax is intentionally different in two places. Routing
+// (mode 2) recognizes a numbered directory even with zero/oversize repeats.
+// Catalog mode 0 skips invalid nested repeats. Mode 1 falls back to a single
+// repeat for a flat dataset while retaining any parsed label and reg prefix.
+// Return the original UTF-16 label offset with bit 16 indicating reg_.
+@export("datasetFolder")
+pub fn dataset_folder(name: [u16], mode: u32, mut repeats: [f64]) -> u32 {
+    if repeats.len() != 1 || name.len() > 65535 { return 0 }
+    repeats[0] = 1.0
+    let value = 0.0
+    let i = 0u64
+    while i < name.len() && name[i] >= 48 && name[i] <= 57 {
+        if value <= MAX_SAFE { value = value * 10.0 + (name[i]-48).to_f64() }
+        i += 1
+    }
+    if i == 0 || i+1 >= name.len() || name[i] != 95 { return 0 }
+    i += 1
+    for j in i..name.len() {
+        let c = name[j]
+        if mode == 2 {
+            if c == 47 || c == 92 { return 0 }
+        } else if c == 10 || c == 13 || c == 8232 || c == 8233 { return 0 }
+    }
+    if mode == 2 { return 1 }
+    if value >= 1.0 && value <= MAX_SAFE { repeats[0] = value }
+    else if mode == 0 { return 0 }
+    // "1_reg_" is a literal label: the optional prefix needs a suffix.
+    if i+4 < name.len() && name[i] == 114 && name[i+1] == 101 && name[i+2] == 103 && name[i+3] == 95 {
+        return (i+4).to_u32() | 65536
+    }
+    i.to_u32()
+}
+
+// Match either one extension or the last five UTF-16 units of a filename.
+// Keep the original case and spelling on disk, including .jpeg vs .jpg.
+priv fn local_image_format(name: [u16]) -> i32 {
+    if dataset_suffix(name,".jpg") { return 1 }
+    if dataset_suffix(name,".png") { return 2 }
+    if dataset_suffix(name,".webp") { return 3 }
+    if dataset_suffix(name,".gif") { return 4 }
+    if dataset_suffix(name,".bmp") { return 5 }
+    if dataset_suffix(name,".avif") { return 6 }
+    if dataset_suffix(name,".jpeg") { return 7 }
+    0
+}
+
+// The host marks directories, links and other non-files with zeroes. A
+// compact index vector preserves enumeration order and avoids per-file IPC.
+@export("datasetFiles")
+pub fn dataset_files(mut units: [u16]) -> u32 {
+    if units.len() % 5 != 0 || units.len() > 10240 { return 0 }
+    let count = 0u64
+    for i in 0..units.len()/5 {
+        if local_image_format(units[i*5..i*5+5]) != 0 {
+            units[count] = i.to_u16()
+            count += 1
+        }
+    }
+    count.to_u32()
+}
+
+// 1 root concept, 2 nested concepts, 3 mixed. Empty roots remain editable.
+@export("datasetLayout")
+pub fn dataset_layout(images: u32, nested: u32) -> u32 {
+    if nested == 0 { 1 } else if images == 0 { 2 } else { 3 }
+}
+
+// Phase 0 extension only. Phase 1 admission before reading file bytes.
+// Phase 2 decoder confirmation before any destination is created.
+@export("datasetSource")
+pub fn dataset_source(extension: [u16], phase: u32, regular: u32, size: f64, detected: i32) -> i32 {
+    if extension.len() < 4 || extension.len() > 5 || extension[0] != 46 { return 0 }
+    let format = local_image_format(extension)
+    if format == 0 || (extension.len() == 5 && format != 3 && format != 6 && format != 7) { return 0 }
+    if phase > 0 && (regular == 0 || !(size > 0.0 && size <= 268435456.0)) { return -1 }
+    if phase == 2 && format != detected && !(format == 7 && detected == 1) { return -2 }
+    format
+}
+
+// Repair provenance is optional. Only accept an authorized regular file,
+// and preserve its original text only for a matching image and allowed URL.
+@export("datasetRepair")
+pub fn dataset_repair(regular: u32, size: f64, authorized: u32, parsed: u32, digest: u32, allowed: u32) -> u32 {
+    if regular == 0 || authorized == 0 || !(size > 0.0 && size <= 65536.0) { return 0 }
+    if parsed == 0 { return 1 }
+    if digest != 0 && allowed != 0 { 2 } else { 0 }
+}

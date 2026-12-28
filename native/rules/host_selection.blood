@@ -1,0 +1,218 @@
+namespace rules
+
+// Platforms: Windows, macOS, Unix. Modes: folder, images, videos,
+// mixed media, open a directory, reveal a file. Only the host touches
+// the filesystem, executes a command or issues a preview capability.
+@export("hostSelectionStep")
+pub fn host_selection_step(event: u32, platform: u32, mode: u32, flags: u32, code: f64) -> u32 {
+    if event == 0 {
+        // Default, requested directory, or parent of an existing media path.
+        if flags & 1 == 0 { return 0 }
+        if flags & 2 != 0 { return 1 }
+        return if mode == 0 { 0 } else { 2 }
+    }
+    if event == 1 {
+        // A missing kdialog may fall back to Zenity. Never open another
+        // dialog on cancel, a non-zero exit, or a stream read failure.
+        if flags & 4 != 0 { return 0 }
+        if flags & 1 != 0 {
+            if platform == 2 && flags & 8 == 0 { return 2 }
+            return 3
+        }
+        if code == 0.0 { return 1 }
+        if code == 1.0 && (platform == 2 || (platform == 1 && flags & 2 != 0)) { return 0 }
+        return 3
+    }
+    if event == 2 {
+        // Only a successful first reveal can report a highlight. Explorer
+        // accepts non-negative acknowledgments. "open -R" has no retry.
+        let reveal = mode == 5 && flags & 8 == 0
+        if flags & 1 == 0 && (code == 0.0 || (platform == 0 && code >= 0.0)) {
+            return if reveal { 4 } else { 1 }
+        }
+        if reveal && platform != 1 { return 2 }
+        return 0
+    }
+    if event == 3 { return 8 } // maximum simultaneous file probes
+    if event == 4 { return 120 } // title, UTF-16 units
+    if event == 5 { return 2000 } // diagnostic, UTF-16 units
+    0
+}
+
+// Only these trusted templates are split into argv. Replacement values
+// are never reparsed as templates or interpreted as part of a script.
+@export("hostSelectionCommand")
+pub fn host_selection_command(mut out: [u8], platform: u32, mode: u32, retry: u32) -> u32 {
+    if mode > 5 || platform > 2 || retry > 1 { return 0 }
+    let end: u64 = 0
+    if mode <= 3 {
+        if retry != 0 {
+            if platform != 2 { return 0 }
+            if mode == 0 { end = terminal_part(mut out,0,"zenity|--file-selection|--directory|@prompt|@location") }
+            else { end = terminal_part(mut out,0,"zenity|--file-selection|--multiple|--separator=\n|@prompt|@location") }
+        } else if platform == 0 {
+            end = terminal_part(mut out,0,"powershell.exe|-NoProfile|-STA|-WindowStyle|Hidden|-Command|@script")
+        } else if platform == 1 {
+            end = terminal_part(mut out,0,"osascript|-e|@script")
+        } else if mode == 0 {
+            end = terminal_part(mut out,0,"kdialog|--getexistingdirectory|@path|--title|@title")
+        } else {
+            end = terminal_part(mut out,0,"kdialog|--getopenfilename|@path|*|--multiple|--separate-output|--title|@title")
+        }
+    } else if retry != 0 && (mode != 5 || platform == 1) { return 0 }
+    else if mode == 4 || retry != 0 {
+        if platform == 0 { end = terminal_part(mut out,0,"explorer.exe|@winFolder") }
+        else if platform == 1 { end = terminal_part(mut out,0,"open|@path") }
+        else { end = terminal_part(mut out,0,"xdg-open|@folder") }
+    } else if platform == 0 { end = terminal_part(mut out,0,"explorer.exe|/select,|@winFile") }
+    else if platform == 1 { end = terminal_part(mut out,0,"open|-R|@path") }
+    else {
+        end = terminal_part(mut out,0,"dbus-send|--session|--dest=org.freedesktop.FileManager1|--type=method_call|--print-reply|/org/freedesktop/FileManager1|org.freedesktop.FileManager1.ShowItems|@uri|string:")
+    }
+    if end > out.len() { return 0 }
+    end.to_u32()
+}
+
+priv fn selection_sources(kind: u32) -> str {
+    if kind == 1 { return ".avif .bmp .jpeg .jpg .png .tif .tiff .webp" }
+    ".avi .m4v .mkv .mov .mp4 .webm .wmv"
+}
+
+@export("hostSelectionField")
+pub fn host_selection_field(mut out: [u8], mode: u32, field: u32) -> u32 {
+    if mode == 0 || mode > 3 { return 0 }
+    let len: u64 = 0
+    if field == 0 {
+        if mode == 1 { len = terminal_part(mut out,0,"Select Images") }
+        else if mode == 2 { len = terminal_part(mut out,0,"Select Videos") }
+        else { len = terminal_part(mut out,0,"Select Images or Videos") }
+    } else if field == 1 {
+        // Windows also displays GIFs. The source admission list is stricter.
+        if mode == 1 {
+            len = terminal_part(mut out,0,"Images|*.avif;*.bmp;*.gif;*.jpeg;*.jpg;*.png;*.tif;*.tiff;*.webp|All files|*.*")
+        } else if mode == 2 {
+            len = terminal_part(mut out,0,"Videos|*.avi;*.m4v;*.mkv;*.mov;*.mp4;*.webm;*.wmv|All files|*.*")
+        } else {
+            len = terminal_part(mut out,0,"Images and videos|*.avif;*.avi;*.bmp;*.gif;*.jpeg;*.jpg;*.m4v;*.mkv;*.mov;*.mp4;*.png;*.tif;*.tiff;*.webm;*.webp;*.wmv|All files|*.*")
+        }
+    } else if field == 2 && mode != 3 {
+        len = terminal_part(mut out,0,selection_sources(mode))
+    }
+    if len > out.len() { return 0 }
+    len.to_u32()
+}
+
+priv fn selection_member(value: [u16], choices: str) -> bool {
+    let offset: u64 = 0
+    while offset < choices.len() {
+        let end = offset
+        while end < choices.len() && choices.byte(end) != 32 { end += 1 }
+        if end == offset + value.len() {
+            let equal = for i in 0..value.len() {
+                // U+212A lowercases to ASCII 'k' in a .mkv extension.
+                let unit = if value[i] == 8490 { 107 } else { update_fold(value[i]) }
+                if unit.to_u32() != choices.byte(offset+i).to_u32() { break false }
+            } else { true }
+            if equal { return true }
+        }
+        offset = end + 1
+    }
+    false
+}
+
+priv fn selection_slash(c: u16, platform: u32) -> bool {
+    c == 47 || (platform == 0 && c == 92)
+}
+
+priv fn selection_source(path: [u16], platform: u32, mode: u32) -> bool {
+    // Match node:path.extname, including drive-relative paths, dotfiles,
+    // trailing separators and literal backslashes on Unix.
+    if path.len() < 5 { return false }
+    let end = path.len()
+    while end > 0 && selection_slash(path[end-1], platform) { end -= 1 }
+    let dot = end
+    while dot > 0 && dot + 5 > end {
+        dot -= 1
+        if path[dot] == 46 { break }
+    }
+    if dot == 0 || path[dot] != 46 || selection_slash(path[dot-1], platform) { return false }
+    if platform == 0 && dot == 2 && path[1] == 58 {
+        let drive = update_fold(path[0])
+        if drive >= 97 && drive <= 122 { return false }
+    }
+    let extension = path[dot..end]
+    (mode != 2 && selection_member(extension,selection_sources(1)))
+        || (mode != 1 && selection_member(extension,selection_sources(2)))
+}
+
+// Each page contains complete lines. Return offsets into the original JS
+// string, preserving order, duplicate selections and every UTF-16 unit.
+// A folder is a single path and may contain an embedded line break.
+@export("hostSelectionPage")
+pub fn host_selection_page(page: [u16], mut spans: [u32], platform: u32, mode: u32) -> i32 {
+    if mode == 6 {
+        if boot_path(page,"image") { return 1 }
+        if boot_path(page,"video") { return 2 }
+        return 3
+    }
+    if mode > 3 { return -1 }
+    let first: u64 = 0
+    let used: u64 = 0
+    while first < page.len() {
+        let next = first
+        let invalid = false
+        while next < page.len() && (mode == 0 || page[next] != 10) {
+            if page[next] == 0 { invalid = true }
+            next += 1
+        }
+        let last = next
+        while first < last && migration_trim(page[first]) { first += 1 }
+        while first < last && migration_trim(page[last-1]) { last -= 1 }
+        if mode == 0 && invalid { return -1 }
+        if !invalid && first < last && (mode == 0 || selection_source(page[first..last],platform,mode)) {
+            if used + 2 > spans.len() { return -1 }
+            spans[used] = first.to_u32()
+            spans[used+1] = last.to_u32()
+            used += 2
+        }
+        first = next + 1
+    }
+    used.to_i32()
+}
+
+test "host selection distinguishes process failure, cancellation and reveal retry" {
+    assert host_selection_step(0,0,0,1,0.0) == 0
+    assert host_selection_step(0,0,2,1,0.0) == 2
+    assert host_selection_step(1,2,1,1,0.0) == 2
+    assert host_selection_step(1,2,1,9,0.0) == 3
+    assert host_selection_step(1,2,1,0,1.0) == 0
+    assert host_selection_step(1,1,1,0,1.0) == 3
+    assert host_selection_step(1,1,1,2,1.0) == 0
+    assert host_selection_step(1,0,1,2,1.0) == 3
+    assert host_selection_step(1,0,1,4,0.0) == 0
+    assert host_selection_step(2,0,5,0,3221225477.0) == 4
+    assert host_selection_step(2,0,5,0,1.0) == 4
+    assert host_selection_step(2,0,5,0,-1.0) == 2
+    assert host_selection_step(2,1,5,0,1.0) == 0
+    assert host_selection_step(2,2,5,8,0.0) == 1
+    assert host_selection_step(2,2,5,8,1.0) == 0
+}
+
+test "host selection trims rows, keeps duplicates and checks media types" {
+    let rows: [u16; 21] = [32,120,46,80,78,71,13,10,120,46,112,110,103,10,121,46,109,112,52,32,10]
+    let spans: [u32; 6] = [0,0,0,0,0,0]
+    assert host_selection_page(rows,mut spans,0,3) == 6
+    assert spans[0] == 1 && spans[1] == 6 && spans[2] == 8 && spans[3] == 13
+    assert spans[4] == 14 && spans[5] == 19
+    assert host_selection_page(rows,mut spans,0,1) == 4
+    assert host_selection_page(rows,mut spans,0,2) == 2
+    assert host_selection_page(rows,mut spans,0,0) == 2 && spans[0] == 1 && spans[1] == 19
+    let short: [u32; 1] = [0]
+    assert host_selection_page(rows,mut short,0,1) == -1
+    let hidden: [u16; 6] = [67,58,46,74,80,71]
+    assert host_selection_page(hidden,mut spans,0,1) == 0
+    assert host_selection_page(hidden,mut spans,2,1) == 2
+    let bad: [u16; 6] = [67,0,46,74,80,71]
+    assert host_selection_page(bad,mut spans,0,1) == 0
+    assert host_selection_page(bad,mut spans,0,0) == -1
+}

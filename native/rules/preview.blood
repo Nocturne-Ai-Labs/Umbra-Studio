@@ -1,0 +1,65 @@
+namespace rules
+
+// Only the signature at offset 8, 32, or after optional metadata crosses
+// into WASM. Inpaint frames accept images, the queue also previews videos.
+@export("previewMagic")
+pub fn preview_magic(data: [u8], paint: u32) -> u32 {
+    if data.len() >= 3 && (paint != 0 || data.len() >= 4) &&
+       data[0] == 255 && data[1] == 216 && data[2] == 255 { return 1 }
+    if data.len() >= 8 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71 { return 2 }
+    if data.len() >= 12 {
+        if token(data[0..4], "RIFF") && token(data[8..12], "WEBP") { return 3 }
+        if paint == 0 && token(data[4..8], "ftyp") { return 4 }
+    }
+    0
+}
+
+// Zero requests the advisory metadata MIME. Queue previews trust an
+// explicit event-4 type. Inpaint gives precedence to the actual image.
+@export("previewFormat")
+pub fn preview_format(event: u32, header: u32, magic: u32, paint: u32) -> u32 {
+    if event == 4 && paint == 0 { return 0 }
+    if magic != 0 { return magic }
+    if event == 4 { return 0 }
+    if header == 2 || header == 3 { return header }
+    1
+}
+
+@export("previewBudget")
+pub fn preview_budget(size: f64, mime: f64) -> u32 {
+    if size > 0.0 && mime >= 0.0 && 13.0 + mime + 4.0 * std.f64.ceil(size / 3.0) <= 8000000.0 { return 1 }
+    0
+}
+
+@export("previewAction")
+pub fn preview_action(kind: [u8], done: u32) -> u32 {
+    if token(kind, "progress") { return 2 }
+    if token(kind, "executing") { return if done == 0 { 3 } else { 4 } }
+    if token(kind, "status") || token(kind, "execution_success") || token(kind, "execution_error") ||
+       token(kind, "execution_interrupted") { return 1 }
+    0
+}
+
+@export("previewDelay")
+pub fn preview_delay(current: u32, closed: u32, canceled: u32, aborted: u32, pending: u32, prior: f64) -> u32 {
+    if current == 0 || closed != 0 || canceled != 0 || aborted != 0 || pending != 0 { return 0 }
+    if prior >= 7.0 { return 8000 }
+    if !(prior > 0.0) { return 1000 }
+    (std.f64.floor(prior) + 1.0).to_u64().to_u32() * 1000
+}
+
+@export("previewStep")
+pub fn preview_step(value: f64) -> f64 {
+    if value > 0.0 && std.f64.is_finite(value) { return std.f64.floor(value) }
+    0.0
+}
+
+test "preview budgets and reconnect respect the active owner" {
+    assert preview_budget(5999982.0, 10.0) == 1
+    assert preview_budget(5999983.0, 10.0) == 0
+    assert preview_delay(0, 0, 0, 0, 0, 0.0) == 0
+    assert preview_delay(1, 0, 0, 0, 1, 1.0) == 0
+    assert preview_delay(1, 0, 0, 0, 0, 8.0) == 8000
+    assert preview_format(4, 3, 2, 0) == 0
+    assert preview_format(4, 3, 2, 1) == 2
+}

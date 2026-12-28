@@ -1,0 +1,197 @@
+namespace umbra
+
+// Git and GitHub transport stay in the host. This reducer handles ordered
+// source fallback, identity, display metadata and the current checkout.
+@derive(std.Json)
+priv struct RuntimeCommit { sha: str, date: str, message: str }
+
+@derive(std.Json)
+priv struct RuntimeVersions {
+    source: str
+    limit: u64
+    commit: str = ""
+    tag: str = ""
+    text: str = ""
+    remote: Vec<RuntimeCommit> = []
+}
+
+@derive(std.Json)
+priv struct RuntimeVersion {
+    ref: str
+    commit: str
+    date: Option<str> = .None
+    subject: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RuntimeCatalog {
+    currentRef: str = ""
+    currentCommit: str = ""
+    versions: Vec<RuntimeVersion> = []
+    next: str = ""
+    issue: str = ""
+    portable: bool = false
+}
+
+priv fn runtime_optional_text(text: str) -> Option<str> {
+    let value = csv_trim(text.clone())
+    if value.is_empty() { .None } else { .Some(move value) }
+}
+
+priv fn runtime_short_sha(value: str) -> str {
+    // Real SHA prefixes are ASCII. Do not slice through UTF-8 on a
+    // malformed response.
+    let index: u64 = 0
+    let units: u64 = 0
+    while index < value.len() && units < 7 {
+        let ch = std.text.decode_char(value, index)
+        units += if ch.c > 65535 { 2 } else { 1 }
+        index += ch.len
+    }
+    value[0..index].clone()
+}
+
+priv fn runtime_remote(commit: RuntimeCommit) -> Option<RuntimeVersion> {
+    let sha = runtime_short_sha(csv_trim(commit.sha.clone()))
+    if sha.is_empty() { return .None }
+    let end = std.text.find(commit.message, "\n") ?? commit.message.len()
+    let subject = runtime_optional_text(commit.message[0..end].clone()) ?? "Remote commit"
+    .Some(RuntimeVersion { ref: sha.clone(), commit: move sha, date: runtime_optional_text(commit.date), subject: .Some(move subject) })
+}
+
+// Only the leading delimiters are structural. Subjects may contain pipes.
+priv fn runtime_column(line: str, mut pos: u64) -> str {
+    let start = pos
+    while pos < line.len() && line.byte(pos) != 124 { pos += 1 }
+    let value = csv_trim(line[start..pos].clone())
+    if pos < line.len() { pos += 1 }
+    move value
+}
+
+priv fn runtime_local_versions(req: RuntimeVersions) -> RuntimeCatalog {
+    let log = req.source == "log"
+    let seen: Set<str> = Set.new()
+    let local: Vec<RuntimeVersion> = []
+    for line in req.text.split("\n") {
+        let pos: u64 = 0
+        let label = runtime_column(line, mut pos)
+        if label.is_empty() || seen.contains(label) { continue }
+        let hash = if log { label.clone() } else { runtime_column(line, mut pos) }
+        let date = runtime_column(line, mut pos)
+        seen.insert(label.clone())
+        local.push(RuntimeVersion { ref: move label, commit: move hash, date: runtime_optional_text(date),
+            subject: runtime_optional_text(line[pos..line.len()].clone()) })
+        if local.len() >= req.limit { break }
+    }
+    if !log && local.is_empty() { return RuntimeCatalog { next: "log" } }
+    let current = if !req.tag.is_empty() { req.tag.clone() } else if !req.commit.is_empty() { req.commit.clone() } else { "unknown" }
+    let remote: Vec<RuntimeVersion> = []
+    for commit in req.remote {
+        let version = runtime_remote(commit) ?? { continue }
+        if seen.contains(version.ref) || seen.contains(version.commit) { continue }
+        seen.insert(version.ref.clone())
+        seen.insert(version.commit.clone())
+        remote.push(move version)
+    }
+    let result = RuntimeCatalog { currentRef: current.clone(), currentCommit: req.commit.clone() }
+    // Current checkout may extend the limit by one. Check against the
+    // complete seen set before truncating, as the original catalog did.
+    if !seen.contains(current) {
+        result.versions.push(RuntimeVersion { ref: current.clone(),
+            commit: if req.commit.is_empty() { current.clone() } else { req.commit.clone() },
+            subject: .Some("Current checkout") })
+    }
+    let remaining = req.limit
+    for row in remote {
+        if remaining == 0 { break }
+        result.versions.push(row.clone())
+        remaining -= 1
+    }
+    for row in local {
+        if remaining == 0 { break }
+        result.versions.push(row.clone())
+        remaining -= 1
+    }
+    move result
+}
+
+priv fn runtime_ref_part(line: str, mut pos: u64) -> str {
+    while pos < line.len() {
+        let ch = std.text.decode_char(line, pos)
+        if !csv_space(ch.c) { break }
+        pos += ch.len
+    }
+    let start = pos
+    while pos < line.len() {
+        let ch = std.text.decode_char(line, pos)
+        if csv_space(ch.c) { break }
+        pos += ch.len
+    }
+    line[start..pos].clone()
+}
+
+priv fn runtime_catalog(req: RuntimeVersions) -> str {
+    if req.limit == 0 || req.limit > 1000 { return failure("request", "Invalid tool catalog limit.") }
+    if req.source == "tags" || req.source == "log" { return std.json.encode(runtime_local_versions(req)) }
+    let result = RuntimeCatalog { portable: true }
+    if req.source == "github" {
+        for commit in req.remote {
+            let row = runtime_remote(commit) ?? { continue }
+            result.versions.push(move row)
+        }
+        if result.versions.is_empty() { result.next = "heads" }
+        return std.json.encode(result)
+    }
+    let heads = req.source == "heads"
+    if !heads && req.source != "remote" { return failure("request", "Invalid tool catalog source.") }
+    let seen: Set<str> = Set.new()
+    let lines = req.text.split("\n")
+    let has_lines = false
+    for i in 0..lines.len() {
+        let line = lines[lines.len() - 1 - i]
+        let pos: u64 = 0
+        let hash = runtime_ref_part(line, mut pos)
+        if hash.is_empty() { continue }
+        has_lines = true
+        let raw = runtime_ref_part(line, mut pos)
+        let name = std.text.strip_prefix(raw, if heads { "refs/heads/" } else { "refs/tags/" }) ?? raw.clone()
+        let label = if heads { "origin/$name" } else { move name }
+        if label.is_empty() || seen.contains(label) { continue }
+        seen.insert(label.clone())
+        result.versions.push(RuntimeVersion { ref: move label, commit: runtime_short_sha(hash),
+            subject: if heads { .Some("Remote branch") } else { .None } })
+        if result.versions.len() >= req.limit { break }
+    }
+    if !has_lines {
+        if heads { result.issue = "checkout"; result.portable = false }
+        else { result.next = "github" }
+    } else if result.versions.is_empty() { result.issue = "empty" }
+    std.json.encode(result)
+}
+
+@derive(std.Json)
+priv struct RuntimeUpdate { current: str, latest: str, pytorch: bool }
+
+priv fn runtime_newer(item: RuntimeUpdate) -> bool {
+    if item.current.is_empty() || item.latest.is_empty() { return false }
+    if !item.pytorch { return !item.current.starts_with(item.latest) && !item.latest.starts_with(item.current) }
+    let current = item.current.split(".")
+    let latest = item.latest.split(".")
+    for i in 0..3 {
+        if current.len() <= i || latest.len() <= i { return false }
+        let a = std.num.parse_f64(current[i]) ?? { return false }
+        let b = std.num.parse_f64(latest[i]) ?? { return false }
+        if a != b { return b > a }
+    }
+    false
+}
+
+test "catalog prepends current and keeps pipes in commit subjects" {
+    let result = runtime_local_versions(RuntimeVersions { source: "tags", limit: 2,
+        tag: "current", text: "x|abc|2020|left|right\nx|again||skip\n",
+        remote: [RuntimeCommit { sha: "deadbeef", message: "one\ntwo", date: "" }] })
+    assert result.versions.len() == 3
+    assert result.versions[0].ref == "current" && result.versions[1].ref == "deadbee"
+    assert (result.versions[2].subject ?? "") == "left|right"
+}
+

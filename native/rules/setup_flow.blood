@@ -1,0 +1,205 @@
+namespace rules
+
+// Each bit selects one SetupStep in execution order. Admission and all
+// dependencies are decided together. An invalid plan selects no effects.
+priv fn setup_bit(step: u32) -> u32 { 1u32 << (step - 1) }
+
+@export("setupFlowMask")
+pub fn setup_flow_mask(command: u32, admission: u32, comfy: u32, toolkit: u32,
+    helpers: u32, gpu: u32, models: u32, h3: u32, background: u32) -> u32 {
+    if command == 0 || command > 21 { return 0 }
+    if command == 1 { return if admission == 3 { setup_bit(1) } else { 0 } }
+
+    let trainer = command == 13 || command == 14 || command == 17 || command == 20
+    let independent = command == 3 || command == 4 || command == 8
+    let guard: u32 = if trainer { 2 } else if independent { 0 } else { 1 }
+    if guard != admission { return 0 }
+
+    // Git, preflight, tools and finish are common to every non-Fizgig run.
+    let steps = setup_bit(4) | setup_bit(5) | setup_bit(10) | setup_bit(32)
+    if guard != 0 { steps |= setup_bit(guard + 1) }
+    if comfy != 0 { steps |= setup_bit(6) }
+    if toolkit != 0 { steps |= setup_bit(7) }
+    if helpers != 0 { steps |= setup_bit(8) | setup_bit(11) }
+    if gpu != 0 { steps |= setup_bit(9) }
+    if background != 0 { steps |= setup_bit(31) }
+
+    // Command 3 installs only helpers. Command 6 may also install models.
+    if command == 3 { return steps }
+    if command == 6 && models != 0 { steps |= setup_bit(20) }
+    let primary = if command == 2 || command == 19 { 12u32 }
+        else if command == 20 { 13u32 }
+        else if command == 21 { 14u32 }
+        else if command == 7 && h3 != 0 { 19u32 }
+        else if command < 8 { command + 11 }
+        else { command + 12 }
+    steps | setup_bit(primary)
+}
+
+// Prefer the existing portable interpreter. A valid private runtime whose
+// pip bootstrap fails must not silently fall back to another interpreter.
+// Only exhaustively unsuccessful system probes authorize provisioning.
+@export("setupPython")
+pub fn setup_python(stage: u32, compatible: u32, remaining: u32, supported: u32) -> u32 {
+    if stage == 1 || stage == 2 {
+        if compatible != 0 { return if stage == 1 { 4 } else { 5 } }
+        if remaining != 0 { return 2 }
+        return if supported != 0 { 3 } else { 6 }
+    }
+    if stage == 3 && compatible != 0 { return 4 }
+    6
+}
+
+// Observe, stage, publish, verify and if necessary recover. A custom
+// directory, changed identity or unexpected occupant always holds.
+// Decisions 1 publish to empty path, 2 move old to a retained backup,
+// 3 quarantine only our own failed candidate, 4 restore, 5 commit.
+@export("setupArchive")
+pub fn setup_archive(stage: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if stage == 0 {
+        if a == 0 { return 1 }
+        return if b != 0 || c != 0 { 2 } else { 0 }
+    }
+    if stage == 1 {
+        if a == 0 || b == 0 || c == 0 { return 0 }
+        return if d != 0 { 2 } else { 1 }
+    }
+    if stage == 2 {
+        if a == 0 || b == 0 { return 0 }
+        return if c != 0 { 5 } else { 3 }
+    }
+    if stage == 3 && a != 0 && b != 0 && c != 0 && d != 0 { return 4 }
+    0
+}
+
+// Skip without filesystem probes, respect reviewed declarations before
+// looking for ordinary Git checkouts, and refuse foreign checkouts.
+@export("setupCheckout")
+pub fn setup_checkout(gpu_skip: u32, selected: u32, declared: u32, path: u32, owner: u32, patch: u32) -> u32 {
+    if gpu_skip != 0 { return 1 }
+    if selected == 0 { return 2 }
+    if declared != 0 { return 3 + patch }
+    if path == 0 { return 6 }
+    if path == 1 { return 7 }
+    if owner == 0 { return 8 }
+    if owner == 1 { return 9 }
+    10 + patch
+}
+
+// Failures: managed checkout, ordinary clone or foreign checkout, Git
+// inspection/update, patch, Python requirements, native builder, readiness.
+// Return 0 continue, 1 nonblocking skip, 2 required skip, 3 hold but
+// continue checking installed dependencies for diagnostics.
+@export("setupNodeResult")
+pub fn setup_node_result(stage: u32, required: u32, targeted: u32, success: u32) -> u32 {
+    if success != 0 { return 0 }
+    if stage == 1 && targeted == 0 && required == 0 { return 1 }
+    if stage == 3 { return if required != 0 { 3 } else { 0 } }
+    if stage == 4 && required == 0 { return 1 }
+    2
+}
+
+// Hold conflicting Iris suites before any checkout. Only a full pass
+// requires the Umbra bundle and bundled helper payload. A targeted retry
+// must not install unrelated helpers.
+@export("setupNodeGate")
+pub fn setup_node_gate(stage: u32, targeted: u32, a: u32, b: u32, c: u32) -> u32 {
+    if stage == 0 { return if targeted == 0 { 1 } else { 0 } }
+    if stage == 1 {
+        if a != 0 && b != 0 { return 1 }
+        return if c != 0 { 2 } else { 0 }
+    }
+    if stage == 2 { return if c != 0 || b == 0 || (targeted == 0 && a == 0) { 1 } else { 0 } }
+    0
+}
+
+// Python helper preparation. A missing interpreter allows one creation
+// attempt. Only a verified existing environment may skip installation.
+// Terminal values 9 and 10 mean reuse and publish respectively.
+@export("setupHelpers")
+pub fn setup_helpers(stage: u32, ok: u32) -> u32 {
+    if stage == 1 { return if ok != 0 { 3 } else { 2 } }
+    if stage == 5 { return if ok != 0 { 9 } else { 6 } }
+    if ok == 0 { return 0 }
+    if stage == 8 { return 10 }
+    if stage >= 2 && stage <= 7 { return stage + 1 }
+    0
+}
+
+test "Helpers stop on errors and require successful imports before publication" {
+    assert setup_helpers(1, 0) == 2
+    assert setup_helpers(1, 1) == 3
+    assert setup_helpers(2, 0) == 0
+    assert setup_helpers(3, 0) == 0
+    assert setup_helpers(4, 0) == 0
+    assert setup_helpers(5, 1) == 9
+    assert setup_helpers(5, 0) == 6
+    assert setup_helpers(6, 0) == 0
+    assert setup_helpers(7, 0) == 0
+    assert setup_helpers(8, 0) == 0
+    assert setup_helpers(8, 1) == 10
+    assert setup_helpers(10, 1) == 0
+}
+
+// Preflight probes stop at the first failure. Only successful probes
+// advance from Git through curl and tar to completion (4).
+// Runtime maintenance uses the existing environment, never provisioning
+// a replacement. AI Toolkit and ComfyUI have different torch recipes.
+@export("setupMaintenance")
+pub fn setup_maintenance(stage: u32, a: u32, b: u32, c: u32) -> u32 {
+    if stage == 0 {
+        if a > 3 || b == 0 { return 0 }
+        return a + 1
+    }
+    if stage == 1 {
+        if a == 0 { return 1 }
+        if b == 0 { return 2 }
+        return if c != 0 { 3 } else { 4 }
+    }
+    // Only an in-range selection from the displayed inventory. Zero
+    // cancels, including malformed, empty and overflowed input.
+    if stage == 2 && a > 0 && a <= b { return a }
+    // A reviewed Windows wheel is exclusive. A failed wheel must never
+    // silently broaden installation to a source build. Without a wheel
+    // try the pinned source first, then the pinned package once.
+    if stage == 3 {
+        if a != 0 { return if b == 0 { 1 } else { 0 } }
+        if b == 0 { return 2 }
+        if b == 2 { return 3 }
+    }
+    if stage == 4 && a != 0 && b != 0 { return 1 }
+    0
+}
+
+test "Maintenance probes stop on failure and tool selection cannot wrap" {
+    assert setup_maintenance(0, 1, 0, 0) == 0
+    assert setup_maintenance(0, 3, 1, 0) == 4
+    assert setup_maintenance(1, 0, 1, 1) == 1
+    assert setup_maintenance(1, 1, 0, 1) == 2
+    assert setup_maintenance(1, 1, 1, 0) == 4
+    assert setup_maintenance(2, 3, 2, 0) == 0
+    assert setup_maintenance(2, 2, 2, 0) == 2
+    assert setup_maintenance(3, 1, 1, 0) == 0
+    assert setup_maintenance(3, 0, 2, 0) == 3
+    assert setup_maintenance(4, 1, 0, 0) == 0
+}
+
+test "Setup flow retains idle order, portable publication and node holds" {
+    assert setup_flow_mask(20, 1, 0, 1, 0, 1, 0, 0, 0) == 0
+    assert setup_flow_mask(1, 3, 1, 1, 1, 1, 1, 1, 1) == 1
+    let common = setup_bit(4) | setup_bit(5) | setup_bit(9) | setup_bit(10) | setup_bit(32)
+    assert setup_flow_mask(20, 2, 0, 1, 0, 1, 0, 0, 0) == (common | setup_bit(3) | setup_bit(7) | setup_bit(13))
+    let nodes = common | setup_bit(2) | setup_bit(6) | setup_bit(31)
+    assert setup_flow_mask(7, 1, 1, 0, 0, 1, 0, 1, 1) == (nodes | setup_bit(19))
+    assert setup_flow_mask(6, 1, 1, 0, 0, 1, 1, 0, 1) == (nodes | setup_bit(17) | setup_bit(20))
+    assert setup_python(1, 1, 1, 1) == 4
+    assert setup_python(2, 0, 0, 1) == 3
+    assert setup_archive(0, 1, 0, 0, 0) == 0
+    assert setup_archive(2, 1, 1, 0, 0) == 3
+    assert setup_archive(3, 1, 1, 0, 1) == 0
+    assert setup_checkout(1, 1, 1, 0, 0, 0) == 1
+    assert setup_checkout(0, 1, 1, 0, 0, 2) == 5
+    assert setup_node_result(1, 0, 0, 0) == 1
+    assert setup_node_result(1, 0, 1, 0) == 2
+    assert setup_node_gate(2, 1, 0, 1, 0) == 0
+}

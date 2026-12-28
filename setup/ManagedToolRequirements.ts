@@ -1,4 +1,6 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import { managedAssetIndex } from '../updater/ManagedAssetIndex';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export type ManagedFrontendAsset = { path: string; registration: string };
@@ -114,36 +116,31 @@ export function requirementsForManagedNode(features: ManagedFeatureRequirement[]
   return features.flatMap((feature) => feature.customNodes.filter((node) => node.name === name));
 }
 
-export function inspectManagedNodeFrontend(nodePath: string, requirement: ManagedNodeRequirement): string[] {
+export async function inspectManagedNodeFrontend(nodePath: string, requirement: ManagedNodeRequirement): Promise<string[]> {
   if (!requirement.frontendAssets?.length) return [];
   const problems: string[] = [];
   const webDirectory = managedChildPath(nodePath, requirement.webDirectory!);
-  const init = readFileSync(managedChildPath(nodePath, '__init__.py'), 'utf8');
+  const init = await readFile(managedChildPath(nodePath, '__init__.py'), 'utf8');
   const declared = init.match(/^\s*WEB_DIRECTORY\s*=\s*['"]([^'"]+)['"]/m)?.[1];
   if (!declared || managedChildPath(nodePath, declared) !== webDirectory) {
     problems.push(`WEB_DIRECTORY does not expose ${requirement.webDirectory}.`);
   }
-  const contents: string[] = [];
-  for (const asset of requirement.frontendAssets) {
+  const index = managedAssetIndex(requirement.frontendAssets.map(asset => asset.registration), requirement.requiredFrontendClasses || []);
+  for (const [ordinal, asset] of requirement.frontendAssets.entries()) {
     const path = managedChildPath(nodePath, asset.path);
     try {
       const rel = relative(webDirectory, path);
       if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('Asset is outside WEB_DIRECTORY.');
-      const info = statSync(path);
+      const info = await stat(path);
       if (!info.isFile() || info.size === 0 || info.size > 2_000_000) throw new Error('Asset is missing, empty or too large to verify.');
-      const content = readFileSync(path, 'utf8');
-      contents.push(content);
-      if (!/\bregisterExtension\s*\(/.test(content) || !content.includes(asset.registration)) {
+      const content = await readFile(path, 'utf8');
+      if (!index.scan(content, ordinal)) {
         problems.push(`${asset.path} does not declare frontend registration ${asset.registration}.`);
       }
     } catch (error) {
       problems.push(`${asset.path}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  for (const name of requirement.requiredFrontendClasses || []) {
-    if (!contents.some((content) => /\bregisterNodeType\s*\(/.test(content) && content.includes(name))) {
-      problems.push(`Frontend class ${name} is not declared by the required assets.`);
-    }
-  }
+  for (const name of index.missing()) problems.push(`Frontend class ${name} is not declared by the required assets.`);
   return problems;
 }

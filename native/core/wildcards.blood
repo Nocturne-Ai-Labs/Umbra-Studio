@@ -1,0 +1,448 @@
+namespace umbra
+
+// The catalog session resolves aliases and supplies each tag's full Unicode
+// lowercase key. A natural-language phrase and a catalog tag may share text.
+@derive(std.Json)
+priv struct WildTag { tag: str, key: str, natural: bool, postCount: Option<f64> }
+@derive(std.Json)
+priv struct WildOption { tags: Vec<WildTag>, chance: f64, enabled: bool }
+@derive(std.Json)
+priv struct WildGroup { name: str, required: bool, progressive: bool, options: Vec<WildOption> }
+@derive(std.Json)
+priv struct WildRequest {
+    measure: bool = false
+    count: u64
+    seed: u32
+    maxTagsPerLine: u64
+    prioritizePostCounts: bool
+    baseTags: Vec<WildTag>
+    forbidden: Vec<str>
+    groups: Vec<WildGroup>
+}
+
+@derive(std.Json)
+priv struct WildRow {
+    value: str
+    score: f64
+    chance: f64
+    minimumPostCount: Option<f64>
+    knownPostCountTags: u64
+}
+
+@derive(std.Json)
+priv struct WildAudit {
+    unique: bool
+    maximumTagsPerLine: u64
+    unknownPostCountTags: Vec<str>
+    groupsUsed: u64
+}
+
+@derive(std.Json)
+priv struct WildResult {
+    rows: Vec<WildRow>
+    values: Vec<str>
+    requestedCount: u64
+    generatedCount: u64
+    possibleCombinations: u64
+    seed: u32
+    warnings: Vec<str>
+    audit: WildAudit
+}
+
+// Keep the same seeded sequence as existing Data Forge documents.
+// These 32-bit operations intentionally wrap exactly like Math.imul.
+@overflow(wrap)
+priv fn wild_random(mut state: u32) -> f64 {
+    state += 0x6d2b79f5
+    let v = (state ^ (state >> 15)) * (state | 1)
+    v = v ^ (v + ((v ^ (v >> 7)) * (v | 61)))
+    (v ^ (v >> 14)).to_f64() / 4294967296.0
+}
+
+// The original row tie breaker folds UTF-16 units, including both halves
+// of supplementary characters. Its input omits base tags.
+@overflow(wrap)
+priv fn wild_hash(mut hash: u32, text: str) {
+    for ch in text.chars() {
+        if ch <= 65535 { hash = (hash ^ ch) * 16777619 }
+        else {
+            let value = ch - 65536
+            hash = (hash ^ (55296 + (value >> 10))) * 16777619
+            hash = (hash ^ (56320 + (value & 1023))) * 16777619
+        }
+    }
+}
+
+priv struct WildChoice {
+    tags: Vec<WildTag>
+    chance: f64
+    weight: f64
+    invalid: bool
+}
+
+priv struct WildChoices {
+    options: Vec<WildChoice>
+    weight: f64
+    progressive: bool
+}
+
+priv fn wild_tags(mut tags: Vec<WildTag>, mut unknown: Set<str>, forbidden: Set<str>) -> bool {
+    let invalid = false
+    for tag in mut tags {
+        if !tag.natural {
+            if tag.postCount is .None { unknown.insert(tag.tag.clone()) }
+            if forbidden.contains(tag.key) { invalid = true }
+            tag.key = "t:${tag.key}"
+        } else {
+            tag.key = "n:${tag.key}"
+        }
+    }
+    invalid
+}
+
+// Disabled options are included in normalization, then omitted from the
+// draws. A group with all zero weights defaults to a uniform distribution.
+priv fn wild_choices(move group: WildGroup, prefer: bool, forbidden: Set<str>, mut unknown: Set<str>) -> WildChoices {
+    let total: f64 = 0.0
+    for option in group.options { total += option.chance }
+    let n = group.options.len().to_f64()
+    let choices = WildChoices { options: [], weight: 0.0, progressive: group.progressive }
+    for option in move group.options {
+        let blocked = wild_tags(mut option.tags, mut unknown, forbidden)
+        if !option.enabled { continue }
+        let chance = (if total > 0.0 { option.chance / total } else { 1.0 / n }) * 100.0
+        if chance <= 0.0 { continue }
+        let minimum: f64 = -1.0
+        for tag in option.tags {
+            if tag.postCount is .Some(count) {
+                if minimum < 0.0 || count < minimum { minimum = count }
+            }
+        }
+        let popularity = if prefer && minimum >= 0.0 { std.f64.max(1.0, std.f64.log10(minimum + 10.0)) } else { 1.0 }
+        choices.options.push(WildChoice { tags: move option.tags, chance, weight: chance * popularity, invalid: blocked })
+    }
+    if !group.required && !choices.options.is_empty() {
+        let chance = 100.0 / choices.options.len().to_f64()
+        choices.options.insert(0, WildChoice { tags: [], chance, weight: chance, invalid: false }) ?? ()
+    }
+    for option in choices.options { choices.weight += option.weight }
+    move choices
+}
+
+priv struct WildCandidate {
+    row: WildRow
+    entries: u64
+    rank: f64
+    tie: u32
+    index: u64
+}
+
+priv struct WildHeap { items: Vec<WildCandidate>, positions: Map<str, u64> }
+
+priv fn wild_order(a: WildCandidate, b: WildCandidate) -> std.Ordering {
+    if a.rank < b.rank { .Less } else if a.rank > b.rank { .Greater }
+    else if a.tie != b.tie { a.tie.cmp(b.tie) }
+    else { a.index.cmp(b.index) }
+}
+
+priv fn wild_swap(mut heap: WildHeap, a: u64, b: u64) {
+    heap.items.swap(a, b)
+    heap.positions.insert(heap.items[a].row.value.clone(), a)
+    heap.positions.insert(heap.items[b].row.value.clone(), b)
+}
+
+// Bounded max-heap. For two options rendering to the same string only the
+// best rank counts, even when a repeated value displaces the heap root.
+priv fn wild_keep(mut heap: WildHeap, move candidate: WildCandidate, count: u64) {
+    let pos: u64 = 0
+    if (try heap.positions.get(candidate.row.value)) is .Ok(index) {
+        if wild_order(candidate, heap.items[index]) != .Less { return }
+        pos = index
+    } else if heap.items.len() < count {
+        pos = heap.items.len()
+        heap.positions.insert(candidate.row.value.clone(), pos)
+        heap.items.push(move candidate)
+        while pos > 0 {
+            let parent = (pos - 1) / 2
+            if wild_order(heap.items[parent], heap.items[pos]) != .Less { break }
+            wild_swap(mut heap, pos, parent)
+            pos = parent
+        }
+        return
+    } else {
+        if wild_order(candidate, heap.items[0]) != .Less { return }
+        let _ = heap.positions.remove(heap.items[0].row.value)
+        heap.positions.insert(candidate.row.value.clone(), 0)
+    }
+    heap.items[pos] = move candidate
+    while pos * 2 + 1 < heap.items.len() {
+        let next = pos * 2 + 1
+        if next + 1 < heap.items.len() && wild_order(heap.items[next + 1], heap.items[next]) == .Greater { next += 1 }
+        if wild_order(heap.items[pos], heap.items[next]) != .Less { break }
+        wild_swap(mut heap, pos, next)
+        pos = next
+    }
+}
+
+priv struct WildLine {
+    keys: Set<str>
+    parts: Vec<str>
+    lowest: Option<f64>
+    known: u64
+    score: f64
+    scored: u64
+    tie: u32
+    hashed: bool
+}
+
+priv fn wild_append(mut line: WildLine, tags: Vec<WildTag>, limit: u64, base: bool, ranked: bool) -> bool {
+    for tag in tags {
+        if !base {
+            if tag.postCount is .Some(total) {
+                line.score += std.f64.log10(total + 10.0)
+                line.scored += 1
+            }
+            if ranked {
+                if line.hashed { wild_hash(mut line.tie, "|") }
+                wild_hash(mut line.tie, tag.tag)
+                line.hashed = true
+            }
+        }
+        if !line.keys.insert(tag.key.clone()) { continue }
+        if line.keys.len() > limit { return false }
+        line.parts.push(tag.tag.clone())
+        if tag.postCount is .Some(total) {
+            line.known += 1
+            line.lowest = .Some(std.f64.min(line.lowest ?? total, total))
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct WildLineTooLong {}
+
+priv fn wild_build(base: Vec<WildTag>, groups: Vec<WildChoices>, indices: Vec<u64>, limit: u64,
+    prefer: bool, random: f64, index: u64) -> Option<WildCandidate> fails { WildLineTooLong } {
+    let line = WildLine { keys: Set.new(), parts: [], lowest: .None, known: 0, score: 0.0, scored: 0, tie: 2166136261, hashed: false }
+    let weight: f64 = 1.0
+    if !wild_append(mut line, base, limit, true, false) { return .None }
+    for i in 0..groups.len() {
+        let pick = groups[i].options[indices[i]]
+        if pick.invalid || !wild_append(mut line, pick.tags, limit, false, random > 0.0) { return .None }
+        weight *= pick.chance / 100.0
+    }
+    if line.parts.is_empty() { return .None }
+    let value = std.text.join(line.parts, ", ")
+    if value.len() > 682 && std.json.encode(value).len() > 4096 { fail WildLineTooLong {} }
+    let score = if line.scored > 0 { line.score / line.scored.to_f64() } else { 0.0 }
+    let rank: f64 = 0.0
+    if random > 0.0 {
+        let popularity = if prefer { std.f64.max(1.0, score) } else { 1.0 }
+        if weight == 0.0 { return .None }
+        rank = -std.f64.ln(random) / (weight * popularity)
+        if !std.f64.is_finite(rank) { return .None }
+    }
+    let row = WildRow { value: move value, score: std.f64.round(score * 100.0) / 100.0, chance: weight,
+        minimumPostCount: line.lowest, knownPostCountTags: line.known }
+    .Some(WildCandidate { row: move row, entries: line.parts.len(), rank, tie: line.tie, index })
+}
+
+priv fn wild_enumerate(req: WildRequest, groups: Vec<WildChoices>, possible: u64) -> Vec<WildCandidate> fails { WildLineTooLong } {
+    let heap = WildHeap { items: [], positions: Map.new() }
+    let state = req.seed
+    let indices = Vec.filled<u64>(groups.len(), 0)
+    for index in 0..possible {
+        // One random draw per Cartesian tuple, including rejected rows.
+        let random = std.f64.max(2.220446049250313e-16, wild_random(mut state))
+        let candidate = wild_build(req.baseTags, groups, indices, req.maxTagsPerLine, req.prioritizePostCounts, random, index)?
+        if candidate is .Some(row) { wild_keep(mut heap, move row, req.count) }
+        let j = groups.len()
+        while j > 0 {
+            j -= 1
+            indices[j] += 1
+            if indices[j] < groups[j].options.len() { break }
+            indices[j] = 0
+        }
+    }
+    heap.items.sort_by { a, b => wild_order(a, b) }
+    move heap.items
+}
+
+priv fn wild_pick(group: WildChoices, mut state: u32, current: u64, count: u64) -> u64 {
+    if group.progressive { return current * group.options.len() / count }
+    let cursor = wild_random(mut state) * group.weight
+    for i in 0..group.options.len() {
+        cursor -= group.options[i].weight
+        if cursor <= 0.0 { return i }
+    }
+    group.options.len() - 1
+}
+
+priv fn wild_sample(req: WildRequest, groups: Vec<WildChoices>, possible: u64, stages: u64) -> Vec<WildCandidate> fails { WildLineTooLong } {
+    let state = req.seed
+    let indices = Vec.filled<u64>(groups.len(), 0)
+    let rows = Vec.new<WildCandidate>()
+    let seen = Set.new<str>()
+    let attempts = std.num.clamp(req.count * 200, 20000, 100000)
+    let stall_limit = std.num.min(1000, attempts / std.num.min(req.count, stages))
+    let floor: u64 = 0
+    let stalled: u64 = 0
+    for i in 0..attempts {
+        if rows.len() >= req.count || rows.len() >= possible { break }
+        let line = std.num.max(rows.len(), floor)
+        for j in 0..groups.len() { indices[j] = wild_pick(groups[j], mut state, line, req.count) }
+        let candidate = wild_build(req.baseTags, groups, indices, req.maxTagsPerLine, req.prioritizePostCounts, 0.0, i)?
+        if candidate is .Some(row) {
+            if seen.insert(row.row.value.clone()) {
+                rows.push(move row)
+                stalled = 0
+                continue
+            }
+        }
+        if stages <= 1 { continue }
+        stalled += 1
+        if stalled < stall_limit { continue }
+        // An impossible step or repeated strings must not stall later stages.
+        let next = req.count
+        for j in 0..groups.len() {
+            if !groups[j].progressive { continue }
+            let length = groups[j].options.len()
+            if indices[j] + 1 < length {
+                next = std.num.min(next, ((indices[j] + 1) * req.count + length - 1) / length)
+            }
+        }
+        if next < req.count { floor = next }
+        stalled = 0
+    }
+    move rows
+}
+
+// JS default string ordering compares UTF-16 code units. Valid non-BMP
+// code points sort after U+D7FF and before the remaining BMP characters.
+priv fn wild_js_order(a: str, b: str) -> std.Ordering {
+    let at = 0u64
+    while at < a.len() && at < b.len() {
+        let x = std.text.decode_char(a,at)
+        let y = std.text.decode_char(b,at)
+        if x.c != y.c {
+            let left = if x.c >= 57344 && x.c <= 65535 { x.c + 1114112 } else { x.c + 0 }
+            let right = if y.c >= 57344 && y.c <= 65535 { y.c + 1114112 } else { y.c + 0 }
+            return left.cmp(right)
+        }
+        at += x.len
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn wild_json_bytes(text: str) -> u64 {
+    let size = 2 + text.len()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 34 || c == 92 || c == 8 || c == 9 || c == 10 || c == 12 || c == 13 { size += 1 }
+        else if c < 32 { size += 5 }
+    }
+    size
+}
+
+// Count the payload of rows, values and audit.unknownPostCountTags with
+// JSON.stringify escaping. The host handles the short envelope and any
+// numeric decimal spelling needed at the exact 8 MiB boundary.
+priv fn wild_array_bytes(rows: Vec<WildRow>, unknown: Vec<str>) -> u64 {
+    let row_keys = r#"{"value":,"score":,"chance":,"minimumPostCount":,"knownPostCountTags":}"#
+    let size = 0u64
+    for row in rows {
+        if size > 0 { size += 2 }
+        size += row_keys.len() + 2 * wild_json_bytes(row.value)
+    }
+    for i in 0..unknown.len() {
+        if i > 0 { size += 1 }
+        size += wild_json_bytes(unknown[i])
+    }
+    size
+}
+
+@derive(std.Json)
+priv struct WildEnvelope { result: WildResult, arrayBytes: u64 }
+
+priv fn wild_select(move req: WildRequest) -> str fails { WildLineTooLong } {
+    if req.count == 0 || req.count > 10000 || req.maxTagsPerLine < 2 || req.maxTagsPerLine > 40 || req.groups.len() > 8 {
+        return failure("request", "Invalid wildcard limits.")
+    }
+    let forbidden = Set.new<str>()
+    for key in req.forbidden { forbidden.insert(key.clone()) }
+    let unknown = Set.new<str>()
+    let blocked = wild_tags(mut req.baseTags, mut unknown, forbidden)
+    let groups = Vec.new<WildChoices>()
+    let possible: u64 = 1
+    let progressive = false
+    let stages: u64 = 1
+    for raw in req.groups {
+        if raw.options.len() > 250 { return failure("request", "Too many wildcard options.") }
+        if raw.options.is_empty() { continue }
+        let group = wild_choices(raw.clone(), req.prioritizePostCounts, forbidden, mut unknown)
+        if group.options.is_empty() { return failure("request", "${raw.name} needs at least one option above 0%.") }
+        possible = std.num.min(9007199254740991, possible * group.options.len())
+        if group.progressive {
+            progressive = true
+            stages += group.options.len() - 1
+        }
+        groups.push(move group)
+    }
+    if groups.is_empty() { return failure("request", "Add at least one enabled wildcard group.") }
+    let selected: Vec<WildCandidate> = []
+    if !blocked && req.baseTags.len() <= req.maxTagsPerLine {
+        if possible <= 100000 && !progressive { selected = wild_enumerate(req, groups, possible)? }
+        else { selected = wild_sample(req, groups, possible, stages)? }
+    }
+    let total: f64 = 0.0
+    let maximum: u64 = 0
+    let size: u64 = 0
+    for entry in selected {
+        // Each value is present in both rows and values. Refuse clearly
+        // oversized sets before building a second copy for the response.
+        size += entry.row.value.len() * 2
+        if size > 8388608 { return failure("large", "Generated wildcard output exceeds 8 MiB. Reduce Output Lines or content length.") }
+        total += entry.row.chance
+        maximum = std.num.max(maximum, entry.entries)
+    }
+    let rows: Vec<WildRow> = []
+    let values: Vec<str> = []
+    for entry in move selected {
+        entry.row.chance = if total > 0.0 { (entry.row.chance / total) * 100.0 } else { 0.0 }
+        values.push(entry.row.value.clone())
+        rows.push(move entry.row)
+    }
+    let warnings: Vec<str> = []
+    if rows.len() < req.count { warnings.push("Generated ${rows.len()} unique valid combinations from the requested ${req.count}.") }
+    let tags: Vec<str> = []
+    for tag in unknown.items_view() { tags.push(tag.clone()) }
+    if !tags.is_empty() {
+        let suffix = if tags.len() == 1 { "" } else { "s" }
+        warnings.push("${tags.len()} tag$suffix do not have stored or live post-count data.")
+    }
+    tags.sort_by { a,b => wild_js_order(a,b) }
+    let audit = WildAudit { unique: true, maximumTagsPerLine: maximum, unknownPostCountTags: move tags, groupsUsed: groups.len() }
+    let result = WildResult { requestedCount: req.count, generatedCount: rows.len(), possibleCombinations: possible,
+        seed: req.seed, warnings: move warnings, audit: move audit, rows: move rows, values: move values }
+    if req.measure {
+        let bytes = wild_array_bytes(result.rows, result.audit.unknownPostCountTags)
+        return std.json.encode(WildEnvelope { result: move result, arrayBytes: bytes })
+    }
+    std.json.encode(result)
+}
+
+priv fn wildcards_command(input: str) -> str {
+    let req = std.json.decode<WildRequest>(input) ?? { return failure("request", "Invalid wildcard input.") }
+    wild_select(move req) ?? failure("large", "A generated wildcard line exceeds 4 KiB. Shorten its content or reduce tags per line.")
+}
+
+test "Data Forge draws preserve unsigned seeds and UTF-16 ties" {
+    let state: u32 = 4294967295
+    assert wild_random(mut state) * 4294967296.0 == 3850105811.0
+    assert wild_random(mut state) * 4294967296.0 == 813802916.0
+    assert wild_random(mut state) * 4294967296.0 == 3073704848.0
+    let hash: u32 = 2166136261
+    wild_hash(mut hash, "雪🍎|blue")
+    assert hash == 1575610769
+}

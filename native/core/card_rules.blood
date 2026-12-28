@@ -1,0 +1,128 @@
+namespace umbra
+
+// A card's active sets, traversal, weights, relationships and tags are
+// normalized together. Prompts, dates, UUIDs and held selections stay local.
+@derive(std.Json, Copy)
+priv struct CardValue { key: f64, value: f64 }
+
+@derive(std.Json)
+priv struct CardInput {
+    typeName: str
+    utility: str
+    label: str
+    role: str
+    rerolls: f64
+    sets: Option<Vec<f64>> = .None
+    enabled: bool
+    random: Vec<f64>
+    orders: Vec<CardValue>
+    weights: Vec<CardValue>
+    chain: Vec<str>
+    block: Vec<str>
+    tags: Vec<str>
+    id: str
+}
+
+@derive(std.Json)
+priv struct CardBatch { active: u64, ceiling: u64, offset: u64, cards: Vec<CardInput> }
+
+@derive(std.Json)
+priv struct CardRules {
+    typeName: str
+    wildcard: bool
+    queueTraversalRole: str
+    wildcardRerolls: u64
+    randomSetIds: Vec<u64>
+    queueSetIds: Vec<u64>
+    weights: Vec<CardValue> = []
+    orders: Vec<CardValue> = []
+    chain: Vec<u64>
+    block: Vec<u64>
+    tags: Vec<u64>
+}
+
+priv fn card_members(values: Vec<f64>, ceiling: u64) -> Vec<u64> {
+    let sorted: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for value in values {
+        let n = std.f64.floor(value)
+        if n < 1.0 || n > ceiling.to_f64() { continue }
+        let id = n.to_u64()
+        if seen.contains(id) { continue }
+        seen.insert(id)
+        sorted.push(id)
+    }
+    sorted.sort_by { left, right => left.cmp(right) }
+    move sorted
+}
+
+priv fn card_unique(values: Vec<str>, exclude: str, limit: u64) -> Vec<u64> {
+    let seen: Set<str> = Set.new()
+    let indices: Vec<u64> = []
+    for i in 0..values.len() {
+        let key = values[i]
+        if key.is_empty() || key == exclude || seen.contains(key) { continue }
+        seen.insert(key.clone())
+        indices.push(i)
+        if indices.len() == limit { break }
+    }
+    move indices
+}
+
+priv fn card_type(name: str) -> str {
+    if name == "character" || name == "location" || name == "expression" || name == "action" || name == "style" {
+        return name.clone()
+    }
+    "custom"
+}
+
+priv fn card_rules(card: CardInput, index: u64, active: u64, ceiling: u64) -> CardRules {
+    let kind = card_type(card.typeName)
+    let sets: Vec<u64> = []
+    if card.sets is .Some(values) { sets = card_members(values, ceiling) }
+    else if card.enabled { sets.push(active) }
+    let result = CardRules {
+        wildcard: card.utility == "wildcard" || (kind == "custom" && card.label.starts_with("wildcard utility")),
+        typeName: move kind,
+        queueTraversalRole: if card.role == "hold" || card.role == "fast" { card.role.clone() } else { "cycle" },
+        wildcardRerolls: std.num.clamp(std.f64.floor(card.rerolls), 1.0, 1000.0).to_u64(),
+        randomSetIds: card_members(card.random, ceiling),
+        queueSetIds: move sets,
+        chain: card_unique(card.chain, card.id, 200),
+        block: card_unique(card.block, card.id, 200),
+        tags: card_unique(card.tags, "", 16)
+    }
+    for id in result.queueSetIds {
+        let key = id.to_f64()
+        let order = index.to_f64()
+        let weight = 1.0
+        for setting in card.orders {
+            if setting.key == key && setting.value >= 0.0 { order = std.f64.floor(setting.value) }
+        }
+        for setting in card.weights {
+            if std.f64.floor(setting.key) == key && setting.value >= 2.0 {
+                weight = std.num.clamp(std.f64.floor(setting.value), 1.0, 999.0)
+            }
+        }
+        result.orders.push(CardValue { key: key, value: order })
+        if weight > 1.0 { result.weights.push(CardValue { key: key, value: weight }) }
+    }
+    move result
+}
+
+priv fn card_rules_command(input: str) -> str {
+    let req = std.json.decode<CardBatch>(input) ?? { return failure("request", "Invalid prompt cards.") }
+    if req.ceiling == 0 || req.active == 0 || req.active > req.ceiling {
+        return failure("request", "Invalid active set.")
+    }
+    let rules: Vec<CardRules> = []
+    for i in 0..req.cards.len() { rules.push(card_rules(req.cards[i], req.offset + i, req.active, req.ceiling)) }
+    std.json.encode(rules)
+}
+
+test "card links exclude self and preserve first occurrence" {
+    let links = card_unique(["x", "self", "", "x", "y", "z"], "self", 2)
+    assert links.len() == 2 && links[0] == 0 && links[1] == 4
+    let ids = card_members([1.7, 2.0, 0.1, 1.1, 11.0], 10)
+    assert ids.len() == 2 && ids[0] == 1 && ids[1] == 2
+}

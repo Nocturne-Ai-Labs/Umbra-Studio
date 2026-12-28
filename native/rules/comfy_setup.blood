@@ -1,0 +1,211 @@
+namespace rules
+
+// The prefix contains the one-based installer ordinals selected by
+// setup-policy. Remaining rows name the installer owning each declaration,
+// including repeats from different feature families. Replace both columns
+// with one-based links in manifest order. Unselected entries are ignored.
+@export("comfySetupBatch")
+pub fn comfy_setup_batch(mut slots: [u32], selected: u32, installers: u32) -> u32 {
+    let n = selected.to_u64()
+    let total = installers.to_u64()
+    if n > total || slots.len() < n + total { return 0 }
+    let previous = 0u32
+    for i in 0..n {
+        let ordinal = slots[i]
+        if ordinal <= previous || ordinal > installers { return 0 }
+        previous = ordinal
+        slots[n+ordinal.to_u64()-1] = i.to_u32()+1
+        slots[i] = 0
+    }
+    let first = n + total
+    let cursor = slots.len()
+    while cursor > first {
+        cursor -= 1
+        let ordinal = slots[cursor]
+        if ordinal > installers { return 0 }
+        if ordinal == 0 { continue }
+        let owner = slots[n + ordinal.to_u64()-1]
+        if owner == 0 { continue }
+        let row = owner.to_u64()-1
+        slots[cursor] = slots[row]
+        slots[row] = (cursor-first+1).to_u32()
+    }
+    1
+}
+
+// The host owns all actual paths, hooks and Git commands. A checkout
+// action expands into an ordered list of fixed host effects. Configure
+// only after clone/repair or before fetch. An update brackets its pull
+// with patch hooks even on failure. No failed step can enter this list.
+@export("comfySetupCheckout")
+pub fn comfy_setup_checkout(action: u32, step: u32) -> u32 {
+    if action == 0 || action > 6 { return 0 }
+    if step == 0 { return action }
+    if step == 3 || step == 4 { return 6 }
+    if step == 6 {
+        if action == 4 { return 7 }
+        if action == 6 { return 8 }
+    }
+    if step == 8 { return 9 }
+    if step == 9 { return 10 }
+    11
+}
+
+// The dependency rule already protects unselected or failed checkouts
+// before any disk probe. Carry the required-failure latch (bit 4) across
+// patch, installer, builder and all per-feature readiness diagnostics.
+// An optional dependency failure warns and stops that installer. A patch
+// failure continues with diagnostics even when it blocks the final result.
+@export("comfySetupNode")
+pub fn comfy_setup_node(gate: u32, state: u32, required: u32, targeted: u32,
+    success: u32, remaining: u32) -> u32 {
+    let step = state & 15
+    let held = state & 16
+    if gate > 8 { return 0 }
+    if step == 0 {
+        if gate == 0 { return 12 }
+        if gate == 1 { return 16 | 12 }
+        if gate == 2 || gate == 4 { return 16 | gate }
+        if gate == 3 { return 3 }
+        if gate == 6 || gate == 7 { return gate-1 }
+        return 7
+    }
+    if step == 5 || step == 6 {
+        if setup_node_result(3,required,targeted,success) >= 2 { held = 16 }
+        return held | 7
+    }
+    if step == 7 {
+        let policy = setup_node_result(4,required,targeted,success)
+        if policy == 1 { return held | 10 }
+        if policy == 2 { return 16 | 12 }
+        if gate == 8 { return held | 8 }
+    }
+    if step == 8 && setup_node_result(5,required,targeted,success) >= 2 {
+        return 16 | 11
+    }
+    if step == 9 && setup_node_result(6,required,targeted,success) >= 2 { held = 16 }
+    if (step == 7 || step == 8 || step == 9) && remaining != 0 { return held | 9 }
+    held | 12
+}
+
+// Stages cover existing checkout, fetched target, local changes and
+// immediate pre-checkout revision. Neither a missing pin nor a divergent
+// repository is authorization to discard local changes.
+@export("comfySetupManaged")
+pub fn comfy_setup_managed(stage: u32, cloned: u32, a: u32, b: u32) -> u32 {
+    if stage == 0 { return if a != 0 && b != 0 { 1 } else { 2 } }
+    if stage == 1 {
+        if a == 0 { return 3 }
+        if cloned != 0 { return 6 }
+        return if b != 0 { 5 } else { 4 }
+    }
+    if stage == 2 { return if a == 0 { 7 } else { 6 } }
+    if stage == 3 { return if a == 0 { 8 } else { 9 } }
+    0
+}
+
+// At most 64 families of 64 reviewed pins. Each query carries 12-bit
+// ancestor and candidate ordinals, never arbitrary Git references.
+// If the new pin isn't an ancestor of the candidate, the old candidate
+// cannot cover every pin. Replace it and continue. The final candidate
+// covers all later pins by construction; verify the earlier ones too.
+// This needs at most 2(n-1) ancestry probes even for long linear histories.
+@export("comfySetupPins")
+pub fn comfy_setup_pins(count: u32, state: u32, included: u32) -> u32 {
+    if count == 0 || count > 4096 { return 0 }
+    if count == 1 { return 1 }
+    let probe = 1u32 << 25
+    let verify = 1u32 << 24
+    if state == 0 { return probe | 1 }
+    let candidate = (state >> 12) & 4095
+    let index = state & 4095
+    if candidate >= count || index >= count { return 0 }
+    if state & verify != 0 {
+        if included == 0 { return 0 }
+        if index + 1 == candidate { return candidate + 1 }
+        return probe | verify | (candidate << 12) | (index+1)
+    }
+    if included == 0 { candidate = index }
+    if index + 1 < count { return probe | (candidate << 12) | (index+1) }
+    if candidate == 0 { return 1 }
+    probe | verify | (candidate << 12)
+}
+
+// Dedicated Umbra checkout and Python requirement routing. The requests
+// use only local facts so pre-core setup never needs an IPC round trip.
+@export("comfySetupSource")
+pub fn comfy_setup_source(stage: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if stage == 0 {
+        if a != 0 { return 1 }
+        if b != 0 && c != 0 { return 2 }
+        return if d != 0 { 3 } else { 4 }
+    }
+    if stage == 1 {
+        if a == 0 { return 1 }
+        if b == 0 { return 2 }
+        if c == 0 { return 3 }
+        return if d != 0 { 4 } else { 5 }
+    }
+    0
+}
+
+test "Comfy two-phase setup holds required damage and continues diagnostics" {
+    assert comfy_setup_checkout(3,0) == 3 && comfy_setup_checkout(3,3) == 6
+    assert comfy_setup_checkout(6,6) == 8 && comfy_setup_checkout(6,8) == 9
+    assert comfy_setup_node(1,0,1,0,1,1) == 28
+    assert comfy_setup_node(7,6,1,0,0,1) == 23
+    assert comfy_setup_node(7,23,1,0,1,1) == 25
+    assert comfy_setup_node(7,25,1,0,1,0) == 28
+    assert comfy_setup_node(8,7,0,0,0,1) == 10
+    assert comfy_setup_node(8,7,0,0,1,1) == 8
+    assert comfy_setup_node(8,8,0,0,0,1) == 27
+    assert comfy_setup_source(0,0,1,0,1) == 3
+    assert comfy_setup_source(1,1,1,1,1) == 4
+}
+
+test "Comfy managed pins verify the entire prefix and recheck the checkout" {
+    let probe = comfy_setup_pins(3,0,0)
+    probe = comfy_setup_pins(3,probe,0)
+    probe = comfy_setup_pins(3,probe,1)
+    assert comfy_setup_pins(3,probe,0) == 0
+    assert comfy_setup_pins(3,probe,1) == 2
+    assert comfy_setup_managed(1,0,1,0) == 4
+    assert comfy_setup_managed(2,0,0,0) == 7
+    assert comfy_setup_managed(3,1,0,0) == 8
+}
+
+// Classify names before opening a file. Never traverse a link, and never
+// treat a failed Git inventory as proof that a candidate is untracked.
+// Only the short basename, not the installation path, enters this module.
+@export("comfySetupPlaceholder")
+pub fn comfy_setup_placeholder(name: [u16], stage: u32, a: u32, b: u32, c: u32, d: u32) -> i32 {
+    if stage == 0 {
+        let n = name.len()
+        if c != 0 || n == 0 || n > 512 { return 0 }
+        if a != 0 {
+            if dataset_equals(name,".") || dataset_equals(name,"..") { return 0 }
+        } else if b == 0 || n < 9 || !update_matches(name,0,"put_") || !update_matches(name,n-5,"_here") { return 0 }
+        for code in name {
+            if code == 0 || code == 47 || code == 92 || code == 65533 { return 0 }
+            if a == 0 && (code == 10 || code == 13 || code == 8232 || code == 8233) { return 0 }
+        }
+        return if a != 0 { 1 } else { 2 }
+    }
+    if stage == 1 { return if a != 0 && b != 0 && c != 0 && d != 0 { 1 } else { 0 } }
+    if stage == 2 {
+        if a == 0 { return -1 }
+        return if b == 0 && c != 0 && d != 0 { 1 } else { 0 }
+    }
+    if stage == 3 { return if a != 0 && b == 0 && c == 0 && d != 0 { 1 } else { 0 } }
+    0
+}
+
+test "Comfy placeholder removal requires verified Git and current identities" {
+    let name = [80u16,117,84,95,65,95,72,101,114,101]
+    assert comfy_setup_placeholder(name,0,0,1,0,0) == 2
+    assert comfy_setup_placeholder(name,0,0,1,1,0) == 0
+    assert comfy_setup_placeholder(name,2,0,0,1,1) == -1
+    assert comfy_setup_placeholder(name,2,1,1,1,1) == 0
+    assert comfy_setup_placeholder(name,2,1,0,1,0) == 0
+    assert comfy_setup_placeholder(name,2,1,0,1,1) == 1
+}

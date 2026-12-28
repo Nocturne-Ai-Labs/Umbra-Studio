@@ -1,0 +1,806 @@
+namespace umbra
+
+// Multipart transport and provider admission are distinct. The HTTP route
+// applies the locked pipeline limits, while direct service callers must also
+// pass the provider contract before any files are read.
+@derive(std.Json)
+priv struct PreflightLayerLimit {
+    support: str = ""
+    maxLayers: f64 = 0.0
+    adapterTypes: Vec<str> = []
+    modes: Vec<str> = []
+    methods: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct PreflightLayer {
+    name: str = ""
+    modelName: str = ""
+    visionModelName: str = ""
+    architecture: str = ""
+    adapterType: str = ""
+    controlMode: str = ""
+    controlType: str = ""
+    method: str = ""
+    weight: f64 = 0.0
+    beginStepPercent: f64 = 0.0
+    endStepPercent: f64 = 1.0
+    mask: bool = false
+    imageStatus: str = ""
+    invalidMask: bool = false
+    values: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct PreflightRequest {
+    action: str
+    controls: Vec<PreflightLayer> = []
+    references: Vec<PreflightLayer> = []
+    controlLimit: PreflightLayerLimit = PreflightLayerLimit {}
+    referenceLimit: PreflightLayerLimit = PreflightLayerLimit {}
+    controlCount: u64 = 0
+    referenceCount: u64 = 0
+    invalidControls: bool = false
+    invalidReferences: bool = false
+    fields: std.json.Value = .Null
+    resolution: std.json.Value = .Null
+    tiled: std.json.Value = .Null
+    adapter: str = ""
+    family: str = ""
+    model: str = ""
+    architecture: str = ""
+    checkpoint: str = ""
+    fill: str = ""
+    infillModel: str = ""
+    adapterModel: str = ""
+    prompt: bool = false
+    sourceFree: bool = false
+    moss: bool = false
+    useTiles: bool = false
+    grow: f64 = 0.0
+    feather: f64 = 0.0
+    colorMatch: f64 = 0.0
+    differentialStrength: f64 = 1.0
+    soft: bool = false
+    seamless: bool = false
+    masked: bool = false
+    cutout: bool = false
+    sourceSize: u64 = 0
+    maskSize: u64 = 0
+    controlSizes: Vec<u64> = []
+    referenceSizes: Vec<u64> = []
+    maskSizes: Vec<i64> = []
+    nodes: Vec<str> = []
+    inputs: Vec<PreflightInput> = []
+}
+
+// JS omits empty and nonfinite numeric inputs on the wire. Preserve zero.
+priv fn pf_number(row: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Some(value) = row.get_view(key) else { return fallback }
+    value.as_f64() ?? fallback
+}
+
+priv fn pf_clamp(row: std.json.Value, key: str, fallback: f64, low: f64, high: f64) -> f64 {
+    std.num.clamp(pf_number(row, key, fallback), low, high)
+}
+
+priv fn pf_int(row: std.json.Value, key: str, fallback: f64, low: f64, high: f64) -> f64 {
+    canvas_round(pf_clamp(row, key, fallback, low, high))
+}
+
+priv fn pf_enum(value: str, allowed: Vec<str>, fallback: str) -> str {
+    if allowed.contains(value) { value.clone() } else { fallback.clone() }
+}
+
+priv fn pf_label(value: str, fallback: str) -> str {
+    if value.is_empty() { fallback.clone() } else { value.clone() }
+}
+
+priv fn pf_preprocessor(kind: str) -> str {
+    if kind == "canny" { return "CannyEdgePreprocessor" }
+    if kind == "depth" { return "DepthAnythingV2Preprocessor" }
+    if kind == "pose" { return "DWPreprocessor" }
+    if kind == "lineart" { return "LineArtPreprocessor" }
+    if kind == "lineart_anime" { return "AnimeLineArtPreprocessor" }
+    if kind == "softedge" { return "HEDPreprocessor" }
+    if kind == "scribble" { return "FakeScribblePreprocessor" }
+    if kind == "face_mesh" { return "MediaPipe-FaceMeshPreprocessor" }
+    if kind == "mlsd" { return "M-LSDPreprocessor" }
+    if kind == "normal_map" { return "MiDaS-NormalMapPreprocessor" }
+    if kind == "pidi" { return "PiDiNetPreprocessor" }
+    if kind == "content_shuffle" { return "ShufflePreprocessor" }
+    ""
+}
+
+priv fn pf_limit(kind: str, count: u64, capability: PreflightLayerLimit) -> str {
+    if count == 0 { return "" }
+    let limit = std.f64.floor(capability.maxLayers)
+    if capability.support == "unsupported" || limit <= 0.0 { return "The selected locked pipeline does not support $kind." }
+    if count.to_f64() > limit { return "The selected locked pipeline supports at most ${limit.to_u64()} $kind." }
+    ""
+}
+
+priv fn pf_file(layer: PreflightLayer, label: str) -> str {
+    if layer.imageStatus == "missing" { return "$label is missing its image." }
+    if layer.imageStatus != "ok" { return "$label has an unsupported image format." }
+    if layer.invalidMask { return "$label has an unsupported or missing influence mask." }
+    ""
+}
+
+priv fn pf_classic_control(adapter: str) -> bool {
+    adapter == "controlnet" || adapter == "t2i_adapter" || adapter == "control_lora"
+}
+
+priv fn pf_native_reference(method: str) -> bool {
+    method == "flux3_reference" || method == "ip_adapter" || method == "flux_redux" || method == "flux_kontext"
+        || method == "flux2_reference" || method == "qwen_image_reference" || method == "qwen_image21_reference" || method == "hidream_o1_reference"
+}
+
+priv fn pf_layers(req: PreflightRequest) -> str {
+    if req.invalidControls { return "Control layers are not valid JSON." }
+    let control_limit = pf_limit("control layers", req.controlCount, req.controlLimit)
+    if !control_limit.is_empty() { return control_limit }
+    if req.controls.len() != req.controlCount { return "Invalid inpaint control layer count." }
+    for i in 0..req.controls.len() {
+        let layer = req.controls[i]
+        let label = "Control layer ${i + 1}"
+        let file = pf_file(layer, label)
+        if !file.is_empty() { return file }
+        let adapter = layer.adapterType
+        if !pf_classic_control(adapter) && adapter != "z_image_control" && adapter != "anima_lllite" {
+            return "$label uses an unknown adapter type: ${pf_label(adapter, "(empty)")}."
+        }
+        if !req.controlLimit.adapterTypes.contains(adapter) {
+            return "$label uses $adapter, which the selected locked pipeline does not support."
+        }
+        let mode = layer.controlMode
+        if mode != "balanced" && mode != "more_prompt" && mode != "more_control" && mode != "unbalanced" {
+            return "$label uses an unknown control mode: ${pf_label(mode, "(empty)")}."
+        }
+        if !req.controlLimit.modes.contains(mode) {
+            return "$label uses $mode, which the selected locked pipeline does not support."
+        }
+        if layer.controlType == "content_shuffle" && adapter != "t2i_adapter" {
+            return "$label uses Content Shuffle, which requires a T2I Adapter."
+        }
+    }
+    if req.invalidReferences { return "Reference layers are not valid JSON." }
+    let reference_limit = pf_limit("reference layers", req.referenceCount, req.referenceLimit)
+    if !reference_limit.is_empty() { return reference_limit }
+    if req.references.len() != req.referenceCount { return "Invalid inpaint reference layer count." }
+    for i in 0..req.references.len() {
+        let layer = req.references[i]
+        let label = "Reference layer ${i + 1}"
+        let file = pf_file(layer, label)
+        if !file.is_empty() { return file }
+        let method = layer.method
+        if method != "style_model" && !pf_native_reference(method) {
+            return "$label uses an unknown reference method: ${pf_label(method, "(empty)")}."
+        }
+        if !req.referenceLimit.methods.contains(method) {
+            return "$label uses $method, which the selected locked pipeline does not support."
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct PreflightControl {
+    adapterType: str, controlMode: str, controlType: str
+    weight: f64, beginStepPercent: f64, endStepPercent: f64
+    processorResolution: f64, lowThreshold: f64, highThreshold: f64, maxFaces: f64
+    minimumConfidence: f64, scoreThreshold: f64, distanceThreshold: f64
+    normalStrength: f64, backgroundThreshold: f64, processorSeed: f64
+}
+
+@derive(std.Json)
+priv struct PreflightReference {
+    method: str, weight: f64, beginStepPercent: f64, endStepPercent: f64
+    crop: str, strengthType: str, ipAdapterWeightType: str, ipAdapterCombineEmbeds: str, ipAdapterEmbedsScaling: str
+}
+
+priv fn pf_control(layer: PreflightLayer, form: bool) -> PreflightControl {
+    let row = layer.values
+    let begin = std.num.clamp(layer.beginStepPercent, 0.0, 1.0)
+    let raw = form && pf_preprocessor(layer.controlType).is_empty()
+    PreflightControl {
+        adapterType: layer.adapterType.clone(), controlMode: layer.controlMode.clone(),
+        controlType: if raw { "raw" } else { layer.controlType.clone() },
+        weight: std.num.clamp(layer.weight, 0.0, 10.0),
+        beginStepPercent: begin, endStepPercent: std.num.clamp(layer.endStepPercent, if form { begin } else { 0.0 }, 1.0),
+        processorResolution: pf_int(row, "processorResolution", 512.0, 64.0, 4096.0),
+        lowThreshold: pf_int(row, "lowThreshold", 100.0, 0.0, 255.0),
+        highThreshold: pf_int(row, "highThreshold", 200.0, 0.0, 255.0),
+        maxFaces: pf_int(row, "maxFaces", 10.0, 1.0, 50.0),
+        minimumConfidence: pf_clamp(row, "minimumConfidence", 0.5, 0.1, 1.0),
+        scoreThreshold: pf_clamp(row, "scoreThreshold", 0.1, 0.01, 2.0),
+        distanceThreshold: pf_clamp(row, "distanceThreshold", 0.1, 0.01, 20.0),
+        normalStrength: pf_clamp(row, "normalStrength", 6.283185307179586, 0.0, 15.707963267948966),
+        backgroundThreshold: pf_clamp(row, "backgroundThreshold", 0.1, 0.0, 1.0),
+        processorSeed: pf_int(row, "processorSeed", 0.0, 0.0, 9007199254740991.0)
+    }
+}
+
+priv fn pf_reference(layer: PreflightLayer, form: bool) -> PreflightReference {
+    let row = layer.values
+    let begin = std.num.clamp(layer.beginStepPercent, 0.0, 1.0)
+    let ip = layer.method == "ip_adapter"
+    PreflightReference {
+        method: layer.method.clone(),
+        weight: if ip { std.num.clamp(layer.weight, -1.0, 5.0) } else { std.num.clamp(layer.weight, 0.0, 10.0) },
+        beginStepPercent: begin, endStepPercent: std.num.clamp(layer.endStepPercent, if form { begin } else { 0.0 }, 1.0),
+        crop: pf_enum(canvas_literal(row, "crop"), ["none"], "center"),
+        strengthType: pf_enum(canvas_literal(row, "strengthType"), ["attn_bias"], "multiply"),
+        ipAdapterWeightType: pf_enum(canvas_literal(row, "ipAdapterWeightType"), ["ease in", "ease out", "ease in-out", "reverse in-out",
+            "weak input", "weak output", "weak middle", "strong middle", "style transfer", "composition", "strong style transfer",
+            "style and composition", "style transfer precise", "composition precise"], "linear"),
+        ipAdapterCombineEmbeds: pf_enum(canvas_literal(row, "ipAdapterCombineEmbeds"), ["add", "subtract", "average", "norm average"], "concat"),
+        ipAdapterEmbedsScaling: pf_enum(canvas_literal(row, "ipAdapterEmbedsScaling"), ["K+V", "K+V w/ C penalty", "K+mean(V) w/ C penalty"], "V only")
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct PreflightTiles { enabled: bool, tileSize: f64, overlap: f64 }
+
+@derive(std.Json)
+priv struct PreflightSettings {
+    width: f64
+    height: f64
+    generationRegionX: f64
+    generationRegionY: f64
+    generationRegionWidth: f64
+    generationRegionHeight: f64
+    submissionRegionX: f64
+    submissionRegionY: f64
+    submissionRegionWidth: f64
+    submissionRegionHeight: f64
+    clipSkip: f64
+    seed: f64
+    seedIncrement: f64
+    steps: f64
+    cfg: f64
+    denoise: f64
+    samples: f64
+    maskGrow: f64
+    maskFeather: f64
+    canvasMaskGrow: f64
+    canvasMaskFeather: f64
+    contextPadding: f64
+    processingWidth: f64
+    processingHeight: f64
+    coherenceEdgeSize: f64
+    coherenceMinimumDenoise: f64
+    infillTileSize: f64
+    colorMatch: f64
+    differentialStrength: f64
+    softInpaintPreservation: f64
+    softInpaintTransitionContrast: f64
+    softInpaintMaskInfluence: f64
+    fillMode: str
+    operationMode: str
+    processingScaleMode: str
+    coherenceMode: str
+    seedMode: str
+    sourceFreeGeneration: bool
+    seamlessX: bool
+    seamlessY: bool
+    semanticCutout: bool
+    outputOnlyMaskedRegions: bool
+    softInpaintEnabled: bool
+    tiledVae: PreflightTiles
+}
+
+@derive(std.Json)
+priv struct PreflightForm {
+    settings: PreflightSettings
+    resolutionIssue: str
+    controls: Vec<PreflightControl> = []
+    references: Vec<PreflightReference> = []
+}
+
+priv fn pf_resolution(row: std.json.Value, width: f64, height: f64) -> str {
+    let step = std.num.max(1.0, canvas_round(pf_number(row, "step", 8.0)))
+    let min_w = std.num.max(64.0, canvas_round(pf_number(row, "minimumWidth", 64.0)))
+    let min_h = std.num.max(64.0, canvas_round(pf_number(row, "minimumHeight", 64.0)))
+    let max_w = std.num.max(min_w, canvas_round(pf_number(row, "maximumWidth", 16384.0)))
+    let max_h = std.num.max(min_h, canvas_round(pf_number(row, "maximumHeight", 16384.0)))
+    if width < min_w || width > max_w || height < min_h || height > max_h {
+        return "The selected pipeline requires dimensions between ${min_w.to_u64()}x${min_h.to_u64()} and ${max_w.to_u64()}x${max_h.to_u64()}."
+    }
+    if step > width || step > height || width.to_u64() % step.to_u64() != 0 || height.to_u64() % step.to_u64() != 0 {
+        return "The selected pipeline requires width and height aligned to ${step.to_u64()} pixels."
+    }
+    ""
+}
+
+priv fn pf_form(req: PreflightRequest) -> str {
+    let issue = pf_layers(req)
+    if !issue.is_empty() { return failure("request", issue) }
+    let row = req.fields
+    let width = pf_int(row, "width", 1024.0, 64.0, 16384.0)
+    let height = pf_int(row, "height", 1024.0, 64.0, 16384.0)
+    let grow = pf_int(row, "maskGrow", 0.0, 0.0, 2048.0)
+    let feather = pf_int(row, "maskFeather", 0.0, 0.0, 2048.0)
+    let increment = pf_number(row, "seedIncrement", 1.0)
+    let settings = PreflightSettings {
+        width: width,
+        height: height,
+        generationRegionX: pf_int(row, "generationRegionX", 0.0, 0.0, 16384.0),
+        generationRegionY: pf_int(row, "generationRegionY", 0.0, 0.0, 16384.0),
+        generationRegionWidth: pf_int(row, "generationRegionWidth", width, 1.0, 16384.0),
+        generationRegionHeight: pf_int(row, "generationRegionHeight", height, 1.0, 16384.0),
+        submissionRegionX: pf_int(row, "submissionRegionX", 0.0, 0.0, 16384.0),
+        submissionRegionY: pf_int(row, "submissionRegionY", 0.0, 0.0, 16384.0),
+        submissionRegionWidth: pf_int(row, "submissionRegionWidth", width, 1.0, 16384.0),
+        submissionRegionHeight: pf_int(row, "submissionRegionHeight", height, 1.0, 16384.0),
+        clipSkip: pf_int(row, "clipSkip", 1.0, 1.0, 12.0),
+        seed: std.f64.floor(pf_clamp(row, "seed", 0.0, 0.0, 9007199254740991.0)),
+        seedIncrement: if increment == 100.0 || increment == 1000.0 { increment } else { 1.0 },
+        steps: pf_int(row, "steps", 35.0, 1.0, 10000.0),
+        cfg: pf_clamp(row, "cfg", 4.0, 0.0, 100.0),
+        denoise: pf_clamp(row, "denoise", 0.8, 0.01, 1.0),
+        samples: pf_int(row, "samples", 1.0, 1.0, 8.0),
+        maskGrow: grow,
+        maskFeather: feather,
+        canvasMaskGrow: pf_int(row, "canvasMaskGrow", grow, 0.0, 2048.0),
+        canvasMaskFeather: pf_int(row, "canvasMaskFeather", feather, 0.0, 2048.0),
+        contextPadding: pf_int(row, "contextPadding", 0.0, 0.0, 2048.0),
+        processingWidth: pf_int(row, "processingWidth", width, 64.0, 16384.0),
+        processingHeight: pf_int(row, "processingHeight", height, 64.0, 16384.0),
+        coherenceEdgeSize: pf_int(row, "coherenceEdgeSize", 16.0, 0.0, 2048.0),
+        coherenceMinimumDenoise: pf_clamp(row, "coherenceMinimumDenoise", 0.0, 0.0, 1.0),
+        infillTileSize: pf_int(row, "infillTileSize", 32.0, 8.0, 512.0),
+        colorMatch: pf_clamp(row, "colorMatch", 0.0, 0.0, 1.0),
+        differentialStrength: pf_clamp(row, "differentialStrength", 1.0, 0.0, 1.0),
+        softInpaintPreservation: pf_clamp(row, "softInpaintPreservation", 0.5, 0.0, 1.0),
+        softInpaintTransitionContrast: pf_clamp(row, "softInpaintTransitionContrast", 2.0, 0.25, 8.0),
+        softInpaintMaskInfluence: pf_clamp(row, "softInpaintMaskInfluence", 0.0, 0.0, 1.0),
+        fillMode: pf_enum(canvas_literal(row, "fillMode"), ["neutral", "telea", "color", "tile", "lama"], "navier-stokes"),
+        operationMode: pf_enum(canvas_literal(row, "operationMode"), ["outpaint"], "inpaint"),
+        processingScaleMode: pf_enum(canvas_literal(row, "processingScaleMode"), ["auto", "manual"], "none"),
+        coherenceMode: pf_enum(canvas_literal(row, "coherenceMode"), ["gaussian", "box", "staged"], "none"),
+        seedMode: pf_enum(canvas_literal(row, "seedMode"), ["increment", "decrement", "randomize"], "fixed"),
+        sourceFreeGeneration: canvas_literal(row, "sourceFreeGeneration") == "true",
+        seamlessX: canvas_literal(row, "seamlessX") == "true",
+        seamlessY: canvas_literal(row, "seamlessY") == "true",
+        semanticCutout: canvas_literal(row, "semanticCutout") == "true",
+        outputOnlyMaskedRegions: canvas_literal(row, "outputOnlyMaskedRegions") == "true",
+        softInpaintEnabled: canvas_literal(row, "softInpaintEnabled") == "true",
+        tiledVae: PreflightTiles {
+            enabled: canvas_literal(req.tiled, "enabled") == "true",
+            tileSize: pf_int(req.tiled, "tileSize", 512.0, 128.0, 2048.0),
+            overlap: pf_int(req.tiled, "overlap", 64.0, 0.0, 256.0)
+        }
+    }
+    let plan = PreflightForm { settings: move settings, resolutionIssue: pf_resolution(req.resolution, width, height) }
+    for control in req.controls { plan.controls.push(pf_control(control, true)) }
+    for reference in req.references { plan.references.push(pf_reference(reference, true)) }
+    std.json.encode(plan)
+}
+
+priv fn pf_provider(req: PreflightRequest) -> str {
+    let adapter = req.adapter
+    if adapter != "classic_conditioning" && adapter != "flux_fill" && adapter != "qwen_image_controlnet" && adapter != "native_edit" {
+        return "The $adapter inpaint provider is not supported by this Umbra build."
+    }
+    if adapter == "flux_fill" && !trash_name(req.checkpoint).is_empty() && !std.text.ascii_lower_str(req.checkpoint).contains("fill") {
+        return "FLUX Fill requires a FLUX.1 Fill checkpoint, diffusion model, UNet, or GGUF."
+    }
+    let method = if req.references.is_empty() { "" } else { req.references[0].method.clone() }
+    let max_refs = if method == "hidream_o1_reference" || method == "flux3_reference" || method == "qwen_image21_reference" { 9u64 }
+        else if method == "qwen_image_reference" { 2u64 } else { 8u64 }
+    let max_controls = if !req.controls.is_empty() && req.controls[0].adapterType == "z_image_control" { 4u64 } else { 8u64 }
+    if req.controlCount > max_controls { return "The selected provider supports at most $max_controls control layers." }
+    if req.referenceCount > max_refs { return "The selected provider supports at most $max_refs reference layers." }
+    if req.controlCount != req.controls.len() || req.referenceCount != req.references.len() { return "Invalid inpaint layer count." }
+    // Validate even disabled layers before selecting the active upload list.
+    for layer in req.controls {
+        if layer.controlType == "content_shuffle" && layer.adapterType != "t2i_adapter" {
+            return "${pf_label(layer.name, "Control layer")} uses Content Shuffle, which requires a T2I Adapter."
+        }
+    }
+    if adapter == "native_edit" {
+        for layer in req.controls {
+            let end = layer.endStepPercent - 1.0
+            if layer.adapterType != "z_image_control" || layer.controlMode != "balanced"
+                || layer.beginStepPercent > 0.0001 || layer.beginStepPercent < -0.0001 || end > 0.0001 || end < -0.0001 {
+                return "${pf_label(layer.name, "Control layer")} requests ${layer.adapterType}/${layer.controlMode}, but this native model-patch contract only accepts Z-Image Control at its full fixed step range."
+            }
+        }
+        for layer in req.references {
+            if !pf_native_reference(layer.method) {
+                return "${pf_label(layer.name, "Reference layer")} requests ${layer.method}, but the native edit contract requires an exact FLUX, Qwen Image, or HiDream-O1 reference provider."
+            }
+        }
+        for layer in req.references {
+            if layer.method != method { return "A native edit request cannot mix reference methods from different model architectures." }
+        }
+    } else if adapter == "flux_fill" {
+        if !req.controls.is_empty() { return "The flux_fill inpaint provider does not declare compatible canvas control layers." }
+        for layer in req.references {
+            if layer.method != "flux_redux" {
+                return "${pf_label(layer.name, "Reference layer")} requests ${layer.method}, but the FLUX Fill contract only accepts FLUX Redux references."
+            }
+        }
+    } else if adapter == "classic_conditioning" {
+        for layer in req.controls {
+            if layer.adapterType == "anima_lllite" && req.family != "anima" {
+                return "${pf_label(layer.name, "Control layer")} requires the Anima model family for Anima LLLite."
+            }
+        }
+        for layer in req.controls {
+            if (!pf_classic_control(layer.adapterType) && layer.adapterType != "anima_lllite") || layer.controlMode != "balanced" {
+                return "${pf_label(layer.name, "Control layer")} requests ${layer.adapterType}/${layer.controlMode}, but this graph only declares classic CONTROL_NET-compatible adapters with balanced conditioning."
+            }
+        }
+        for layer in req.references {
+            if layer.method != "style_model" && layer.method != "ip_adapter" {
+                return "${pf_label(layer.name, "Reference layer")} requests ${layer.method}, but this inpaint graph only declares classic style-model or IP Adapter references."
+            }
+        }
+    } else if !req.controls.is_empty() || !req.references.is_empty() {
+        return "The $adapter inpaint provider does not declare compatible canvas control or reference layers."
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct PreflightQuery {
+    node: str = ""
+    field: str = ""
+    value: str = ""
+}
+
+priv struct PreflightCheck {
+    query: PreflightQuery
+    issue: str
+}
+
+// The host projects only requested input descriptors, once per node/field.
+// Legacy lists and COMBO options share path normalization on both platforms.
+@derive(std.Json)
+priv struct PreflightInput {
+    node: str
+    field: str
+    descriptor: std.json.Value = .Null
+}
+
+priv fn pf_model_available(input: std.json.Value, value: str, allow_empty: bool) -> bool {
+    let .Some(first) = input.at_view(0) else { return allow_empty }
+    if first.is_array() { return pf_model_list(first, value, allow_empty) }
+    if first.as_str() != .Some("COMBO") { return allow_empty }
+    let .Some(details) = input.at_view(1) else { return allow_empty }
+    let .Some(options) = details.get_view("options") else { return allow_empty }
+    pf_model_list(options, value, allow_empty)
+}
+
+priv fn pf_model_list(choices: std.json.Value, value: str, allow_empty: bool) -> bool {
+    if !choices.is_array() { return allow_empty }
+    let target = js_trim(value).replace("\\", "/")
+    let empty = true
+    for i in 0..choices.len() {
+        let .Some(option) = choices.at_view(i) else { continue }
+        if option.as_bool() == .Some(false) || option.as_f64() == .Some(0.0) { continue }
+        let name = js_trim(comfy_scalar(option)).replace("\\", "/")
+        if name.is_empty() { continue }
+        if name == target { return true }
+        empty = false
+    }
+    allow_empty && empty
+}
+
+priv fn pf_available(req: PreflightRequest, query: PreflightQuery) -> bool {
+    if query.node.is_empty() || !req.nodes.contains(query.node) { return false }
+    if query.field.is_empty() { return true }
+    for input in req.inputs {
+        if input.node == query.node && input.field == query.field {
+            return pf_model_available(input.descriptor, query.value, false)
+        }
+    }
+    false
+}
+
+priv fn pf_check(mut checks: Vec<PreflightCheck>, move issue: str, node: str = "") {
+    checks.push(PreflightCheck { query: PreflightQuery { node: node.clone() }, issue: move issue })
+}
+
+priv fn pf_choice(mut checks: Vec<PreflightCheck>, move issue: str, move query: PreflightQuery) {
+    checks.push(PreflightCheck { query: move query, issue: move issue })
+}
+
+priv fn pf_nodes(mut checks: Vec<PreflightCheck>, label: str, nodes: Vec<str>) {
+    for node in nodes { pf_check(mut checks, "ComfyUI is missing the required $label node: $node.", node) }
+}
+
+priv fn pf_architecture(req: PreflightRequest, layer: PreflightLayer) -> str {
+    let name = pf_label(layer.name, "Reference layer")
+    if layer.architecture == "unknown" {
+        return "$name uses an IP Adapter whose SD architecture cannot be verified from its filename. Choose weights whose filename declares SD15 or SDXL."
+    }
+    if req.architecture == "unknown" {
+        let model = pf_label(req.checkpoint, pf_label(req.model, "the selected checkpoint"))
+        return "Umbra cannot verify whether $model is SD 1.5 or SDXL. Choose an explicit compatible model pipeline before using IP Adapter."
+    }
+    if req.architecture != layer.architecture {
+        let weights = if layer.architecture == "sdxl" { "SDXL" } else { "SD 1.5" }
+        let model = if req.architecture == "sdxl" { "SDXL" } else { "SD 1.5" }
+        return "$name uses $weights IP Adapter weights, but the selected model pipeline is $model."
+    }
+    ""
+}
+
+priv fn pf_reference_checks(mut checks: Vec<PreflightCheck>, req: PreflightRequest, refs: Vec<u64>, method: str) {
+    let selected: Vec<u64> = []
+    for i in refs { if req.references[i].method == method { selected.push(i) } }
+    if selected.is_empty() { return }
+    let ip = method == "ip_adapter"
+    let native = req.adapter == "native_edit"
+    let style = method == "style_model"
+    if !native && ip {
+        for i in selected {
+            let issue = pf_architecture(req, req.references[i])
+            if !issue.is_empty() { pf_check(mut checks, move issue); return }
+        }
+    }
+    let label = if native { "native reference" } else if ip { "IP Adapter" } else if style { "style-reference" } else { "FLUX Redux" }
+    if ip {
+        pf_nodes(mut checks, label, ["LoadImage", "IPAdapterModelLoader", "CLIPVisionLoader", "IPAdapterAdvanced"])
+        for i in selected {
+            if req.references[i].mask {
+                pf_check(mut checks, "ComfyUI is missing the required IP Adapter influence-mask node: LoadImageMask.", "LoadImageMask")
+                break
+            }
+        }
+    } else if style || method == "flux_redux" {
+        if !style { pf_nodes(mut checks, label, ["LoadImage"]) }
+        pf_nodes(mut checks, label, ["CLIPVisionLoader", "CLIPVisionEncode", "StyleModelLoader", "StyleModelApply"])
+    } else {
+        pf_nodes(mut checks, label, ["LoadImage"])
+        if method == "qwen_image21_reference" { pf_nodes(mut checks, label, ["TextEncodeQwenImage21"]) }
+        else if method == "qwen_image_reference" { pf_nodes(mut checks, label, ["TextEncodeQwenImageEditPlus"]) }
+        else if method == "flux3_reference" { pf_nodes(mut checks, label, ["ReferenceMultiLatent"]) }
+        else if method == "hidream_o1_reference" { pf_nodes(mut checks, label, ["HiDreamO1ReferenceImages"]) }
+        else { pf_nodes(mut checks, label, ["VAEEncode", "ReferenceLatent"]) }
+        for i in selected {
+            let layer = req.references[i]
+            let delta = layer.weight - 1.0
+            if delta < -0.0001 || delta > 0.0001 {
+                pf_check(mut checks, "${layer.name} uses a weight that the native ReferenceLatent contract does not support. Use 1.0.")
+                return
+            }
+        }
+        return
+    }
+    let resource = if ip { if native { "a IP Adapter model" } else { "an IP Adapter model" } }
+        else if style { "a style model" } else { "a FLUX Redux style model" }
+    let article = if native { "A" } else if ip { "An IP Adapter" } else if style { "A style-reference" } else { "A FLUX Redux" }
+    for i in selected {
+        let layer = req.references[i]
+        if trash_name(layer.modelName).is_empty() || trash_name(layer.visionModelName).is_empty() {
+            pf_check(mut checks, "Choose $resource and vision encoder for ${layer.name}.")
+            return
+        }
+    }
+    for i in selected {
+        let layer = req.references[i]
+        let issue = "$article model required by ${layer.name} is not installed."
+        pf_choice(mut checks, issue.clone(), PreflightQuery {
+            node: if ip { "IPAdapterModelLoader" } else { "StyleModelLoader" },
+            field: if ip { "ipadapter_file" } else { "style_model_name" }, value: layer.modelName.clone()
+        })
+        pf_choice(mut checks, move issue, PreflightQuery {
+            node: "CLIPVisionLoader", field: "clip_name", value: layer.visionModelName.clone()
+        })
+    }
+}
+
+priv fn pf_control_checks(mut checks: Vec<PreflightCheck>, req: PreflightRequest, controls: Vec<u64>, kind: str) {
+    let selected: Vec<u64> = []
+    for i in controls {
+        let adapter = req.controls[i].adapterType
+        if adapter == kind || kind == "controlnet" && pf_classic_control(adapter) { selected.push(i) }
+    }
+    if selected.is_empty() { return }
+    let classic = kind == "controlnet"
+    let anima = kind == "anima_lllite"
+    let node = if classic { "ControlNetLoader" } else if anima { "AnimaLLLiteApply" } else { "ModelPatchLoader" }
+    let field = if classic { "control_net_name" } else if anima { "lllite_name" } else { "name" }
+    let message = if classic { "control model is" } else if anima { "Anima LLLite weights are" } else { "model patch is" }
+    if classic { pf_nodes(mut checks, "ControlNet", ["ControlNetLoader", "ControlNetApplyAdvanced"]) }
+    else if anima { pf_nodes(mut checks, "Anima LLLite", ["AnimaLLLiteApply"]) }
+    else { pf_nodes(mut checks, "Z-Image Control", ["ModelPatchLoader", "ZImageFunControlnet"]) }
+    for i in selected {
+        let model = req.controls[i].modelName
+        pf_choice(mut checks, "The selected $message not installed: $model.", PreflightQuery {
+            node: node.clone(), field: field.clone(), value: model.clone()
+        })
+    }
+}
+
+priv fn pf_requirements(req: PreflightRequest, controls: Vec<u64>, refs: Vec<u64>) -> Vec<PreflightCheck> {
+    let checks: Vec<PreflightCheck> = []
+    let native = req.adapter == "native_edit"
+    let classic = req.adapter == "classic_conditioning"
+    let qwen = req.adapter == "qwen_image_controlnet"
+    if !native {
+        pf_nodes(mut checks, "inpaint", ["LoadImage", "LoadImageMask"])
+        if qwen { pf_nodes(mut checks, "inpaint", ["ControlNetLoader", "ControlNetInpaintingAliMamaApply", "VAEEncode", "SetLatentNoiseMask"]) }
+        else { pf_nodes(mut checks, "inpaint", ["InpaintModelConditioning"]) }
+        pf_nodes(mut checks, "inpaint", ["KSampler", "VAEDecode", "ImageCompositeMasked", "UmbraLabSaveImage"])
+    }
+    if req.useTiles { pf_nodes(mut checks, "tiled VAE", ["VAEEncodeTiled", "VAEDecodeTiled"]) }
+    if req.grow > 0.0 || req.feather > 0.0 { pf_nodes(mut checks, "mask grow/feather", ["INPAINT_ExpandMask"]) }
+    if req.colorMatch > 0.0 {
+        if native { pf_check(mut checks, "Color matching is not declared by this native edit provider.") }
+        pf_nodes(mut checks, "color-match", ["INPAINT_ColorMatch"])
+    }
+    if req.differentialStrength < 0.9999 {
+        if native { pf_check(mut checks, "Differential diffusion is not declared by this native edit provider.") }
+        pf_check(mut checks, "ComfyUI is missing the required differential-diffusion node.", "DifferentialDiffusion")
+    }
+    if req.soft {
+        if native && req.family != "mossimage" { pf_check(mut checks, "Soft inpaint compositing is not declared by this native edit provider.") }
+        pf_check(mut checks, "ComfyUI is missing the required Umbra soft-inpaint composite node. Restart ComfyUI after updating Umbra Nodes.", "UmbraSoftInpaintComposite")
+    }
+    if req.fill == "lama" {
+        if !classic && req.adapter != "flux_fill" { pf_check(mut checks, "LaMa/MAT prefill is not compatible with the ${req.adapter} provider.") }
+        pf_nodes(mut checks, "model-infill", ["INPAINT_LoadInpaintModel", "INPAINT_InpaintWithModel"])
+        if trash_name(req.infillModel).is_empty() { pf_check(mut checks, "Choose an installed LaMa or MAT inpaint model before using model infill.") }
+        pf_choice(mut checks, "The selected inpaint model is not installed: ${req.infillModel}.", PreflightQuery {
+            node: "INPAINT_LoadInpaintModel", field: "model_name", value: req.infillModel.clone()
+        })
+    }
+    if native && req.fill != "neutral" { pf_check(mut checks, "The selected native edit provider declares neutral source fill only.") }
+    if req.fill == "telea" || req.fill == "navier-stokes" { pf_nodes(mut checks, "OpenCV masked-fill", ["INPAINT_MaskedFill"]) }
+    if req.fill == "color" { pf_nodes(mut checks, "color-infill", ["EmptyImage"]) }
+    if req.fill == "tile" { pf_check(mut checks, "Umbra Nodes is missing the required tile-infill node: UmbraTileInfill.", "UmbraTileInfill") }
+    if req.seamless {
+        if !classic { pf_check(mut checks, "Seamless X/Y is not compatible with the ${req.adapter} provider.") }
+        pf_check(mut checks, "Umbra Nodes is missing the required seamless node: UmbraSeamlessTiling.", "UmbraSeamlessTiling")
+    }
+    if req.masked {
+        if native { pf_check(mut checks, "Masked-only RGBA output is not declared by this native edit provider.") }
+        pf_nodes(mut checks, "masked-output", ["InvertMask", "JoinImageWithAlpha"])
+    }
+    if req.cutout {
+        if !req.masked { pf_check(mut checks, "Semantic cutout requires masked-only RGBA output.") }
+        pf_nodes(mut checks, "semantic-cutout", ["Image Rembg (Remove Background)", "SplitImageWithAlpha", "MaskComposite", "InvertMask", "JoinImageWithAlpha"])
+    }
+    if qwen {
+        if trash_name(req.adapterModel).is_empty() {
+            pf_check(mut checks, "The Qwen Image inpaint pipeline does not declare its required inpainting ControlNet model.")
+        }
+        pf_choice(mut checks, "The Qwen Image inpainting ControlNet is not installed: ${req.adapterModel}.", PreflightQuery {
+            node: "ControlNetLoader", field: "control_net_name", value: req.adapterModel.clone()
+        })
+    }
+    if !controls.is_empty() {
+        pf_control_checks(mut checks, req, controls, "controlnet")
+        pf_control_checks(mut checks, req, controls, "anima_lllite")
+        pf_control_checks(mut checks, req, controls, "z_image_control")
+        for i in controls {
+            let kind = req.controls[i].controlType
+            let node = pf_preprocessor(kind)
+            if !node.is_empty() { pf_check(mut checks, "The $kind control preprocessor is not installed ($node).", node) }
+        }
+    }
+    if !refs.is_empty() {
+        if classic {
+            pf_reference_checks(mut checks, req, refs, "style_model")
+            pf_reference_checks(mut checks, req, refs, "ip_adapter")
+        } else { pf_reference_checks(mut checks, req, refs, req.references[refs[0]].method) }
+    }
+    move checks
+}
+
+@derive(std.Json)
+priv struct PreflightJob {
+    width: f64, height: f64, samples: f64, seedIncrement: f64
+    dimensionIssue: str = ""
+    providerIssue: str = ""
+    controlIndices: Vec<u64> = []
+    referenceIndices: Vec<u64> = []
+    controls: Vec<PreflightControl> = []
+    references: Vec<PreflightReference> = []
+    queries: Vec<PreflightQuery> = []
+}
+
+priv fn pf_payload(req: PreflightRequest, job: PreflightJob) -> str {
+    let limit = 268435456u64
+    if req.sourceSize == 0 || req.maskSize == 0 { return "The inpaint source or mask is empty." }
+    if req.sourceSize > limit || req.maskSize > limit { return "The inpaint source or mask exceeds the 256 MB limit." }
+    if req.controlSizes.len() != job.controlIndices.len() || req.referenceSizes.len() != job.referenceIndices.len()
+        || req.maskSizes.len() != job.referenceIndices.len() { return "Invalid inpaint payload count." }
+    for size in req.controlSizes {
+        if size == 0 || size > limit { return "A control image is empty or exceeds the 256 MB limit." }
+    }
+    for size in req.referenceSizes {
+        if size == 0 || size > limit { return "A reference image is empty or exceeds the 256 MB limit." }
+    }
+    for i in 0..req.maskSizes.len() {
+        let size = req.maskSizes[i]
+        if size == -1 && !req.references[job.referenceIndices[i]].mask { continue }
+        if size <= 0 || size > 268435456 { return "A reference influence mask is empty or exceeds the 256 MB limit." }
+    }
+    ""
+}
+
+priv fn pf_submit(req: PreflightRequest) -> str {
+    if !req.prompt { return failure("request", "Enter an inpaint prompt before generating.") }
+    if req.moss && (req.family != "mossimage" || !req.sourceFree || req.controlCount > 0 || req.referenceCount > 0) {
+        return failure("request", "MOSS layout mode requires source-free MOSS generation without control or reference layers.")
+    }
+    let width = pf_int(req.fields, "width", 1024.0, 64.0, 16384.0)
+    let height = pf_int(req.fields, "height", 1024.0, 64.0, 16384.0)
+    let increment = pf_number(req.fields, "seedIncrement", 1.0)
+    let job = PreflightJob {
+        width: width, height: height, samples: pf_int(req.fields, "samples", 1.0, 1.0, 8.0),
+        seedIncrement: if increment == 100.0 || increment == 1000.0 { increment } else { 1.0 },
+        providerIssue: pf_provider(req)
+    }
+    if width * height > 67108864.0 { job.dimensionIssue = "The inpaint generation region exceeds the 64 megapixel safety limit." }
+    else if width.to_u64() % 8 != 0 || height.to_u64() % 8 != 0 {
+        job.dimensionIssue = "Inpaint generation width and height must use the pipeline 8-pixel latent grid."
+    }
+    // Dimension errors precede staging. Provider errors belong to the staged job.
+    if !job.dimensionIssue.is_empty() || !job.providerIssue.is_empty() {
+        if req.action == "runtime" { return failure("request", pf_label(job.dimensionIssue, job.providerIssue)) }
+        return std.json.encode(job)
+    }
+    for i in 0..req.controls.len() {
+        let layer = req.controls[i]
+        if layer.weight > 0.0 && !trash_name(layer.modelName).is_empty() {
+            job.controlIndices.push(i)
+            if req.action == "submit" { job.controls.push(pf_control(layer, false)) }
+        }
+    }
+    for i in 0..req.references.len() {
+        let layer = req.references[i]
+        if layer.weight > 0.0 || layer.method == "ip_adapter" && layer.weight != 0.0 {
+            job.referenceIndices.push(i)
+            if req.action == "submit" { job.references.push(pf_reference(layer, false)) }
+        }
+    }
+    let checks = pf_requirements(req, job.controlIndices, job.referenceIndices)
+    if req.action == "runtime" {
+        let issue = pf_payload(req, job)
+        if !issue.is_empty() { return failure("request", issue) }
+        for i in 0..checks.len() {
+            if !pf_available(req, checks[i].query) { return failure("request", checks[i].issue) }
+        }
+        return "true"
+    }
+    for check in move checks {
+        if check.query.node.is_empty() { break }
+        job.queries.push(move check.query)
+    }
+    std.json.encode(job)
+}
+
+priv fn inpaint_preflight_command(input: str) -> str {
+    let invalid = failure("request", "Invalid inpaint preflight request.")
+    let req = std.json.decode<PreflightRequest>(input) ?? { return invalid }
+    if req.action == "form" { return pf_form(req) }
+    if req.action == "submit" || req.action == "runtime" { return pf_submit(req) }
+    invalid
+}
+
+test "Inpaint validates disabled layer contracts before filtering" {
+    let req = std.json.decode<PreflightRequest>(r#"{"action":"submit","adapter":"classic_conditioning","controlCount":1,"controls":[{"weight":0,"adapterType":"controlnet","controlType":"content_shuffle"}]}"#)?
+    assert pf_provider(req) == "Control layer uses Content Shuffle, which requires a T2I Adapter."
+}
+
+test "Inpaint requires byte checks before missing node diagnostics" {
+    let req = std.json.decode<PreflightRequest>(r#"{"action":"runtime","adapter":"classic_conditioning","prompt":true,"sourceSize":1,"maskSize":268435457}"#)?
+    assert pf_submit(req) == failure("request", "The inpaint source or mask exceeds the 256 MB limit.")
+}
+
+test "inpaint model checks distinguish missing choices from an optional empty catalog" {
+    let legacy = std.json.decode<std.json.Value>(r#"[["  dir\\control.bin "]]"#)?
+    let combo = std.json.decode<std.json.Value>(r#"["COMBO",{"options":["dir/control.bin"]}]"#)?
+    assert pf_model_available(legacy, "dir/control.bin", false)
+    assert pf_model_available(combo, "dir\\control.bin", false)
+    assert !pf_model_available(combo, "other.bin", true)
+    assert pf_model_available(.Null, "optional", true)
+    assert !pf_model_available(.Null, "required", false)
+}

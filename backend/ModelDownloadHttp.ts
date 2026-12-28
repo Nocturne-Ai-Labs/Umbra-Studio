@@ -1,34 +1,35 @@
+import { modelIntakePath } from './native/ModelIntake';
+import { generationRules } from './native/GenerationRules';
+
 export function isCivitaiModelDownloadUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.origin === 'https://civitai.com'
-      && !url.username && !url.password
-      && /^\/api\/download\/models\/\d+\/?$/.test(url.pathname);
-  } catch {
-    return false;
-  }
+  let url: URL;
+  try { url = new URL(value); }
+  catch { return false; }
+  return modelIntakePath(url);
 }
 
+const scheme = (url: URL) => url.protocol === 'https:' ? 2 : url.protocol === 'http:' ? 1 : 0;
+const trusted = (url: URL) => url.origin === 'https://civitai.com';
+
 export async function fetchModelDownload(urlValue: string, token = '', signal?: AbortSignal): Promise<Response> {
+  const rules = generationRules();
   let url = new URL(urlValue);
-  const authenticatedOrigin = url.origin === 'https://civitai.com';
-  for (let redirects = 0; redirects <= 5; redirects++) {
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-      throw new Error('Unsupported download URL');
-    }
+  const authenticatedOrigin = +trusted(url);
+  for (let redirects = 0; ; redirects++) {
+    const send = rules.downloadHttp(0, scheme(url), authenticatedOrigin, +trusted(url), +!!(url.username || url.password), redirects, 0, 0);
+    if (send === -2) throw new Error('Too many download redirects');
+    if (send < 0) throw new Error('Unsupported download URL');
     signal?.throwIfAborted();
     const headers = new Headers({ 'User-Agent': 'UmbraStudio', 'Accept-Encoding': 'identity' });
-    if (authenticatedOrigin && url.origin === 'https://civitai.com' && token.trim()) {
-      headers.set('Authorization', `Bearer ${token.trim()}`);
-    }
+    if (send === 2 && token.trim()) headers.set('Authorization', `Bearer ${token.trim()}`);
     const response = await fetch(url, { headers, signal, redirect: 'manual' });
-    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     const location = response.headers.get('location');
+    const action = rules.downloadHttp(1, 0, 0, 0, 0, 0, response.status, +!!location);
+    if (!action) return response;
     await response.body?.cancel();
-    if (!location) throw new Error('Download redirect is missing its destination');
-    const next = new URL(location, url);
-    if (url.protocol === 'https:' && next.protocol !== 'https:') throw new Error('Insecure download redirect');
+    if (action < 0) throw new Error('Download redirect is missing its destination');
+    const next = new URL(location!, url);
+    if (rules.downloadHttp(2, scheme(next), scheme(url), 0, 0, 0, 0, 0) < 0) throw new Error('Insecure download redirect');
     url = next;
   }
-  throw new Error('Too many download redirects');
 }

@@ -1,0 +1,174 @@
+namespace umbra
+
+// The host splits the basename and extension with its platform's path
+// rules. No image bytes or file handles enter the planner.
+@derive(std.Json)
+priv struct ExtrasSource {
+    stem: str, extension: str, clientSourceId: str = "", sourcePath: str = ""
+}
+
+@derive(std.Json)
+priv struct ExtrasRequest {
+    action: str
+    modelName: str
+    maxDimension: f64 = 0.0
+    quality: f64 = 0.0
+    outputFormat: str = ""
+    queuePlacement: str = ""
+    sources: Vec<ExtrasSource> = []
+    createdAt: u64 = 0
+    jobId: str = ""
+    inputName: str = ""
+    sourceName: str = ""
+    sourcePath: str = ""
+    outputFolder: str = ""
+}
+
+@derive(std.Json)
+priv struct ExtrasItem { name: str, uploadName: str }
+
+@derive(std.Json)
+priv struct ExtrasPlan {
+    modelName: str
+    maxDimension: u64
+    quality: u64
+    outputFormat: str
+    queuePlacement: str
+    items: Vec<ExtrasItem> = []
+}
+
+priv fn extras_stem(raw: str, fallback: str, limit: u64 = 100) -> str {
+    let out = ""
+    let previous: u64 = 0
+    for c in raw.chars() {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 46 || c == 95 || c == 45 {
+            if c != 46 || !out.is_empty() { out.push_char(c) }
+            previous = 0
+        } else {
+            // Non-filename characters and literal spaces were collapsed
+            // separately in Studio. A mixed run can yield two underscores.
+            let group: u64 = if c == 32 { 1 } else { 2 }
+            if previous != group { out.push("_") }
+            previous = group
+        }
+    }
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == 46 { end -= 1 }
+    if end == 0 { return fallback.clone() }
+    out[0..std.num.min(end, limit)].clone()
+}
+
+priv fn extras_suffix(ext: str) -> str {
+    if ext == ".avif" || ext == ".bmp" || ext == ".gif" || ext == ".jpeg" || ext == ".jpg"
+        || ext == ".png" || ext == ".tif" || ext == ".tiff" || ext == ".webp" { ext.clone() } else { ".png" }
+}
+
+priv fn extras_item(source: ExtrasSource, number: u64) -> ExtrasItem {
+    let suffix = extras_suffix(source.extension)
+    let stem = extras_stem(source.stem, "image-$number")
+    // The 100-character display cutoff can expose a trailing dot. The
+    // previous uploader and output-prefix builder sanitized that name again.
+    let upload = extras_stem(stem, "image-$number")
+    let ordinal = "$number"
+    while ordinal.len() < 4 { ordinal = "0$ordinal" }
+    ExtrasItem { name: "$stem$suffix", uploadName: "${ordinal}_$upload$suffix" }
+}
+
+priv fn extras_number(value: f64, low: f64, high: f64, fallback: u64) -> u64 {
+    if value == 0.0 { return fallback }
+    std.f64.floor(std.num.clamp(value, low, high) + 0.5).to_u64()
+}
+
+@derive(std.Json)
+priv struct ExtrasOutput {
+    images: std.json.Value
+    filename_prefix: str
+    positive_prompt: str = ""
+    negative_prompt: str = ""
+    output_folder: str
+    save_to_yyyy_mm_dd_folder: bool
+    save_to_set_subfolder: bool = false
+    set_subfolder: str = ""
+    save_set_to_style_subfolder: str = ""
+    model_name: str
+    seed: u64 = 0
+    steps: u64 = 1
+    cfg: u64 = 0
+    sampler_name: str = "upscale"
+    scheduler: str = "none"
+    output_format: str
+    output_quality: u64
+}
+
+@derive(std.Json)
+priv struct ExtrasMetadata {
+    version: u64 = 1
+    dispatchMode: str = "serial"
+    source: str = "umbra_ui_extras"
+    sourceName: str
+    sourcePath: str
+    modelName: str
+    maxDimension: u64
+    outputFormat: str
+    quality: u64
+    outputFolder: str
+    queuePlacement: str
+}
+
+// Freeze the graph only after the uploader verifies the returned input
+// name. The prompt and the PNG workflow must be byte-identical, including
+// string node IDs, integer socket indices and the literal zero seed.
+priv fn extras_submission(req: ExtrasRequest, plan: ExtrasPlan) -> str {
+    let dot = std.text.rfind(req.sourceName, ".") ?? req.sourceName.len()
+    let stem = extras_stem(req.sourceName[0..dot], "image")
+    let default_folder = req.outputFolder.is_empty()
+    let save = std.json.encode(ExtrasOutput {
+        images: std.json.Value.parse(r#"["2",0]"#) ?? .Null,
+        filename_prefix: "UmbraUI_Upscale_${stem}_%date%",
+        output_folder: if default_folder { "Umbra UI/extras" } else { req.outputFolder.clone() },
+        save_to_yyyy_mm_dd_folder: default_folder,
+        model_name: plan.modelName.clone(), output_format: plan.outputFormat.clone(), output_quality: plan.quality
+    })
+    let metadata = std.json.encode(ExtrasMetadata {
+        sourceName: req.sourceName.clone(), sourcePath: req.sourcePath.clone(), modelName: plan.modelName.clone(),
+        maxDimension: plan.maxDimension, outputFormat: plan.outputFormat.clone(), quality: plan.quality,
+        outputFolder: req.outputFolder.clone(), queuePlacement: plan.queuePlacement.clone()
+    })
+    let image = std.json.encode(req.inputName)
+    let model = std.json.encode(plan.modelName)
+    let client = std.json.encode("umbra-ui-upscale-${req.jobId}")
+    let graph = "{\"1\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":$image},\"_meta\":{\"title\":\"Umbra UI Upscale Input\"}},"
+    graph.push("\"2\":{\"class_type\":\"UmbraImageUpscale\",\"inputs\":{\"image\":[\"1\",0],\"upscale_model\":$model,\"max_dimension\":${plan.maxDimension},\"enabled\":true},\"_meta\":{\"title\":\"Umbra UI Model Upscale\"}},")
+    graph.push("\"3\":{\"class_type\":\"UmbraLabSaveImage\",\"inputs\":$save,\"_meta\":{\"title\":\"Umbra UI Extras Output\"}}}")
+    std.json.encode("{\"client_id\":$client,\"prompt\":$graph,\"extra_data\":{\"extra_pnginfo\":{\"workflow\":$graph,\"umbra_upscale\":$metadata}}}")
+}
+
+priv fn extras_graph_command(input: str) -> str {
+    let invalid = failure("request", "Invalid upscale plan.")
+    let req = std.json.decode<ExtrasRequest>(input) ?? { return invalid }
+    if req.modelName.is_empty() { return failure("request", "Choose an upscale model.") }
+    let plan = ExtrasPlan {
+        modelName: req.modelName.replace("\\", "/"),
+        maxDimension: extras_number(req.maxDimension, 512.0, 16384.0, 3840),
+        quality: extras_number(req.quality, 1.0, 100.0, 90),
+        outputFormat: if req.outputFormat == "jpeg" || req.outputFormat == "webp" { req.outputFormat.clone() } else { "png" },
+        queuePlacement: if req.queuePlacement == "next" || req.queuePlacement == "interrupt" { req.queuePlacement.clone() } else { "end" }
+    }
+    if req.action == "job" { return up_queue(req, plan) }
+    if req.action == "plan" {
+        if req.sources.is_empty() { return failure("request", "Choose at least one image to upscale.") }
+        for i in 0..req.sources.len() { plan.items.push(extras_item(req.sources[i], i + 1)) }
+        return std.json.encode(plan)
+    }
+    if req.action == "submit" && !req.inputName.is_empty() && !req.jobId.is_empty() && !req.sourceName.is_empty() {
+        return extras_submission(req, plan)
+    }
+    invalid
+}
+
+test "extras planning preserves source order and disambiguates duplicate names" {
+    let plan = std.json.decode<ExtrasPlan>(extras_graph_command(r#"{"action":"plan","modelName":"a\\b","quality":10.5,"sources":[{"stem":"雪  .","extension":".jpg"},{"stem":"雪  .","extension":".jpg"}]}"#))?
+    assert plan.modelName == "a/b" && plan.maxDimension == 3840 && plan.quality == 11
+    assert plan.items[0].name == "__.jpg" && plan.items[1].uploadName == "0002___.jpg"
+}

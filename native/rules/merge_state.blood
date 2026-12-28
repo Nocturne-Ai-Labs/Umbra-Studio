@@ -1,0 +1,36 @@
+namespace rules
+
+// Current resources are the state. The opening promise reserves the paths
+// before the first await. The settlement promise retains that reservation
+// after close until the marker and partial output have both been removed.
+// Events: start, cancel, shutdown, marker saved, shutdown marker saved.
+// Actions: ignore, admit, wait for open, write marker, drain, arm grace, kill.
+@export("mergeState")
+pub fn merge_state(event: u32, opening: u32, owned: u32, settling: u32, armed: u32) -> u32 {
+    if event == 0 {
+        return if opening == 0 && owned == 0 && settling == 0 { 1 } else { 0 }
+    }
+    if event == 2 && opening != 0 { return 2 }
+    if owned == 0 {
+        return if event == 2 && settling != 0 { 4 } else { 0 }
+    }
+    if event == 2 { return 3 }
+    if event == 4 { return 6 }
+    if armed != 0 { return 0 }
+    if event == 1 { return 3 }
+    if event == 3 { return 5 }
+    0
+}
+
+test "merge retains ownership through close, cancellation is idempotent and shutdown escalates" {
+    assert merge_state(0, 0, 0, 0, 0) == 1
+    assert merge_state(0, 1, 0, 0, 0) == 0
+    assert merge_state(0, 0, 0, 1, 0) == 0
+    assert merge_state(2, 1, 0, 0, 0) == 2
+    assert merge_state(2, 0, 0, 1, 0) == 4
+    assert merge_state(1, 0, 1, 1, 0) == 3
+    assert merge_state(3, 0, 1, 1, 0) == 5
+    assert merge_state(3, 0, 1, 1, 1) == 0
+    assert merge_state(4, 0, 0, 1, 0) == 0
+    assert merge_state(4, 0, 1, 1, 1) == 6
+}

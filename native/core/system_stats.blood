@@ -1,0 +1,483 @@
+namespace umbra
+
+@derive(std.Json, Copy)
+priv struct StatsTicks { user: f64, nice: f64, sys: f64, idle: f64, irq: f64 }
+
+@derive(std.Json, Copy)
+priv struct StatsCounter { idle: f64 = 0.0, total: f64 = 0.0 }
+
+@derive(std.Json)
+priv struct StatsCpuSample { aggregate: StatsCounter, perCore: Vec<StatsCounter> }
+
+@derive(std.Json)
+priv struct StatsDevice { id: u64, text: str }
+
+@derive(std.Json)
+priv struct StatsRequest {
+    action: str
+    text: str = ""
+    mounts: str = ""
+    devices: Vec<StatsDevice> = []
+    total: f64 = 0.0
+    free: f64 = 0.0
+    model: str = ""
+    ticks: Vec<StatsTicks> = []
+    now: f64 = 0.0
+    platform: str = ""
+    sampler: bool = false
+    failed: bool = false
+    cpu: Option<StatsCpuResult> = .None
+    gpu: StatsGpuState = StatsGpuState {}
+    storage: StatsStorageState = StatsStorageState {}
+}
+
+priv fn stats_percent(percent: f64) -> f64 {
+    if !std.f64.is_finite(percent) { return 0.0 }
+    std.num.clamp(percent, 0.0, 100.0)
+}
+
+priv fn stats_ratio(amount: f64, capacity: f64) -> f64 {
+    if capacity <= 0.0 { return 0.0 }
+    stats_percent(amount / capacity * 100.0)
+}
+
+@derive(std.Json)
+priv struct StatsCpu { usage: f64, cores: u64, model: str, perCore: Vec<f64> }
+
+@derive(std.Json)
+priv struct StatsCpuResult { stats: StatsCpu, snapshot: StatsCpuSample, sampledAt: f64 }
+
+priv fn stats_load(before: StatsCounter, after: StatsCounter, fallback: f64) -> f64 {
+    let elapsed = after.total - before.total
+    if !std.f64.is_finite(elapsed) || elapsed <= 0.0 { return fallback }
+    stats_percent((1.0 - (after.idle - before.idle) / elapsed) * 100.0)
+}
+
+priv fn stats_cpu(req: StatsRequest) -> StatsCpuResult {
+    let sample = StatsCpuSample { aggregate: StatsCounter {}, perCore: [] }
+    for ticks in req.ticks {
+        let total = ticks.user + ticks.nice + ticks.sys + ticks.idle + ticks.irq
+        sample.aggregate.total += total
+        sample.aggregate.idle += ticks.idle
+        sample.perCore.push(StatsCounter { idle: ticks.idle, total: total })
+    }
+    let count = req.ticks.len()
+    let model = if req.model.is_empty() { "Unknown" } else { req.model.clone() }
+    let cpu = StatsCpu { usage: 0.0, cores: count, model: move model, perCore: [] }
+    if req.cpu is .Some(last) {
+        let before = last.snapshot
+        // The aggregate is weighted by elapsed ticks, not by core count.
+        cpu.usage = stats_load(before.aggregate, sample.aggregate, last.stats.usage)
+        for i in 0..count {
+            let load = if i < before.perCore.len() { stats_load(before.perCore[i], sample.perCore[i], 0.0) } else { 0.0 }
+            cpu.perCore.push(load)
+        }
+    } else { cpu.perCore = Vec.filled<f64>(count, 0.0) }
+    StatsCpuResult { stats: move cpu, snapshot: move sample, sampledAt: req.now }
+}
+
+@derive(std.Json, Copy)
+priv struct StatsMemory { used: f64, total: f64, percent: f64 }
+
+priv fn stats_memory(used: f64, total: f64, scale: f64) -> StatsMemory {
+    StatsMemory { used: used / scale, total: total / scale, percent: stats_ratio(used, total) }
+}
+
+priv fn stats_ram(req: StatsRequest) -> StatsMemory {
+    let total = std.num.max(req.total, 0.0)
+    let used = total - req.free
+    let capacity = 0.0
+    let available = -1.0
+    for line in req.text.split("\n") {
+        if !line.starts_with("MemTotal:") && !line.starts_with("MemAvailable:") { continue }
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 2 { continue }
+        let kb = std.num.parse_u64(parts[1]) ?? { continue }
+        if parts[0] == "MemTotal:" { capacity = kb.to_f64() }
+        if parts[0] == "MemAvailable:" { available = kb.to_f64() }
+    }
+    // Linux accounts for reclaimable cache. A missing field leaves the host
+    // fallback intact instead of turning partial procfs data into 100% usage.
+    if capacity > 0.0 && available >= 0.0 && available <= capacity { used = (capacity - available) * 1024.0 }
+    stats_memory(std.num.clamp(used, 0.0, total), total, 1073741824.0)
+}
+
+@derive(std.Json, Copy)
+priv struct StatsPower { draw: Option<f64> = .None, limit: Option<f64> = .None }
+
+@derive(std.Json)
+priv struct StatsGpu {
+    id: u64
+    name: str
+    utilization: f64
+    memory: StatsMemory
+    temperature: f64
+    power: StatsPower = StatsPower {}
+    available: bool = true
+}
+
+// Accept nvidia-smi's unitless CSV and the numeric prefix of values with
+// units. Unsupported metrics have no value, which differs from zero watts.
+priv fn stats_number(raw: str) -> Option<f64> {
+    let value = std.text.trim(raw)
+    let end: u64 = 0
+    while end < value.len() {
+        let c = value.byte(end)
+        if !(c >= 48 && c <= 57 || c == 46 || c == 45 || c == 43 || c == 69 || c == 101) { break }
+        end += 1
+    }
+    let n = std.num.parse_f64(value[0..end]) ?? { return .None }
+    if !std.f64.is_finite(n) { return .None }
+    .Some(n)
+}
+
+priv fn stats_nvidia(text: str) -> Vec<StatsGpu> {
+    let cards = Vec.new<StatsGpu>()
+    for line in text.split("\n") {
+        let fields = line.split(",")
+        if fields.len() < 6 { continue }
+        let id = std.num.parse_u64(std.text.trim(fields[0])) ?? { continue }
+        // The six measurement fields are emitted after the device name.
+        let start = if fields.len() > 8 { fields.len() - 6 } else { 2 }
+        let name = std.text.trim(std.text.join(fields.slice(1, start), ","))
+        if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+            name = name[1..name.len() - 1].clone().replace("\"\"", "\"")
+        }
+        let power = StatsPower {}
+        if start + 4 < fields.len() { power.draw = stats_number(fields[start + 4]) }
+        if start + 5 < fields.len() { power.limit = stats_number(fields[start + 5]) }
+        cards.push(StatsGpu {
+            id: id, name: if name.is_empty() { "NVIDIA GPU" } else { move name },
+            utilization: stats_percent(stats_number(fields[start]) ?? 0.0),
+            memory: stats_memory(stats_number(fields[start + 1]) ?? 0.0, stats_number(fields[start + 2]) ?? 0.0, 1.0),
+            temperature: stats_number(fields[start + 3]) ?? 0.0, power: move power
+        })
+    }
+    move cards
+}
+
+priv fn stats_amd_ids(text: str) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    let parts = text.split("GPU[")
+    for i in 1..parts.len() {
+        let end = std.text.find(parts[i], "]") ?? { continue }
+        let id = std.num.parse_u64(parts[i][0..end]) ?? { continue }
+        if id > 4294967295 || seen.contains(id) { continue }
+        ids.push(id)
+        seen.insert(id)
+    }
+    if ids.is_empty() { ids.push(0) }
+    move ids
+}
+
+priv fn stats_metric(text: str, label: str) -> f64 {
+    let start = std.text.find(text, label) ?? { return 0.0 }
+    let at = start + label.len()
+    let end = std.text.find_byte_in(text, at, text.len(), 10)
+    stats_number(text[at..end]) ?? 0.0
+}
+
+priv fn stats_amd(devices: Vec<StatsDevice>) -> Vec<StatsGpu> {
+    let cards = Vec.new<StatsGpu>()
+    for device in devices {
+        let id = device.id
+        let used = stats_metric(device.text, "VRAM Total Used Memory (B):")
+        let total = stats_metric(device.text, "VRAM Total Memory (B):")
+        cards.push(StatsGpu {
+            id: id, name: "AMD GPU $id",
+            utilization: stats_percent(stats_metric(device.text, "GPU use (%):")),
+            memory: stats_memory(used, total, 1048576.0),
+            temperature: stats_metric(device.text, "Temperature (Sensor edge) (C):")
+        })
+    }
+    move cards
+}
+
+@derive(std.Json)
+priv struct StatsDrive { name: str, used: f64, total: f64, percent: f64, path: str, type: str }
+
+priv fn stats_drive(name: str, path: str, kind: str, used: f64, total: f64, scale: f64) -> StatsDrive {
+    StatsDrive {
+        name: name.clone(), path: path.clone(), type: if kind.is_empty() { "UNKNOWN" } else { std.text.upper(kind) },
+        used: used / scale, total: total / scale, percent: stats_ratio(used, total)
+    }
+}
+
+priv fn stats_disk_number(row: std.json.Value, key: str) -> f64 {
+    let .Some(field) = row.get_view(key) else { return 0.0 }
+    if field is .Null { return 0.0 }
+    let value = field.as_f64() ?? (std.num.parse_f64(std.text.trim(field.as_str() ?? "")) ?? -1.0)
+    if std.f64.is_finite(value) { value } else { -1.0 }
+}
+
+priv fn stats_disk_text(row: std.json.Value, key: str) -> str {
+    let .Some(field) = row.get_view(key) else { return "" }
+    std.text.trim(field.as_str() ?? "")
+}
+
+priv fn stats_windows_drive(mut drives: Vec<StatsDrive>, row: std.json.Value) {
+    let kind = stats_disk_number(row, "DriveType")
+    let label = if kind == 2.0 { "REMOVABLE" } else if kind == 3.0 { "LOCAL" }
+        else if kind == 4.0 { "NETWORK" } else { return }
+    let id = stats_disk_text(row, "DeviceID")
+    let total = stats_disk_number(row, "Size")
+    let free = stats_disk_number(row, "FreeSpace")
+    if id.is_empty() || total <= 0.0 || free < 0.0 { return }
+    let end = id.len()
+    while end > 0 && (id.byte(end - 1) == 47 || id.byte(end - 1) == 92) { end -= 1 }
+    if end == 0 { return }
+    let path = id[0..end].clone()
+    path.push("\\")
+    let name = stats_disk_text(row, "VolumeName")
+    if name.is_empty() { name = id.clone() }
+    drives.push(stats_drive(name, path, label, std.num.max(0.0, total - free), total, 1073741824.0))
+}
+
+priv fn stats_windows(text: str) -> Option<Vec<StatsDrive>> {
+    let raw = std.text.trim(text)
+    if raw.is_empty() { return .Some([]) }
+    let data = std.text.strip_prefix(raw, "\u{feff}") ?? raw.clone()
+    let doc = std.json.decode<std.json.Value>(data) ?? { return .None }
+    let drives = Vec.new<StatsDrive>()
+    if doc is .List { items } {
+        for i in 0..items.len() { stats_windows_drive(mut drives, items.get(i)) }
+    } else { stats_windows_drive(mut drives, doc) }
+    .Some(move drives)
+}
+
+priv fn stats_virtual(kind: str) -> bool {
+    kind == "tmpfs" || kind == "devtmpfs" || kind == "squashfs" || kind == "overlay"
+        || kind == "proc" || kind == "sysfs" || kind == "cgroup" || kind == "cgroup2"
+        || kind == "pstore" || kind == "debugfs" || kind == "mqueue" || kind == "hugetlbfs"
+        || kind == "tracefs" || kind == "configfs" || kind == "fusectl" || kind == "rpc_pipefs"
+        || kind == "autofs" || kind == "securityfs" || kind == "binfmt_misc" || kind == "ramfs"
+        || kind == "nsfs" || kind == "devfs"
+}
+
+priv fn stats_mounts(text: str) -> Map<str, str> {
+    let mounts = Map.new<str, str>()
+    for line in text.split("\n") {
+        let on = std.text.find(line, " on ") ?? { continue }
+        let start = on + 4
+        let end = std.text.find_from(line, " (", start) ?? { continue }
+        let comma = std.text.find_from(line, ",", end + 2) ?? { continue }
+        mounts.insert(line[start..end].clone(), std.text.trim(line[end + 2..comma]))
+    }
+    move mounts
+}
+
+priv fn stats_posix(req: StatsRequest) -> Vec<StatsDrive> {
+    let linux = req.action == "linux"
+    let root = req.action == "root"
+    let mounts = stats_mounts(req.mounts)
+    let seen = Set.new<str>()
+    let drives = Vec.new<StatsDrive>()
+    let start: u64 = if linux { 2 } else { 1 }
+    for line in req.text.split("\n") {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < start + 5 { continue }
+        let total = std.num.parse_f64(fields[start]) ?? { continue }
+        let used = std.num.parse_f64(fields[start + 1]) ?? { continue }
+        if !std.f64.is_finite(total) || !std.f64.is_finite(used) || total <= 0.0 || used < 0.0 { continue }
+        let path = std.text.join(fields.slice(start + 4, fields.len()), " ")
+        if path.is_empty() || seen.contains(path) || (root && path != "/") { continue }
+        let kind = ""
+        if linux {
+            kind = std.text.ascii_lower_str(fields[1])
+            if stats_virtual(kind) { continue }
+        } else if !root {
+            let fs = std.text.ascii_lower_str(fields[0])
+            if fs.starts_with("map") || fs.starts_with("devfs") || fs.starts_with("autofs") { continue }
+            kind = mounts.get(path) ?? ""
+        }
+        seen.insert(path.clone())
+        let name = if path == "/" { "System" } else { std.path.file_name_in(.Posix, path) ?? path.clone() }
+        drives.push(stats_drive(name, path, kind, used, total, 1048576.0))
+    }
+    move drives
+}
+
+// The host echoes the last accepted state for each service. No resident
+// worker is needed between polls and a failed IPC turn cannot lose a sample.
+priv fn stats_recent(now: f64, at: f64, interval: f64) -> bool {
+    at >= 0.0 && now >= at && now - at < interval
+}
+
+@derive(std.Json)
+priv struct StatsGpuState {
+    vendor: str = ""
+    detectedAt: f64 = -1.0
+    sampledAt: f64 = -1.0
+    failedAt: f64 = -1.0
+    warnedAt: f64 = -1.0
+    failures: u64 = 0
+    rows: Vec<StatsGpu> = []
+    next: str = ""
+    ids: Vec<u64> = []
+    notice: str = ""
+    warning: str = ""
+}
+
+priv fn stats_poll_gpu(mut req: StatsRequest) {
+    let step = req.gpu.next.clone()
+    req.gpu.next = ""
+    req.gpu.notice = ""
+    req.gpu.warning = ""
+    req.gpu.ids = []
+    if step.is_empty() {
+        if req.sampler && stats_recent(req.now, req.gpu.sampledAt, 10000.0) { return }
+        if req.action == "detect" || (req.gpu.vendor.is_empty() && !stats_recent(req.now, req.gpu.detectedAt, 30000.0)) {
+            req.gpu.detectedAt = req.now
+            req.gpu.next = "probe-nvidia"
+            return
+        }
+    } else if step.starts_with("probe-") {
+        if req.failed && step != "probe-intel" {
+            req.gpu.next = if step == "probe-nvidia" { "probe-amd" } else { "probe-intel" }
+            return
+        }
+        let vendor = if req.failed { "" } else if step == "probe-nvidia" { "NVIDIA" }
+            else if step == "probe-amd" { "AMD" } else { "Intel" }
+        req.gpu.notice = if vendor.is_empty() { "No GPU detected" } else { "$vendor GPU detected" }
+        if vendor != req.gpu.vendor {
+            req.gpu = StatsGpuState { vendor: vendor.clone(), detectedAt: req.gpu.detectedAt, notice: req.gpu.notice.clone() }
+        }
+        if req.action == "detect" { return }
+    } else {
+        if !req.failed && step == "amd-ids" {
+            req.gpu.ids = stats_amd_ids(req.text)
+            req.gpu.next = "amd"
+            return
+        }
+        // A partial AMD report is usable. Preserve the previous sample if
+        // every device probe failed, applying the same retry budget as NVIDIA.
+        if req.failed || (step == "amd" && req.devices.is_empty()) {
+            req.gpu.failures += 1
+            req.gpu.failedAt = req.now
+            let failures = req.gpu.failures
+            if failures == 1 || !stats_recent(req.now, req.gpu.warnedAt, 60000.0) {
+                req.gpu.warnedAt = req.now
+                req.gpu.warning = "GPU stats unavailable ($failures/3)."
+                if failures >= 3 { req.gpu.warning.push(" Cooling GPU polling for 60s.") }
+            }
+        } else {
+            req.gpu.rows = if step == "nvidia" { stats_nvidia(req.text) } else { stats_amd(req.devices) }
+            req.gpu.failures = 0
+            req.gpu.failedAt = -1.0
+        }
+        req.gpu.sampledAt = req.now
+        return
+    }
+
+    if req.gpu.failures >= 3 && stats_recent(req.now, req.gpu.failedAt, 60000.0) { return }
+    if req.gpu.vendor == "NVIDIA" { req.gpu.next = "nvidia" }
+    else if req.gpu.vendor == "AMD" { req.gpu.next = "amd-ids" }
+    else { req.gpu.sampledAt = req.now }
+}
+
+@derive(std.Json)
+priv struct StatsStorageState {
+    next: str = ""
+    sampledAt: f64 = -1.0
+    rows: Vec<StatsDrive> = []
+}
+
+priv fn stats_poll_storage(mut req: StatsRequest) {
+    let step = req.storage.next.clone()
+    if step.is_empty() {
+        if req.sampler && stats_recent(req.now, req.storage.sampledAt, 60000.0) { return }
+        req.storage.next = if req.platform == "linux" { "linux" } else if req.platform == "darwin" { "mac" }
+            else if req.platform == "win32" { "windows" } else { "root" }
+        return
+    }
+    if req.failed && step != "root" {
+        req.storage.next = "root"
+        return
+    }
+    if req.failed { req.storage.rows = [] }
+    else if step == "windows" {
+        let rows = stats_windows(req.text) ?? {
+            req.storage.next = "root"
+            return
+        }
+        req.storage.rows = move rows
+    } else {
+        req.action = step.clone()
+        req.storage.rows = stats_posix(req)
+    }
+    req.storage.next = ""
+    req.storage.sampledAt = req.now
+}
+
+priv fn system_stats_command(input: str) -> str {
+    let req = std.json.decode<StatsRequest>(input) ?? { return failure("request", "Invalid system sample.") }
+    if req.action == "cpu" {
+        if req.cpu is .Some(last) {
+            if stats_recent(req.now, last.sampledAt, 400.0) && req.ticks.len() == last.stats.cores && req.model == last.stats.model {
+                return std.json.encode(last)
+            }
+        }
+        return std.json.encode(stats_cpu(req))
+    }
+    if req.action == "gpu" || req.action == "detect" {
+        stats_poll_gpu(mut req)
+        return std.json.encode(req.gpu)
+    }
+    if req.action == "storage" {
+        stats_poll_storage(mut req)
+        return std.json.encode(req.storage)
+    }
+    if req.action == "ram" { return std.json.encode(stats_ram(req)) }
+    if req.action == "nvidia" { return std.json.encode(stats_nvidia(req.text)) }
+    if req.action == "amd-ids" { return std.json.encode(stats_amd_ids(req.text)) }
+    if req.action == "amd" { return std.json.encode(stats_amd(req.devices)) }
+    if req.action == "windows" {
+        let rows = stats_windows(req.text) ?? { return failure("request", "Invalid logical drive report.") }
+        return std.json.encode(rows)
+    }
+    if req.action == "linux" || req.action == "mac" || req.action == "root" { return std.json.encode(stats_posix(req)) }
+    failure("request", "Unknown system sample.")
+}
+
+test "CPU load uses tick deltas and a cached aggregate on counter reset" {
+    let previous = StatsCounter { idle: 20.0, total: 40.0 }
+    assert stats_load(previous, StatsCounter { idle: 21.0, total: 44.0 }, 0.0) == 75.0
+    assert stats_load(previous, previous, 42.0) == 42.0
+    assert stats_load(previous, StatsCounter { idle: 100.0, total: 44.0 }, 0.0) == 0.0
+}
+
+test "storage and GPU measurements keep separate units" {
+    assert stats_memory(1073741824.0, 2147483648.0, 1073741824.0).used == 1.0
+    assert stats_memory(1073741824.0, 2147483648.0, 1048576.0).used == 1024.0
+    assert stats_metric("GPU use (%):   17.5\n", "GPU use (%):") == 17.5
+    assert stats_number("[N/A]") is .None
+}
+
+
+test "intervals expire at their boundary and after a clock rollback" {
+    assert stats_recent(399.0, 0.0, 400.0)
+    assert !stats_recent(400.0, 0.0, 400.0)
+    assert !stats_recent(399.0, 400.0, 400.0)
+    assert !stats_recent(0.0, -1.0, 10000.0)
+}
+
+test "GPU failures retain cooldown until the first eligible successful sample" {
+    let req = StatsRequest { action: "gpu", now: 1000.0, gpu: StatsGpuState { vendor: "NVIDIA" } }
+    for _ in 0..3 {
+        stats_poll_gpu(mut req)
+        assert req.gpu.next == "nvidia"
+        req.failed = true
+        stats_poll_gpu(mut req)
+        assert req.gpu.next.is_empty()
+    }
+    req.failed = false
+    req.now = 60999.0
+    stats_poll_gpu(mut req)
+    assert req.gpu.next.is_empty()
+    req.now = 61000.0
+    stats_poll_gpu(mut req)
+    assert req.gpu.next == "nvidia"
+    stats_poll_gpu(mut req)
+    assert req.gpu.failures == 0
+}

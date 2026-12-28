@@ -1,0 +1,38 @@
+namespace rules
+
+// Stages: catalog acquisition, stable read, failed read. The owner keeps
+// stat() and the lane close asynchronous. A replaced successful read
+// retries without closing the worker. An interrupted read must retire
+// that lane before retrying or propagating the second failure.
+@export("forgeCatalogStep")
+pub fn forge_catalog_step(stage: u32, same: u32, changed: u32, status: i32, attempt: u32) -> u32 {
+    if stage == 0 { return if same != 0 && changed == 0 { 1 } else { 2 } }
+    if stage == 1 {
+        if changed == 0 { return 3 }
+        return if forge_retry(-1,changed,attempt) != 0 { 4 } else { 5 }
+    }
+    if stage == 2 {
+        let action = forge_retry(status,changed,attempt)
+        if action == 2 { return 6 }
+        if action == 3 { return 7 }
+    }
+    0
+}
+
+// Native masks refer to the classifier table in declaration order. Compute
+// membership and category/count sentinels together, ignoring unused high
+// bits, so there is just one bounded pass for each decoded hit.
+@export("forgeLabels")
+pub fn forge_labels(mut positions: [u32], mask: u32, explicit: u32, count: f64, category: f64,
+        remote: u32, override_category: u32) -> u32 {
+    if positions.len() > 32 { return 0 }
+    let bits = mask
+    let used = 0u64
+    for i in 0..positions.len() {
+        if bits == 0 { break }
+        if bits & 1 != 0 { positions[used] = i.to_u32(); used += 1 }
+        bits = bits >> 1
+    }
+    let known = if remote != 0 && override_category != 0 { 1u32 } else { 0u32 }
+    (used.to_u32() << 3) | forge_entry(mask,explicit,count,category,known)
+}

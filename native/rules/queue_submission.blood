@@ -1,0 +1,122 @@
+namespace rules
+
+// Already trimmed. Only the two explicit priority labels move work
+// ahead of the default tail.
+@export("submissionPlacement")
+pub fn submission_placement(value: [u16]) -> u32 {
+    if boot_path(value, "interrupt") { return 1 }
+    if boot_path(value, "next") { return 2 }
+    0
+}
+
+// Two-bit selectors for mode, active set, and placement, then flags for
+// the origin, pause behavior, and pipeline label. Mode uses truthiness;
+// placement, origin and set use presence (an explicit 0 is significant).
+@export("submissionChoice")
+pub fn submission_choice(mode: u32, state_mode: u32, queue_set: u32, active: u32,
+                         work_slot: u32, wire_slot: u32, origin: u32,
+                         pause: u32, paused: u32, model: u32) -> u32 {
+    let result: u32 = if mode != 0 { 1 } else if state_mode != 0 { 2 } else { 0 }
+    if queue_set != 0 { result += 4 }
+    else if active != 0 { result += 8 }
+    if work_slot != 0 { result += 16 }
+    else if wire_slot != 0 { result += 32 }
+    if origin != 0 { result += 64 }
+    if pause == 2 || (pause == 0 && paused != 0) { result += 128 }
+    if model != 0 { result += 256 }
+    result
+}
+
+priv fn submission_ms(value: f64) -> f64 {
+    if !std.f64.is_finite(value) || value <= 0.0 { return 0.0 }
+    if value >= 600000.0 { return 600000.0 }
+    std.f64.floor(value)
+}
+
+// 0 normalize, 1 validate explicit update, 2 select control/request,
+// 3 select disabled/control/live. Resolve the live queue only when needed.
+// Revision comparisons are strict: an admission at the same revision
+// retains its own delay.
+@export("submissionDelay")
+pub fn submission_delay(stage: u32, value: f64, revision: f64, present: u32,
+                        inherit: u32, restored: u32) -> f64 {
+    if stage == 0 { return submission_ms(value) }
+    if stage == 1 {
+        if !std.f64.is_finite(value) || value < 0.0 || value > 600000.0 { return -1.0 }
+        return submission_ms(value)
+    }
+    if stage == 2 {
+        if present == 0 || value < revision { return 0.0 }
+        return 1.0
+    }
+    if stage == 3 {
+        if present == 0 { return 0.0 }
+        if inherit != 0 && restored == 0 { return 2.0 }
+        return 1.0
+    }
+    -1.0
+}
+
+// Wall time includes each pause and priority pass. A live delay read is
+// allowed only after both runnable checks. Negative results are effects:
+// -1 runnable, -2 priority, -3 sample, -4 invalid clock. Positive is sleep.
+@export("submissionWait")
+pub fn submission_wait(stage: u32, stopped: u32, started: f64, delay: f64, now: f64) -> f64 {
+    if stopped != 0 { return 0.0 }
+    if stage == 0 || stage == 2 { return -1.0 }
+    if stage == 1 { return -2.0 }
+    if stage == 3 { return -3.0 }
+    if stage != 4 { return -4.0 }
+    let ms = submission_ms(delay)
+    let elapsed = now - started
+    if !std.f64.is_finite(elapsed) {
+        return if ms == 0.0 { 0.0 } else { -4.0 }
+    }
+    let remaining = ms - elapsed
+    if remaining <= 0.0 { return 0.0 }
+    if remaining > 250.0 { return 250.0 }
+    remaining
+}
+
+// Prompt metadata stays aligned with the original controller rows.
+// The normalized generation and original display seed have distinct
+// semantics. In particular, a missing displayed seed is zero.
+@export("submissionRows")
+pub fn submission_rows(mut rows: [f64], active: u32, limit: u32) -> u32 {
+    if rows.len() % 3 != 0 || limit == 0 { return 0 }
+    for i in 0..(rows.len() / 3) {
+        let at = i * 3
+        let set = if rows[at] != 0.0 { rows[at + 1] } else { active.to_f64() }
+        let seed = rows[at + 2]
+        rows[at] = prompter_set(set, limit, 0).to_f64()
+        rows[at + 1] = if seed > 0.0 { std.f64.floor(seed) } else { 0.0 }
+    }
+    1
+}
+
+// A reentrant callback can replace a queued object or its gate, even
+// with another request carrying the same ID. Never clean up a successor.
+// 0 leave alone, 1 install, 2 remove our stale slot, 3 interrupt directly.
+@export("submissionOwner")
+pub fn submission_owner(stage: u32, own: u32, same_gate: u32, rejected: u32,
+                        occupied: u32, same_history: u32, gated: u32, priority: u32) -> u32 {
+    if own == 0 || same_gate == 0 { return 0 }
+    if stage == 0 {
+        if rejected != 0 || occupied != 0 || same_history == 0 { return 2 }
+        return 1
+    }
+    if stage == 1 && gated == 0 && priority != 0 && rejected == 0 { return 3 }
+    0
+}
+
+test "queue submission precedence, pause barriers, and ownership" {
+    assert submission_choice(1, 1, 0, 1, 1, 1, 1, 1, 1, 0) == 89
+    assert submission_delay(2, 3.0, 3.0, 1, 0, 0) == 1.0
+    assert submission_delay(3, 0.0, 0.0, 1, 1, 1) == 1.0
+    assert submission_wait(2, 1, 0.0, 0.0, 0.0) == 0.0
+    assert submission_wait(4, 0, 3.0, 400.0, 3.0) == 250.0
+    assert submission_wait(4, 0, 3.0, 400.0, 403.0) == 0.0
+    assert submission_owner(0, 1, 1, 0, 0, 1, 0, 0) == 1
+    assert submission_owner(0, 1, 0, 1, 1, 0, 0, 0) == 0
+    assert submission_owner(1, 1, 1, 0, 0, 1, 1, 1) == 0
+}

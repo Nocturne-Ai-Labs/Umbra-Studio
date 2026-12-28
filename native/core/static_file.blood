@@ -1,0 +1,129 @@
+namespace umbra
+
+// The trusted host supplies its own public directory. The request supplies
+// only URL segments. Neither missing assets nor links may resolve outside it.
+@derive(std.Json)
+priv struct StaticRequest { root: str, path: str, route: str, accept: str = "" }
+
+@derive(std.Json)
+priv struct StaticReply {
+    file: str = ""
+    extension: str = ""
+    encoding: str = ""
+    cache: str = ""
+    status: u64 = 200
+}
+
+priv fn static_hash(leaf: str) -> bool {
+    let dot = std.text.rfind(leaf, ".") ?? { return false }
+    if dot < 9 || dot + 1 >= leaf.len() { return false }
+    let n = dot
+    while n > 0 {
+        n -= 1
+        let c = leaf.byte(n)
+        if c == 45 { return dot - n > 8 }
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) { break }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct StaticEncodings { br: f64 = -1.0, gzip: f64 = -1.0, identity: f64 = -1.0 }
+
+priv fn static_encodings(header: str) -> StaticEncodings {
+    let result = StaticEncodings {}
+    let wildcard: f64 = -1.0
+    for term in std.text.ascii_lower_str(header).split(",") {
+        let fields = term.split(";")
+        if fields.is_empty() { continue }
+        let name = std.text.trim(fields[0])
+        let weight: f64 = 1.0
+        for i in 1..fields.len() {
+            let pair = fields[i].split("=")
+            if !pair.is_empty() && std.text.trim(pair[0]) == "q" {
+                if pair.len() != 2 { weight = 0.0; break }
+                weight = std.num.parse_f64(std.text.trim(pair[1])) ?? 0.0
+                if !(weight >= 0.0 && weight <= 1.0) { weight = 0.0 }
+            }
+        }
+        if name == "br" { result.br = weight }
+        if name == "gzip" || name == "x-gzip" { result.gzip = weight }
+        if name == "identity" { result.identity = weight }
+        if name == "*" { wildcard = weight }
+    }
+    if result.br < 0.0 { result.br = wildcard }
+    if result.gzip < 0.0 { result.gzip = wildcard }
+    if result.identity < 0.0 && wildcard == 0.0 { result.identity = 0.0 }
+    move result
+}
+
+priv fn static_regular(path: str) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat(path) ?? { return false }
+    meta.kind == .File
+}
+
+priv fn static_asset(path: str, leaf: str, choice: StaticEncodings) -> StaticReply needs { std.sys.Fs } {
+    let reply = StaticReply { file: path.clone(), extension: archive_extension(leaf),
+        cache: if static_hash(leaf) { "public, max-age=31536000, immutable" } else { "public, max-age=0, must-revalidate" } }
+    let best = choice.identity
+    if choice.br > 0.0 && choice.br >= best && static_regular("$path.br") {
+        best = choice.br
+        reply.file = "$path.br"
+        reply.encoding = "br"
+    }
+    if choice.gzip > 0.0 && choice.gzip >= best && (choice.gzip > best || reply.encoding.is_empty()) && static_regular("$path.gz") {
+        reply.file = "$path.gz"
+        reply.encoding = "gzip"
+    }
+    if reply.encoding.is_empty() && choice.identity == 0.0 { return StaticReply { status: 406 } }
+    move reply
+}
+
+priv fn static_resolve(req: StaticRequest) -> StaticReply needs { std.sys.Fs } {
+    let missing = StaticReply { status: 404 }
+    if req.root.contains("\0") || !std.path.OsPath.from_str(req.root).is_absolute() { return move missing }
+    let dir = std.sys.Fs.lstat(req.root) ?? { return move missing }
+    if dir.kind != .Dir { return move missing }
+    let path = req.root.clone()
+    let leaf = ""
+    let prefix = ""
+    let reached = true
+    for part in req.path.split("/") {
+        if part.is_empty() { continue }
+        if !portable_file_segment(part) { return move missing }
+        if !leaf.is_empty() && reached {
+            if (try std.sys.Fs.lstat(path)) is .Ok(info) {
+                if info.kind != .Dir { return move missing }
+            } else { reached = false }
+        }
+        if prefix.is_empty() { prefix = part.clone() }
+        leaf = part.clone()
+        path = std.path.join(path, part)
+    }
+    if req.route == "asset" {
+        if prefix != "assets" || !reached || !static_regular(path) { return move missing }
+        return static_asset(path, leaf, static_encodings(req.accept))
+    }
+    let ext = archive_extension(leaf)
+    if req.route == "gallery" && reached && !leaf.is_empty() && static_regular(path) {
+        return StaticReply { file: move path, extension: ext.clone(),
+            cache: if ext == "html" { "no-store" } else { "public, max-age=3600" } }
+    }
+    if req.route != "index" && (req.route != "gallery" || !ext.is_empty()) { return move missing }
+    let index = std.path.join(req.root, "index.html")
+    if !static_regular(index) { return move missing }
+    StaticReply { file: move index, extension: "html", cache: "no-store" }
+}
+
+priv fn static_file_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<StaticRequest>(input) ?? { return failure("request", "Invalid asset request.") }
+    std.json.encode(static_resolve(req))
+}
+
+test "asset quality and versioned cache keys" {
+    assert(static_hash("main-1234abcd.js"))
+    assert(!static_hash("main-1234abc.js"))
+    assert(!static_hash("main-1234abcd.js.map"))
+    let q = static_encodings("gzip;q=0.5, BR;q=0, *;q=1")
+    assert(q.gzip == 0.5 && q.br == 0.0 && q.identity < 0.0)
+}

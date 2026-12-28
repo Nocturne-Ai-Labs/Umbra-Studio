@@ -1,0 +1,400 @@
+namespace umbra
+
+// The caller owns language settings. A scan retains only
+// one file's bytes and numeric browse ranks. Return projected rows in pages
+// so no full catalog is serialized, parsed or classified on the HTTP loop.
+@derive(std.Json)
+priv struct CsvRequest {
+    action: str
+    path: str = ""
+    mode: str = ""
+}
+
+priv struct CsvColumns {
+    header: bool = false
+    combined: bool = false
+    tag: u64 = 0
+    category: u64 = 1
+    kind: u64 = CSV_ABSENT
+    count: u64 = CSV_ABSENT
+    extra: u64 = CSV_ABSENT
+    display: u64 = CSV_ABSENT
+    aliases: u64 = CSV_ABSENT
+    localized: u64 = CSV_ABSENT
+    classifiers: u64 = CSV_ABSENT
+}
+
+priv const CSV_ABSENT: u64 = 18446744073709551615
+
+@derive(Copy)
+priv struct CsvRank { index: u64, count: f64 }
+
+priv struct CsvScan {
+    text: str = ""
+    cursor: u64 = 0
+    mode: str = ""
+    columns: CsvColumns = CsvColumns {}
+    ranks: Vec<CsvRank> = []
+    sorted: bool = false
+    position: u64 = 0
+}
+
+// ECMAScript trim includes the BOM but excludes NEXT LINE.
+priv fn csv_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+priv fn csv_trim(move value: str) -> str {
+    let start: u64 = 0
+    let end = value.len()
+    while start < end {
+        let ch = std.text.decode_char(value, start)
+        if !csv_space(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let pos = std.text.char_start_before(value, end)
+        if !csv_space(std.text.decode_char(value, pos).c) { break }
+        end = pos
+    }
+    if start == 0 && end == value.len() { return move value }
+    value[start..end].clone()
+}
+
+// Data Forge historically reads one physical line at a time. Prompter and
+// dataset CSVs support embedded line breaks, bare CR and doubled quotes.
+priv fn csv_record(text: str, mut cursor: u64, forge: bool) -> Vec<str> {
+    while cursor < text.len() {
+        let row = Vec.new<str>()
+        let present = false
+        let quoted = false
+        let cell = ""
+        let start = cursor
+        loop {
+            let eof = cursor == text.len()
+            let c = if eof { 0 } else { text.byte(cursor) }
+            let newline = (c == 10 && (forge || !quoted)) || (c == 13 && !forge && !quoted)
+            if eof || newline || (!quoted && c == 44) {
+                cell.push(text[start..cursor])
+                let value = csv_trim(move cell)
+                if !value.is_empty() { present = true }
+                row.push(move value)
+                if eof { break }
+                cursor += 1
+                if newline {
+                    if c == 13 && cursor < text.len() && text.byte(cursor) == 10 { cursor += 1 }
+                    break
+                }
+                if forge { present = true }
+                cell = ""
+                start = cursor
+            } else if c == 34 {
+                if forge { present = true }
+                cell.push(text[start..cursor])
+                cursor += 1
+                if quoted && cursor < text.len() && text.byte(cursor) == 34 {
+                    cell.push("\"")
+                    cursor += 1
+                } else { quoted = !quoted }
+                start = cursor
+            } else { cursor += 1 }
+        }
+        if present { return move row }
+    }
+    []
+}
+
+priv fn csv_header(value: str, forge: bool) -> str {
+    if !forge { return std.text.ascii_lower_str(value) }
+    let result = ""
+    let separator = false
+    for c in value.chars() {
+        if csv_space(c) || c == 45 {
+            if !separator { result.push("_") }
+            separator = true
+        } else {
+            result.push_char(std.text.lower_char(c))
+            separator = false
+        }
+    }
+    move result
+}
+
+priv fn csv_field(headers: Vec<str>, names: Vec<str>, forge: bool = false) -> u64 {
+    // Data Forge picks the leftmost column, Prompter prefers the first
+    // recognized alias in priority order regardless of column order.
+    let first = CSV_ABSENT
+    for name in names {
+        for i in 0..headers.len() {
+            if name == headers[i] {
+                if !forge { return i }
+                first = std.num.min(first, i)
+                break
+            }
+        }
+    }
+    first
+}
+
+priv fn csv_columns(first: Vec<str>, mode: str) -> CsvColumns {
+    let forge = mode == "forge"
+    let headers = Vec.new<str>()
+    for value in first { headers.push(csv_header(value, forge)) }
+    if forge {
+        let tag = csv_field(headers, ["tag", "tags"], true)
+        if tag == CSV_ABSENT { return CsvColumns {} }
+        let category = csv_field(headers, ["category", "tag_category"], true)
+        return CsvColumns {
+            header: true, tag: tag, category: if category == CSV_ABSENT { 1 } else { category },
+            count: csv_field(headers, ["post_count", "postcount", "count"], true),
+            classifiers: csv_field(headers, ["classifiers", "classifier", "umbra_classifiers"], true)
+        }
+    }
+    let kind = csv_field(headers, ["type"])
+    let extra = csv_field(headers, ["attributes"])
+    let combined = kind != CSV_ABSENT && extra != CSV_ABSENT && csv_field(headers, ["tag"]) != CSV_ABSENT
+    let tag = csv_field(headers, [if combined { "tag" } else { mode.clone() }])
+    if tag == CSV_ABSENT { return CsvColumns {} }
+    CsvColumns {
+        header: true, combined: combined, tag: tag, kind: kind, extra: extra,
+        category: csv_field(headers, ["category"]),
+        count: csv_field(headers, ["post_count", "post count", "postcount", "count"]),
+        display: csv_field(headers, ["localized_name", "localized_character"]),
+        aliases: csv_field(headers, ["localized_aliases", "aliases", "alias"]),
+        localized: csv_field(headers, ["localized_attributes"]),
+        classifiers: csv_field(headers, ["classifiers", "classifier"])
+    }
+}
+
+priv fn csv_cell(row: Vec<str>, index: u64) -> str {
+    if index >= row.len() { return "" }
+    row[index].clone()
+}
+
+priv fn csv_append(mut result: str, value: str) {
+    if value.is_empty() { return }
+    if !result.is_empty() { result.push(", ") }
+    result.push(value)
+}
+
+priv fn csv_count(value: str, overflow: f64 = -1.0) -> f64 {
+    // Number.parseInt(value, 10), discarding negative and non-finite results.
+    let start: u64 = if value.starts_with("+") || value.starts_with("-") { 1 } else { 0 }
+    let end = start
+    while end < value.len() && value.byte(end) >= 48 && value.byte(end) <= 57 { end += 1 }
+    if end == start { return -1.0 }
+    let n = std.num.parse_f64(value[start..end].clone()) ?? { return -1.0 }
+    if n > 0.0 && value.starts_with("-") { return -1.0 }
+    if !std.f64.is_finite(n) { return overflow }
+    n
+}
+
+@derive(std.Json)
+priv struct CsvTag {
+    tag: str
+    category: str
+    character: bool
+    count: f64
+    classifiers: str
+    @std.Json(omit_empty) extra: Option<str> = .None
+    @std.Json(omit_empty) displayTag: str = ""
+    @std.Json(omit_empty) searchAliases: str = ""
+}
+
+priv fn csv_project(row: Vec<str>, columns: CsvColumns, mode: str) -> Option<CsvTag> {
+    let tag = csv_cell(row, columns.tag)
+    if tag.is_empty() { return .None }
+    let character = if columns.combined { csv_cell(row, columns.kind) == "character" } else { mode == "character" }
+    let entry = CsvTag {
+        tag: move tag, character: character, category: csv_cell(row, columns.category),
+        classifiers: csv_cell(row, columns.classifiers), count: csv_count(csv_cell(row, columns.count)),
+        displayTag: csv_cell(row, columns.display), searchAliases: csv_cell(row, columns.aliases)
+    }
+    csv_append(mut entry.searchAliases, csv_cell(row, columns.localized))
+    if character {
+        if !columns.header {
+            let extra = ""
+            for i in 1..row.len() { csv_append(mut extra, row[i]) }
+            entry.extra = .Some(move extra)
+        } else {
+            let extra = csv_cell(row, columns.extra)
+            if !extra.is_empty() { entry.extra = .Some(move extra) }
+        }
+    }
+    .Some(move entry)
+}
+
+@derive(std.Json)
+priv struct CsvPage {
+    done: bool = false
+    items: Vec<CsvTag> = []
+    rows: Vec<Vec<str>> = []
+}
+
+priv fn csv_page(mut scan: CsvScan) -> str {
+    if scan.mode.is_empty() || scan.sorted { return failure("conflict", "CSV scanner is not open.") }
+    let page = CsvPage {}
+    let start = scan.cursor
+    while scan.cursor < scan.text.len() && scan.cursor - start < 262144 && page.items.len() + page.rows.len() < 512 {
+        let row = csv_record(scan.text, mut scan.cursor, false)
+        if row.is_empty() { break }
+        if scan.mode == "preview" {
+            page.rows.push(move row)
+        } else if csv_project(row, scan.columns, scan.mode) is .Some(item) {
+            scan.ranks.push(CsvRank { index: scan.ranks.len(), count: item.count })
+            page.items.push(move item)
+        }
+    }
+    page.done = scan.cursor == scan.text.len()
+    if page.done { scan.text = ""; scan.cursor = 0; scan.mode = "" }
+    std.json.encode(page)
+}
+
+priv fn csv_begin(mut scan: CsvScan, req: CsvRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if scan.sorted || !scan.mode.is_empty() { return failure("conflict", "CSV scan still active or already sorted.") }
+    let preview = req.mode == "preview"
+    if !preview && req.mode != "tag" && req.mode != "character" && req.mode != "forge" {
+        return failure("request", "Unknown CSV format.")
+    }
+    if preview && !std.sys.Fs.exists(req.path)? { return std.json.encode(CsvPage { done: true }) }
+    let fd = std.sys.Fs.open(req.path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    if preview && before.len > 67108864 {
+        return failure("large", "This CSV exceeds the 64 MB browser review limit. Use Open Path to inspect it.")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, before.len)?
+    let after = std.sys.Fs.stat_fd(fd)?
+    if bytes.len() != before.len || before.len != after.len || before.modified.ns != after.modified.ns
+        || (preview && !bytes.is_empty() && bytes.byte(bytes.len() - 1) != 10) {
+        return failure("conflict", "The collection is saving this file. Refresh the preview in a moment.")
+    }
+    scan.text = bytes.into_str_lossy()
+    scan.mode = req.mode.clone()
+    scan.cursor = 0
+    if !preview {
+        let first = csv_record(scan.text, mut scan.cursor, req.mode == "forge")
+        scan.columns = csv_columns(first, req.mode)
+        if !scan.columns.header { scan.cursor = 0 }
+    }
+    ""
+}
+
+priv fn csv_open(mut scan: CsvScan, req: CsvRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if req.mode == "forge" { return failure("request", "Use the tag search catalog.") }
+    let reply = csv_begin(mut scan, req)?
+    if !reply.is_empty() { return move reply }
+    csv_page(mut scan)
+}
+
+priv fn csv_browse(mut scan: CsvScan) -> str {
+    if !scan.mode.is_empty() { return failure("conflict", "Finish reading CSV rows before sorting.") }
+    if !scan.sorted {
+        scan.ranks.sort_by { a, b =>
+            if a.count > b.count { .Less } else if a.count < b.count { .Greater } else { a.index.cmp(b.index) }
+        }
+        scan.sorted = true
+    }
+    let indices = Vec.new<u64>()
+    while scan.position < scan.ranks.len() && indices.len() < 8192 {
+        indices.push(scan.ranks[scan.position].index)
+        scan.position += 1
+    }
+    std.json.encode(indices)
+}
+
+
+// Stock detection compares exact original bytes. Never rewrite edited files,
+// links or non-regular files. Publish eligible replacements atomically.
+@derive(std.Json)
+priv struct CsvInstall {
+    path: str
+    directory: str
+    catalogs: Vec<str>
+    aliases: Vec<str>
+}
+
+@derive(std.Json)
+priv struct CsvMigration { action: str, removedLegacyAlias: bool = false }
+
+priv fn csv_fingerprint(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .File { return "" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, stat.len)?
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn csv_install(input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let req = std.json.decode<CsvInstall>(input) ?? { return failure("request", "Invalid stock CSV request.") }
+    if !std.sys.Fs.exists(req.path)? { return std.json.encode(CsvMigration { action: "missing-bundled" }) }
+    let bundled = std.sys.Fs.read(req.path)?
+    let target = std.path.join(req.directory, "UmbraDanbooruTagsv1.csv")
+    let alias = std.path.join(req.directory, "danbooru-tags.csv")
+    std.sys.Fs.make_dir_all(req.directory)?
+    let result = CsvMigration { action: "preserved-custom" }
+    if !std.sys.Fs.exists(target)? {
+        std.sys.Fs.write_durable(target, bundled, .Stable)?
+        result.action = "installed"
+    } else {
+        let user = csv_fingerprint(target)?
+        if user == std.enc.hex_32(std.crypto.sha256(bundled)) { result.action = "current" }
+        else if !user.is_empty() && req.catalogs.contains(user) {
+            std.sys.Fs.write_durable(target, bundled, .Stable)?
+            result.action = "replaced-stock"
+        }
+    }
+    if std.sys.Fs.exists(alias)? {
+        let old = csv_fingerprint(alias)?
+        if !old.is_empty() && req.aliases.contains(old) {
+            std.sys.Fs.remove(alias)?
+            result.removedLegacyAlias = true
+        }
+    }
+    std.json.encode(result)
+}
+
+priv fn csv_files(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || path.contains("\0") { return failure("request", "Invalid catalog directory.") }
+    if !std.sys.Fs.exists(path)? { return "[]" }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(path)? {
+        if entry.kind == .File && entry.name.ends_with(".csv") { names.push(entry.name.clone()) }
+    }
+    std.json.encode(names)
+}
+
+priv fn csv_command(mut scan: CsvScan, input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<CsvRequest>(input) ?? { return failure("request", "Invalid CSV request.") }
+    if req.action == "install" { return csv_install(input) ?? failure("io", "Could not prepare the stock tag catalog.") }
+    if req.action == "list" { return csv_files(req.path) ?? failure("io", "Could not list the CSV directory.") }
+    if req.action == "open" {
+        return csv_open(mut scan, req) ?? failure("io", "Could not open or read the CSV file.")
+    }
+    if req.action == "next" { return csv_page(mut scan) }
+    if req.action == "browse" { return csv_browse(mut scan) }
+    failure("request", "Unknown CSV operation.")
+}
+
+priv fn serve_tag_csv_session() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let scan = CsvScan {}
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(csv_command(mut scan, line))?
+    }
+}
+
+test "CSV quoting, whitespace, and divergent header conventions" {
+    let data = " ,\n \"first,\"\"é›ª\"\"\r\nsecond\" , 42 \rfoo,bar"
+    let pos: u64 = 0
+    let row = csv_record(data, mut pos, false)
+    assert row.len() == 2 && row[0] == "first,\"é›ª\"\r\nsecond" && row[1] == "42"
+    assert csv_record(data, mut pos, false)[0] == "foo"
+    assert pos == data.len()
+    let headers: Vec<str> = ["tag", "count", "post_count", "classifier", "classifiers"]
+    let prompter = csv_columns(headers, "tag")
+    let forge = csv_columns(headers, "forge")
+    assert prompter.count == 2 && prompter.classifiers == 4
+    assert forge.count == 1 && forge.classifiers == 3
+    assert csv_count("+007x") == 7.0 && csv_count("-20") < 0.0
+}

@@ -1,0 +1,166 @@
+namespace umbra
+
+// Only text replies and the projected filename enter this worker. Bytes,
+// ownership leases, target paths and cancellation remain on the host.
+@derive(std.Json)
+priv struct UpscaleRequest {
+    action: str
+    body: str = ""
+    status: u64 = 0
+    name: str = ""
+    subfolder: str = ""
+    stem: str = ""
+    extension: str = ""
+    ordinal: u64 = 0
+}
+
+priv fn upscale_input(req: UpscaleRequest, body: std.json.Value) -> str {
+    let invalid = failure("response", "ComfyUI returned an invalid upscale upload response. Retry the operation.")
+    let name = body.get("name") ?? { return invalid }
+    let folder = body.get("subfolder") ?? { return invalid }
+    let kind = body.get("type") ?? { return invalid }
+    let returned = js_trim(name.as_str_view() ?? { return invalid })
+    if returned.is_empty() || kind.as_str_view() != .Some("input") { return invalid }
+    let path = js_trim(folder.as_str_view() ?? { return invalid }).replace("\\", "/")
+    let start = 0u64
+    let end = path.len()
+    while start < end && path.byte(start) == 47 { start += 1 }
+    while end > start && path.byte(end - 1) == 47 { end -= 1 }
+    if returned != req.name || path[start..end] != req.subfolder {
+        return failure("response", "ComfyUI returned an invalid upscale upload path. Retry the operation.")
+    }
+    std.json.encode(if req.subfolder.is_empty() { returned.clone() } else { "${req.subfolder}/$returned" })
+}
+
+priv fn upscale_value(value: std.json.Value) -> str {
+    if value.is_null() { return "" }
+    if value.is_object() { return "[object Object]" }
+    if value.is_array() {
+        let result = ""
+        for index in 0..value.len() {
+            if index > 0 { result.push(",") }
+            let item = value.at(index) ?? { continue }
+            result.push(upscale_value(item))
+        }
+        return move result
+    }
+    value.as_str() ?? std.json.encode(value)
+}
+
+priv fn upscale_prop(row: std.json.Value, keys: Vec<str>, fallback: str = "") -> str {
+    for key in keys {
+        let value = row.get_view(key) ?? { continue }
+        if value.is_null() || value.as_bool() == .Some(false) || value.as_f64() == .Some(0.0)
+            || value.as_str_view() == .Some("") { continue }
+        return js_trim(upscale_value(value))
+    }
+    js_trim(fallback)
+}
+
+priv fn upscale_node_detail(node: std.json.Value, id: str, mut details: str) {
+    let errors = node.get_view("errors") ?? { return }
+    if !errors.is_array() { return }
+    let label = upscale_prop(node, ["class_type"])
+    if label.is_empty() { label = "ComfyUI node" }
+    for i in 0..errors.len() {
+        let error = errors.at(i) ?? .Null
+        let extra = error.get("extra_info") ?? .Null
+        let input = upscale_prop(extra, ["input_name"])
+        let message = upscale_prop(error, ["message", "details"])
+        if message.is_empty() { message = "Workflow validation failed." }
+        if !input.is_empty() {
+            if upscale_prop(error, ["type"]) == "value_not_in_list" {
+                let received = if extra.get_view("received_value") is .Some(value) { std.json.encode(value) } else { "undefined" }
+                message = "$received is not installed or is no longer available. Refresh the model list and select an installed model."
+            }
+            message = "$input: $message"
+        }
+        if !details.is_empty() { details.push(" ") }
+        details.push("$label $id: $message")
+    }
+}
+
+priv fn upscale_rejection(req: UpscaleRequest, body: std.json.Value) -> str {
+    let details = ""
+    if body.get_view("node_errors") is .Some(nodes) {
+        if nodes is .Object { keys, values } {
+            // Same canonical unsigned node-key order as history outputs.
+            let order: Vec<OutputNode> = []
+            for i in 0..keys.len() {
+                order.push(OutputNode { index: i, rank: comfy_node_rank(keys.get(i)) })
+            }
+            order.sort_by { a, b => if a.rank == b.rank { a.index.cmp(b.index) } else { a.rank.cmp(b.rank) } }
+            for entry in order {
+                upscale_node_detail(values.get(entry.index), keys.get(entry.index), mut details)
+            }
+        } else if nodes.is_array() {
+            for i in 0..nodes.len() {
+                let node = nodes.at(i) ?? { continue }
+                upscale_node_detail(node, "$i", mut details)
+            }
+        }
+    }
+    if !details.is_empty() { return move details }
+    let error = body.get("error") ?? .Null
+    let message = body.get("message") ?? .Null
+    let fallback = if message.is_null() || message.as_bool() == .Some(false)
+        || message.as_f64() == .Some(0.0) || message.as_str_view() == .Some("") { req.body.clone() } else { upscale_value(message) }
+    let root = upscale_prop(error, ["message"], fallback)
+    if root.is_empty() { return "ComfyUI rejected the upscale workflow (${req.status})." }
+    move root
+}
+
+// Preserve the selected wire token, including escaped UTF-16. Decoding
+// and re-encoding an isolated surrogate could silently target another ID.
+// The typed parse below rejects malformed documents before this extraction.
+priv fn upscale_candidate(text: str, key: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let fields = std.json.Cursor.new(bytes.view_of())
+    let result = "null"
+    loop {
+        let field = (fields.next_field() ?? { return "null" }) ?? { break }
+        if (field.key_str() ?? { return "null" }) == key {
+            let token = std.bytes.Bytes.new()
+            token.push_bytes(field.value.raw() ?? { return "null" })
+            result = token.to_str() ?? "null"
+        }
+    }
+    move result
+}
+
+priv fn upscale_service_command(input: str) -> str {
+    let req = std.json.decode<UpscaleRequest>(input) ?? { return failure("request", "Invalid upscale service request.") }
+    if req.action == "stage" {
+        if req.ordinal == 0 || req.ordinal > 512 { return failure("request", "Upscale batches are limited to 512 images per job.") }
+        let prefix = "${req.ordinal}"
+        while prefix.len() < 4 { prefix = "0$prefix" }
+        let stem = extras_stem(req.stem, "image-${req.ordinal}", 120)
+        let suffix = extras_suffix(req.extension)
+        return std.json.encode("${prefix}_$stem$suffix")
+    }
+    if req.action == "upload-failed" {
+        return failure("response", if req.body.is_empty() { "ComfyUI rejected the upscale input (${req.status})." } else { req.body.clone() })
+    }
+    let body = std.json.decode<std.json.Value>(req.body) ?? .Null
+    if req.action == "upload" { return upscale_input(req, body) }
+    if req.action == "rejected" { return std.json.encode(upscale_rejection(req, body)) }
+    if req.action == "prompt" {
+        // Preserve the candidate's JSON type. jobPromptId validates it in
+        // the same synchronous transition that binds the accepted prompt.
+        for key in ["prompt_id", "promptId", "id"] {
+            let value = body.get_view(key) ?? { continue }
+            if value.is_null() { continue }
+            if value.is_number() || value.as_str_view() is .Some(_) { return upscale_candidate(req.body, key) }
+            break
+        }
+        return "null"
+    }
+    failure("request", "Unknown upscale service operation.")
+}
+
+test "upscale verifies the returned path and retains the first non-null prompt candidate" {
+    assert upscale_service_command(r#"{"action":"stage","stem":"..a  雪","extension":".jpg","ordinal":9}"#) == "\"0009_a__.jpg\""
+    assert upscale_service_command(r#"{"action":"prompt","body":"{\"prompt_id\":false,\"id\":\"unsafe\"}"}"#) == "null"
+    assert upscale_service_command(r#"{"action":"prompt","body":"{\"prompt_id\":null,\"promptId\":0}"}"#) == "0"
+    assert upscale_service_command(r#"{"action":"upload","name":"a.png","subfolder":"x/y","body":"{\"name\":\" a.png \",\"type\":\"input\",\"subfolder\":\"/x\\\\y//\"}"}"#) == "\"x/y/a.png\""
+}

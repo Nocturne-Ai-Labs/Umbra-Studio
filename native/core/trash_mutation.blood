@@ -1,0 +1,304 @@
+namespace umbra
+
+// These plans never open files. Only successful server receipts can modify
+// Gallery records. Untrusted request strings are hints for cache expiry only.
+@derive(std.Json)
+priv struct TrashMutationRequest {
+    action: str
+    pathname: str = ""
+    before: str = ""
+    after: str = ""
+    output: str = ""
+    trash: str = "User/Trash"
+    mode: str = ""
+    protected: Vec<str> = []
+    roots: Vec<str> = []
+    active: Vec<str> = []
+    targets: Vec<Vec<str>> = []
+}
+
+@derive(std.Json)
+priv struct TrashGalleryMove { sourcePath: str, targetPath: str }
+
+@derive(std.Json)
+priv struct TrashMutationPlan {
+    moves: Vec<TrashGalleryMove> = []
+    remove: Vec<str> = []
+    invalidate: Vec<str> = []
+    matches: Vec<str> = []
+    capped: bool = false
+}
+
+priv struct TrashCacheKeys {
+    seen: Set<str>
+    order: Vec<str> = []
+    bytes: u64 = 0
+    capped: bool = false
+}
+
+priv fn mutation_drive(path: str) -> bool {
+    if path.len() < 2 || path.byte(1) != 58 { return false }
+    let c = path.byte(0)
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Cache keys use the historic server spelling. They are not filesystem
+// paths or Gallery record keys and must not authorize a move.
+priv fn mutation_cache_key(raw: str) -> str {
+    if raw.is_empty() || raw.contains("\0") { return "" }
+    let path = raw.replace("\\", "/")
+    if path.contains("//") {
+        let compact = ""
+        if path.starts_with("/") { compact.push("/") }
+        for part in path.split("/") {
+            if part.is_empty() { continue }
+            if !compact.is_empty() && !compact.ends_with("/") { compact.push("/") }
+            compact.push(part)
+        }
+        if path.ends_with("/") && !compact.ends_with("/") { compact.push("/") }
+        path = move compact
+    }
+    let key = trash_name(path)
+    if key.len() > 1 && key.ends_with("/") && !(key.len() == 3 && mutation_drive(key)) {
+        return key[0..key.len() - 1].clone()
+    }
+    move key
+}
+
+priv fn mutation_key_add(mut keys: TrashCacheKeys, key: str) -> bool {
+    if key.is_empty() || keys.seen.contains(key) { return false }
+    // Prevent a single path with thousands of nested components expanding
+    // into an unbounded IPC frame. Preserve the receipt plan independently.
+    if keys.order.len() >= 131072 || keys.bytes + key.len() > 8388608 {
+        keys.capped = true
+        return false
+    }
+    keys.seen.insert(key.clone())
+    keys.order.push(key.clone())
+    keys.bytes += key.len()
+    true
+}
+
+priv fn mutation_key(mut keys: TrashCacheKeys, raw: str, hint: bool) {
+    if keys.capped { return }
+    if raw.len() > 131072 { keys.capped = true; return }
+    let path = mutation_cache_key(raw)
+    if hint && !path.contains("/") && !mutation_drive(path) { return }
+    // The old hint collector and two ancestor helpers normalized separately.
+    // A final separator can hide trailing whitespace, as in "a/ /".
+    if path.len() < raw.len() {
+        path = mutation_cache_key(path)
+        if hint { path = mutation_cache_key(path) }
+    }
+    if !mutation_key_add(mut keys, path) { return }
+    // Match the legacy list key ancestor order. Slash-only roots and drive
+    // roots have no parent. A previously visited parent covers its ancestors.
+    let start = if path.starts_with("/") { 1u64 } else { 0u64 }
+    let end = path.len()
+    if path.ends_with("/") && end > start { end -= 1 }
+    while end > start {
+        end = std.text.rfind(path[start..end], "/") ?? { break }
+        end += start
+        if end <= start { break }
+        let parent = path[start..end].clone()
+        if !mutation_key_add(mut keys, parent) || (parent.len() == 2 && mutation_drive(parent)) { break }
+    }
+}
+
+priv fn mutation_hints(mut keys: TrashCacheKeys, value: std.json.Value, depth: u64) {
+    if depth > 5 || keys.capped { return }
+    if value is .Str { value: path } { mutation_key(mut keys, path, true) }
+    else if value is .List { items } {
+        for i in 0..items.len() { mutation_hints(mut keys, items.get(i), depth + 1) }
+    } else if value is .Object { values, .. } {
+        for i in 0..values.len() { mutation_hints(mut keys, values.get(i), depth + 1) }
+    }
+}
+
+priv fn mutation_cache(mut plan: TrashMutationPlan, req: TrashMutationRequest, response: std.json.Value) {
+    let keys = TrashCacheKeys { seen: Set.new() }
+    mutation_key(mut keys, req.trash, false)
+    mutation_key(mut keys, req.output, false)
+    let body = std.json.Value.parse(req.before) ?? .Null
+    mutation_hints(mut keys, body, 0)
+    mutation_hints(mut keys, response, 0)
+    // The worker and output events require the entire ordered set. The
+    // summary/list matcher needs only the shortest covering prefixes.
+    for path in keys.order {
+        let end = path.len()
+        let covered = false
+        while end > 0 {
+            end = std.text.rfind(path[0..end], "/") ?? { break }
+            if end > 0 && keys.seen.contains(path[0..end]) { covered = true; break }
+        }
+        if !covered { plan.matches.push(path.clone()) }
+    }
+    plan.capped = keys.capped
+    plan.invalidate = move keys.order
+}
+
+priv fn mutation_success(value: std.json.Value) -> bool {
+    let .Some(flag) = value.get_view("success") else { return false }
+    flag.as_bool() == .Some(true)
+}
+
+priv fn mutation_path(raw: str) -> str {
+    let path = mutation_receipt_key(raw)
+    let key = transfer_key(path)
+    if path.is_empty() || path.contains("\0") || path == "/" || key == transfer_key("User") || key == transfer_key("User/Trash")
+        || (mutation_drive(path) && (path.len() == 2 || (path.len() == 3 && path.ends_with("/")))) { return "" }
+    for part in path.split("/") { if part == "." || part == ".." { return "" } }
+    move path
+}
+
+priv fn mutation_moves(mut plan: TrashMutationPlan, response: std.json.Value, restore: bool) {
+    let .Some(list) = response.get_view(if restore { "restored" } else { "items" }) else { return }
+    let .List { items } = list else { return }
+    let sources = Set.new<str>()
+    let targets = Set.new<str>()
+    let conflicts = Set.new<str>()
+    let pairs = Vec.new<TrashGalleryMove>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        if row.get_view("success") is .Some(_) && !mutation_success(row) { continue }
+        let trash = mutation_path(trash_string(row, "trashPath"))
+        if !trash.starts_with("User/Trash/") || trash.len() <= "User/Trash/".len() { continue }
+        let path = if restore { trash_string(row, "restoredPath") } else { "" }
+        if path.is_empty() { path = trash_string(row, "originalPath") }
+        let outside = mutation_path(path)
+        if outside.is_empty() || transfer_key(outside).starts_with(transfer_key("User/Trash/")) { continue }
+        let pair = if restore { TrashGalleryMove { sourcePath: move trash, targetPath: move outside } }
+            else { TrashGalleryMove { sourcePath: move outside, targetPath: move trash } }
+        let source = transfer_batch_key(pair.sourcePath)
+        let target = transfer_batch_key(pair.targetPath)
+        if sources.contains(source) { conflicts.insert(source.clone()) }
+        if targets.contains(target) { conflicts.insert(target.clone()) }
+        sources.insert(move source)
+        targets.insert(move target)
+        pairs.push(move pair)
+    }
+    for pair in pairs {
+        if conflicts.contains(transfer_batch_key(pair.sourcePath)) || conflicts.contains(transfer_batch_key(pair.targetPath)) { continue }
+        plan.moves.push(pair.clone())
+    }
+}
+
+priv fn mutation_removals(mut plan: TrashMutationPlan, response: std.json.Value, empty: bool, restricted: bool) {
+    if empty && mutation_success(response) { plan.remove.push("User/Trash"); return }
+    let .Some(list) = response.get_view(if empty { "deletedPaths" } else { "results" }) else { return }
+    let .List { items } = list else { return }
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let row = items.get(i)
+        if !empty && !mutation_success(row) { continue }
+        let requested = if empty { row.as_str() ?? "" } else { trash_string(row, "requestedPath") }
+        let path = if !empty && requested.is_empty() { mutation_path(trash_string(row, "path")) }
+            else { mutation_path(requested) }
+        if path.is_empty() || seen.contains(path) { continue }
+        if restricted && (!path.starts_with("User/Trash/") || path.len() <= "User/Trash/".len()) { continue }
+        seen.insert(path.clone())
+        plan.remove.push(move path)
+    }
+}
+
+priv fn mutation_plan(req: TrashMutationRequest) -> str {
+    let response = std.json.Value.parse(req.after) ?? .Null
+    let plan = TrashMutationPlan {}
+    let path = req.pathname
+    if path == "/api/trash/delete" || path == "/api/fs/trash/move" { mutation_moves(mut plan, response, false) }
+    else if path == "/api/trash/restore" { mutation_moves(mut plan, response, true) }
+    else if path == "/api/trash/empty" { mutation_removals(mut plan, response, true, true) }
+    else if path == "/api/trash/delete-direct" || path == "/api/trash/system" || path == "/api/trash/permanent-delete" {
+        mutation_removals(mut plan, response, false, path == "/api/trash/permanent-delete")
+    }
+    mutation_cache(mut plan, req, response)
+    std.json.encode(plan)
+}
+
+@derive(std.Json)
+priv struct TrashDocumentGuard {
+    gated: bool = false
+    protected: Vec<u64> = []
+    primary: Vec<u64> = []
+}
+
+// Full paths and resolved aliases come from the host. Path components are
+// compared with the platform's case rules, including parent deletions.
+priv fn mutation_guard(req: TrashMutationRequest) -> str {
+    let plan = TrashDocumentGuard {}
+    let roots = Vec.new<str>()
+    let files = Vec.new<str>()
+    let sidecars = Vec.new<str>()
+    for root in req.roots { if !root.is_empty() { roots.push(transfer_batch_key(root)) } }
+    for file in req.active {
+        if file.is_empty() { continue }
+        files.push(transfer_batch_key(file))
+        if std.text.ascii_lower_str(file).ends_with(".txt") { sidecars.push(transfer_batch_key("$file.ppcards.json")) }
+    }
+    for i in 0..req.targets.len() {
+        let primary = false
+        let affected = false
+        for target in req.targets[i] {
+            if target.is_empty() { continue }
+            let key = transfer_batch_key(target)
+            for root in roots { if key.starts_with(root) || root.starts_with(key) { plan.gated = true } }
+            for file in files { if file.starts_with(key) { primary = true } }
+            for sidecar in sidecars { if sidecar.starts_with(key) { affected = true } }
+        }
+        if primary || affected { plan.protected.push(i) }
+        if primary { plan.primary.push(i) }
+    }
+    std.json.encode(plan)
+}
+
+priv fn mutation_receipt_key(raw: str) -> str {
+    let key = trash_name(raw).replace("\\", "/")
+    let end = key.len()
+    while end > 0 && key.byte(end - 1) == 47 { end -= 1 }
+    key[0..end].clone()
+}
+
+// Never clear a live document on partial, ambiguous or malformed receipts.
+priv fn mutation_confirmed(req: TrashMutationRequest) -> bool {
+    if req.protected.is_empty() { return false }
+    let body = std.json.Value.parse(req.after) ?? { return false }
+    let staged = req.mode == "umbra-trash"
+    let .Some(list) = body.get_view(if staged { "items" } else { "results" }) else { return false }
+    let .List { items } = list else { return false }
+    let reported = Map.new<str, bool>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let original = trash_string(item, "originalPath")
+        let raw = if staged { original.clone() } else { trash_string(item, "path") }
+        if item.get_view("requestedPath") is .Some(field) && !(field is .Null) { raw = field.as_str() ?? "" }
+        let key = mutation_receipt_key(raw)
+        if key.is_empty() { continue }
+        let ok = if staged { !mutation_path(original).is_empty()
+            && mutation_path(trash_string(item, "trashPath")).starts_with("User/Trash/")
+            && (item.get_view("success") is .None || mutation_success(item)) }
+            else { mutation_success(item) }
+        let unique = !reported.contains(key)
+        reported.insert(move key, ok && unique)
+    }
+    for path in req.protected {
+        if (reported.get(mutation_receipt_key(path)) ?? false) == false { return false }
+    }
+    true
+}
+
+priv fn trash_mutation_command(input: str) -> str {
+    let req = std.json.decode<TrashMutationRequest>(input) ?? { return failure("request", "Invalid Trash mutation.") }
+    if req.action == "plan" { return mutation_plan(req) }
+    if req.action == "guard" { return mutation_guard(req) }
+    if req.action == "confirmed" { return std.json.encode(mutation_confirmed(req)) }
+    failure("request", "Unknown Trash mutation operation.")
+}
+
+test "Trash mutation receipt rules and cache normalization" {
+    assert mutation_cache_key("  C:\\\\folder///x/ ") == "C:/folder/x"
+    assert mutation_cache_key("C:/") == "C:/"
+    assert mutation_path("User/Trash/../../x").is_empty()
+    let req = TrashMutationRequest { action: "guard", active: ["/p/test.txt"], targets: [["/p/test.txt.ppcards.json"], ["/p"], ["/p2"]] }
+    let guard = std.json.decode<TrashDocumentGuard>(mutation_guard(req)) ?? TrashDocumentGuard {}
+    assert guard.protected.len() == 2 && guard.primary.len() == 1 && guard.primary[0] == 1
+}

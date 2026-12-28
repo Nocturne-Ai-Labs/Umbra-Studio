@@ -1,0 +1,290 @@
+namespace umbra
+
+// Paths are resolved and authorized by Studio. sourcePath is only a receipt
+// key. Never use it for an operation, even when the source is missing.
+@derive(std.Json)
+priv struct TransferBatchItem {
+    sourcePath: str
+    sourceFullPath: str
+    targetFullPath: str = ""
+    sourceStamp: str = ""
+}
+
+@derive(std.Json, std.Eq)
+priv struct TransferBatchStamp {
+    kind: str = ""
+    device: str = ""
+    inode: str = ""
+    high: str = ""
+    mode: str = ""
+    bytes: str = ""
+    modified: str = ""
+}
+
+@derive(std.Json)
+priv struct TransferBatchRequest {
+    mode: str
+    directory: str = ""
+    items: Vec<TransferBatchItem>
+    expected: TransferBatchStamp = TransferBatchStamp {}
+}
+
+@derive(std.Json)
+priv struct TransferBatchRow {
+    leaf: str = ""
+    error: str = ""
+    units: u64 = 1
+    stamp: TransferBatchStamp = TransferBatchStamp {}
+}
+
+@derive(std.Json)
+priv struct TransferBatchPlan { totalUnits: u64 = 0, rows: Vec<TransferBatchRow> = [] }
+
+priv fn transfer_batch_stamp(info: std.sys.Stat) -> TransferBatchStamp {
+    let kind = if info.kind == .File { "file" } else if info.kind == .Dir { "folder" }
+        else if info.kind == .Symlink { "link" } else { "" }
+    // Bun exposes the low DWORD of the Windows volume ID. Use decimal
+    // strings so no file index or nanosecond timestamp passes through f64.
+    let device = if std.os.windows() { info.dev & 4294967295u64 } else { info.dev }
+    TransferBatchStamp {
+        kind: move kind, device: "$device", inode: "${info.inode}", high: "${info.inode_hi}",
+        mode: "${info.mode}", bytes: "${info.len}", modified: "${info.modified.ns}"
+    }
+}
+
+// Terminating the path with a separator keeps siblings (a and ab) distinct.
+// The client may use forward slashes on Windows. POSIX backslashes are data.
+priv fn transfer_batch_key(path: str) -> str {
+    let raw = if std.os.windows() { path.replace("\\", "/") } else { path.clone() }
+    // Collapse repeated separators for comparisons only. Preserve the
+    // network share prefix on Windows and never normalize away traversal.
+    let prefix = if std.os.windows() && raw.starts_with("//") { "//" } else { "/" }
+    let key = transfer_key(raw)
+    if key.contains("//") {
+        let compact = prefix
+        if !key.starts_with("/") { compact = "" }
+        for part in key.split("/") {
+            if part.is_empty() { continue }
+            compact.push(part)
+            compact.push("/")
+        }
+        return move compact
+    }
+    if !key.ends_with("/") { key.push("/") }
+    move key
+}
+
+priv struct TransferBatchKey { index: u64, path: str }
+
+// Neither of two overlapping moves may win by racing the other. Mark all
+// descendants of a conflicting ancestor, including disjoint sibling branches.
+priv fn transfer_batch_overlaps(mut entries: Vec<TransferBatchKey>, mut rejected: Set<u64>, nested: bool) {
+    entries.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let parent = 0u64
+    for i in 1..entries.len() {
+        let path = entries[i].path
+        let root = entries[parent].path
+        if path == root || (nested && path.starts_with(root)) {
+            rejected.insert(entries[parent].index)
+            rejected.insert(entries[i].index)
+        } else { parent = i }
+    }
+}
+
+priv fn transfer_batch_under_source(path: str, sources: Set<str>) -> bool {
+    let end = path.len()
+    while end > 0 {
+        if sources.contains(path[0..end]) { return true }
+        end = (std.text.rfind(path[0..end - 1], "/") ?? { break }) + 1
+    }
+    false
+}
+
+priv fn transfer_batch_invalid_target(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => "Destination already exists; original retained",
+        .Err(error) => if error.kind is .NotFound { "" } else { error.kind.message() },
+    }
+}
+
+priv fn transfer_batch_plan(req: TransferBatchRequest) -> str needs { std.sys.Fs, FsInfo } {
+    let moving = req.mode != "copy"
+    let flavor = std.path.host_flavor()
+    let directory = std.path.trim_dir_in(flavor, req.directory)
+    if !file_task_target(directory, flavor) && !std.path.is_root_in(flavor, directory) {
+        return failure("request", "Invalid transfer directory.")
+    }
+    let destination = transfer_batch_key(directory)
+    let names = TransferNames { used: Set.new(), next: Map.new() }
+    let clients = Map.new<str, u64>()
+    let sources = Set.new<str>()
+    let inputs = Vec.new<TransferBatchKey>()
+    let exact = Vec.new<TransferBatchKey>()
+    let duplicate = Set.new<u64>()
+    let conflicting = Set.new<u64>()
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        if (try clients.get(item.sourcePath)) is .Ok(first) {
+            duplicate.insert(first)
+            duplicate.insert(i)
+        } else { clients.insert(item.sourcePath.clone(), i) }
+        if file_task_target(item.sourceFullPath, flavor) {
+            let key = transfer_batch_key(item.sourceFullPath)
+            sources.insert(key.clone())
+            inputs.push(TransferBatchKey { index: i, path: move key })
+        }
+        if !file_task_target(item.targetFullPath, flavor) { continue }
+        let target = transfer_batch_key(item.targetFullPath)
+        // Reserve explicit paths before automatic ones regardless of input
+        // order, including the parent of an explicit nested destination.
+        if target.starts_with(destination) && target.len() > destination.len() {
+            let tail = target[destination.len()..target.len()]
+            let end = std.text.find(tail, "/") ?? tail.len()
+            names.used.insert(tail[0..end].clone())
+        }
+        exact.push(TransferBatchKey { index: i, path: move target })
+    }
+    transfer_batch_overlaps(mut inputs, mut duplicate, moving)
+    transfer_batch_overlaps(mut exact, mut conflicting, true)
+
+    let plan = TransferBatchPlan {}
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        let row = TransferBatchRow {}
+        let source = item.sourceFullPath
+        let automatic = item.targetFullPath.is_empty()
+        let into_self = if moving { "Cannot move a folder into itself" } else { "Cannot copy a folder into itself" }
+        // Break out of a single row, never abandon independent work.
+        loop {
+            if item.sourcePath.is_empty() || item.sourcePath.contains("\0") || !file_task_target(source, flavor) {
+                row.error = "Invalid transfer source"
+                break
+            }
+            if duplicate.contains(i) { row.error = "Duplicate or overlapping transfer sources"; break }
+            if conflicting.contains(i) { row.error = "Conflicting transfer targets"; break }
+            if !automatic && !file_task_target(item.targetFullPath, flavor) { row.error = "Invalid transfer target"; break }
+            let info = match try std.sys.Fs.lstat(source) {
+                .Ok(info) => move info,
+                .Err(error) => { row.error = error.kind.message(); break },
+            }
+            // Trash and model bundles capture ownership before worker pickup.
+            if !item.sourceStamp.is_empty() && (!file_task_safe(source) || recycle_stamp(info) != item.sourceStamp
+                || (automatic && !portable_directory_safe(directory)) || (!automatic && !file_task_safe(item.targetFullPath))) {
+                row.error = "Source or destination changed before transfer. Refresh before retrying."
+                break
+            }
+            row.stamp = transfer_batch_stamp(info)
+            if row.stamp.kind.is_empty() { row.error = "Unsupported transfer source"; break }
+            let key = transfer_batch_key(source)
+            if automatic {
+                let parent = std.path.parent_in(flavor, source) ?? { row.error = "Invalid transfer source"; break }
+                if moving && transfer_batch_key(parent) == destination {
+                    row.error = "Source and destination are the same folder"
+                    break
+                }
+                if destination.starts_with(key) { row.error = into_self; break }
+                let leaf = std.path.file_name_in(flavor, source) ?? { row.error = "Cannot plan transfer for this source"; break }
+                row.leaf = transfer_reserve(mut names, directory, leaf, info.kind == .Dir)
+            }
+            let target = if automatic { std.path.join_in(flavor, directory, row.leaf) } else { item.targetFullPath.clone() }
+            let final = transfer_batch_key(target)
+            if final.starts_with(key) { row.error = into_self; break }
+            if transfer_batch_under_source(final, sources) {
+                row.error = "Transfer target is inside another selected source"
+                break
+            }
+            if !automatic {
+                row.error = transfer_batch_invalid_target(target)
+                if !row.error.is_empty() { break }
+            }
+            if req.mode == "cloud" && info.kind == .Dir { row.units = transfer_units(source) ?? 1 }
+            break
+        }
+        plan.totalUnits += row.units
+        plan.rows.push(move row)
+    }
+    plan.totalUnits = std.num.max(plan.totalUnits, 1)
+    std.json.encode(plan)
+}
+
+// Recheck the queued entry immediately before creating any parent. This
+// replaces the host lstat + parent RPC with one guarded filesystem command.
+// Keep the entire native index and permissions through the later open.
+priv fn transfer_batch_prepare(req: TransferBatchRequest) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Invalid transfer preparation.")
+    if req.items.len() != 1 || req.expected.high.is_empty() || req.expected.mode.is_empty() { return invalid }
+    let item = req.items[0]
+    let source = item.sourceFullPath
+    let target = item.targetFullPath
+    if !file_task_target(source, std.path.host_flavor()) || !file_task_safe(target)
+        || transfer_batch_key(target).starts_with(transfer_batch_key(source)) { return invalid }
+    let changed = failure("conflict", "Source changed during transfer; original retained")
+    let info = std.sys.Fs.lstat(source) ?? { return changed }
+    if req.expected.kind.is_empty() || transfer_batch_stamp(info) != req.expected { return changed }
+    if !item.sourceStamp.is_empty() && (!file_task_safe(source) || recycle_stamp(info) != item.sourceStamp) { return changed }
+    worker_parent(target)
+}
+
+// Regular file moves already publish by exclusive hard link. A plain rename
+// can replace a competing link or an empty directory on POSIX. Use the same
+// no-replace OS primitive as preference creation for other same-volume moves.
+priv fn transfer_batch_publish(req: TransferBatchRequest) -> str needs { std.sys.Fs, PreferenceGuard } {
+    let invalid = failure("request", "Invalid transfer publication.")
+    let file = req.expected.kind == "file"
+    if req.items.len() != 1 || (!file && req.expected.kind != "folder" && req.expected.kind != "link") { return invalid }
+    let source = req.items[0].sourceFullPath
+    let target = req.items[0].targetFullPath
+    let flavor = std.path.host_flavor()
+    if !file_task_target(source, flavor) || !file_task_target(target, flavor)
+        || transfer_batch_key(target).starts_with(transfer_batch_key(source)) { return invalid }
+    let parent = std.path.parent_in(flavor, target) ?? { return invalid }
+    let directory = std.sys.Fs.stat(parent) ?? { return failure("conflict", "Destination folder changed") }
+    if directory.kind != .Dir { return invalid }
+    let occupied = transfer_batch_invalid_target(target)
+    if !occupied.is_empty() {
+        if file && (try std.sys.Fs.lstat(target)) is .Ok(_) { return "\"exists\"" }
+        return failure("conflict", occupied)
+    }
+    let changed = failure("conflict", "Source changed during transfer; original retained")
+    let info = std.sys.Fs.lstat(source) ?? { return changed }
+    let actual = transfer_batch_stamp(info)
+    // Standalone trash moves carry Bun's 64-bit file index. A planned
+    // transfer also has the upper half and must match both.
+    if file && req.expected.high.is_empty() { actual.high = ""; actual.mode = "" }
+    if actual != req.expected { return changed }
+    if info.dev != directory.dev { return "\"copy\"" }
+    let publication = PreferenceGuard.create(source, target)
+    if publication == -1 { return "\"copy\"" }
+    if publication == 1 {
+        let uncertain = failure("conflict", "Move was not confirmed. Check both paths before retrying.")
+        let moved = std.sys.Fs.lstat(target) ?? { return uncertain }
+        if !worker_same_entry(info, moved) { return uncertain }
+        return "\"moved\""
+    }
+    let blocked = transfer_batch_invalid_target(target)
+    if !blocked.is_empty() {
+        if file && (try std.sys.Fs.lstat(target)) is .Ok(_) { return "\"exists\"" }
+        return failure("conflict", blocked)
+    }
+    "\"busy\""
+}
+
+priv fn transfer_batch_command(input: str) -> str needs { std.sys.Fs, FsInfo, PreferenceGuard } {
+    let req = std.json.decode<TransferBatchRequest>(input) ?? { return failure("request", "Invalid transfer batch.") }
+    if req.mode == "prepare" { return transfer_batch_prepare(req) }
+    if req.mode == "publish" { return transfer_batch_publish(req) }
+    if req.mode != "move" && req.mode != "copy" && req.mode != "cloud" { return failure("request", "Invalid transfer mode.") }
+    transfer_batch_plan(req)
+}
+
+test "Transfer batch overlapping sources cover all sibling branches" {
+    let entries = Vec.new<TransferBatchKey>()
+    for path in ["/a2/", "/a/z/", "/a/c/", "/b/", "/a/", "/b/"] {
+        let i = entries.len()
+        entries.push(TransferBatchKey { index: i, path: path.clone() })
+    }
+    let blocked = Set.new<u64>()
+    transfer_batch_overlaps(mut entries, mut blocked, true)
+    assert !blocked.contains(0)
+    assert blocked.len() == 5
+}

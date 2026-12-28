@@ -1,0 +1,101 @@
+namespace rules
+
+// A group edit runs over several awaits. Evaluate again on the committing
+// turn. The host supplies identity changes, not prompt text or IDs.
+priv const GROUP_RESERVE: u32 = 1
+priv const GROUP_ORDER: u32 = 2
+priv const GROUP_HISTORY: u32 = 3
+priv const GROUP_REPLACE: u32 = 4
+priv const GROUP_REPLACE_APPLY: u32 = 5
+priv const GROUP_MOVE: u32 = 6
+priv const GROUP_MOVE_APPLY: u32 = 7
+priv const GROUP_PIPELINE: u32 = 8
+
+// 0 ready, 1 stale/inactive, 2 no history, 3 pending, 4 failed,
+// 5 duplicate admission, 6 conflicting owner.
+@export("groupGuard")
+pub fn group_guard(stage: u32, owner: u32, worker: u32, queued: u32,
+                   terminal: u32, canceled: u32, aborted: u32, stopped: u32,
+                   history: u32, deleted: u32, pending: u32, failed: u32,
+                   removing: u32, admitting: u32, held: u32, ordering: u32,
+                   duplicate: u32, changed: u32) -> u32 {
+    if stage < GROUP_RESERVE || stage > GROUP_PIPELINE { return 1 }
+    if held != 0 || ordering != 0 || removing != 0 || admitting != 0 { return 6 }
+    if stage == GROUP_RESERVE || stage == GROUP_ORDER { return 0 }
+    if changed != 0 { return 1 }
+    if stage == GROUP_PIPELINE { return 0 }
+    if stage == GROUP_HISTORY {
+        if owner != 1 { return 0 }
+    } else {
+        if owner == 0 || (worker == 0 && queued == 0) || terminal != 0 { return 1 }
+        if canceled != 0 || aborted != 0 || stopped != 0 { return 1 }
+        if duplicate != 0 { return 5 }
+    }
+    if owner != 1 || history == 0 || deleted != 0 { return 2 }
+    if pending != 0 { return 3 }
+    // Replacement is also the repair path for a failed history revision.
+    if failed != 0 && stage != GROUP_REPLACE && stage != GROUP_REPLACE_APPLY { return 4 }
+    0
+}
+
+// Reindex task state from the exact permutation already validated by live_order,
+// or from the retained prefix returned by live_edit. The two header positions
+// are one-based. A zero leaves an unmatched cursor unchanged. Flags for a
+// replaced tail never survive, even if fresh rows reuse those numeric slots.
+@export("groupSlots")
+pub fn group_slots(mut words: [u32], offset: u32, replacing: u32) -> u32 {
+    if words.len() < 2 || (words.len() - 2) % 5 != 0 || replacing > 1 { return 0 }
+    if offset == 0 {
+        words[0] = 0
+        words[1] = 0
+    }
+    for i in 0..((words.len() - 2) / 5) {
+        let at = 2 + i * 5
+        let position = offset + i.to_u32() + 1
+        if words[at] != 0 { words[0] = position }
+        if words[at + 1] != 0 { words[1] = position }
+        let removed = words[at + 2] != 0 || (replacing != 0 && words[at + 4] != 0)
+        let interrupted = words[at + 3] != 0
+        words[at] = if removed { position } else { 0 }
+        words[at + 1] = if interrupted { position } else { 0 }
+        words[at + 2] = if words[at + 4] != 0 { position } else { 0 }
+    }
+    1
+}
+
+// 1 validate the removal plan before mutation, 2 check the exact progress
+// write before waiting, 3 commit the transfer, 4 recover from an exception.
+// Actions: 0 stale, 1 continue/retain, 2 retire source, 3 compensate,
+// 4 release destination, 5 requeue and release destination.
+priv fn group_finish(stage: u32, count: u32, same: u32, worker: u32, active: u32,
+                    durable: u32, available: u32, queued: u32, running: u32) -> u32 {
+    if stage == 4 {
+        if durable == 0 { return 3 }
+        if available != 0 && queued == 0 && running == 0 { return 5 }
+        return 4
+    }
+    if stage == 1 || stage == 2 { return if same != 0 && count != 0 { 1 } else { 0 } }
+    if stage != 3 || same == 0 || durable == 0 { return 0 }
+    if count != 0 && worker == 0 && active == 0 { return 2 }
+    1
+}
+
+// Undo only tombstones owned by this move. The task may have had a marker
+// before the edit, including for a prompt that was still pending.
+priv fn group_restore(applying: u32, canceled: u32, removed: u32, worker: u32, prior: u32) -> u32 {
+    if applying == 0 || canceled == 0 || removed == 0 { return 0 }
+    if worker != 0 && prior == 0 { return 2 }
+    1
+}
+
+test "deferred edits preserve independent turns, repair failed saves, and respect durability" {
+    assert group_guard(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0) == 6
+    assert group_guard(4, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0) == 0
+    assert group_guard(6, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0) == 4
+    assert group_finish(3, 1, 1, 0, 0, 1, 0, 0, 0) == 2
+    assert group_finish(3, 1, 1, 1, 0, 1, 0, 0, 0) == 1
+    assert group_finish(4, 1, 1, 0, 0, 0, 1, 1, 0) == 3
+    assert group_finish(4, 1, 1, 0, 0, 1, 1, 0, 0) == 5
+    assert group_restore(0, 1, 1, 1, 0) == 0
+    assert group_restore(1, 1, 1, 1, 1) == 1
+}

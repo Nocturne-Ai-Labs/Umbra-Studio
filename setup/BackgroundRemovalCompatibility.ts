@@ -1,4 +1,8 @@
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readFile } from 'node:fs/promises';
+import { closeBloodLane, runBlood } from '../backend/native/BloodSession';
+import { trustedSetupCore } from '../backend/native/SetupPlan';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -74,20 +78,19 @@ const normalize = (name: string) => name.toLowerCase().replace(/[-_.]+/g, '-');
 const evidencePath = (root: string) => managedChildPath(root, 'User/Config/background-removal-compatibility.json');
 const fingerprint = (value: BackgroundSnapshot) => createHash('sha256').update(JSON.stringify({ prefix: resolve(value.prefix), versions: value.versions, utilsSha: value.utilsSha })).digest('hex');
 
-function verifiedEvidence(runtimeRoot: string, value: BackgroundSnapshot): boolean {
+async function observedEvidence(runtimeRoot: string, value: BackgroundSnapshot) {
   try {
-    const evidence = JSON.parse(readFileSync(evidencePath(runtimeRoot), 'utf8'));
-    return evidence.schemaVersion === 1 && evidence.recipe === BACKGROUND_COMPATIBILITY_RECIPE
-      && evidence.fingerprint === fingerprint(value) && evidence.pipCheck === true && evidence.preprocessing === true;
-  } catch { return false; }
-}
-
-function verifiedInstalledEvidence(runtimeRoot: string, value: BackgroundSnapshot): boolean {
-  try {
-    const evidence = JSON.parse(readFileSync(evidencePath(runtimeRoot), 'utf8'));
-    return evidence.schemaVersion === 1 && evidence.recipe === INSTALLED_BACKGROUND_RECIPE
-      && evidence.fingerprint === fingerprint(value) && evidence.preprocessing === true;
-  } catch { return false; }
+    const record = JSON.parse(await readFile(evidencePath(runtimeRoot), 'utf8'));
+    const recipe = record.schemaVersion === 1 ? record.recipe : '';
+    const current = record.preprocessing === true && record.fingerprint === fingerprint(value);
+    return {
+      pending: recipe === BACKGROUND_COMPATIBILITY_RECIPE && record.inProgress === true,
+      verified: recipe === BACKGROUND_COMPATIBILITY_RECIPE && current && record.pipCheck === true,
+      preserved: recipe === INSTALLED_BACKGROUND_RECIPE && current,
+    };
+  } catch {
+    return { pending: false, verified: false, preserved: false };
+  }
 }
 
 // Optional background packages must not hold an unrelated updater operation.
@@ -96,17 +99,13 @@ export function backgroundCompatibilityNeedsAutomaticRepair(status: BackgroundCo
   return status.status === 'repair-required';
 }
 
-function pendingRepair(runtimeRoot: string): boolean {
-  try {
-    const evidence = JSON.parse(readFileSync(evidencePath(runtimeRoot), 'utf8'));
-    return evidence.schemaVersion === 1 && evidence.recipe === BACKGROUND_COMPATIBILITY_RECIPE && evidence.inProgress === true;
-  } catch { return false; }
-}
-
-function snapshot(runtimeRoot: string, options: BackgroundCompatibilityProbeOptions = {}): BackgroundSnapshot {
+const execute = promisify(execFile);
+async function snapshot(runtimeRoot: string, options: BackgroundCompatibilityProbeOptions = {}): Promise<BackgroundSnapshot> {
   const python = pythonPath(runtimeRoot);
-  const result = options.runPython ? options.runPython(python, ['-I', '-c', SNAPSHOT])
-    : spawnSync(python, ['-I', '-c', SNAPSHOT], { encoding: 'utf8', windowsHide: true, timeout: 15_000 });
+  const args = ['-I', '-c', SNAPSHOT];
+  const result: PythonResult = options.runPython ? options.runPython(python, args)
+    : await execute(python, args, { encoding: 'utf8', windowsHide: true, timeout: 15_000, killSignal: 'SIGKILL' })
+      .then(({ stdout }) => ({ status: 0, stdout }), error => ({ status: null, error }));
   if (result.status !== 0 || result.error) throw new Error('Background package compatibility could not be inspected in the managed environment.');
   const value = JSON.parse(String(result.stdout || '')) as BackgroundSnapshot;
   if (!value || typeof value.prefix !== 'string' || !value.versions || typeof value.versions !== 'object' || Array.isArray(value.versions)
@@ -119,39 +118,44 @@ function snapshot(runtimeRoot: string, options: BackgroundCompatibilityProbeOpti
   return value;
 }
 
-export function inspectBackgroundRemovalCompatibility(runtimeRoot: string, options: BackgroundCompatibilityProbeOptions = {}): BackgroundCompatibilityStatus {
+type BackgroundDecision = Pick<BackgroundCompatibilityStatus, 'status' | 'verified'> & {
+  reason: 'absent' | 'issues' | 'consumers' | 'preserved' | 'unverified' | 'reviewed' | 'repair';
+  rows: number[];
+};
+
+export async function inspectBackgroundRemovalCompatibility(runtimeRoot: string, options: BackgroundCompatibilityProbeOptions = {}): Promise<BackgroundCompatibilityStatus> {
   if (!existsSync(pythonPath(runtimeRoot)) && !options.runPython) {
     return { status: 'not-needed', verified: true, detail: 'No managed Python environment is installed yet.', versions: {}, legacyConsumers: [] };
   }
   try {
-    const value = snapshot(runtimeRoot, options);
+    const value = await snapshot(runtimeRoot, options);
     const { versions, legacyConsumers } = value;
-    const result = (status: BackgroundCompatibilityStatus['status'], detail: string): BackgroundCompatibilityStatus => ({
-      status, verified: status === 'ready' || status === 'not-needed', detail, versions, legacyConsumers,
-    });
-    const pending = pendingRepair(runtimeRoot);
-    const missingX = !versions.albumentationsx && versions['transparent-background'] === BACKGROUND_COMPATIBILITY_VERSION;
-    if (!pending && !missingX && (!versions.albumentationsx || (!versions['transparent-background'] && !versions.albumentations))) {
-      return result('not-needed', 'The conflicting background-removal / AlbumentationsX combination is not installed.');
+    const sourceRoot = trustedSetupCore(runtimeRoot);
+    const lane = 'compatibility';
+    let decision: BackgroundDecision;
+    try {
+      decision = await runBlood<BackgroundDecision>('background-probe', {
+        installed: versions['transparent-background'], target: BACKGROUND_COMPATIBILITY_VERSION,
+        legacy: versions.albumentations, modern: versions.albumentationsx, core: versions.albucore,
+        patched: value.utilsSha === PATCHED_UTILS_SHA, consumers: legacyConsumers.map(normalize),
+        issues: value.issues, ...await observedEvidence(runtimeRoot, value),
+      }, { sourceRoot, lane });
+    } finally {
+      await closeBloodLane('background-probe', lane, sourceRoot);
     }
-    const otherConsumers = legacyConsumers.filter((name) => normalize(name) !== 'transparent-background');
-    const issues = value.issues.filter((issue) => !((missingX || pending) && issue === 'transparent-background: missing albumentationsx'));
-    if (issues.length) return result('held', `Background package verification is held: ${issues.join('; ')}. Review the managed environment before repair.`);
-    if (otherConsumers.length) {
-      return result('held', `Legacy Albumentations is also required by ${otherConsumers.join(', ') || 'an unverified package'}. Existing packages are preserved; review those dependencies before repair.`);
-    }
-    if ((versions.albumentationsx !== '2.4.11' && !missingX && !(pending && !versions.albumentationsx)) || versions.albucore !== '0.2.18'
-      || (!['1.3.4', BACKGROUND_COMPATIBILITY_VERSION].includes(versions['transparent-background']) && !(pending && !versions['transparent-background']))) {
-      if (verifiedInstalledEvidence(runtimeRoot, value)) {
-        return result('ready', 'Installed background packages passed preprocessing verification. Existing package versions were preserved.');
+    const describe = () => {
+      switch (decision.reason) {
+        case 'absent': return 'The conflicting background-removal / AlbumentationsX combination is not installed.';
+        case 'issues': return `Background package verification is held: ${decision.rows.map(i => value.issues[i]).join('; ')}. Review the managed environment before repair.`;
+        case 'consumers': return `Legacy Albumentations is also required by ${decision.rows.map(i => legacyConsumers[i]).join(', ') || 'an unverified package'}. Existing packages are preserved; review those dependencies before repair.`;
+        case 'preserved': return 'Installed background packages passed preprocessing verification. Existing package versions were preserved.';
+        case 'unverified': return 'Existing background package versions were preserved. Background preprocessing has not been verified; this does not block updating ComfyUI or Umbra.';
+        case 'reviewed': return 'Background removal uses the reviewed AlbumentationsX compatibility package; the overlapping legacy package is absent.';
+        case 'repair': return 'Background removal needs the reviewed compatibility wheel and a clean AlbumentationsX namespace. Repair preserves Torch/CUDA and refuses unrelated legacy consumers.';
+        default: throw new Error('Unrecognized background compatibility decision.');
       }
-      return result('validation-required', 'Existing background package versions were preserved. Background preprocessing has not been verified; this does not block updating ComfyUI or Umbra.');
-    }
-    if (versions['transparent-background'] === BACKGROUND_COMPATIBILITY_VERSION && !versions.albumentations
-      && value.utilsSha === PATCHED_UTILS_SHA && !legacyConsumers.length && verifiedEvidence(runtimeRoot, value)) {
-      return result('ready', 'Background removal uses the reviewed AlbumentationsX compatibility package; the overlapping legacy package is absent.');
-    }
-    return result('repair-required', 'Background removal needs the reviewed compatibility wheel and a clean AlbumentationsX namespace. Repair preserves Torch/CUDA and refuses unrelated legacy consumers.');
+    };
+    return { status: decision.status, verified: decision.verified, detail: describe(), versions, legacyConsumers };
   } catch (error) {
     return { status: 'held', verified: false, detail: error instanceof Error ? error.message : String(error), versions: {}, legacyConsumers: [] };
   }
@@ -177,6 +181,14 @@ type BackgroundRepairHooks = {
   runPython?: (python: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }) => PythonResult;
   probe?: BackgroundCompatibilityProbeOptions;
 };
+
+function isolatedPipEnvironment(): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+    !/^PIP_/i.test(name) && !/^PYTHON(?:PATH|HOME|USERBASE)$/i.test(name)));
+  // Python/pip isolation alone still permits global/site pip configuration files.
+  env.PIP_CONFIG_FILE = process.platform === 'win32' ? 'nul' : '/dev/null';
+  return env;
+}
 
 function prepareCompatibilityWheels(sourceRoot: string, cache: string, run: (args: string[]) => string, includeCore = false) {
   const helper = join(sourceRoot, 'setup', 'python', 'background_compat.py');
@@ -221,8 +233,7 @@ export async function prepareComfyRebuildBackgroundPackages(sourceRoot: string, 
       if (!/^[0-9][A-Za-z0-9.!+_-]*$/.test(version)) throw new Error('Unverified Torch/CUDA version; background rebuild held.');
       return `${name}==${version}\n`;
     }).join(''), { flag: 'wx' });
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^PIP_/i.test(name) && !/^PYTHON(?:PATH|HOME|USERBASE)$/i.test(name)));
-  env.PIP_CONFIG_FILE = process.platform === 'win32' ? 'nul' : '/dev/null';
+  const env = isolatedPipEnvironment();
   const run = (args: string[]) => {
     const result = spawnSync(python, args, { env, cwd: cache, encoding: 'utf8', windowsHide: true, timeout: 180000, maxBuffer: 8000000 });
     for (const line of `${result.stdout || ''}\n${result.stderr || ''}`.split(/\r?\n/).filter(Boolean)) hooks.log(line);
@@ -238,11 +249,11 @@ export async function prepareComfyRebuildBackgroundPackages(sourceRoot: string, 
 }
 
 export async function repairBackgroundRemovalCompatibility(sourceRoot: string, runtimeRoot: string, hooks: BackgroundRepairHooks): Promise<void> {
-  const before = inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe);
+  const before = await inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe);
   if (before.verified) return;
   if (before.status === 'validation-required') {
     await hooks.assertIdle();
-    const baseline = snapshot(runtimeRoot, hooks.probe);
+    const baseline = await snapshot(runtimeRoot, hooks.probe);
     if (JSON.stringify(baseline.versions) !== JSON.stringify(before.versions) || baseline.issues.length) throw new Error('Background packages changed before verification. Refresh their status.');
     const python = pythonPath(runtimeRoot);
     const env: NodeJS.ProcessEnv = { ...process.env, NO_ALBUMENTATIONS_UPDATE: '1', ALBUMENTATIONS_OFFLINE: '1', ALBUMENTATIONS_NO_TELEMETRY: '1' };
@@ -253,7 +264,7 @@ export async function repairBackgroundRemovalCompatibility(sourceRoot: string, r
       hooks.log?.(String(checked.stderr || checked.stdout || 'Background preprocessing did not finish.'));
       throw new Error('Background preprocessing failed with the existing packages. No dependencies were changed. ComfyUI and Umbra updates can continue independently.');
     }
-    const after = snapshot(runtimeRoot, hooks.probe);
+    const after = await snapshot(runtimeRoot, hooks.probe);
     const expected = { versions: before.versions, legacyConsumers: before.legacyConsumers };
     if (after.issues.length || fingerprint(after) !== fingerprint(baseline)
       || JSON.stringify({ versions: after.versions, legacyConsumers: after.legacyConsumers }) !== JSON.stringify(expected)) {
@@ -262,7 +273,7 @@ export async function repairBackgroundRemovalCompatibility(sourceRoot: string, r
     const evidence = evidencePath(runtimeRoot);
     mkdirSync(join(runtimeRoot, 'User', 'Config'), { recursive: true });
     writeFileSync(evidence, JSON.stringify({ schemaVersion: 1, recipe: INSTALLED_BACKGROUND_RECIPE, fingerprint: fingerprint(after), preprocessing: true, verifiedAt: new Date().toISOString() }));
-    if (!inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe).verified) throw new Error('Background packages changed during final verification. Refresh and retry.');
+    if (!(await inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe)).verified) throw new Error('Background packages changed during final verification. Refresh and retry.');
     hooks.log?.('Existing background preprocessing verified; all dependency versions were preserved.');
     return;
   }
@@ -273,9 +284,7 @@ export async function repairBackgroundRemovalCompatibility(sourceRoot: string, r
   const cache = managedChildPath(cacheRoot, randomUUID());
   mkdirSync(cache);
   const constraint = process.env.PIP_CONSTRAINT?.trim();
-  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^PIP_/i.test(name) && !/^PYTHON(?:PATH|HOME|USERBASE)$/i.test(name)));
-  // Python/pip isolation alone still permits global/site pip configuration files.
-  env.PIP_CONFIG_FILE = process.platform === 'win32' ? 'nul' : '/dev/null';
+  const env = isolatedPipEnvironment();
   env.NO_ALBUMENTATIONS_UPDATE = '1'; env.ALBUMENTATIONS_OFFLINE = '1'; env.ALBUMENTATIONS_NO_TELEMETRY = '1';
   const python = pythonPath(runtimeRoot);
   const run = (args: string[]) => {
@@ -287,7 +296,7 @@ export async function repairBackgroundRemovalCompatibility(sourceRoot: string, r
   };
   hooks.log?.('Preparing checksum-verified background compatibility wheels; Torch/CUDA and model files remain untouched.');
   const patched = prepareCompatibilityWheels(sourceRoot, cache, run);
-  const current = inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe);
+  const current = await inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe);
   if (JSON.stringify(current) !== JSON.stringify(before)) throw new Error('Background packages changed while preparing repair. Review the current plan before retrying.');
   await hooks.assertIdle();
   const evidence = evidencePath(runtimeRoot);
@@ -298,7 +307,7 @@ export async function repairBackgroundRemovalCompatibility(sourceRoot: string, r
   if (before.versions.albumentations) run(['-I', '-m', 'pip', '--isolated', 'uninstall', '--yes', 'albumentations']);
   // Removing the old distribution deletes shared namespace files, so restore the identical X wheel.
   run([...installArgs, join(cache, AUGMENTATION_WHEEL)]);
-  const after = snapshot(runtimeRoot, hooks.probe);
+  const after = await snapshot(runtimeRoot, hooks.probe);
   if (after.issues.length || after.versions.albumentations || after.legacyConsumers.length
     || after.versions['transparent-background'] !== BACKGROUND_COMPATIBILITY_VERSION || after.utilsSha !== PATCHED_UTILS_SHA) throw new Error('Background compatibility package verification remains held. Review the installation log.');
   for (const name of ['torch', 'torchvision', 'torchaudio', 'albumentationsx', 'albucore']) {
@@ -307,6 +316,6 @@ export async function repairBackgroundRemovalCompatibility(sourceRoot: string, r
   run(['-I', '-m', 'pip', '--isolated', 'check']);
   if (!run(['-I', '-c', PREPROCESS_SMOKE]).includes('UMBRA_BACKGROUND_PREPROCESS_OK')) throw new Error('Background preprocessing verification did not complete.');
   writeFileSync(evidence, JSON.stringify({ schemaVersion: 1, recipe: BACKGROUND_COMPATIBILITY_RECIPE, fingerprint: fingerprint(after), pipCheck: true, preprocessing: true, verifiedAt: new Date().toISOString() }));
-  if (!inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe).verified) throw new Error('Background packages changed during final verification. Review and retry.');
+  if (!(await inspectBackgroundRemovalCompatibility(runtimeRoot, hooks.probe)).verified) throw new Error('Background packages changed during final verification. Review and retry.');
   hooks.log?.('Background package compatibility and synthetic preprocessing verified. No segmentation weights were loaded or downloaded. Restart managed ComfyUI normally.');
 }

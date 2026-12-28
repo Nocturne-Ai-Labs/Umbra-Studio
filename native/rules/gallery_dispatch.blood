@@ -1,0 +1,93 @@
+namespace rules
+
+// Runs after admission, before reading a body or entering the settings
+// snapshot. Methods: 1 GET, 2 POST, 3 HEAD, 0 any other. The first 64
+// bytes are enough for every exact route, including a trailing mismatch.
+// Low five bits are the local action (1..15), static, health, or proxy.
+// Flags: 32 settings, 64 parse JSON, 128 defer UID checks to tag edit,
+// 256 measure local reads, 512 stream the body, 1024 rewrite a local alias.
+@export("galleryDispatch")
+pub fn gallery_dispatch(path: [u8], method: u32, continuation: u32, token_required: u32, delegated: u32) -> u32 {
+    if token(path, "/health") {
+        return if token_required != 0 && delegated == 0 { 17 } else { 16 }
+    }
+    let direct = proxy_prefix(path, "/api/fs/")
+    let alias = proxy_prefix(path, "/api/gallery-bridge/fs/")
+    let flags = if direct { 32u32 } else { 0u32 }
+    if direct || alias {
+        let offset = if direct { 8u64 } else { 23u64 }
+        let local = gallery_route(path[offset..path.len()], method, if alias { 1 } else { 0 }, continuation)
+        if local != 0 {
+            if alias { flags |= 1056 }
+            if local >= 10 { flags |= 64 }
+            if local == 14 || local == 15 { flags |= 128 }
+            if (local >= 2 && local <= 6) || local == 9 { flags |= 256 }
+            return flags + local
+        }
+    }
+    // Requests forwarded through /api/fs/ still undergo direct path checks.
+    // Other APIs and /bridge streams keep the original body untouched.
+    let target = if proxy_prefix(path, "/bridge") { 18u32 }
+        else if proxy_prefix(path, "/api/") { 19u32 } else { 0u32 }
+    if target == 0 { return 0 }
+    if method != 1 && method != 3 { flags |= 512 }
+    flags + target
+}
+
+// Phase 0 sees pairs of (zero-based ordinal, unregistered). The visible
+// page is in presentation order and may be sparse. No higher ordinal can
+// acquire a custom slot before an earlier pending file. Phase 1 trims the
+// entire contiguous visible tail, including holes already in the database.
+// Phase 2 compacts one bounded registration batch into the input slice.
+// Return exclusive ordinals (0 means none) in the first two phases.
+@export("galleryListingSlots")
+pub fn gallery_listing_slots(mut words: [u32], phase: u32, offset: u32, remaining: u32) -> u32 {
+    if phase == 0 {
+        let end = 0u32
+        for i in 0..(words.len() / 2) {
+            let index = words[2*i]
+            if index < 4000000 && words[2*i+1] != 0 { end = std.num.max(end, index + 1) }
+        }
+        return end
+    }
+    if phase == 1 {
+        let i = words.len()
+        while i > 0 {
+            i -= 1
+            if words[i] == 1 { return offset + i.to_u32() + 1 }
+        }
+        return 0
+    }
+    let written = 0u32
+    for i in 0..words.len() {
+        if written >= remaining { break }
+        if words[i] == 0 { continue }
+        words[written.to_u64()] = offset + i.to_u32()
+        written += 1
+    }
+    written
+}
+
+// Shared by Gallery and the filesystem worker. An expired token may be
+// retired immediately. A wrong scope must not evict someone else's page.
+// The incoming snapshot counts toward both limits.
+@export("galleryListingCache")
+pub fn gallery_listing_cache(age: f64, matches: u32, count: u32, bytes: f64) -> u32 {
+    if age >= 120000.0 { return 1 }
+    if matches != 31 { return 3 }
+    if count > 8 || bytes > 33554432.0 { return 2 }
+    0
+}
+
+test "Gallery dispatch, pending prefix compaction and exclusive cursor expiry" {
+    assert gallery_listing_cache(119999.0, 31, 8, 33554432.0) == 0
+    assert gallery_listing_cache(120000.0, 31, 1, 3.0) == 1
+    assert gallery_listing_cache(1.0, 31, 9, 0.0) == 2
+    assert gallery_listing_cache(0.0, 30, 1, 0.0) == 3
+    let slots: Vec<u32> = [2,1,9,0,8,1]
+    assert gallery_listing_slots(mut slots, 0, 0, 0) == 9
+    let markers: Vec<u32> = [0,1,2,1,0,2]
+    assert gallery_listing_slots(mut markers, 1, 700, 0) == 704
+    assert gallery_listing_slots(mut markers, 2, 700, 2) == 2
+    assert markers[0] == 701 && markers[1] == 702
+}

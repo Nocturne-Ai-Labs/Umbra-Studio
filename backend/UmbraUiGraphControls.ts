@@ -1,3 +1,6 @@
+import { withGraphDependencies } from './native/GraphDependencies';
+import { graphClipDepth, graphOperation, planGraphLinks } from './native/GraphControls';
+
 type PromptGraphNode = {
   class_type?: unknown;
   inputs?: Record<string, unknown>;
@@ -9,120 +12,115 @@ export type UmbraUiClipSkipGraphResult = {
   configuredNodeIds: string[];
 };
 
-function isPromptGraphReference(value: unknown): value is [string, number] {
-  return Array.isArray(value)
-    && value.length >= 2
-    && typeof value[0] === 'string'
-    && Number.isFinite(Number(value[1]));
+type Graph = Record<string, PromptGraphNode>;
+type Stage = { id: string; operation: 'clip' | 'upscale' };
+
+function reference(value: unknown): value is [string, unknown, ...unknown[]] {
+  return Array.isArray(value) && value.length >= 2 && typeof value[0] === 'string' && Number.isFinite(Number(value[1]));
 }
 
-function replacePromptGraphReference(
-  value: unknown,
-  targetNodeId: string,
-  replacement: [string, number],
-): unknown {
-  if (isPromptGraphReference(value) && value[0] === targetNodeId) {
-    return [...replacement];
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => replacePromptGraphReference(entry, targetNodeId, replacement));
-  }
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [
-      key,
-      replacePromptGraphReference(entry, targetNodeId, replacement),
-    ]));
-  }
-  return value;
+// Blood owns the reverse index and consumer order. Clone host inputs
+// only for selected readers and publish writes after validating all ports.
+function bypass(graph: Graph, stages: Stage[]) {
+  if (!stages.length) return [];
+  return withGraphDependencies(Object.keys(graph), stages, readers => {
+    const removed: string[] = [];
+    for (const { id, operation } of stages) {
+      const source = graph[id].inputs?.[operation === 'clip' ? 'clip' : 'image'];
+      const input = reference(source) ? source : [];
+      const consumers = readers.consumers(id);
+      const slots: number[] = [];
+      const changes: Array<{ node: PromptGraphNode; inputs: Record<string, unknown> }> = [];
+      const writes: Array<{ target: Record<string, unknown>; key: string; reader: string }> = [];
+
+      function track(value: unknown, reader: string) {
+        if (!readers.pending() || !value || typeof value !== 'object') return;
+        if (Array.isArray(value) && typeof value[0] === 'string') readers.observe(value[0], reader);
+        for (const child of Object.values(value)) track(child, reader);
+      }
+
+      function scan(target: Record<string, unknown>, key: string, reader: string): void {
+        const value = target[key];
+        if (!value || typeof value !== 'object') return;
+        if (reference(value) && value[0] === id) {
+          slots.push(Number(value[1]));
+          writes.push({ target, key, reader });
+          return;
+        }
+        if (Array.isArray(value) && typeof value[0] === 'string') readers.observe(value[0], reader);
+        const copy = (Array.isArray(value) ? value.slice() : Object.fromEntries(Object.entries(value))) as Record<string, unknown>;
+        target[key] = copy;
+        for (const field of Object.keys(copy)) scan(copy, field, reader);
+      }
+
+      // Reject a disconnected source or an invalid self-link before
+      // traversing any consumers, even in malformed imported workflows.
+      const self = input[0] === id;
+      if (!input.length || self) planGraphLinks(id, operation, !!input.length, self, []);
+      for (const reader of consumers) {
+        if (!Object.hasOwn(graph, reader)) continue;
+        const consumer = graph[reader];
+        const inputs = operation === 'clip' ? consumer?.inputs : consumer.inputs;
+        if (!inputs || typeof inputs !== 'object') continue;
+        const change = { node: consumer, inputs };
+        scan(change, 'inputs', reader);
+        changes.push(change);
+      }
+      const needsSize = planGraphLinks(id, operation, true, self, slots);
+      let sizeId = `${id}_disabled_size`;
+      if (needsSize) while (graph[sizeId]) sizeId += '_';
+      for (let i = 0; i < writes.length; i++) {
+        const { target, key, reader } = writes[i];
+        // The native plan distinguishes a normalized CLIP pair, the
+        // original image tuple, width, height and the status literal.
+        switch (slots[i]) {
+          case 0: target[key] = [input[0], Number(input[1])]; break;
+          case 1: target[key] = [...input]; break;
+          case 2: target[key] = [sizeId, 0]; break;
+          case 3: target[key] = [sizeId, 1]; break;
+          case 4: target[key] = 'disabled'; break;
+        }
+        track(target[key], reader);
+        // Replacing an array's first element with the status string can
+        // turn that array into a reference to a node named "disabled".
+        if (key === '0' && Array.isArray(target) && typeof target[0] === 'string') readers.observe(target[0], reader);
+      }
+      for (const { node, inputs } of changes) node.inputs = inputs;
+      if (needsSize) {
+        graph[sizeId] = { class_type: 'GetImageSize', inputs: { image: [...input] } };
+        readers.created(sizeId);
+        track(input, sizeId);
+      }
+      delete graph[id];
+      removed.push(id);
+    }
+    return removed;
+  });
 }
 
-function normalizeClipSkip(value: unknown): number {
-  const numeric = Math.floor(Math.abs(Number(value)));
-  return Number.isFinite(numeric) && numeric >= 1 ? numeric : 1;
-}
-
-/**
- * ComfyUI's CLIPSetLastLayer is an actual CLIP mutation, even at layer -1.
- * Umbra's user-facing value of 1 means normal checkpoint CLIP and must bypass it.
- */
 export function applyUmbraUiClipSkipToGraph(
-  graph: Record<string, PromptGraphNode>,
+  graph: Graph,
   requestedClipSkip: unknown,
 ): UmbraUiClipSkipGraphResult {
-  const clipSkip = normalizeClipSkip(requestedClipSkip);
-  const bypassedNodeIds: string[] = [];
+  const clipSkip = graphClipDepth(requestedClipSkip);
   const configuredNodeIds: string[] = [];
-
-  for (const [nodeId, node] of Object.entries(graph)) {
-    if (String(node?.class_type || '').trim() !== 'CLIPSetLastLayer') continue;
-
-    if (clipSkip > 1) {
+  const stages: Stage[] = [];
+  for (const [id, node] of Object.entries(graph)) {
+    const operation = graphOperation('clip', node?.class_type, clipSkip);
+    if (operation === 'configure') {
       node.inputs = node.inputs && typeof node.inputs === 'object' ? node.inputs : {};
       node.inputs.stop_at_clip_layer = -clipSkip;
-      configuredNodeIds.push(nodeId);
-      continue;
-    }
-
-    const clipInput = node?.inputs?.clip;
-    if (!isPromptGraphReference(clipInput)) {
-      throw new Error(
-        `CLIPSetLastLayer node ${nodeId} cannot be bypassed because its clip input is not connected.`,
-      );
-    }
-    const replacement: [string, number] = [clipInput[0], Number(clipInput[1])];
-    for (const [consumerId, consumerNode] of Object.entries(graph)) {
-      if (consumerId === nodeId || !consumerNode?.inputs || typeof consumerNode.inputs !== 'object') continue;
-      consumerNode.inputs = replacePromptGraphReference(
-        consumerNode.inputs,
-        nodeId,
-        replacement,
-      ) as Record<string, unknown>;
-    }
-    delete graph[nodeId];
-    bypassedNodeIds.push(nodeId);
+      configuredNodeIds.push(id);
+    } else if (operation === 'clip') stages.push({ id, operation });
   }
-
-  return { clipSkip, bypassedNodeIds, configuredNodeIds };
+  return { clipSkip, bypassedNodeIds: bypass(graph, stages), configuredNodeIds };
 }
 
-/** Disabled model stages must not require their model to pass ComfyUI validation. */
-export function bypassDisabledUmbraUiOutputUpscale(
-  graph: Record<string, PromptGraphNode>,
-): string[] {
-  const bypassed: string[] = [];
-  for (const [nodeId, node] of Object.entries(graph)) {
-    if (node?.class_type !== 'UmbraImageUpscale' || node.inputs?.enabled !== false) continue;
-    const image = node.inputs.image;
-    if (!isPromptGraphReference(image) || image[0] === nodeId) {
-      throw new Error(`Disabled upscale node ${nodeId} has no connected image input.`);
-    }
-    let sizeId = `${nodeId}_disabled_size`;
-    while (graph[sizeId]) sizeId += '_';
-    let needsSize = false;
-    const replace = (value: unknown): unknown => {
-      if (isPromptGraphReference(value) && value[0] === nodeId) {
-        const slot = Number(value[1]);
-        if (slot === 0) return [...image];
-        if (slot === 1 || slot === 2) {
-          needsSize = true;
-          return [sizeId, slot - 1];
-        }
-        if (slot === 3) return 'disabled';
-        throw new Error(`Disabled upscale node ${nodeId} has an unsupported output ${slot}.`);
-      }
-      if (Array.isArray(value)) return value.map(replace);
-      if (value && typeof value === 'object') {
-        return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, replace(entry)]));
-      }
-      return value;
-    };
-    const replacements = Object.entries(graph)
-      .filter(([id, consumer]) => id !== nodeId && consumer.inputs)
-      .map(([id, consumer]) => [id, replace(consumer.inputs)] as const);
-    for (const [id, inputs] of replacements) graph[id]!.inputs = inputs as Record<string, unknown>;
-    if (needsSize) graph[sizeId] = { class_type: 'GetImageSize', inputs: { image: [...image] } };
-    delete graph[nodeId];
-    bypassed.push(nodeId);
+export function bypassDisabledUmbraUiOutputUpscale(graph: Graph): string[] {
+  const stages: Stage[] = [];
+  for (const [id, node] of Object.entries(graph)) {
+    const operation = graphOperation('upscale', node?.class_type, 0, node?.inputs?.enabled === false);
+    if (operation === 'upscale') stages.push({ id, operation });
   }
-  return bypassed;
+  return bypass(graph, stages);
 }

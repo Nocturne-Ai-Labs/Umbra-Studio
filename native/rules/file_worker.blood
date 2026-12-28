@@ -1,0 +1,80 @@
+namespace rules
+
+// One decision on each side of the pipe. The low byte is the dispatch
+// mask. The high bytes hold the caller timeout in milliseconds. Mutations,
+// including file transfers, settle only on the writer's actual response.
+@export("fsWorkerPlan")
+pub fn fs_worker_plan(name: [u8]) -> u32 {
+    let timeout: u32 = 60000 * 256
+    if token(name, "invalidate") { return timeout + 8 }
+    if token(name, "cancel-listing") { return timeout + 16 }
+    if token(name, "cancel-transfer") { return timeout + 32 }
+    if token(name, "move") || token(name, "copy") { return 3 }
+    if token(name, "delete") || token(name, "system-trash") || token(name, "mkdir")
+        || token(name, "rename") || token(name, "write") || token(name, "upload")
+        || token(name, "gallery-transfer") { return 1 }
+    if token(name, "list-progressive") { return timeout + 4 }
+    timeout
+}
+
+// Return a bounded delay, or -1 when an exclusive link should fall back
+// to copy without replacing any existing target. Zero propagates failure.
+@export("fsRetry")
+pub fn fs_retry(code: [u8], attempt: u32, limit: u32, link: u32) -> i32 {
+    if link != 0 {
+        if token(code, "EXDEV") || token(code, "ENOTSUP") || token(code, "EOPNOTSUPP")
+            || token(code, "EPERM") || token(code, "ENOSYS") || token(code, "EMLINK") { return -1 }
+        return 0
+    }
+    if attempt >= limit || attempt == 0 { return 0 }
+    if token(code, "EBUSY") || token(code, "EPERM") || token(code, "ETIMEDOUT")
+        || token(code, "EIO") || token(code, "ENOTEMPTY") || token(code, "EMFILE")
+        || token(code, "ENFILE") || token(code, "EBADF") || token(code, "ESTALE")
+        || token(code, "EAGAIN") {
+        if attempt == 1 { return 350 }
+        if attempt == 2 { return 700 }
+        if attempt == 3 { return 1400 }
+        return 2500
+    }
+    0
+}
+
+// One selection for a whole batch. The low byte encodes the method,
+// the high byte the worker count. Exact restore takes precedence over
+// cloud pacing but still serializes cloud destinations.
+@export("fsOperation")
+pub fn fs_operation(moving: u32, cloud: u32, exact: u32) -> u32 {
+    if moving == 0 { return 1024 }
+    if cloud != 0 { return if exact != 0 { 257 } else { 258 } }
+    if exact != 0 { 1025 } else { 1027 }
+}
+
+// The host compares bigint OS identities without narrowing. A completed
+// regular copy must have the expected size and timestamp. A directory's
+// timestamp and size may change after child creation or removal. An open
+// source must match all facts, including its mode. Hard links must still
+// reference the same file at both names until the original is released.
+@export("fsIdentity")
+pub fn fs_identity(phase: u32, inode: u32, mode: u32, content: u32, directory: u32) -> u32 {
+    if inode == 0 { return 0 }
+    if phase == 0 { return if mode != 0 && content != 0 { 1 } else { 0 } }
+    if phase == 1 { return content }
+    if phase == 2 { return if directory != 0 || content != 0 { 1 } else { 0 } }
+    if phase == 3 { return 1 }
+    0
+}
+
+@export("fsAdvance")
+pub fn fs_advance(remaining: f64, requested: f64) -> f64 {
+    if !(remaining > 0.0 && requested > 0.0) { return 0.0 }
+    if remaining < requested { remaining } else { requested }
+}
+
+test "transfer release requires verified ownership and live acceptance" {
+    assert fs_identity(0, 1, 0, 1, 0) == 0
+    assert fs_identity(2, 1, 1, 0, 0) == 0
+    assert fs_identity(2, 1, 1, 0, 1) == 1
+    assert fs_identity(3, 0, 1, 1, 1) == 0
+    assert fs_operation(1, 1, 1) == 257
+    assert fs_advance(4.0, 5.0) == 4.0
+}

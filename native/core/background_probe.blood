@@ -1,0 +1,72 @@
+namespace umbra
+
+// Metadata only. The host owns the verified venv, fingerprints and all
+// explicit repair steps. Classification never imports a tool or starts pip.
+@derive(std.Json)
+priv struct BackgroundProbe {
+    installed: str
+    target: str
+    legacy: str
+    modern: str
+    core: str
+    pending: bool
+    patched: bool
+    verified: bool
+    preserved: bool
+    consumers: Vec<str>
+    issues: Vec<str>
+}
+
+@derive(std.Json)
+priv struct BackgroundDecision {
+    status: str
+    reason: str
+    verified: bool = false
+    rows: Vec<u64> = []
+}
+
+priv fn background_decide(e: BackgroundProbe) -> BackgroundDecision {
+    let missing = e.modern == "" && e.installed == e.target
+    if !e.pending && !missing && (e.modern == "" || (e.installed == "" && e.legacy == "")) {
+        return BackgroundDecision { status: "not-needed", reason: "absent", verified: true }
+    }
+    let issues = BackgroundDecision { status: "held", reason: "issues" }
+    for i in 0..e.issues.len() {
+        if (missing || e.pending) && e.issues[i] == "transparent-background: missing albumentationsx" { continue }
+        issues.rows.push(i)
+    }
+    if issues.rows.len() > 0 { return issues }
+    let other = BackgroundDecision { status: "held", reason: "consumers" }
+    for i in 0..e.consumers.len() {
+        if e.consumers[i] != "transparent-background" { other.rows.push(i) }
+    }
+    if other.rows.len() > 0 { return other }
+
+    let supported = e.modern == "2.4.11" || missing || (e.pending && e.modern == "")
+    let recognized = e.installed == "1.3.4" || e.installed == e.target || (e.pending && e.installed == "")
+    if !supported || e.core != "0.2.18" || !recognized {
+        if e.preserved { return BackgroundDecision { status: "ready", reason: "preserved", verified: true } }
+        return BackgroundDecision { status: "validation-required", reason: "unverified" }
+    }
+    if e.installed == e.target && e.legacy == "" && e.patched && e.consumers.len() == 0 && e.verified {
+        return BackgroundDecision { status: "ready", reason: "reviewed", verified: true }
+    }
+    BackgroundDecision { status: "repair-required", reason: "repair" }
+}
+
+priv fn background_probe_command(input: str) -> str {
+    let e = std.json.decode<BackgroundProbe>(input) ?? { return failure("request", "Invalid background compatibility observation.") }
+    std.json.encode(background_decide(e))
+}
+
+test "background checks preserve unknown installs and gate legacy consumers" {
+    let e = BackgroundProbe { installed: "other", target: "target", legacy: "", modern: "2.4.11",
+        core: "0.2.18", pending: false, patched: false, verified: false, preserved: false, consumers: [], issues: [] }
+    assert background_decide(e).status == "validation-required"
+    e.preserved = true
+    assert background_decide(e).verified
+    e.consumers.push("another")
+    assert background_decide(e).reason == "consumers"
+    e.issues.push("dependency")
+    assert background_decide(e).reason == "issues"
+}

@@ -1,0 +1,476 @@
+namespace umbra
+
+// Each search has its own queue. The server approves the next frontier
+// against the request's live Gallery access policy before we list anything.
+@derive(std.Json)
+priv struct SearchRoot { fullPath: str, clientRootPath: str, key: str = "", folded: str = "" }
+
+@derive(std.Json)
+priv struct DiscoveryChild { index: u64, key: str, client: str, folded: str = "", foldedName: str = "" }
+
+@derive(std.Json)
+priv struct DiscoveryRequest {
+    action: str
+    sequence: u64 = 0
+    query: str = ""
+    roots: Vec<SearchRoot> = []
+    albums: bool = false
+    maxFolders: u64 = 0
+    collectFolders: bool = true
+    authorized: Vec<str> = []
+    approved: Vec<bool> = []
+    profile: str = "editor"
+    contains: bool = false
+    children: Vec<DiscoveryChild> = []
+}
+
+priv struct DiscoveryNode {
+    absolute: str, client: str, root: str, origin: u64 = 0, ancestor: bool = false, expected: str = ""
+}
+priv struct DiscoveryState {
+    roots: Vec<DiscoveryNode>
+    seen: Set<str>
+    cursor: u64 = 0
+    sent: u64 = 0
+    albums: bool = false
+    query: str = ""
+    collectFolders: bool = true
+    maximum: u64 = 0
+    gallery: bool = false
+    contains: bool = false
+    words: bool = false
+    sequence: u64 = 0
+    next: str = "begin"
+    physical: str = ""
+    directories: Vec<str> = []
+    directoryOffset: u64 = 0
+    ordered: Set<u64> = Set.new()
+    folders: Vec<FolderMatch> = []
+    folderOffset: u64 = 0
+    groups: Vec<DiscoveredMedia> = []
+    groupOffset: u64 = 0
+    nameOffset: u64 = 0
+    files: Vec<DiscoveryFile> = []
+    media: Vec<GalleryScanEntry> = []
+    mediaOffset: u64 = 0
+    verify: Vec<bool> = []
+    revoked: Vec<DiscoveryOwner> = []
+}
+
+@derive(std.Json)
+priv struct DiscoveryOwner { absolute: str, path: str }
+@derive(std.Json)
+priv struct FolderMatch { name: str, path: str, rootPath: str, absolute: str, expected: str }
+priv struct DiscoveredMedia { absolute: str, physical: str, client: str, names: Vec<str>, verify: bool }
+@derive(std.Json)
+priv struct DiscoveryPage {
+    next: str = ""
+    folders: Vec<FolderMatch> = []
+    checks: Vec<DiscoveryCheck> = []
+    files: Vec<DiscoveryFile> = []
+    verifyClient: str = ""
+    pending: Vec<str> = []
+    scanned: u64 = 0
+    capped: bool = false
+    origin: u64 = 0
+    client: str = ""
+    directories: Vec<str> = []
+    media: Vec<GalleryScanEntry> = []
+    verify: Vec<u64> = []
+    revoked: Vec<DiscoveryOwner> = []
+}
+
+priv fn discovery_key(path: str) -> str {
+    let key = std.text.replace(path, "\\", "/")
+    if std.os.windows() { return std.text.lower(key) }
+    move key
+}
+
+priv fn discovery_match(value: str, query: str) -> bool {
+    // JS has contextual final sigma and a two-codepoint lowercase dotted I.
+    // Keep candidates with either spelling for the host's final exact check.
+    value.contains("Σ") || value.contains("İ") || std.text.lower(value).contains(query)
+}
+
+// Wide ASCII trees need no duplicate spelling on the wire. When
+// supplied, the host fold preserves context-sensitive Unicode casing.
+priv fn discovery_gallery_match(state: DiscoveryState, value: str, folded: str) -> bool {
+    if !folded.is_empty() { return search_gallery_text(folded, state.query, state.contains, state.words) }
+    search_gallery_text(std.text.lower(value), state.query, state.contains, state.words)
+}
+
+priv fn discovery_path(parent: str, name: str) -> str {
+    let part = std.text.replace(name, "\\", "/")
+    if parent.is_empty() { return move part }
+    if parent.ends_with("/") { return "$parent$part" }
+    "$parent/$part"
+}
+
+priv fn discovery_media(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? { return "" }
+    if dot == 0 { return "" }
+    let kind = fs_classify(name)
+    if kind == "image" || kind == "gif" || kind == "video" { return move kind }
+    ""
+}
+
+priv fn discovery_scan(mut state: DiscoveryState, node: DiscoveryNode, target: str)
+    needs { std.os.Libc, FsInfo } {
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    if FsInfo.info(target, mut fields) != 2 { return }
+    // Discovery limits are sensitive to the underlying directory order.
+    let entries: Vec<std.sys.DirEntry> = []
+    let dir = std.os.DirFd.open_dir(target) ?? { return }
+    defer dir.close_quiet()
+    dir.list_dir_into(mut entries) ?? { return }
+    let files: Vec<str> = []
+    let all = !state.gallery && !state.albums && discovery_match(node.client, state.query)
+    // The editor can accept ASCII matches directly. A group with
+    // non-ASCII candidates keeps its previous final ECMAScript check.
+    let verify = !state.gallery && !std.text.is_ascii(node.client)
+    for entry in entries {
+        // Breadth-first queues retain one overflow marker for the capped
+        // response. Once both limits are met, only files can affect a hit.
+        if entry.kind == .Dir && !state.albums && !state.collectFolders && state.roots.len() > state.maximum { continue }
+        if state.gallery {
+            // Keep the original directory order. Score the shared path once
+            // and filter ASCII names in place. Non-ASCII names use the host's
+            // Unicode case fold, then the same Blood scorer in bounded batches.
+            if entry.kind == .Dir { state.directories.push(entry.name.clone()) }
+            else if entry.kind == .File {
+                let kind = discovery_media(entry.name)
+                if kind.is_empty() { continue }
+                let uncertain = !node.ancestor && !std.text.is_ascii(entry.name)
+                if !node.ancestor && !uncertain
+                    && !search_gallery_text(std.text.lower(entry.name), state.query, state.contains, state.words) { continue }
+                state.verify.push(uncertain)
+                state.media.push(GalleryScanEntry { name: entry.name.clone(), kind: move kind })
+            }
+            continue
+        }
+        if entry.kind == .Dir {
+            if state.albums && entry.name.starts_with(".") { continue }
+            let absolute = std.path.join(node.absolute, entry.name)
+            let key = discovery_key(absolute)
+            if state.seen.contains(key) { continue }
+            state.seen.insert(move key)
+            let client = discovery_path(node.client, entry.name)
+            let expected = std.path.join(state.physical, entry.name)
+            if state.collectFolders && discovery_match(client, state.query) {
+                state.folders.push(FolderMatch { name: entry.name.clone(), path: client.clone(),
+                    rootPath: node.root.clone(), absolute: absolute.clone(), expected: expected.clone() })
+            }
+            if state.albums || state.roots.len() <= state.maximum {
+                state.roots.push(DiscoveryNode { absolute: move absolute, client: move client,
+                    root: node.root.clone(), expected: move expected })
+            }
+        } else if !state.albums && entry.kind == .File && (all || discovery_match(entry.name, state.query)) {
+            if !discovery_media(entry.name).is_empty() {
+                if !verify && !all && !std.text.is_ascii(entry.name) { verify = true }
+                files.push(entry.name.clone())
+            }
+        }
+    }
+    if !files.is_empty() {
+        state.groups.push(DiscoveredMedia { absolute: node.absolute.clone(), physical: state.physical.clone(),
+            client: node.client.clone(), names: move files, verify: verify })
+    }
+}
+
+// An editor permission round refers to slots of this exact directory
+// snapshot. Never take a stat target or client alias from its reply.
+@derive(std.Json)
+priv struct DiscoveryCheck {
+    absolute: str
+    expected: str
+    @std.Json(omit_empty) name: str = ""
+}
+
+@derive(std.Json)
+priv struct DiscoveryFile {
+    path: str, folderPath: str, name: str, type: str, size: i64, createdMs: f64, modifiedMs: f64
+}
+
+priv fn discovery_file(absolute: str, path: str, folder: str) -> Option<DiscoveryFile> needs { FsInfo } {
+    let leaf = std.path.file_name_in(std.path.host_flavor(), absolute) ?? { return .None }
+    let kind = discovery_media(leaf)
+    if kind.is_empty() { return .None }
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    if FsInfo.info(absolute, mut fields) != 1 { return .None }
+    let info = fs_details(0, fields)
+    .Some(DiscoveryFile { path: path.clone(), folderPath: folder.clone(),
+        name: trash_basename(path, std.os.windows()), type: move kind,
+        size: info.size, createdMs: info.createdMs, modifiedMs: info.modifiedMs })
+}
+
+priv fn discovery_approved(mut state: DiscoveryState, approved: Vec<bool>) needs { FsInfo } {
+    let at = state.groupOffset
+    let group = state.groups[at]
+    for i in 0..approved.len() {
+        if !approved[i] { continue }
+        let name = group.names[state.nameOffset + i]
+        let path = discovery_path(group.client, name)
+        let absolute = std.path.join(group.absolute, name)
+        let file = discovery_file(absolute, path, group.client) ?? { continue }
+        state.files.push(move file)
+    }
+    state.nameOffset += approved.len()
+    if state.nameOffset == group.names.len() {
+        state.nameOffset = 0
+        state.groupOffset += 1
+    }
+    if state.groupOffset == state.groups.len() {
+        state.groups.clear()
+        state.groupOffset = 0
+    }
+}
+
+// A frontier can include a wide directory or twelve editor groups. Keep
+// the inventory in the request's own lane. No reply contains more than one
+// bounded window of names, matches or media. Editor group boundaries and
+// sixteen-file callbacks remain unchanged across windows.
+priv fn discovery_emit(mut state: DiscoveryState) -> str {
+    let page = DiscoveryPage { scanned: state.cursor, revoked: std.mem.take(mut state.revoked),
+        files: std.mem.take(mut state.files) }
+    state.sent = 0
+    if state.gallery && state.cursor > 0 {
+        page.origin = state.roots[state.cursor - 1].origin
+        page.client = state.roots[state.cursor - 1].client.clone()
+    }
+    if state.directoryOffset < state.directories.len() {
+        let end = std.num.min(state.directories.len(), state.directoryOffset + 512)
+        for i in state.directoryOffset..end { page.directories.push(state.directories[i].clone()) }
+        state.directoryOffset = end
+    }
+    if !state.collectFolders { state.folders.clear() }
+    let last = std.num.min(state.folders.len(), state.folderOffset + 128)
+    while state.folderOffset < last {
+        page.folders.push(state.folders[state.folderOffset].clone())
+        state.folderOffset += 1
+    }
+    if state.folderOffset >= state.folders.len() {
+        state.folders.clear()
+        state.folderOffset = 0
+    }
+    if state.directories.is_empty() && state.folders.is_empty() {
+        // Pipeline the next authorization window with the last results.
+        // A callback may change access, so never stat the next window early.
+        if state.groupOffset < state.groups.len() {
+            let group = state.groups[state.groupOffset]
+            if group.verify { page.verifyClient = group.client.clone() }
+            let end = std.num.min(group.names.len(), state.nameOffset + 16)
+            for i in state.nameOffset..end {
+                let name = group.names[i]
+                page.checks.push(DiscoveryCheck { absolute: std.path.join(group.absolute, name),
+                    expected: std.path.join(group.physical, name),
+                    name: if group.verify { name.clone() } else { "" } })
+            }
+        }
+        let end = std.num.min(state.media.len(), state.mediaOffset + 256)
+        for i in state.mediaOffset..end {
+            if state.verify[i] { page.verify.push(page.media.len()) }
+            page.media.push(state.media[i].clone())
+        }
+        state.mediaOffset = end
+        if end == state.media.len() {
+            state.media.clear()
+            state.verify.clear()
+            state.mediaOffset = 0
+        }
+    }
+    if !state.directories.is_empty() {
+        page.next = if state.directoryOffset < state.directories.len() { "drain" } else { "order" }
+    } else if !page.checks.is_empty() {
+        state.sent = page.checks.len()
+        page.next = "inspect"
+    } else if !state.folders.is_empty() || !state.media.is_empty() {
+        page.next = "drain"
+    } else if state.albums {
+        // Albums traverse depth-first. Only an explicit bound caps them.
+        page.capped = state.cursor >= state.maximum && !state.roots.is_empty()
+        if !page.capped && !state.roots.is_empty() { page.pending.push(state.roots[state.roots.len() - 1].absolute.clone()) }
+    } else {
+        page.capped = state.cursor >= state.maximum && state.cursor < state.roots.len()
+        let width = if state.gallery { 1u64 } else { 12u64 }
+        let end = std.num.min(state.cursor + width, std.num.min(state.maximum, state.roots.len()))
+        for i in state.cursor..end { page.pending.push(state.roots[i].absolute.clone()) }
+    }
+    if !page.pending.is_empty() {
+        state.sent = page.pending.len()
+        page.next = "scan"
+    }
+    state.next = page.next.clone()
+    state.sequence += 1
+    std.json.encode(page)
+}
+
+priv fn discovery_step(mut state: DiscoveryState, input: str) -> str needs { std.os.Libc, FsInfo } {
+    let req = std.json.decode<DiscoveryRequest>(input) ?? { return failure("request", "Invalid search request.") }
+    // A replay with the same batch length still belongs to the old owner.
+    if req.sequence != state.sequence || req.action != state.next || state.next.is_empty() {
+        return failure("conflict", "Expired search cursor.")
+    }
+    if req.action == "begin" {
+        if req.roots.is_empty() || req.query.is_empty() { return failure("request", "No search roots or query.") }
+        if req.profile != "editor" && req.profile != "gallery" { return failure("request", "Invalid discovery profile.") }
+        let gallery = req.profile == "gallery"
+        if gallery && (req.albums || req.maxFolders > 6000) { return failure("request", "Invalid Gallery discovery limits.") }
+        let words = for i in 0..req.query.len() { if !search_word(req.query.byte(i)) { break false } } else { true }
+        state = DiscoveryState { contains: req.contains, words: words, roots: [], seen: Set.new(),
+            albums: req.albums, query: req.query.clone(), gallery: gallery, maximum: req.maxFolders }
+        for i in 0..req.roots.len() {
+            let root = req.roots[i]
+            if !std.path.is_abs_in(std.path.host_flavor(), root.fullPath) { return failure("request", "Expected absolute search root.") }
+            let key = if gallery { root.key.clone() } else { discovery_key(root.fullPath) }
+            if state.seen.contains(key) { continue }
+            state.seen.insert(move key)
+            let client = root.clientRootPath
+            let ancestor = gallery && discovery_gallery_match(state, client, root.folded)
+            state.roots.push(DiscoveryNode { absolute: root.fullPath.clone(), client: client.clone(),
+                root: client.clone(), origin: i, ancestor: ancestor })
+        }
+    } else if req.action == "order" {
+        // ICU is host-specific. Accept only a permutation of the actual
+        // directory snapshot, sent in bounded chunks after the global sort.
+        if req.children.is_empty() || req.children.len() > 128 { return failure("request", "Invalid Gallery order size.") }
+        let batch = Set.new<u64>()
+        for child in req.children {
+            if child.index >= state.directories.len() || batch.contains(child.index) || state.ordered.contains(child.index) {
+                return failure("conflict", "Expired Gallery folder order.")
+            }
+            batch.insert(child.index)
+        }
+        let parent = state.roots[state.cursor - 1].clone()
+        for child in req.children {
+            state.ordered.insert(child.index)
+            if child.key.is_empty() || child.client.is_empty() || state.seen.contains(child.key) { continue }
+            state.seen.insert(child.key.clone())
+            let name = state.directories[child.index]
+            let ancestor = discovery_gallery_match(state, child.client, child.folded)
+            let absolute = std.path.join(parent.absolute, name)
+            let expected = std.path.join(state.physical, name)
+            if req.collectFolders && (ancestor || discovery_gallery_match(state, name, child.foldedName)) {
+                state.folders.push(FolderMatch { name: name.clone(), path: child.client.clone(),
+                    rootPath: parent.root.clone(), absolute: absolute.clone(), expected: expected.clone() })
+            }
+            if state.roots.len() <= state.maximum {
+                state.roots.push(DiscoveryNode { absolute: move absolute, client: child.client.clone(),
+                    root: parent.root.clone(), origin: parent.origin, ancestor: ancestor,
+                    expected: move expected })
+            }
+        }
+        if state.ordered.len() == state.directories.len() || (!req.collectFolders && state.roots.len() > state.maximum) {
+            state.directories.clear()
+            state.directoryOffset = 0
+            state.ordered = Set.new()
+        }
+    } else if req.action == "inspect" {
+        if req.approved.len() != state.sent { return failure("conflict", "Expired search media window.") }
+        discovery_approved(mut state, req.approved)
+    } else if req.action == "scan" {
+        if state.sent != req.authorized.len() { return failure("conflict", "Expired search cursor.") }
+        for path in req.authorized {
+            if !path.is_empty() && !std.path.is_abs_in(std.path.host_flavor(), path) {
+                return failure("request", "Expected absolute search folder.")
+            }
+        }
+        state.collectFolders = req.collectFolders
+        for i in 0..state.sent {
+            let node = if state.albums { state.roots.pop() ?? { break } } else { state.roots[state.cursor].clone() }
+            state.cursor += 1
+            // A configured alias is allowed. A scanned child cannot switch
+            // physical owners between discovery and use. Withdraw an earlier
+            // name hit only for that exact owner, including a revoked root.
+            let owner = req.authorized[i]
+            if owner.is_empty() || (!node.expected.is_empty() && remote_key(node.expected) != remote_key(owner)) {
+                state.revoked.push(DiscoveryOwner { absolute: node.absolute.clone(), path: node.client.clone() })
+                continue
+            }
+            state.physical = owner.clone()
+            // Editor scans retain their lexical no-follow stat even for an
+            // explicitly granted alias. Gallery scans the resolved directory.
+            if state.gallery { discovery_scan(mut state, node, owner) }
+            else { discovery_scan(mut state, node, node.absolute) }
+        }
+    }
+    state.collectFolders = req.collectFolders
+    discovery_emit(mut state)
+}
+
+priv fn serve_discovery() -> u8 needs { std.os.Libc, FsInfo, std.sys.Stdio } fails { std.sys.IoError } {
+    let state = DiscoveryState { roots: [], seen: Set.new() }
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(discovery_step(mut state, line))?
+    }
+}
+
+@derive(std.Json)
+priv struct DiscoveryRow { absolute: str, path: str, folderPath: str = "" }
+@derive(std.Json)
+priv struct DiscoveryBatch { action: str, offset: u64 = 0, rows: Vec<DiscoveryRow> }
+@derive(std.Json)
+priv struct DiscoveryResult { index: u64, input: DiscoveryFile }
+
+// Indexed hits retain their original ordinals, including slots consumed
+// by stale and denied rows. Tag searches also admit non-media documents.
+priv fn discovery_inspect(input: str) -> str needs { FsInfo } {
+    let req = std.json.decode<DiscoveryBatch>(input) ?? { return failure("request", "Invalid search media.") }
+    if req.rows.len() > 16 || req.offset > 9007199254740975 {
+        return failure("request", "Invalid search window.")
+    }
+    if req.action == "tags" {
+        let paths = Vec.new<str>()
+        let fields: Vec<i64> = [0, 0, 0, 0]
+        for row in req.rows {
+            if !row.absolute.is_empty() && FsInfo.info(row.absolute, mut fields) == 1 { paths.push(row.path.clone()) }
+        }
+        return std.json.encode(paths)
+    }
+    if req.action != "inspect" { return failure("request", "Unknown search inspection.") }
+    let rows = Vec.new<DiscoveryResult>()
+    for i in 0..req.rows.len() {
+        let row = req.rows[i]
+        if row.absolute.is_empty() { continue }
+        let file = discovery_file(row.absolute, row.path, row.folderPath) ?? { continue }
+        rows.push(DiscoveryResult { index: req.offset + i, input: move file })
+    }
+    std.json.encode(rows)
+}
+
+test "discovery checks file extensions and portable paths" {
+    assert discovery_media("folder.GIF") == "gif" && discovery_media(".gif") == ""
+    assert discovery_media("file.JXL") == "image" && discovery_media("file.WmV") == "video"
+    assert discovery_media("file.txt") == "" && discovery_path("/", "dir") == "/dir"
+    assert discovery_match("夏 Résumé", "résu")
+    assert !discovery_match("local", "cat")
+}
+
+test "discovery bounds native pages without splitting editor batches" {
+    let state = DiscoveryState { roots: [], seen: Set.new() }
+    for _ in 0..129 {
+        state.folders.push(FolderMatch { name: "cat", absolute: "/cat", expected: "/cat", path: "cat", rootPath: "/" })
+    }
+    let names = Vec.new<str>()
+    for _ in 0..19 { names.push("file.jpg") }
+    state.groups.push(DiscoveredMedia { absolute: "/cat", physical: "/cat", client: "cat", verify: true, names: move names })
+    let start = std.json.decode<DiscoveryPage>(discovery_emit(mut state))?
+    assert start.folders.len() == 128 && start.checks.is_empty() && start.next == "drain"
+    let middle = std.json.decode<DiscoveryPage>(discovery_emit(mut state))?
+    assert middle.folders.len() == 1 && middle.checks.len() == 16 && middle.next == "inspect"
+    assert middle.verifyClient == "cat" && middle.checks[0].name == "file.jpg"
+    state.nameOffset = 16
+    let tail = std.json.decode<DiscoveryPage>(discovery_emit(mut state))?
+    assert tail.checks.len() == 3 && state.sent == 3 && state.sequence == 3
+}
+
+test "Gallery directory windows wait for global ordering" {
+    let state = DiscoveryState { roots: [], seen: Set.new(), gallery: true }
+    for _ in 0..513 { state.directories.push("directory") }
+    state.media.push(GalleryScanEntry { name: "cat.jpg", kind: "image" })
+    state.verify.push(false)
+    let first = std.json.decode<DiscoveryPage>(discovery_emit(mut state))?
+    assert first.directories.len() == 512 && first.next == "drain" && first.media.is_empty()
+    let last = std.json.decode<DiscoveryPage>(discovery_emit(mut state))?
+    assert last.directories.len() == 1 && last.next == "order" && last.media.is_empty()
+}

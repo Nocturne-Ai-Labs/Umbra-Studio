@@ -1,17 +1,20 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { positivePids, probeOutput } from './ProcessProbe';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import { readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { inspectFizgig, assertFizgigStopped } from '../setup/Fizgig';
+import { inspectFizgigLive, assertFizgigStopped } from '../setup/Fizgig';
 import { prepareFizgigNativeUpdates } from '../setup/FizgigManagedUpdates';
 import { ownedPath } from '../setup/ComfyPythonRuntime';
 import { fizgigPort } from '../shared/fizgig';
 import { inspectLoopbackListeners } from '../shared/loopbackListener';
 import { claimToolMaintenance, readToolMaintenance } from '../shared/toolMaintenanceLock';
+import { checkFizgigStart, launchRequired, observeFizgig, Session, stopFizgig } from '../setup/FizgigPolicy';
 
-export async function probeFizgig(url: string, request: typeof fetch = fetch) {
+async function probeFizgig(url: string) {
   try {
-    const response = await request(url, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(1500) });
     if (!response.ok || !(response.headers.get('content-type') || '').includes('text/html')) return false;
     return (await response.text()).slice(0, 8192).includes('name="fizgig-token"');
   } catch { return false; }
@@ -21,23 +24,52 @@ export class FizgigService {
   private child: ChildProcess | null = null;
   private starting = false;
   private appKey = '';
-  private cached: { at: number; value: ReturnType<typeof inspectFizgig> } | null = null;
+  private cached: { at: number; value: ReturnType<typeof inspectFizgigLive> } | null = null;
+  private pending: Promise<Awaited<ReturnType<FizgigService['sampleSession']>>['status']> | null = null;
   constructor(private root: string) {}
-  private listenerOwned(port: number, python: string, path: string): number {
+  private async listenerOwned(port: number, python: string, path: string): Promise<number | null> {
     // Recover a managed UI after Studio restarts, only by matching the listener's
     // actual interpreter and absolute entry point. A stored PID is not ownership.
+    if (!python) return 0;
     const script = join(path, 'fizgig.py');
     if (process.platform === 'win32') {
       const encodedPython = Buffer.from(python.replaceAll('\\', '/').toLowerCase()).toString('base64');
       const encodedScript = Buffer.from(script.replaceAll('\\', '/').toLowerCase()).toString('base64');
-      const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; $py=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPython}')); $script=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedScript}')); $owners=@(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique); if($owners.Count -ne 1){exit 1}; $p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$owners[0]); if(-not ([string]$p.CommandLine).Replace('\\','/').ToLowerInvariant().Contains($script)){exit 1}; if(([string]$p.ExecutablePath).Replace('\\','/').ToLowerInvariant() -eq $py){ $p.ProcessId; exit 0 }; $parent=Get-CimInstance Win32_Process -Filter ('ProcessId='+$p.ParentProcessId); if(([string]$parent.ExecutablePath).Replace('\\','/').ToLowerInvariant() -eq $py -and ([string]$parent.CommandLine).Replace('\\','/').ToLowerInvariant().Contains($script)){ $p.ProcessId }`], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
-      return result.status === 0 && /^\d+$/.test(result.stdout.trim()) ? Number(result.stdout.trim()) : 0;
+      const result = await probeOutput('powershell', ['-NoProfile', '-NonInteractive', '-Command', `
+$ErrorActionPreference='Stop'
+$py=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPython}'))
+$script=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedScript}'))
+$owners=@(Get-NetTCPConnection -State Listen -LocalPort ${port} | Select-Object -ExpandProperty OwningProcess -Unique)
+if ($owners.Count -ne 1) { exit 0 }
+function Test-FizgigCommand($proc) {
+  $cmd=([string]$proc.CommandLine).Replace('\\','/').ToLowerInvariant()
+  return $cmd -match ('^\\s*(?:"[^"]+"|\\S+)\\s+(?:"' + [regex]::Escape($script) + '"|' + [regex]::Escape($script) + ')(?:\\s|$)')
+}
+$p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$owners[0])
+if (!$p -or !$p.CommandLine) { exit 1 }
+if (!(Test-FizgigCommand $p)) { exit 0 }
+if (([string]$p.ExecutablePath).Replace('\\','/').ToLowerInvariant() -eq $py) { $p.ProcessId; exit 0 }
+# Windows venv launchers run a base interpreter as their child.
+$parent=Get-CimInstance Win32_Process -Filter ('ProcessId='+$p.ParentProcessId)
+if ($p.Name -eq 'python.exe' -and $parent.CreationDate -le $p.CreationDate -and
+    ([string]$parent.ExecutablePath).Replace('\\','/').ToLowerInvariant() -eq $py -and (Test-FizgigCommand $parent)) {
+  $p.ProcessId
+}`], 4000);
+      const owners = positivePids(result);
+      return result === null ? null : owners.length === 1 ? owners[0] : 0;
     }
-    const result = spawnSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 3000 });
-    const pids = [...new Set(result.stdout.trim().split(/\s+/))];
-    if (result.status !== 0 || pids.length !== 1 || !/^\d+$/.test(pids[0])) return 0;
-    const command = spawnSync('ps', ['-p', pids[0], '-o', 'args='], { encoding: 'utf8', timeout: 3000 });
-    return command.status === 0 && command.stdout.includes(python) && command.stdout.includes(script) ? Number(pids[0]) : 0;
+    const result = await probeOutput('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t']);
+    if (result === null) return null;
+    const pids = positivePids(result);
+    if (pids.length !== 1) return 0;
+    try {
+      const proc = '/proc/' + pids[0];
+      const [cmd, executable, expected] = await Promise.all([
+        readFile(proc + '/cmdline', 'utf8'), realpath(proc + '/exe'), realpath(python),
+      ]);
+      const argv = cmd.split('\0');
+      return executable === expected && argv[0] === python && argv[1] === script ? pids[0] : 0;
+    } catch { return null; }
   }
   private keyPath() { return ownedPath(this.root, 'Tools', 'Fizgig', '.umbra-session-key'); }
   private restoreKey() {
@@ -55,36 +87,50 @@ export class FizgigService {
       return typeof value.training === 'boolean' ? value.training : null;
     } catch { return null; }
   }
-  async status() {
-    if (!this.cached || Date.now() - this.cached.at > 15000) this.cached = { at: Date.now(), value: inspectFizgig(this.root) };
-    const tool = this.cached.value;
+  private installation() {
+    if (!this.cached || Date.now() - this.cached.at > 15000) this.cached = { at: Date.now(), value: inspectFizgigLive(this.root) };
+    return this.cached.value;
+  }
+  status() {
+    if (this.pending) return this.pending;
+    const task = this.sampleSession(this.installation()).then(sample => sample.status).finally(() => {
+      if (this.pending === task) this.pending = null;
+    });
+    this.pending = task;
+    return task;
+  }
+  private async sampleSession(installation: ReturnType<typeof inspectFizgigLive>) {
+    const tool = await installation;
     const port = fizgigPort();
     const url = `http://127.0.0.1:${port}/`;
     const probes = await inspectLoopbackListeners(port);
-    const listening = probes.some(probe => probe.state === 'listening');
-    const childAlive = !!this.child && this.child.exitCode === null && !this.child.killed;
-    const running = listening || childAlive;
-    const pid = listening ? this.listenerOwned(port, tool.python, tool.path) : 0;
-    const owned = pid > 0;
-    // Never embed or claim an unrelated process solely because it uses our default port.
-    const healthy = owned && await probeFizgig(url);
-    if (healthy) this.restoreKey();
-    const canStop = healthy && await this.trainingState(url) !== null;
-    return { installed: tool.installed, ready: tool.ready, running, healthy, owned, canStop, url, port,
-      error: !tool.ready ? tool.error : listening && !owned ? 'This port is occupied by an independently started process. Use that trainer directly; Umbra will not stop or adopt it.' : '',
-      maintenance: !!readToolMaintenance(this.root, 'fizgig') };
+    const alive = !!this.child && this.child.exitCode === null && !this.child.killed;
+    const { state, pid } = await observeFizgig(probes, alive, tool.ready,
+      () => this.listenerOwned(port, tool.python, tool.path),
+      () => probeFizgig(url),
+      () => { this.restoreKey(); return this.trainingState(url); });
+    const status = {
+      installed: tool.installed, ready: tool.ready, running: !!(state & Session.Running),
+      healthy: !!(state & Session.Healthy), owned: !!(state & Session.Owned), canStop: !!(state & Session.CanStop), url, port,
+      ownershipVerified: !!(state & Session.Verified),
+      error: state & Session.Unverified ? (process.platform === 'win32'
+        ? 'Unable to verify the Fizgig listener. Studio has left it running.'
+        : 'Unable to verify the Fizgig listener. Check that lsof and /proc are available. Studio has left it running.')
+        : state & Session.Missing ? tool.error : state & Session.Occupied ? 'This port is occupied by an independently started process. Use that trainer directly; Umbra will not stop or adopt it.' : '',
+      maintenance: !!readToolMaintenance(this.root, 'fizgig'),
+    };
+    return { state, pid, status };
   }
   async launch() {
-    if (this.starting || (this.child && this.child.exitCode === null && !this.child.killed)) throw new Error('Fizgig is already starting or running.');
+    checkFizgigStart(this.starting, !!this.child && this.child.exitCode === null && !this.child.killed);
     const release = claimToolMaintenance(this.root, 'fizgig');
     this.starting = true;
     try {
       this.cached = null;
-      const status = await this.status();
-      if (status.owned) return status;
-      if (!status.ready) throw new Error(status.error);
-      if ((await inspectLoopbackListeners(status.port)).some(probe => probe.state !== 'closed')) throw new Error('Fizgig port is busy or unverified. No existing process was changed.');
-      const tool = this.cached!.value;
+      const installation = this.installation();
+      const { status, state } = await this.sampleSession(installation);
+      if (!await launchRequired(state, status, () => inspectLoopbackListeners(status.port))) return status;
+      const tool = await installation;
       await assertFizgigStopped(this.root);
       prepareFizgigNativeUpdates(this.root);
       const logs = ownedPath(this.root, 'User', 'Logs'); mkdirSync(logs, { recursive: true });
@@ -109,23 +155,20 @@ export class FizgigService {
         child.unref();
       } finally { closeSync(descriptor); }
       return { success: true, starting: true };
-    } finally { this.starting = false; release(); }
+    } finally { this.pending = null; this.starting = false; release(); }
   }
   async stop() {
     const release = claimToolMaintenance(this.root, 'fizgig');
     try {
-      const status = await this.status();
-      if (!status.owned || !status.healthy || !status.canStop) throw new Error('Cannot verify control of this Fizgig session. It has been left running.');
-      const tool = this.cached!.value;
-      const pid = this.listenerOwned(status.port, tool.python, tool.path);
-      if (!pid) throw new Error('Fizgig process changed. Refresh its status.');
-      if (await this.trainingState(status.url) !== false) throw new Error('Finish or pause training in Fizgig before closing it. No training was stopped.');
-      if (this.listenerOwned(status.port, tool.python, tool.path) !== pid) throw new Error('Fizgig process changed. Refresh its status.');
-      process.kill(pid, 'SIGTERM');
+      const installation = this.installation();
+      const { state, status, pid } = await this.sampleSession(installation);
+      const tool = await installation;
+      await stopFizgig(state, pid, () => this.listenerOwned(status.port, tool.python, tool.path),
+        () => this.trainingState(status.url), owner => { process.kill(owner, 'SIGTERM'); });
       this.child = null;
       this.appKey = '';
       rmSync(this.keyPath(), { force: true });
       return { success: true };
-    } finally { release(); }
+    } finally { this.pending = null; release(); }
   }
 }

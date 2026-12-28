@@ -1,0 +1,262 @@
+namespace umbra
+
+// Paths are already authorized by the server. Selections refer to ordinals
+// in the original request. Only leaf names cross back into path construction.
+@derive(std.Json)
+priv struct ModelFilesInput {
+    action: str
+    mode: str = ""
+    paths: Vec<str> = []
+    destination: str = ""
+    models: Vec<str> = []
+    snapshots: Vec<str> = []
+    selected: str = ""
+    directory: str = ""
+    includeHidden: bool = false
+    replacement: str = ""
+    requested: Vec<str> = []
+    targets: Vec<str> = []
+    replies: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+priv struct ModelSelection { indices: Vec<u64> = [], message: str = "" }
+
+priv fn model_file_selection(req: ModelFilesInput) -> ModelSelection {
+    let chosen = Set.new<str>()
+    for key in req.paths { chosen.insert(key.clone()) }
+    let plan = ModelSelection {}
+    let seen = Set.new<str>()
+    let same = false
+    for i in 0..req.paths.len() {
+        let path = req.paths[i]
+        if seen.contains(path) { continue }
+        seen.insert(path.clone())
+        let parent = std.text.rfind(path, "/") ?? 0
+        let pos = parent
+        let nested = false
+        while pos > 0 {
+            let base = path[0..pos].clone()
+            if chosen.contains(base) { nested = true; break }
+            pos = std.text.rfind(base, "/") ?? 0
+        }
+        if nested { continue }
+        if req.mode != "delete" && (path == req.destination || req.destination.starts_with("$path/")) {
+            return ModelSelection { message: "Cannot ${req.mode} a folder into itself" }
+        }
+        if req.mode == "move" && path[0..parent] == req.destination { same = true }
+        plan.indices.push(i)
+    }
+    if same { return ModelSelection { message: "Source and destination are the same folder" } }
+    move plan
+}
+
+@derive(std.Json)
+priv struct RepairOwner { index: u64, name: str }
+@derive(std.Json)
+priv struct ModelFileInventory { models: Vec<str> = [], owners: Vec<RepairOwner> = [] }
+
+priv fn model_repair_leaf(name: str) -> bool {
+    let ext = model_extension(name)
+    artifact_leaf(name) && name.len() > ext.len() && (model_kind(ext) == "model" || ext == ".gguf")
+}
+
+priv fn model_file_inventory(req: ModelFilesInput) -> ModelFileInventory {
+    let result = ModelFileInventory {}
+    let known = Set.new<str>()
+    for name in req.models {
+        if !model_repair_leaf(name) { continue }
+        known.insert(transfer_key(name))
+        if req.selected.is_empty() { result.models.push(name.clone()) }
+    }
+    if model_repair_leaf(req.selected) { result.models.push(req.selected.clone()) }
+    let suffix = ".umbra-model.json"
+    for i in 0..req.snapshots.len() {
+        let relative = req.snapshots[i]
+        if !relative.ends_with(suffix) { continue }
+        let leaf = std.text.strip_prefix(relative, ".umbra/") ?? relative.clone()
+        if std.path.host_flavor() == .Windows {
+            leaf = std.text.strip_prefix(relative, ".umbra\\") ?? leaf.clone()
+        }
+        if !artifact_leaf(leaf) { continue }
+        let owner = leaf[0..leaf.len() - suffix.len()].clone()
+        // Match the same case rules as owner identity. Leave duplicate and
+        // missing candidates to the physical revision and ownership checks.
+        if model_repair_leaf(owner) && !known.contains(transfer_key(owner)) {
+            result.owners.push(RepairOwner { index: i, name: move owner })
+        }
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct ModelFileEntry { owner: u64, modern: bool, leaf: str, target: str, revision: str = "" }
+
+priv fn model_file_thumbnails(entries: Vec<str>, modern: bool, owners: Map<str,u64>,
+    replacement: str, mut result: Vec<ModelFileEntry>) {
+    for name in entries {
+        let split = std.text.rfind(name, ".umbra-model-thumb.") ?? { continue }
+        let owner = name[0..split].clone()
+        let index = owners.get(owner) ?? { continue }
+        let ext = artifact_extension(name, owner)
+        if ext.is_empty() { continue }
+        let target = if replacement.is_empty() { name.clone() } else { "$replacement.umbra-model-thumb.$ext" }
+        result.push(ModelFileEntry { owner: index, modern: modern, leaf: name.clone(), target: move target })
+    }
+}
+
+priv fn model_file_companions(req: ModelFilesInput) -> str needs { std.sys.Fs } {
+    let owners: Map<str,u64> = Map.new()
+    let result: Vec<ModelFileEntry> = []
+    if !req.replacement.is_empty() && (!artifact_leaf(req.replacement) || req.models.len() != 1) {
+        return failure("request", "Invalid model replacement.")
+    }
+    for i in 0..req.models.len() {
+        let name = req.models[i]
+        if !artifact_leaf(name) || owners.contains(name) { return failure("request", "Invalid model owner.") }
+        owners.insert(name.clone(), i)
+        let target = if req.replacement.is_empty() { name } else { req.replacement }
+        for modern in [true, false] {
+            result.push(ModelFileEntry { owner: i, modern: modern, leaf: "$name.umbra-model.json", target: "$target.umbra-model.json" })
+        }
+        result.push(ModelFileEntry { owner: i, modern: true, leaf: "$name.umbra-model-inspection.txt", target: "$target.umbra-model-inspection.txt" })
+    }
+    // Scan only the authorized parent and optional hidden folder. The
+    // complete directory listing never has to cross the worker pipe.
+    let directory = req.directory
+    let hidden = std.path.join(directory, ".umbra")
+    let invalid = failure("conflict", "Model artifact directory changed")
+    if !std.path.is_abs_in(std.path.host_flavor(), directory) || directory.contains("\0") { return invalid }
+    for modern in [true, false] {
+        if modern && !req.includeHidden { continue }
+        let dir = if modern { hidden } else { directory }
+        // The parent may be a configured model-root alias. The private
+        // .umbra directory itself must never be redirected.
+        let before = if modern { std.sys.Fs.lstat(dir) ?? { return invalid } }
+            else { std.sys.Fs.stat(dir) ?? { return invalid } }
+        if before.kind != .Dir { return invalid }
+        let list = std.sys.Fs.list(dir) ?? { return invalid }
+        let after = if modern { std.sys.Fs.lstat(dir) ?? { return invalid } }
+            else { std.sys.Fs.stat(dir) ?? { return invalid } }
+        if !worker_same_entry(before, after) { return invalid }
+        let names = Vec.new<str>()
+        for item in list {
+            if item.name.contains(".umbra-model-thumb.") { names.push(item.name.clone()) }
+        }
+        model_file_thumbnails(names, modern, owners, req.replacement, mut result)
+    }
+    let found = Vec.new<ModelFileEntry>()
+    for entry in result {
+        if entry.modern && !req.includeHidden { continue }
+        let folder = if entry.modern { hidden } else { directory }
+        let info = std.sys.Fs.lstat(std.path.join(folder, entry.leaf)) ?? { continue }
+        if info.kind != .File { continue }
+        found.push(ModelFileEntry { owner: entry.owner, modern: entry.modern, leaf: entry.leaf.clone(),
+            target: entry.target.clone(), revision: model_file_revision(info) })
+    }
+    std.json.encode(found)
+}
+
+@derive(std.Json)
+priv struct ModelFileSettlement {
+    results: Vec<GalleryTransferResult> = []
+    confirmed: u64 = 0
+    successfulPaths: u64 = 0
+    message: str = ""
+}
+
+priv fn model_file_settle(req: ModelFilesInput) -> ModelFileSettlement {
+    let result = ModelFileSettlement {}
+    let replies: Map<str, u64> = Map.new()
+    let sources = Set.new<str>()
+    let targets = Set.new<str>()
+    let conflict = Set.new<str>()
+    let duplicate = Set.new<str>()
+    let done = Set.new<str>()
+    let deleting = req.mode == "delete"
+    for i in 0..req.replies.len() {
+        let path = gt_text(req.replies[i], "path")
+        if replies.contains(path) { duplicate.insert(path.clone()) }
+        replies.insert(move path, i)
+    }
+    for path in req.paths {
+        if sources.contains(path) { duplicate.insert(path.clone()) }
+        sources.insert(path.clone())
+    }
+    for path in req.targets {
+        let key = transfer_key(path)
+        if targets.contains(key) { conflict.insert(key.clone()) }
+        targets.insert(move key)
+    }
+    for i in 0..req.paths.len() {
+        let path = req.paths[i]
+        let index = replies.get(path) ?? req.replies.len()
+        let entry = if deleting {
+            GalleryTransferResult { path: path.clone(), error: "Deletion was not confirmed. Check the path before retrying." }
+        } else { gt_result(path, .Null) }
+        if gt_path(path) && !duplicate.contains(path) && index < req.replies.len() {
+            let row = req.replies[index]
+            if gt_flag(row, "success") == .Some(false) {
+                entry = gt_result(path, row)
+            } else if gt_flag(row, "success") == .Some(true) && gt_text(row, "error").is_empty() {
+                if deleting && gt_text(row, "newPath").is_empty() {
+                    entry = GalleryTransferResult { path: path.clone(), success: true }
+                } else if !deleting && i < req.targets.len() && gt_text(row, "newPath") == req.targets[i]
+                    && !conflict.contains(transfer_key(req.targets[i])) {
+                    entry = gt_result(path, row)
+                }
+            }
+        }
+        if entry.success {
+            result.confirmed += 1
+            done.insert(path.clone())
+        } else if result.message.is_empty() { result.message = entry.error.clone() }
+        result.results.push(move entry)
+    }
+    for path in req.requested {
+        if done.contains(path) { result.successfulPaths += 1 }
+    }
+    let failures = req.paths.len() - result.confirmed
+    if failures > 0 {
+        let operation = if deleting { "delete" } else { "transfer" }
+        result.message = "$failures $operation item(s) failed: ${result.message}"
+    } else if req.requested.len() > result.successfulPaths {
+        let missing = req.requested.len() - result.successfulPaths
+        result.message = "$missing requested item(s) could not be transferred"
+    } else if req.replies.len() != req.paths.len() {
+        result.message = "Unexpected filesystem worker results. Check the affected files before retrying."
+    }
+    move result
+}
+
+priv fn model_files_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<ModelFilesInput>(input) ?? { return failure("request", "Invalid model file request.") }
+    if req.action == "inventory" { return std.json.encode(model_file_inventory(req)) }
+    if req.action == "companions" { return model_file_companions(req) }
+    if req.mode == "move" || req.mode == "copy" || req.mode == "delete" {
+        if req.action == "select" { return std.json.encode(model_file_selection(req)) }
+        if req.action == "settle" { return std.json.encode(model_file_settle(req)) }
+    }
+    failure("request", "Unknown model file request.")
+}
+
+test "Model files retain only the first independent source and reject recursive moves" {
+    let req = ModelFilesInput { action: "select", mode: "move", paths: ["/m/a/x","/m/b","/m/a","/m/b"], destination: "/other" }
+    let selected = model_file_selection(req)
+    assert selected.indices.len() == 2 && selected.indices[0] == 1 && selected.indices[1] == 2
+    req.destination = "/m/a/nested"
+    assert !model_file_selection(req).message.is_empty()
+}
+
+test "Model files skip present owners and retain ambiguous orphans for revision checks" {
+    let req = ModelFilesInput { action: "inventory", models: ["m.pt"], snapshots: ["m.pt.umbra-model.json", ".umbra/a.GGUF.umbra-model.json", "a.GGUF.umbra-model.json", "../x.pt.umbra-model.json"] }
+    let rows = model_file_inventory(req)
+    assert rows.models.len() == 1 && rows.owners.len() == 2
+    assert rows.owners[0].index == 1 && rows.owners[1].index == 2
+}
+
+test "Model files never credit an absent companion receipt" {
+    let req = ModelFilesInput { action: "settle", mode: "copy", paths: ["a.pt", "a.pt.umbra-model.json"] }
+    let result = model_file_settle(req)
+    assert result.results.len() == 2 && result.confirmed == 0 && !result.message.is_empty()
+}

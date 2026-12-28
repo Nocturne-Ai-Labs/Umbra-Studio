@@ -1,0 +1,111 @@
+namespace umbra
+
+// A slot is the identity of a layer, staged item or pending mask. The host
+// interns transient URLs in request order. Blob/data URLs and binary content
+// never need to enter this command.
+@derive(std.Json)
+priv struct CanvasSaveLink {
+    slot: str
+    kind: str
+    key: str
+    label: str
+    url: str
+    transient: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CanvasSaveUpload { key: str, name: str }
+
+@derive(std.Json)
+priv struct CanvasSaveRequest {
+    action: str
+    serverRevision: u64 = 0
+    revision: u64 = 0
+    currentRevision: u64 = 0
+    links: Vec<CanvasSaveLink> = []
+    previous: Vec<CanvasSaveUpload> = []
+    uploads: Vec<CanvasSaveUpload> = []
+}
+
+@derive(std.Json)
+priv struct CanvasSavePlan {
+    serverRevision: u64 = 0
+    revision: u64 = 0
+    urls: Vec<Option<str>> = []
+}
+
+priv fn canvas_link_label(link: CanvasSaveLink) -> str {
+    let kind = link.kind
+    let name = link.label
+    if kind == "pending" { return "Canvas pending mask $name" }
+    if kind == "staging" { return "Canvas staging mask $name" }
+    if kind == "asset" { return "Canvas asset $name" }
+    if kind == "ink" { return "Mask layer $name" }
+    if kind == "stage" { return "Staged mask $name" }
+    if kind == "job" { return "Pending job mask $name" }
+    "Canvas layer $name"
+}
+
+priv fn canvas_save_plan(input: str, workspace: bool) -> str {
+    let invalid = failure("request", "Invalid Canvas save request.")
+    let req = std.json.decode<CanvasSaveRequest>(input) ?? { return invalid }
+    let plan = CanvasSavePlan {}
+    if workspace {
+        if req.serverRevision >= WORKSPACE_LAST_REVISION { return failure("request", "Invalid saved Canvas server revision.") }
+        plan.serverRevision = req.serverRevision + 1
+    }
+    if req.action == "plan-restore" {
+        let revision = if workspace { req.revision } else { std.num.max(req.revision, req.currentRevision) }
+        if revision >= WORKSPACE_LAST_REVISION { return failure("request", "Invalid saved Canvas project revision.") }
+        plan.revision = revision + 1
+        return std.json.encode(plan)
+    }
+    let prefix = if workspace { "umbra-canvas-asset:" } else { INPAINT_PREFIX.clone() }
+    let uploaded: Map<str, str> = Map.new()
+    let shared: Map<u64, str> = Map.new()
+    let previous: Map<str, str> = Map.new()
+    for entry in req.uploads {
+        if !workspace_image(entry.name) { return failure("request", "Invalid Canvas asset path.") }
+        uploaded.insert(entry.key.clone(), "$prefix${entry.name}")
+    }
+    for entry in req.previous { previous.insert(entry.key.clone(), entry.name.clone()) }
+    // Only this request's own raster and mask uploads can satisfy a duplicate.
+    if workspace {
+        for link in req.links {
+            if link.transient == 0 || link.kind != "raster" && link.kind != "mask" { continue }
+            let url = uploaded.get(link.key) ?? { continue }
+            shared.insert(link.transient, move url)
+        }
+    }
+    for link in req.links {
+        let url = uploaded.get(link.key) ?? ""
+        if workspace && url.is_empty() && link.transient != 0 && (link.kind == "raster" || link.kind == "mask") {
+            url = shared.get(link.transient) ?? ""
+        }
+        if url.is_empty() && link.url.starts_with(prefix) { url = link.url.clone() }
+        if url.is_empty() && workspace && link.kind == "mask" && link.transient == 0 && link.url.is_empty() {
+            // An explicitly cleared mask stays cleared even if undo still owns the file.
+            plan.urls.push(.Some(""))
+            continue
+        }
+        if url.is_empty() {
+            let saved = previous.get(link.slot) ?? ""
+            if saved.starts_with(prefix) { url = move saved }
+        }
+        if !url.is_empty() {
+            let name = std.text.strip_prefix(url, prefix) ?? { return invalid }
+            if !workspace_image(name) { return failure("request", "Invalid Canvas asset path.") }
+            plan.urls.push(.Some(move url))
+        } else if link.transient != 0 {
+            return failure("request", "${canvas_link_label(link)} was not uploaded with the project.")
+        } else if !workspace {
+            // Legacy projects can contain external sources and unknown extensions.
+            plan.urls.push(.None)
+        } else if link.kind == "pending" || link.kind == "staging" {
+            plan.urls.push(.Some(""))
+        } else {
+            return failure("request", "${canvas_link_label(link)} does not reference a saved image asset.")
+        }
+    }
+    std.json.encode(plan)
+}

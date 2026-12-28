@@ -4,7 +4,9 @@ import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { findPrivatePackagedSource, isPrivateDevelopmentSource } from './release-source-policy.mjs';
+import { findPrivatePackagedSource, isPrivateDevelopmentSource, sameManagedFile } from './release-source-policy.mjs';
+import { copyBloodRuntime } from './package-blood.mjs';
+import { verifyBloodRuntime } from '../shared/bloodRuntime.mjs';
 
 const root = process.cwd();
 const pkgPath = path.join(root, 'package.json');
@@ -159,6 +161,11 @@ function copyTree(source, target, options = {}) {
   if (!fs.existsSync(source)) return;
   if (!options.allowSkippedSource && shouldSkipSourcePath(source)) return;
 
+  // Fill only missing model files in User. Keep existing files intact.
+  if (options.onlyMissing) {
+    const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory()) return;
+  }
   const stats = fs.lstatSync(source);
   if (stats.isSymbolicLink()) {
     if (isCleanRelease && !options.allowSkippedSource) throw new Error(`Refusing source symlink in clean release: ${source}`);
@@ -185,15 +192,7 @@ function copyTree(source, target, options = {}) {
     return;
   }
 
-  if (fs.existsSync(target)) {
-    const targetStats = fs.statSync(target);
-    if (targetStats.isFile()
-      && targetStats.size === stats.size
-      && targetStats.mtimeMs >= stats.mtimeMs - 1000) {
-      return;
-    }
-  }
-
+  if (sameManagedFile(source, target, stats)) return;
   ensureDir(path.dirname(target));
   fs.cpSync(source, target, { force: true, recursive: false, dereference: true });
 }
@@ -201,15 +200,7 @@ function copyTree(source, target, options = {}) {
 function copyExplicitFile(source, target) {
   if (!fs.existsSync(source)) return;
   if (isCleanRelease && fs.lstatSync(source).isSymbolicLink()) throw new Error(`Refusing source symlink in clean release: ${source}`);
-  const sourceStats = fs.statSync(source);
-  if (fs.existsSync(target)) {
-    const targetStats = fs.statSync(target);
-    if (targetStats.isFile()
-      && targetStats.size === sourceStats.size
-      && targetStats.mtimeMs >= sourceStats.mtimeMs - 1000) {
-      return;
-    }
-  }
+  if (sameManagedFile(source, target, fs.statSync(source))) return;
   ensureDir(path.dirname(target));
   fs.cpSync(source, target, { force: true, recursive: false, dereference: true });
 }
@@ -226,20 +217,15 @@ function copyNodeModules(source, target) {
 
   const stamp = dependencyStamp();
   const stampPath = path.join(target, '.umbra-publish-stamp.json');
-  if (fs.existsSync(target)) {
-    try {
-      const current = JSON.parse(fs.readFileSync(stampPath, 'utf-8'));
-      if (current?.dependencyStamp === stamp && hasInstalledRuntimeDependencies(target)) {
-        console.log('[webapp-publish] node_modules unchanged; keeping existing runtime copy.');
-        return;
-      }
-    } catch {
-      if (hasInstalledRuntimeDependencies(target)) {
-        fs.writeFileSync(stampPath, JSON.stringify({ dependencyStamp: stamp, adoptedAt: new Date().toISOString() }, null, 2), 'utf-8');
-        console.log('[webapp-publish] node_modules already present; adopted existing runtime copy.');
-        return;
-      }
+  try {
+    const current = JSON.parse(fs.readFileSync(stampPath, 'utf-8'));
+    if (current?.dependencyStamp === stamp && !Object.hasOwn(current, 'adoptedAt')
+      && hasInstalledRuntimeDependencies(target)) {
+      console.log('[webapp-publish] node_modules unchanged; keeping existing runtime copy.');
+      return;
     }
+  } catch {
+    // Missing or unreadable stamps cannot establish what was copied.
   }
 
   if (fs.existsSync(target)) safeRemoveInside(publishRoot, target);
@@ -326,7 +312,7 @@ function seedBundledDataForgeModels() {
     copyTree(
       sourcePath,
       path.join(publishRoot, 'User', 'Models', family),
-      { allowSkippedSource: true },
+      { allowSkippedSource: true, onlyMissing: true },
     );
   }
 }
@@ -517,6 +503,7 @@ function verifyBundledDataForgeModels() {
 }
 
 function verifyPublish() {
+  verifyBloodRuntime(publishRoot, 'win32');
   if (isCleanRelease) {
     for (const relativePath of ['CENSORING.md', 'resources/app/CENSORING.md']) {
       if (fs.existsSync(path.join(publishRoot, relativePath))) {
@@ -525,7 +512,6 @@ function verifyPublish() {
     }
   }
   const required = [
-    'public/index.html',
     'resources/app/public/index.html',
     'resources/app/UmbraServer.js',
     'resources/app/UmbraServer.ts',
@@ -614,13 +600,28 @@ function verifyPublish() {
   if (updaterWorker.includes('waitForHealthyRestart')) {
     throw new Error('[webapp-publish] The update worker must not own application restart.');
   }
-  if (!updaterApp.includes('/api/close') || !updaterApp.includes('/api/relaunch') || !updaterHtml.includes('Launch Umbra Studio')) {
+  // Setup delegates route matching to the packaged Blood rules.
+  const rulesPath = path.join(publishRoot, 'resources', 'app', 'native', 'bin', 'umbra-rules.wasm');
+  const rules = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(rulesPath))).exports;
+  const pointer = rules.blood_alloc(128, 8);
+  const matchesRoute = (url, match) => {
+    const units = new Uint16Array(rules.memory.buffer, pointer, url.length);
+    for (let i = 0; i < units.length; i++) units[i] = url.charCodeAt(i);
+    return match(pointer, units.length);
+  };
+  if (!updaterApp.includes('.updatePanelRoute(') || !updaterApp.includes('.setupRoute(')
+      || !matchesRoute('/api/close', (p, n) => rules.setupRoute(p, n, 3) === 20)
+      || !matchesRoute('/api/updates/close', (p, n) => rules.updatePanelRoute(p, n, 2, 1) === 7)
+      || !matchesRoute('/api/updates/relaunch', (p, n) => rules.updatePanelRoute(p, n, 2, 1) === 5)
+      || !updaterHtml.includes('Launch Umbra Studio')) {
     throw new Error('[webapp-publish] Unified Setup update launch-and-close completion flow is missing.');
   }
   if (bundleDataForgeModels) verifyBundledDataForgeModels();
 }
 
 function publish() {
+  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Package on win32 x64.');
+  run('bun', ['run', 'test:blood'], 'native Studio core build and tests');
   if (isCleanRelease) {
     safeWipePublishRoot();
   }
@@ -647,7 +648,7 @@ function publish() {
   run('bun', ['run', 'webapp:build-update-runtime'], 'Setup update runtime build');
   run('bun', ['run', 'webapp:build-setup'], 'standalone setup build');
 
-  for (const relativePath of ['public', path.join('resources', 'app', 'public')]) {
+  for (const relativePath of ['public', 'resources/app/public', 'resources/app/native']) {
     const target = path.join(publishRoot, relativePath);
     if (fs.existsSync(target)) safeRemoveInside(publishRoot, target);
   }
@@ -695,7 +696,7 @@ function publish() {
     throw new Error('[webapp-publish] Private development files remain in packaged source.');
   }
 
-  copyTree(path.join(root, 'public'), path.join(publishRoot, 'public'));
+  copyBloodRuntime(root, packagedAppDir, 'win32');
   copyTree(path.join(root, 'public'), path.join(packagedAppDir, 'public'));
   copyNodeModules(
     path.join(root, 'dist-webapp', 'runtime-dependencies', `${process.platform}-${process.arch}`, 'node_modules'),

@@ -1,64 +1,45 @@
 /**
  * Thumbnail Generation Service
  * Generates and caches thumbnails for images and videos
- * Includes precaching on startup and 2GB cache limit
+ * Uses bounded memory and a 2 GiB on-disk cache
  */
 
-import { join, extname } from 'path';
+import { join, resolve } from 'path';
 import { homedir } from 'os';
-import { existsSync, mkdirSync, statSync } from 'fs';
-import { unlink, readdir, readFile, open, rename, lstat, stat } from 'fs/promises';
+import { stat } from 'fs/promises';
+import { generationRules } from './native/GenerationRules';
+import { runBlood, withThumbnailInventory } from './native/BloodSession';
+import { MediaPixels } from './native/MediaPixels';
+import { thumbnailCacheAction, ThumbnailSlots, type ThumbnailOperation } from './native/ThumbnailWork';
+import { ThumbnailMemory } from './native/ThumbnailMemory';
 import { createHash, randomUUID } from 'crypto';
 import { extractVideoFrame } from '../gallery/GalleryVideoThumbnail';
 import { runFfmpegPreview } from './FfmpegPreviewProcess';
 import { mediaFileRevision } from './mediaFileRevision';
-import { decodeThumbnailCacheEntry, encodeThumbnailCacheEntry } from './ThumbnailCacheEntry';
-
-// Sizes in pixels (width)
-const SIZES = {
-  small: 256,
-  medium: 640,
-  large: 1024,
-} as const;
-
-const FULL_QUALITY = 100;
-
-type ThumbnailSize = keyof typeof SIZES;
-type ThumbnailFormat = 'webp' | 'jpeg';
+import { ThumbnailDisk } from './native/ThumbnailDisk';
+import {
+  planThumbnail, planThumbnailEffects, type PreviewOptions, type PreviewRecipe, type ThumbnailFormat,
+  type ThumbnailOptions, type ThumbnailSize, type ThumbnailVariant,
+} from './native/ThumbnailPlanner';
 
 // 2GB cache limit
 const MAX_CACHE_SIZE_BYTES = 2 * 1024 * 1024 * 1024;
 const CACHE_KEY_VERSION = 'v2';
-const MAX_MEMORY_CACHE_BYTES = 96 * 1024 * 1024;
-const MAX_MEMORY_CACHE_ENTRIES = 320;
-const CACHE_LIMIT_ENFORCE_MIN_INTERVAL_MS = 60_000;
-const CACHE_INVENTORY_CONCURRENCY = 8;
-const MAX_GENERATION_CONCURRENCY = Math.max(
-  1,
-  Math.min(6, Number.parseInt(process.env.UMBRA_THUMBNAIL_GENERATION_CONCURRENCY || '3', 10) || 3),
-);
-
-// Supported image and video extensions
-const VIDEO_EXTS = ['.mp4', '.webm', '.mov', '.avi', '.mkv', '.m4v', '.flv', '.wmv'];
-const BUN_IMAGE_STILL_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.avif', '.heic', '.heif', '.tif', '.tiff']);
-
-interface MemoryCacheEntry {
-  buffer: Buffer;
-  size: number;
-  touchedAt: number;
+function thumbnailStep(event: number, flags = 0, value = 0) {
+  return generationRules().studioThumbnailStep(event, flags, value);
 }
 
-interface CacheOperation {
-  valid: boolean;
+interface DiskCacheStats {
+  count: number;
+  sizeBytes: number;
+  sizeMB: number;
+  maxSizeMB: number;
+  percentUsed: number;
 }
 
-interface CacheFile {
-  path: string;
-  name: string;
-  size: number;
-  mtime: number;
-  ctime: number;
-  ino: number;
+async function sourceMatches(path: string, revision: string): Promise<boolean> {
+  try { return mediaFileRevision(await stat(path)) === revision; }
+  catch { return false; }
 }
 
 function resolveDefaultThumbnailCacheDir(): string {
@@ -80,55 +61,46 @@ function resolveDefaultThumbnailCacheDir(): string {
 }
 
 export class ThumbnailService {
-  private cacheDir: string;
-  private sharp: typeof import('sharp').default | null = null;
-  private sharpLoadAttempted = false;
-  private isPrecaching = false;
-  private precacheProgress = { total: 0, completed: 0, skipped: 0 };
-  private memoryCache = new Map<string, MemoryCacheEntry>();
-  private memoryCacheSizeBytes = 0;
-  private pendingGenerations = new Map<string, Promise<Buffer | null>>();
-  private cacheOperations = new Map<string, Set<CacheOperation>>();
-  private cacheMutationTail: Promise<void> = Promise.resolve();
+  private readonly cacheDir: string;
+  private readonly disk: ThumbnailDisk;
+  private readonly configuredSlots = Number.parseInt(process.env.UMBRA_THUMBNAIL_GENERATION_CONCURRENCY || '3', 10);
+  private sharpLoading?: Promise<typeof import('sharp').default | null>;
+  private readonly memoryCache = new ThumbnailMemory();
+  private readonly pendingReads = new Map<string, Promise<Buffer | null>>();
+  private readonly pendingGenerations = new Map<string, Promise<Buffer | null>>();
+  private readonly cacheOperations = new Map<string, Set<ThumbnailOperation>>();
   private cacheClearBarrier: Promise<void> | null = null;
-  private cacheInventoryInFlight: Promise<CacheFile[]> | null = null;
-  private cacheLimitEnforceInFlight = false;
+  private fullClear: Promise<void> | null = null;
+  private readonly prefixClears = new Map<string, Promise<void>>();
+  private readonly cacheLane = randomUUID();
+  private cacheInventoryInFlight: Promise<DiskCacheStats> | null = null;
+  private cacheLimitEnforceInFlight: Promise<void> | null = null;
   private lastCacheLimitEnforceAt = 0;
-  private activeGenerationCount = 0;
-  private generationQueue: Array<() => void> = [];
+  private readonly slots = new ThumbnailSlots(this.configuredSlots);
 
   constructor(cacheDir: string = resolveDefaultThumbnailCacheDir()) {
-    this.cacheDir = cacheDir;
-    if (!existsSync(cacheDir)) mkdirSync(cacheDir, { recursive: true });
+    this.cacheDir = resolve(cacheDir);
+    // The native writer creates its directory lazily on first use.
+    this.disk = new ThumbnailDisk(this.cacheDir, this.cacheLane);
   }
 
   /**
    * Lazily load sharp to avoid startup crashes if not installed
    */
-  private async getSharp(): Promise<typeof import('sharp').default | null> {
-    if (this.sharp) return this.sharp;
-    if (this.sharpLoadAttempted) return null;
-
-    this.sharpLoadAttempted = true;
-    try {
-      const sharpModule = await import('sharp');
-      this.sharp = sharpModule.default;
+  private getSharp(): Promise<typeof import('sharp').default | null> {
+    // Concurrent misses share the first load as well as its eventual result.
+    return this.sharpLoading ??= import('sharp').then(module => {
       console.log('[ThumbnailService] Sharp loaded successfully');
-      return this.sharp;
-    } catch (error) {
+      return module.default;
+    }).catch(() => {
       console.warn('[ThumbnailService] Sharp not available, thumbnails will redirect to originals');
       return null;
-    }
+    });
   }
 
   private getBunImageConstructor(): any | null {
     const ctor = (globalThis as any)?.Bun?.Image;
     return typeof ctor === 'function' ? ctor : null;
-  }
-
-  private canUseBunImageFastPath(imagePath: string): boolean {
-    const ext = extname(imagePath).toLowerCase();
-    return BUN_IMAGE_STILL_EXTS.has(ext);
   }
 
   private async generateBunImageThumbnail(
@@ -138,7 +110,7 @@ export class ThumbnailService {
     quality: number,
   ): Promise<Buffer | null> {
     const BunImage = this.getBunImageConstructor();
-    if (!BunImage || !this.canUseBunImageFastPath(imagePath)) return null;
+    if (!BunImage) return null;
 
     try {
       const image = new BunImage(imagePath);
@@ -154,180 +126,40 @@ export class ThumbnailService {
     }
   }
 
-  /**
-   * Generate a cache key from the file path and options
-   */
-  private getSourceHash(imagePath: string): string {
-    return createHash('md5')
-      .update(`${CACHE_KEY_VERSION}|${imagePath}`)
-      .digest('hex')
-      .slice(0, 12);
-  }
-
+  // A synchronous prefix lets a clear invalidate even an in-flight stat.
   private getSourceCachePrefix(imagePath: string): string {
-    return `${this.getSourceHash(imagePath)}_`;
+    return createHash('md5').update(`${CACHE_KEY_VERSION}|${imagePath}`).digest('hex').slice(0, 12) + '_';
   }
 
-  private getCacheKey(
-    imagePath: string,
-    size: ThumbnailSize,
-    format: ThumbnailFormat,
-    revision = 'base',
-    quality = FULL_QUALITY,
-  ): string {
-    const hash = createHash('md5')
-      .update(`${CACHE_KEY_VERSION}|${imagePath}|${revision}|${size}|${format}|q${quality}`)
-      .digest('hex')
-      .slice(0, 12);
-    const sourceHash = this.getSourceHash(imagePath);
-    return `${sourceHash}_${hash}_${size}.${format}`;
+  private pendingClear(cacheKey: string) {
+    const prefix = this.prefixClears.size ? this.prefixClears.get(cacheKey.slice(0, 13)) : undefined;
+    const action = thumbnailCacheAction('barrier', true, !!this.fullClear, !!prefix);
+    return action === 1 ? this.fullClear : action === 2 ? prefix : undefined;
   }
 
-  /**
-   * Get the cache file path for a thumbnail
-   */
-  private getCachePath(cacheKey: string): string {
-    return join(this.cacheDir, `${cacheKey}.cache`);
-  }
-
-  private normalizeQuality(input: unknown, fallback = FULL_QUALITY): number {
-    return Number.isFinite(Number(input))
-      ? Math.max(1, Math.min(100, Math.floor(Number(input))))
-      : fallback;
-  }
-
-  private getThumbnailCacheDescriptor(
-    imagePath: string,
-    options: {
-      size: ThumbnailSize;
-      quality?: number;
-      format?: ThumbnailFormat;
-      sidecar?: any;
-    },
-  ): { cacheKey: string; cachePath: string } | null {
-    const { size, format = 'webp', sidecar = null } = options;
-    const quality = this.normalizeQuality(options.quality);
-    let stats: ReturnType<typeof statSync>;
-    try {
-      stats = statSync(imagePath);
-    } catch {
-      return null;
-    }
-
-    const ext = extname(imagePath).toLowerCase();
-    const baseRevision = mediaFileRevision(stats);
-    const revision = VIDEO_EXTS.includes(ext)
-      ? baseRevision
-      : `${baseRevision}-${this.getSidecarHash(sidecar)}`;
-    const cacheKey = this.getCacheKey(imagePath, size, format, revision, quality);
-    return {
-      cacheKey,
-      cachePath: this.getCachePath(cacheKey),
-    };
-  }
-
-  private getSidecarHash(sidecar: any): string {
-    if (!sidecar || typeof sidecar !== 'object') return 'plain';
-    try {
-      return createHash('md5')
-        .update(JSON.stringify(sidecar))
-        .digest('hex')
-        .slice(0, 10);
-    } catch {
-      return 'plain';
-    }
-  }
-
-  private hasActiveSidecarAdjustments(sidecar: any): boolean {
-    if (!sidecar || typeof sidecar !== 'object') return false;
-
-    const num = (value: any): number => {
-      const n = Number(value);
-      return Number.isFinite(n) ? n : 0;
-    };
-
-    if (
-      Math.abs(num(sidecar.exposure)) > 0.001 ||
-      Math.abs(num(sidecar.contrast)) > 0.001 ||
-      Math.abs(num(sidecar.saturation)) > 0.001 ||
-      Math.abs(num(sidecar.vibrance)) > 0.001 ||
-      Math.abs(num(sidecar.temperature)) > 0.001 ||
-      Math.abs(num(sidecar.tint)) > 0.001 ||
-      Math.abs(num(sidecar.sharpen)) > 0.001
-    ) {
-      return true;
-    }
-
-    const activeLayers = (sidecar?.effects?.enabled && Array.isArray(sidecar?.effects?.layers))
-      ? sidecar.effects.layers.filter((layer: any) => layer?.enabled !== false)
-      : [];
-
-    return activeLayers.length > 0;
-  }
-
-  private getMemoryCache(cacheKey: string): Buffer | null {
-    const entry = this.memoryCache.get(cacheKey);
-    if (!entry) return null;
-    entry.touchedAt = Date.now();
-    return entry.buffer;
-  }
-
-  private setMemoryCache(cacheKey: string, buffer: Buffer): void {
-    const nextSize = buffer.byteLength;
-    if (!Number.isFinite(nextSize) || nextSize <= 0) return;
-
-    const existing = this.memoryCache.get(cacheKey);
-    if (existing) {
-      this.memoryCacheSizeBytes -= existing.size;
-    }
-
-    this.memoryCache.set(cacheKey, {
-      buffer,
-      size: nextSize,
-      touchedAt: Date.now(),
+  private async readCachedBuffer(cacheKey: string): Promise<Buffer | null> {
+    let clearing;
+    while ((clearing = this.pendingClear(cacheKey))) await clearing;
+    const cached = this.memoryCache.get(cacheKey);
+    const pending = this.pendingReads.get(cacheKey);
+    const action = thumbnailCacheAction('read', true, !!cached, !!pending);
+    if (action === 1) return cached;
+    if (action === 2) return pending!;
+    // Coalesce the disk read and key-bound digest check, including misses.
+    const task = this.readDiskEntry(cacheKey).finally(() => {
+      if (this.pendingReads.get(cacheKey) === task) this.pendingReads.delete(cacheKey);
     });
-    this.memoryCacheSizeBytes += nextSize;
-    this.pruneMemoryCache();
+    this.pendingReads.set(cacheKey, task);
+    return task;
   }
 
-  private pruneMemoryCache(): void {
-    if (
-      this.memoryCache.size <= MAX_MEMORY_CACHE_ENTRIES &&
-      this.memoryCacheSizeBytes <= MAX_MEMORY_CACHE_BYTES
-    ) {
-      return;
-    }
-
-    const entries = Array.from(this.memoryCache.entries())
-      .sort((a, b) => a[1].touchedAt - b[1].touchedAt);
-
-    for (const [cacheKey, entry] of entries) {
-      if (
-        this.memoryCache.size <= MAX_MEMORY_CACHE_ENTRIES &&
-        this.memoryCacheSizeBytes <= MAX_MEMORY_CACHE_BYTES
-      ) {
-        break;
-      }
-      this.memoryCache.delete(cacheKey);
-      this.memoryCacheSizeBytes = Math.max(0, this.memoryCacheSizeBytes - entry.size);
-    }
-  }
-
-  private async readCachedBuffer(cacheKey: string, cachePath: string): Promise<Buffer | null> {
-    while (this.cacheClearBarrier) await this.cacheClearBarrier;
-    const cachedInMemory = this.getMemoryCache(cacheKey);
-    if (cachedInMemory) return cachedInMemory;
-
-    if (!existsSync(cachePath)) return null;
-
+  private async readDiskEntry(cacheKey: string): Promise<Buffer | null> {
     const operation = this.beginCacheOperation(cacheKey);
     try {
-      const stored = await readFile(cachePath);
-      if (!operation.valid) return null;
-      const buffer = decodeThumbnailCacheEntry(cacheKey, stored);
-      if (!buffer) return null;
-      this.setMemoryCache(cacheKey, buffer);
-      return buffer;
+      const buffer = await this.disk.read(cacheKey, operation);
+      if (!buffer || !operation.valid) return null;
+      await this.memoryCache.set(cacheKey, buffer);
+      return operation.valid ? buffer : null;
     } catch {
       return null;
     } finally {
@@ -335,62 +167,76 @@ export class ThumbnailService {
     }
   }
 
-  private beginCacheOperation(cacheKey: string): CacheOperation {
-    const operation = { valid: true };
-    const operations = this.cacheOperations.get(cacheKey) || new Set<CacheOperation>();
+  private beginCacheOperation(cacheKey: string, deferred = false): ThumbnailOperation {
+    const operation = { valid: true, deferred };
+    const operations = this.cacheOperations.get(cacheKey) || new Set<ThumbnailOperation>();
     operations.add(operation);
     this.cacheOperations.set(cacheKey, operations);
     return operation;
   }
 
-  private endCacheOperation(cacheKey: string, operation: CacheOperation): void {
+  private endCacheOperation(cacheKey: string, operation: ThumbnailOperation): void {
     const operations = this.cacheOperations.get(cacheKey);
     operations?.delete(operation);
     if (operations?.size === 0) this.cacheOperations.delete(cacheKey);
   }
 
-  private queueCacheMutation<T>(mutate: () => Promise<T>): Promise<T> {
-    const next = this.cacheMutationTail.then(mutate);
-    this.cacheMutationTail = next.then(() => undefined, () => undefined);
-    return next;
-  }
-
-  private async publishCacheBuffer(cacheKey: string, buffer: Buffer, operation: CacheOperation): Promise<void> {
+  private async publishCacheBuffer(cacheKey: string, buffer: Buffer, operation: ThumbnailOperation): Promise<void> {
     if (!operation.valid || buffer.length === 0) return;
-    this.setMemoryCache(cacheKey, buffer);
-    const cachePath = this.getCachePath(cacheKey);
-    const temporaryPath = `${cachePath}.${randomUUID()}.tmp`;
-    let owned = false;
+    await this.memoryCache.set(cacheKey, buffer);
+    if (!operation.valid) return;
     try {
-      // Readers only see the completed file; clears and final renames are ordered.
-      const handle = await open(temporaryPath, 'wx');
-      owned = true;
-      try { await handle.writeFile(encodeThumbnailCacheEntry(cacheKey, buffer)); } finally { await handle.close(); }
-      await this.queueCacheMutation(async () => {
-        if (!operation.valid) return;
-        await rename(temporaryPath, cachePath);
-        owned = false;
-        this.scheduleCacheLimitEnforcement();
-      });
+      if (await this.disk.publish(cacheKey, buffer, operation)) {
+        this.cacheInventoryInFlight = null;
+        if (operation.valid) this.scheduleCacheLimitEnforcement();
+      }
     } catch {
-      // Disk caching is optional; a successful decode remains usable in memory.
-    } finally {
-      if (owned) await unlink(temporaryPath).catch(() => {});
+      // Disk caching is optional. A successful decode remains usable in memory.
     }
   }
 
-  async readCachedThumbnail(
-    imagePath: string,
-    options: {
-      size: ThumbnailSize;
-      quality?: number;
-      format?: ThumbnailFormat;
-      sidecar?: any;
-    },
+  private async plannedPreview(
+    path: string,
+    variant: ThumbnailVariant,
+    options: PreviewOptions,
+    render: ((recipe: PreviewRecipe) => Promise<Buffer | null>) | null = recipe => this.renderPreview(path, recipe),
+    observed?: string,
+    deferred = false,
   ): Promise<Buffer | null> {
-    const descriptor = this.getThumbnailCacheDescriptor(imagePath, options);
-    if (!descriptor) return null;
-    return this.readCachedBuffer(descriptor.cacheKey, descriptor.cachePath);
+    const prefix = this.getSourceCachePrefix(path);
+    const planning = this.beginCacheOperation(prefix);
+    try {
+      const recipe = await planThumbnail(path, variant, options, observed);
+      if (!planning.valid || !recipe || !recipe.cacheKey.startsWith(prefix)) return null;
+      const { cacheKey, revision } = recipe;
+      const cached = await this.readCachedBuffer(cacheKey);
+      const action = thumbnailCacheAction('plan', planning.valid, !!cached, !!render, deferred);
+      if (!action) return null;
+      // A file can be replaced while the plan, disk read or codec slot
+      // is pending. Never serve the old bytes or decode that replacement.
+      if (action === 1) return await sourceMatches(path, revision) && planning.valid ? cached : null;
+      // A deferred miss can use this exact plan. The keyed operation
+      // outlives the HTTP response and a clear can still revoke it.
+      const request = this.getOrGenerate(cacheKey, operation => this.withGenerationSlot(async () => {
+        if (!operation.valid || !planning.valid) return null;
+        if (!await sourceMatches(path, revision) || !operation.valid) return null;
+        return render!(recipe);
+      }, operation), { path, revision }, planning, deferred);
+      if (action === 3) {
+        void request.catch(() => null);
+        return null;
+      }
+      return await request;
+    } catch (error) {
+      console.error(`[ThumbnailService] Failed to prepare ${variant}:`, error);
+      return null;
+    } finally {
+      this.endCacheOperation(prefix, planning);
+    }
+  }
+
+  readCachedThumbnail(imagePath: string, options: ThumbnailOptions): Promise<Buffer | null> {
+    return this.plannedPreview(imagePath, 'thumbnail', options, null);
   }
 
   async getOrGenerateDerivedPreview(
@@ -400,47 +246,48 @@ export class ThumbnailService {
     generate: () => Promise<Buffer>,
   ): Promise<Buffer> {
     const hash = createHash('sha256').update(JSON.stringify(['derived-v1', recipe, revision])).digest('hex');
-    const cacheKey = `${this.getSourceCachePrefix(sourcePath)}${hash}_derived.webp`;
-    const cached = await this.readCachedBuffer(cacheKey, this.getCachePath(cacheKey));
-    if (cached) return cached;
-    // The owning surface retains its foreground/background scheduling policy.
-    const generated = await this.getOrGenerate(cacheKey, generate, { path: sourcePath, revision });
-    if (!generated) throw new Error('Preview generation returned no data');
-    return generated;
-  }
-
-  enqueueThumbnailGeneration(
-    imagePath: string,
-    options: {
-      size: ThumbnailSize;
-      quality?: number;
-      format?: ThumbnailFormat;
-      sidecar?: any;
-    },
-  ): void {
-    const descriptor = this.getThumbnailCacheDescriptor(imagePath, options);
-    if (descriptor && this.pendingGenerations.has(descriptor.cacheKey)) return;
-    void this.generateThumbnail(imagePath, options).catch(() => null);
+    const prefix = this.getSourceCachePrefix(sourcePath);
+    const cacheKey = `${prefix}${hash}_derived.webp`;
+    // Register before the first disk read. A clear between a miss and
+    // publication must not silently recreate a just-cleared entry.
+    const planning = this.beginCacheOperation(prefix);
+    try {
+      const cached = await this.readCachedBuffer(cacheKey);
+      if (!planning.valid || !await sourceMatches(sourcePath, revision) || !planning.valid) {
+        throw new Error('Preview generation returned no data');
+      }
+      if (cached) return cached;
+      // Gallery owns its foreground/background scheduling policy.
+      const generated = await this.getOrGenerate(cacheKey, generate, { path: sourcePath, revision }, planning);
+      if (!generated) throw new Error('Preview generation returned no data');
+      return generated;
+    } finally { this.endCacheOperation(prefix, planning); }
   }
 
   private async getOrGenerate(
     cacheKey: string,
-    generate: () => Promise<Buffer | null>,
-    source?: { path: string; revision: string },
+    generate: (operation: ThumbnailOperation) => Promise<Buffer | null>,
+    source: { path: string; revision: string },
+    planning: ThumbnailOperation,
+    deferred = false,
   ): Promise<Buffer | null> {
-    while (this.cacheClearBarrier) await this.cacheClearBarrier;
+    let clearing;
+    while ((clearing = this.pendingClear(cacheKey))) await clearing;
+    // Another producer can publish between a disk miss and this turn.
+    // A late memory hit must still describe the requested source revision.
+    const published = this.memoryCache.get(cacheKey);
     const existing = this.pendingGenerations.get(cacheKey);
+    const choice = thumbnailCacheAction('generate', planning.valid, !!published, !!existing, deferred);
+    if (!choice) return null;
+    if (choice === 1) return await sourceMatches(source.path, source.revision) && planning.valid ? published : null;
+    if (choice === 4) {
+      for (const owner of this.cacheOperations.get(cacheKey) ?? []) this.slots.promote(owner);
+    }
     if (existing) return existing;
 
-    const operation = this.beginCacheOperation(cacheKey);
-    const nextPromise = Promise.resolve().then(generate).then(async buffer => {
-      if (buffer && source) {
-        try {
-          if (mediaFileRevision(await stat(source.path)) !== source.revision) return null;
-        } catch {
-          return null;
-        }
-      }
+    const operation = this.beginCacheOperation(cacheKey, deferred);
+    const nextPromise = Promise.resolve().then(() => operation.valid ? generate(operation) : null).then(async buffer => {
+      if (buffer && !await sourceMatches(source.path, source.revision)) return null;
       if (buffer) await this.publishCacheBuffer(cacheKey, buffer, operation);
       return buffer;
     }).finally(() => {
@@ -452,614 +299,192 @@ export class ThumbnailService {
     return nextPromise;
   }
 
-  private async withGenerationSlot<T>(task: () => Promise<T>): Promise<T> {
-    await new Promise<void>((resolve) => {
-      const acquire = () => {
-        this.activeGenerationCount += 1;
-        resolve();
-      };
-      if (this.activeGenerationCount < MAX_GENERATION_CONCURRENCY) {
-        acquire();
-        return;
-      }
-      this.generationQueue.push(acquire);
-    });
-
-    try {
-      return await task();
-    } finally {
-      this.activeGenerationCount = Math.max(0, this.activeGenerationCount - 1);
-      const next = this.generationQueue.shift();
-      if (next) next();
-    }
+  private withGenerationSlot<T>(task: () => Promise<T>, operation: ThumbnailOperation) {
+    return this.slots.run(operation, task);
   }
 
   private scheduleCacheLimitEnforcement(): void {
     const now = Date.now();
-    if (this.cacheLimitEnforceInFlight) return;
-    if (now - this.lastCacheLimitEnforceAt < CACHE_LIMIT_ENFORCE_MIN_INTERVAL_MS) return;
+    if (!thumbnailStep(1, +!!this.cacheLimitEnforceInFlight, now - this.lastCacheLimitEnforceAt)) return;
 
-    this.cacheLimitEnforceInFlight = true;
     this.lastCacheLimitEnforceAt = now;
-    this.enforceCacheLimit()
-      .catch(() => undefined)
-      .finally(() => {
-        this.cacheLimitEnforceInFlight = false;
-      });
+    void this.enforceCacheLimit();
   }
 
-  /**
-   * Enforce cache size limit by removing oldest files
-   */
-  async enforceCacheLimit(): Promise<void> {
-    try {
-      const fileStats = await this.collectCacheFiles();
-      const totalSize = fileStats.reduce((total, file) => total + file.size, 0);
+  private async diskCache<T>(request: object): Promise<T> {
+    return runBlood<T>('thumbnail', { ...request, directory: this.cacheDir, limitBytes: MAX_CACHE_SIZE_BYTES },
+      { lane: this.cacheLane, timeoutMs: 120_000 });
+  }
 
-      // If under limit, nothing to do
-      if (totalSize <= MAX_CACHE_SIZE_BYTES) return;
+  private inventory(token?: string): Promise<DiskCacheStats> {
+    if (!token && this.cacheInventoryInFlight) return this.cacheInventoryInFlight;
+    const task = this.diskCache<DiskCacheStats>({ action: token ? 'scan' : 'stats', token });
+    this.cacheInventoryInFlight = task;
+    const clear = () => {
+      if (this.cacheInventoryInFlight === task) this.cacheInventoryInFlight = null;
+    };
+    void task.then(clear, clear);
+    return task;
+  }
 
-      // Sort by modification time, oldest first
-      fileStats.sort((a, b) => a.mtime - b.mtime);
-
-      // Remove oldest files until under limit
-      let bytesToFree = totalSize - MAX_CACHE_SIZE_BYTES;
-      let filesRemoved = 0;
-
-      for (const file of fileStats) {
-        if (bytesToFree <= 0) break;
-
-        try {
-          const removed = await this.queueCacheMutation(async () => {
-            const current = await lstat(file.path);
-            // A conversion may have replaced this filename since the inventory.
-            if (!current.isFile() || current.ino !== file.ino || current.size !== file.size
-              || current.mtimeMs !== file.mtime || current.ctimeMs !== file.ctime) return false;
-            await unlink(file.path);
-            return true;
-          });
-          if (!removed) continue;
-          bytesToFree -= file.size;
-          filesRemoved++;
-        } catch { }
-      }
-
-      if (filesRemoved > 0) {
-        console.log(`[ThumbnailService] Cache cleanup: removed ${filesRemoved} files to stay under 2GB limit`);
-      }
-    } catch (error) {
+  enforceCacheLimit(): Promise<void> {
+    if (this.cacheLimitEnforceInFlight) return this.cacheLimitEnforceInFlight;
+    const task = withThumbnailInventory(this.cacheLane, () => this.trimDiskCache()).catch(error => {
       console.error('[ThumbnailService] Failed to enforce cache limit:', error);
+    }).finally(() => {
+      this.cacheLimitEnforceInFlight = null;
+    });
+    this.cacheLimitEnforceInFlight = task;
+    return task;
+  }
+
+  private async trimDiskCache(): Promise<void> {
+    // Inventory and sorting run outside the publication queue. Blood retains
+    // file identities and rechecks each victim in a bounded mutation batch.
+    const token = randomUUID();
+    if ((await this.inventory(token)).sizeBytes <= MAX_CACHE_SIZE_BYTES) return;
+    let removed = 0;
+    while (true) {
+      const batch = await this.disk.mutate(() =>
+        this.diskCache<{ removed: number; more: boolean }>({ action: 'trim', token }));
+      removed += batch.removed;
+      this.cacheInventoryInFlight = null;
+      if (!batch.more) break;
     }
+    if (removed) console.log(`[ThumbnailService] Cache cleanup: removed ${removed} files to stay under 2GB limit`);
   }
 
   /**
    * Generate a thumbnail for an image
    */
-  async generateThumbnail(
+  generateThumbnail(
     imagePath: string,
-    options: {
-      size: ThumbnailSize;
-      quality?: number;
-      format?: ThumbnailFormat;
-      sidecar?: any;
-    } = { size: 'medium', quality: FULL_QUALITY, format: 'webp' }
+    options: ThumbnailOptions = { size: 'medium' },
+    observed?: string,
+    deferred = false,
   ): Promise<Buffer | null> {
-    const { size, format = 'webp', sidecar = null } = options;
-    const quality = this.normalizeQuality(options.quality);
-    const hasActiveSidecar = this.hasActiveSidecarAdjustments(sidecar);
+    return this.plannedPreview(imagePath, 'thumbnail', options, undefined, observed, deferred);
+  }
 
-    // Check if it's a video file - skip (handled separately)
-    const ext = extname(imagePath).toLowerCase();
-    if (VIDEO_EXTS.includes(ext)) {
-      return this.generateVideoThumbnail(imagePath, options);
+  generateGridPreview(
+    imagePath: string,
+    options: { maxLongSide?: number; quality?: number; format?: ThumbnailFormat } = {},
+    observed?: string,
+  ): Promise<Buffer | null> {
+    return this.plannedPreview(imagePath, 'grid', options, undefined, observed);
+  }
+
+  generateOriginalWebpPreview(imagePath: string, options: { quality?: number } = {}, observed?: string): Promise<Buffer | null> {
+    return this.plannedPreview(imagePath, 'viewer', options, undefined, observed);
+  }
+
+  private async renderPreview(path: string, recipe: PreviewRecipe): Promise<Buffer | null> {
+    const { renderer, clip, width, format, quality, edits } = recipe;
+    if (renderer === 'preview') {
+      return clip && runFfmpegPreview(clip.args, { timeoutMs: clip.timeoutMs, maxBytes: clip.maxBytes });
     }
-
-    let stats: ReturnType<typeof statSync>;
-    try {
-      stats = statSync(imagePath);
-    } catch {
-      return null;
+    if (renderer === 'frame') return extractVideoFrame(path, width, 'contain', { format, quality });
+    if (renderer === 'bun') {
+      const result = await this.generateBunImageThumbnail(path, width, format, quality);
+      if (result) return result;
     }
-
-    const revision = `${mediaFileRevision(stats)}-${this.getSidecarHash(sidecar)}`;
-    const cacheKey = this.getCacheKey(imagePath, size, format, revision, quality);
-    const cachePath = this.getCachePath(cacheKey);
-
-    // Check cache first
-    const cached = await this.readCachedBuffer(cacheKey, cachePath);
-    if (cached) {
-      return cached;
-    }
-
-    return this.getOrGenerate(cacheKey, () => this.withGenerationSlot(async () => {
-      const targetWidth = SIZES[size];
-      let thumbnail: Buffer;
-
-      if (!hasActiveSidecar) {
-        const bunThumbnail = await this.generateBunImageThumbnail(imagePath, targetWidth, format, quality);
-        if (bunThumbnail) {
-          return bunThumbnail;
+    const sharp = await this.getSharp();
+    if (!sharp) return null;
+    let pipeline = sharp(path);
+    for (const task of recipe.sharpTasks) {
+      switch (task) {
+        case 'rotate': pipeline = pipeline.rotate(); break;
+        case 'modulate': {
+          // Preserve the codec host's exact power and clamp rounding.
+          const brightness = Math.min(4, Math.max(0.2, Math.pow(2, edits!.exponent)));
+          pipeline = pipeline.modulate({ brightness, saturation: edits!.saturation });
+          break;
         }
+        case 'linear': pipeline = pipeline.linear(edits!.slope, edits!.intercept); break;
+        case 'recombine':
+          pipeline = pipeline.recomb([[edits!.red, 0, 0], [0, edits!.green, 0], [0, 0, edits!.blue]]);
+          break;
+        case 'sharpen': pipeline = pipeline.sharpen({ sigma: edits!.sigma }); break;
+        case 'resize':
+          pipeline = pipeline.resize(width, width, { fit: 'inside', withoutEnlargement: true, fastShrinkOnLoad: true });
+          break;
+        case 'png': pipeline = sharp(await pipeline.png().toBuffer()); break;
+        case 'effects': {
+          const { data, info } = await pipeline.png().toBuffer({ resolveWithObject: true });
+          pipeline = sharp(await this.applySupportedEffectsToBuffer(sharp, data, recipe.layers, info));
+          break;
+        }
+        case 'jpeg': return pipeline.jpeg(recipe.jpeg!).toBuffer();
+        case 'webp': return pipeline.webp(recipe.webp!).toBuffer();
+        default: throw new Error('Unknown thumbnail codec task.');
       }
-
-      const sharp = await this.getSharp();
-      if (!sharp) {
-        return null; // Will fallback to original
-      }
-
-      if (!hasActiveSidecar) {
-        // Fast path for unedited assets: single resize+encode pass.
-        const fastPipeline = sharp(imagePath)
-          .rotate()
-          .resize(targetWidth, targetWidth, {
-            fit: 'inside',
-            withoutEnlargement: true,
-            fastShrinkOnLoad: true,
-          });
-
-        thumbnail = format === 'webp'
-          ? await fastPipeline
-              .webp({
-                quality,
-                nearLossless: false,
-                effort: 3,
-                alphaQuality: quality,
-              })
-              .toBuffer()
-          : await fastPipeline
-              .jpeg({
-                quality,
-                mozjpeg: true,
-                chromaSubsampling: '4:2:0',
-              })
-              .toBuffer();
-      } else {
-        let pipeline: any = sharp(imagePath).rotate(); // Auto-rotate based on EXIF
-        pipeline = this.applySidecarAdjustments(pipeline, sidecar);
-
-        let resizedBuffer = await pipeline
-          .resize(targetWidth, targetWidth, {
-            fit: 'inside',
-            withoutEnlargement: true,
-            fastShrinkOnLoad: true,
-          })
-          .png()
-          .toBuffer();
-
-        resizedBuffer = await this.applySupportedEffectsToBuffer(sharp, resizedBuffer, sidecar);
-
-        thumbnail = format === 'webp'
-          ? await sharp(resizedBuffer)
-              .webp({
-                quality,
-                nearLossless: true,
-                effort: 6,
-                alphaQuality: FULL_QUALITY
-              })
-              .toBuffer()
-          : await sharp(resizedBuffer)
-              .jpeg({
-                quality,
-                mozjpeg: true,
-                chromaSubsampling: '4:4:4'
-              })
-              .toBuffer();
-      }
-
-      return thumbnail;
-    }), { path: imagePath, revision: mediaFileRevision(stats) }).catch((error) => {
-      console.error(`[ThumbnailService] Failed to generate thumbnail for ${imagePath}:`, error);
-      return null;
-    });
+    }
+    throw new Error('Missing thumbnail encoder plan.');
   }
 
-  async generateGridPreview(
-    imagePath: string,
-    options: {
-      maxLongSide?: number;
-      quality?: number;
-      format?: 'webp' | 'jpeg';
-    } = {},
-  ): Promise<Buffer | null> {
-    const ext = extname(imagePath).toLowerCase();
-    if (VIDEO_EXTS.includes(ext) || ext === '.gif' || ext === '.svg') {
-      return null;
-    }
-
-    let stats: ReturnType<typeof statSync>;
-    try {
-      stats = statSync(imagePath);
-    } catch {
-      return null;
-    }
-
-    const maxLongSide = Number.isFinite(Number(options.maxLongSide))
-      ? Math.max(128, Math.min(2048, Math.round(Number(options.maxLongSide))))
-      : 512;
-    const format = options.format === 'jpeg' ? 'jpeg' : 'webp';
-    const quality = Number.isFinite(Number(options.quality))
-      ? Math.max(1, Math.min(100, Math.floor(Number(options.quality))))
-      : 90;
-    const revision = mediaFileRevision(stats);
-    const sourceHash = this.getSourceHash(imagePath);
-    const cacheKey = `${sourceHash}_${createHash('md5')
-      .update(`${CACHE_KEY_VERSION}|grid|${imagePath}|${revision}|${maxLongSide}|${quality}|${format}`)
-      .digest('hex')
-      .slice(0, 12)}_grid-${maxLongSide}.${format}`;
-    const cachePath = this.getCachePath(cacheKey);
-
-    const cached = await this.readCachedBuffer(cacheKey, cachePath);
-    if (cached) {
-      return cached;
-    }
-
-    const sharp = await this.getSharp();
-    if (!sharp) {
-      return null;
-    }
-
-    return this.getOrGenerate(cacheKey, () => this.withGenerationSlot(async () => {
-      const bunPreview = await this.generateBunImageThumbnail(imagePath, maxLongSide, format, quality);
-      if (bunPreview) {
-        return bunPreview;
-      }
-
-      const base = sharp(imagePath).rotate().resize(maxLongSide, maxLongSide, {
-        fit: 'inside',
-        withoutEnlargement: true,
-        fastShrinkOnLoad: true,
-      });
-
-      const preview = format === 'jpeg'
-        ? await base
-            .jpeg({
-              quality,
-              mozjpeg: true,
-              chromaSubsampling: '4:4:4',
-            })
-            .toBuffer()
-        : await base
-            .webp({
-              quality,
-              effort: 4,
-              nearLossless: false,
-              alphaQuality: quality,
-            })
-            .toBuffer();
-
-      return preview;
-    }), { path: imagePath, revision }).catch((error) => {
-      console.error(`[ThumbnailService] Failed to generate grid preview for ${imagePath}:`, error);
-      return null;
-    });
-  }
-
-  async generateOriginalWebpPreview(
-    imagePath: string,
-    options: {
-      quality?: number;
-    } = {},
-  ): Promise<Buffer | null> {
-    const ext = extname(imagePath).toLowerCase();
-    if (VIDEO_EXTS.includes(ext) || ext === '.gif' || ext === '.svg') {
-      return null;
-    }
-
-    let stats: ReturnType<typeof statSync>;
-    try {
-      stats = statSync(imagePath);
-    } catch {
-      return null;
-    }
-
-    const quality = Number.isFinite(Number(options.quality))
-      ? Math.max(1, Math.min(100, Math.floor(Number(options.quality))))
-      : 100;
-    const revision = mediaFileRevision(stats);
-    const sourceHash = this.getSourceHash(imagePath);
-    const cacheKey = `${sourceHash}_${createHash('md5')
-      .update(`${CACHE_KEY_VERSION}|viewer-webp|${imagePath}|${revision}|${quality}`)
-      .digest('hex')
-      .slice(0, 12)}_viewer-original-q${quality}.webp`;
-    const cachePath = this.getCachePath(cacheKey);
-
-    const cached = await this.readCachedBuffer(cacheKey, cachePath);
-    if (cached) {
-      return cached;
-    }
-
-    const sharp = await this.getSharp();
-    if (!sharp) {
-      return null;
-    }
-
-    return this.getOrGenerate(cacheKey, () => this.withGenerationSlot(async () => {
-      const preview = await sharp(imagePath)
-        .rotate()
-        .webp({
-          quality,
-          effort: 6,
-          lossless: quality >= 100,
-          nearLossless: quality < 100 && quality >= 96,
-          alphaQuality: quality,
-        })
-        .toBuffer();
-
-      return preview;
-    }), { path: imagePath, revision }).catch((error) => {
-      console.error(`[ThumbnailService] Failed to generate original WebP preview for ${imagePath}:`, error);
-      return null;
-    });
-  }
-
-  private applySidecarAdjustments(pipeline: any, sidecar: any): any {
-    if (!sidecar || typeof sidecar !== 'object') return pipeline;
-
-    const num = (value: any, fallback = 0): number => {
-      const n = Number(value);
-      return Number.isFinite(n) ? n : fallback;
-    };
-    const clamp = (value: number, min: number, max: number): number =>
-      Math.min(max, Math.max(min, value));
-
-    const exposure = num(sidecar.exposure, 0);
-    const contrast = num(sidecar.contrast, 0);
-    const saturation = num(sidecar.saturation, 0);
-    const vibrance = num(sidecar.vibrance, 0);
-    const temperature = num(sidecar.temperature, 0);
-    const tint = num(sidecar.tint, 0);
-    const sharpen = num(sidecar.sharpen, 0);
-
-    if (
-      Math.abs(exposure) > 0.001 ||
-      Math.abs(saturation) > 0.001 ||
-      Math.abs(vibrance) > 0.001
-    ) {
-      const brightness = clamp(Math.pow(2, exposure * 0.75), 0.2, 4.0);
-      const saturationMul = clamp(1 + (saturation + vibrance * 0.55) / 100, 0, 3.0);
-      pipeline = pipeline.modulate({ brightness, saturation: saturationMul });
-    }
-
-    if (Math.abs(contrast) > 0.001) {
-      const a = clamp(1 + contrast / 100, 0.2, 3.0);
-      const b = 128 * (1 - a);
-      pipeline = pipeline.linear(a, b);
-    }
-
-    if (Math.abs(temperature) > 0.001 || Math.abs(tint) > 0.001) {
-      const rGain = clamp(1 + temperature / 320 - tint / 620, 0.25, 2.0);
-      const gGain = clamp(1 + tint / 520, 0.25, 2.0);
-      const bGain = clamp(1 - temperature / 320 - tint / 620, 0.25, 2.0);
-      pipeline = pipeline.recomb([
-        [rGain, 0, 0],
-        [0, gGain, 0],
-        [0, 0, bGain],
-      ]);
-    }
-
-    if (sharpen > 0.001) {
-      const sigma = clamp(1 + sharpen / 55, 1, 4.5);
-      pipeline = pipeline.sharpen(sigma);
-    }
-
-    return pipeline;
-  }
-
-  private async applySupportedEffectsToBuffer(sharpLib: any, inputBuffer: Buffer, sidecar: any): Promise<Buffer> {
-    const layers = (sidecar?.effects?.enabled && Array.isArray(sidecar?.effects?.layers))
-      ? sidecar.effects.layers.filter((layer: any) => layer?.enabled !== false)
-      : [];
-    if (!layers.length) return inputBuffer;
-
-    const num = (value: any, fallback = 0): number => {
-      const n = Number(value);
-      return Number.isFinite(n) ? n : fallback;
-    };
-    const clamp = (value: number, min: number, max: number): number =>
-      Math.min(max, Math.max(min, value));
-    const blendFromLayer = (layer: any): 'over' | 'multiply' | 'screen' => {
-      if (layer?.blendMode === 'multiply') return 'multiply';
-      if (layer?.blendMode === 'screen') return 'screen';
-      return 'over';
-    };
-
+  private async applySupportedEffectsToBuffer(
+    sharpLib: any, inputBuffer: Buffer, layers: PreviewRecipe['layers'], { width, height }: { width: number; height: number },
+  ): Promise<Buffer> {
+    const plan = await planThumbnailEffects(width, height, layers);
     let current = sharpLib(inputBuffer);
-    const meta = await current.metadata();
-    const width = Math.max(1, meta.width || 1);
-    const height = Math.max(1, meta.height || 1);
 
-    for (const layer of layers) {
-      const kind = String(layer?.kind || '');
-      const opacity = clamp(num(layer?.opacity, 1), 0, 1);
-      const params = (layer?.params && typeof layer.params === 'object') ? layer.params : {};
-
-      if (kind === 'pixelate') {
-        const pxSize = clamp(Math.round(num(params.size, num(params.amount, 18))), 2, 120);
-        const pxW = Math.max(1, Math.round(width / pxSize));
-        const pxH = Math.max(1, Math.round(height / pxSize));
-        current = current
-          .resize(pxW, pxH, { fit: 'fill', kernel: 'nearest' })
-          .resize(width, height, { fit: 'fill', kernel: 'nearest' });
-        continue;
-      }
-
-      if (kind === 'vignette') {
-        const amount = clamp(num(params.amount, num(params.strength, 0.5)), 0, 1);
-        const softness = clamp(num(params.softness, 0.5), 0.05, 1);
-        const edgeOpacity = clamp(amount * opacity, 0, 1);
-        const innerStop = clamp(18 + (1 - softness) * 46, 10, 76);
-        const outerStop = clamp(innerStop + softness * 20, innerStop + 6, 98);
-        const vignetteSvg = `
-          <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
-            <defs>
-              <radialGradient id="v" cx="50%" cy="50%" r="70%">
-                <stop offset="${innerStop}%" stop-color="rgba(0,0,0,0)" />
-                <stop offset="${outerStop}%" stop-color="rgba(0,0,0,${(edgeOpacity * 0.72).toFixed(3)})" />
-                <stop offset="100%" stop-color="rgba(0,0,0,${edgeOpacity.toFixed(3)})" />
-              </radialGradient>
-            </defs>
-            <rect x="0" y="0" width="${width}" height="${height}" fill="url(#v)" />
-          </svg>
-        `;
-        current = current.composite([{ input: Buffer.from(vignetteSvg), blend: blendFromLayer(layer) }]);
-        continue;
-      }
-
-      if (kind === 'film_grain') {
-        const intensity = clamp(num(params.intensity, num(params.amount, 0.35)), 0, 1);
-        const alpha = clamp(opacity * intensity * 0.8, 0, 1);
-        if (alpha <= 0.001) continue;
-
-        const noise = Buffer.alloc(width * height * 4);
-        const spread = 80 * intensity;
-        const a = Math.round(alpha * 255);
-        for (let i = 0; i < noise.length; i += 4) {
-          const base = Math.round(clamp(128 + (Math.random() * 2 - 1) * spread, 0, 255));
-          noise[i] = base;
-          noise[i + 1] = base;
-          noise[i + 2] = base;
-          noise[i + 3] = a;
+    let worker: MediaPixels | undefined;
+    try {
+      for (const step of plan.steps) {
+        if (step.kind === 'pixelate') {
+          current = current
+            .resize(step.width, step.height, { fit: 'fill', kernel: 'nearest' })
+            .resize(width, height, { fit: 'fill', kernel: 'nearest' });
+        } else if (step.kind === 'vignette') {
+          current = current.composite([{ input: Buffer.from(step.svg), blend: step.blend }]);
+        } else if (step.kind === 'film_grain') {
+          worker ??= new MediaPixels();
+          const noise = await worker.grain(width, height, step.spread, step.alpha);
+          current = current.composite([{ input: noise, raw: { width, height, channels: 4 }, blend: step.blend }]);
         }
-        const noisePng = await sharpLib(noise, {
-          raw: { width, height, channels: 4 },
-        }).png().toBuffer();
-        current = current.composite([{ input: noisePng, blend: blendFromLayer(layer) }]);
       }
+    } finally {
+      await worker?.close();
     }
-
     return current.png().toBuffer();
   }
 
-  /**
-   * Generate an animated preview for a video (low fps, short duration)
-   * Returns a small webm/mp4 clip for hover previews
-   */
-  async generateVideoPreview(
+  generateVideoPreview(
     videoPath: string,
-    options: {
-      size?: ThumbnailSize;
-      duration?: number; // seconds
-      fps?: number;
-    } = {}
+    options: { size?: ThumbnailSize; duration?: number; fps?: number } = {},
+    observed?: string,
   ): Promise<Buffer | null> {
-    const { size = 'medium', duration = 4, fps = 8 } = options;
-    let stats: ReturnType<typeof statSync>;
-    try {
-      stats = statSync(videoPath);
-    } catch {
-      return null;
-    }
-    const revision = `preview-${mediaFileRevision(stats)}-d${duration}-f${fps}`;
-    const cacheKey = this.getCacheKey(videoPath, size, 'webp', revision, FULL_QUALITY).replace(/\.webp$/, '.webm');
-    const cachePath = this.getCachePath(cacheKey);
-
-    const cached = await this.readCachedBuffer(cacheKey, cachePath);
-    if (cached) return cached;
-
-    try {
-      return await this.getOrGenerate(cacheKey, () => this.withGenerationSlot(async () => {
-        const targetWidth = SIZES[size];
-        return runFfmpegPreview([
-          '-hide_banner', '-loglevel', 'error', '-nostdin',
-          '-threads', '1', '-i', videoPath, '-map', '0:v:0', '-t', String(duration),
-          '-filter_threads', '1', '-vf', `scale=${targetWidth}:${targetWidth}:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=${fps}`,
-          '-an', '-sn', '-dn', '-threads', '1', '-c:v', 'libvpx-vp9',
-          '-b:v', '200k', '-crf', '40', '-f', 'webm', 'pipe:1',
-        ], { timeoutMs: 30000, maxBytes: 16 * 1024 * 1024 });
-      }), { path: videoPath, revision: mediaFileRevision(stats) });
-    } catch (error) {
-      console.error(`[ThumbnailService] Failed to generate video preview for ${videoPath}:`, error);
-      return null;
-    }
+    return this.plannedPreview(videoPath, 'preview', options, undefined, observed);
   }
 
-  /**
-   * Generate a thumbnail for a video using ffmpeg
-   */
-  async generateVideoThumbnail(
+  generateVideoThumbnail(
     videoPath: string,
-    options: {
-      size: ThumbnailSize;
-      quality?: number;
-      format?: ThumbnailFormat
-    } = { size: 'medium', quality: FULL_QUALITY, format: 'webp' }
+    options: Omit<ThumbnailOptions, 'sidecar'> = { size: 'medium' },
   ): Promise<Buffer | null> {
-    const { size, format = 'webp' } = options;
-    const quality = this.normalizeQuality(options.quality);
-
-    let stats: ReturnType<typeof statSync>;
-    try {
-      stats = statSync(videoPath);
-    } catch {
-      return null;
-    }
-
-    const revision = mediaFileRevision(stats);
-    const cacheKey = this.getCacheKey(videoPath, size, format, revision, quality);
-    const cachePath = this.getCachePath(cacheKey);
-
-    const cached = await this.readCachedBuffer(cacheKey, cachePath);
-    if (cached) return cached;
-
-    try {
-      return await this.getOrGenerate(cacheKey, () => this.withGenerationSlot(() =>
-        extractVideoFrame(videoPath, SIZES[size], 'contain', { format, quality })), { path: videoPath, revision });
-    } catch (error) {
-      console.error(`[ThumbnailService] Failed to generate video thumbnail for ${videoPath}:`, error);
-      return null;
-    }
-  }
-
-  /**
-   * Precache thumbnails for all media files in a directory
-   * Runs in background, non-blocking
-   */
-  async precacheDirectory(
-    _dirPath: string,
-    _options: {
-      recursive?: boolean;
-      size?: ThumbnailSize;
-      concurrency?: number;
-      onProgress?: (completed: number, total: number, skipped: number) => void;
-    } = {}
-  ): Promise<{ total: number; generated: number; skipped: number; errors: number }> {
-    // Precaching disabled by request
-    return { total: 0, generated: 0, skipped: 0, errors: 0 };
-  }
-
-  /**
-   * Get precaching progress
-   */
-  getPrecacheProgress(): { isPrecaching: boolean; total: number; completed: number; skipped: number } {
-    return {
-      isPrecaching: this.isPrecaching,
-      ...this.precacheProgress,
-    };
+    return this.plannedPreview(videoPath, 'frame', options);
   }
 
   /**
    * Clear cache for a specific image or all cache
    */
   async clearCacheForPaths(imagePaths: string[]): Promise<void> {
-    const prefixes = Array.from(new Set(
+    const prefixes = new Set(
       imagePaths
         .map((imagePath) => String(imagePath || '').trim())
         .filter(Boolean)
         .map((imagePath) => this.getSourceCachePrefix(imagePath))
-    ));
-    if (prefixes.length === 0) return;
-
-    await this.clearMatchingCache(cacheKey => prefixes.some(prefix => cacheKey.startsWith(prefix)));
+    );
+    if (prefixes.size) await this.clearMatchingCache(prefixes);
   }
 
-  private clearMatchingCache(matchesPrefix: (cacheKey: string) => boolean): Promise<void> {
+  private clearMatchingCache(prefixes?: Set<string>): Promise<void> {
+    const matchesPrefix = (key: string) => !prefixes || prefixes.has(key.slice(0, 13));
     for (const [cacheKey, operations] of this.cacheOperations) {
-      if (matchesPrefix(cacheKey)) for (const operation of operations) operation.valid = false;
+      if (matchesPrefix(cacheKey)) for (const operation of operations) this.slots.cancel(operation);
     }
-    for (const [cacheKey, entry] of Array.from(this.memoryCache.entries())) {
-      if (!matchesPrefix(cacheKey)) continue;
-      this.memoryCache.delete(cacheKey);
-      this.memoryCacheSizeBytes = Math.max(0, this.memoryCacheSizeBytes - entry.size);
+    this.memoryCache.clear(prefixes ? matchesPrefix : undefined);
+    for (const key of this.pendingReads.keys()) {
+      if (matchesPrefix(key)) this.pendingReads.delete(key);
     }
     this.pendingGenerations.forEach((_promise, cacheKey) => {
       if (matchesPrefix(cacheKey)) {
@@ -1067,18 +492,24 @@ export class ThumbnailService {
       }
     });
 
-    const clearing = this.queueCacheMutation(async () => {
+    const clearing = this.disk.mutate(async () => {
       try {
-        const files = await readdir(this.cacheDir);
-        await Promise.all(
-          files
-            .filter((file) => matchesPrefix(file))
-            .map((file) => unlink(join(this.cacheDir, file)).catch(() => { }))
-        );
-      } catch { }
+        await this.diskCache<number>(prefixes
+          ? { action: 'clear-paths', prefixes: Array.from(prefixes) }
+          : { action: 'clear' });
+      } catch { /* Cache storage is optional. */ }
+      this.cacheInventoryInFlight = null;
     });
+    // Readers wait only for a relevant clear. The latest barrier also
+    // protects whole-cache stats across overlapping targeted clears.
+    if (prefixes) for (const key of prefixes) this.prefixClears.set(key, clearing);
+    else this.fullClear = clearing;
     this.cacheClearBarrier = clearing;
     void clearing.then(() => {
+      if (this.fullClear === clearing) this.fullClear = null;
+      if (prefixes) for (const key of prefixes) {
+        if (this.prefixClears.get(key) === clearing) this.prefixClears.delete(key);
+      }
       if (this.cacheClearBarrier === clearing) this.cacheClearBarrier = null;
     });
     return clearing;
@@ -1088,58 +519,19 @@ export class ThumbnailService {
     if (imagePath) {
       await this.clearCacheForPaths([imagePath]);
     } else {
-      await this.clearMatchingCache(() => true);
+      await this.clearMatchingCache();
     }
   }
 
-  private collectCacheFiles(): Promise<CacheFile[]> {
-    if (this.cacheInventoryInFlight) return this.cacheInventoryInFlight;
-    const inventory = (async () => {
-      const names = (await readdir(this.cacheDir)).filter(name => !name.endsWith('.tmp'));
-      const files: CacheFile[] = [];
-      for (let offset = 0; offset < names.length; offset += CACHE_INVENTORY_CONCURRENCY) {
-        await Promise.all(names.slice(offset, offset + CACHE_INVENTORY_CONCURRENCY).map(async name => {
-          const path = join(this.cacheDir, name);
-          try {
-            const stats = await lstat(path);
-            if (!stats.isFile()) return;
-            files.push({ path, name, size: stats.size, mtime: stats.mtimeMs, ctime: stats.ctimeMs, ino: stats.ino });
-          } catch { /* Cache entries can disappear during a scan. */ }
-        }));
-      }
-      return files;
-    })();
-    this.cacheInventoryInFlight = inventory;
-    const clear = () => {
-      if (this.cacheInventoryInFlight === inventory) this.cacheInventoryInFlight = null;
+  async getCacheStats(): Promise<DiskCacheStats & { memoryCount: number; memorySizeMB: number }> {
+    while (this.cacheClearBarrier) await this.cacheClearBarrier;
+    const stats = await this.inventory().catch(() => ({
+      count: 0, sizeBytes: 0, sizeMB: 0, maxSizeMB: 2048, percentUsed: 0,
+    }));
+    return {
+      ...stats,
+      memoryCount: this.memoryCache.size,
+      memorySizeMB: thumbnailStep(3, 0, this.memoryCache.sizeBytes),
     };
-    void inventory.then(clear, clear);
-    return inventory;
-  }
-
-  /**
-   * Get cache statistics
-   */
-  async getCacheStats(): Promise<{ count: number; sizeBytes: number; sizeMB: number; maxSizeMB: number; percentUsed: number; memoryCount: number; memorySizeMB: number }> {
-    try {
-      const files = await this.collectCacheFiles();
-      const totalSize = files.reduce((total, file) => total + file.size, 0);
-
-      const sizeMB = Math.round(totalSize / (1024 * 1024));
-      const maxSizeMB = Math.round(MAX_CACHE_SIZE_BYTES / (1024 * 1024));
-      const memorySizeMB = Math.round(this.memoryCacheSizeBytes / (1024 * 1024));
-
-      return {
-        count: files.length,
-        sizeBytes: totalSize,
-        sizeMB,
-        maxSizeMB,
-        percentUsed: Math.round((totalSize / MAX_CACHE_SIZE_BYTES) * 100),
-        memoryCount: this.memoryCache.size,
-        memorySizeMB,
-      };
-    } catch {
-      return { count: 0, sizeBytes: 0, sizeMB: 0, maxSizeMB: 2048, percentUsed: 0, memoryCount: 0, memorySizeMB: 0 };
-    }
   }
 }

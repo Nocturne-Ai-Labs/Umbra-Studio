@@ -1,0 +1,197 @@
+namespace umbra
+
+// Only fixed operation names travel on argv. User data stays on stdin.
+priv fn dispatch(action: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, Sql, FsInfo, PreferenceGuard } {
+    if action == "version" { return r#"{"protocol":1,"engine":"Blood"}"# }
+    if action == "comfy-queue" { return comfy_queue_command(input) }
+    if action == "download-plan" { return download_plan_command(input) }
+    if action == "thumbnail-plan" { return thumbnail_plan_command(input) }
+    if action == "gallery-plan" { return gallery_plan_command(input) }
+    if action == "video-topology" { return video_topology_command(input) }
+    if action == "workflow-bind" { return workflow_bind_command(input) }
+    if action == "search-page" { return search_page_command(input) }
+    if action == "snapshot-plan" { return snapshot_plan_command(input) }
+    if action == "live-order" { return live_order_command(input) }
+    if action == "lora-graph" { return lora_graph_command(input) }
+    if action == "official-session" { return official_session_command(input) }
+    if action == "live-edit" { return live_edit_command(input) }
+    if action == "trash-restore" { return trash_restore_command(input) }
+    if action == "checkpoint" { return checkpoint_command(input) }
+    if action == "pipeline-caps" { return pipeline_caps_command(input) }
+    if action == "launch-watch" { return launch_watch_command(input) }
+    if action == "tool-family" { return tool_family_command(input) }
+    if action == "card-rules" { return card_rules_command(input) }
+    if action == "canvas-project" { return canvas_project_command(input) }
+    if action == "h3-session" { return h3_session_command(input) }
+    if action == "model-media" { return model_media_command(input) }
+    if action == "review-store" { return review_store_command(input) }
+    if action == "review-project" { return review_project_command(input) }
+    if action == "remote-paths" { return remote_paths_command(input) }
+    if action == "gallery-page" { return gallery_page_command(input) }
+    if action == "rename-plan" { return rename_plan_command(input) }
+    if action == "sidecar-plan" { return sidecar_plan_command(input) }
+    if action == "setup-plan" { return setup_plan_command(input) }
+    if action == "helper-probe" { return helper_probe_command(input) }
+    if action == "background-probe" { return background_probe_command(input) }
+    if action == "graph-roles" { return graph_roles_command(input) }
+    if action == "official-graph" { return official_graph_command(input) }
+    if action == "dataset-zip" { return dataset_zip_command(input) }
+    if action == "trash-transaction" { return trash_transaction_command(input) }
+    if action == "tool-updates" { return tool_updates_command(input) }
+    if action == "dataset-folder" { return dataset_folder_command(input) }
+    if action == "review-routes" { return review_routes_command(input) }
+    if action == "fs-metadata" { return fs_metadata_command(input) }
+    if action == "media-transfer" { return media_transfer_command(input) }
+    if action == "upscale-submit" { return upscale_submit_command(input) }
+    if action == "trash-mutation" { return trash_mutation_command(input) }
+    if action == "model-reconcile" { return model_reconcile_command(input) }
+    if action == "review-stages" { return review_stages_command(input) }
+    if action == "trash-recovery" { return trash_recovery_command(input) }
+    if action == "fs-mutation" { return fs_mutation_command(input) }
+    if action == "canvas-uploads" { return canvas_uploads_command(input) }
+    if action == "trash-recycle" { return trash_recycle_command(input) }
+    if action == "anima-merge" { return anima_merge_command(input) }
+    if action == "inpaint-tools" { return inpaint_tools_command(input) }
+    if action == "civitai-catalog" { return civitai_catalog_command(input) }
+    if action == "fs-browse" { return fs_browse_command(input) }
+    if action == "caption-runtime" { return caption_runtime_command(input) }
+    if action == "pipeline-compile" { return pipeline_compile_command(input) }
+    if action == "review-flow" { return review_flow_command(input) }
+    if action == "model-files" { return model_files_command(input) }
+    if action == "output-metadata" { return output_metadata_command(input) }
+    if action == "fs-requests" { return fs_requests_command(input) }
+    if action == "tool-maintenance" { return tool_maintenance_command(input) }
+    if action == "static-file" { return static_file_command(input) }
+    if action == "character-cli" { return character_cli_command(input) }
+    if action == "support-models" { return support_models_command(input) }
+    if action == "inpaint-job" { return inpaint_job_command(input) }
+    if action == "upscale-staging" { return upscale_staging_command(input) }
+    if action == "upscale-service" { return upscale_service_command(input) }
+    if action == "gallery-probe" { return gallery_probe_command(input) }
+    if action == "gallery-seal" { return gallery_seal_command(input) }
+    if action == "transfer-batch" { return transfer_batch_command(input) }
+    if action == "saved-policy" { return saved_policy_command(input) }
+    if action == "dataset-selection" { return dataset_selection_command(input) }
+    if action == "tool-runtime" { return tool_runtime_command(input) }
+    if action == "thumbnail-policy" { return thumbnail_policy_command(input) }
+    if action == "video-workflow" { return video_workflow_command(input) }
+    if action == "image-tools" { return image_tools_command(input) }
+    if action == "trash-actions" { return trash_actions_command(input) }
+    if action == "character-collection" { return character_collection_command(input) }
+    if action == "forge-policy" { return forge_policy_command(input) }
+    if action == "corpus-policy" { return corpus_policy_command(input) }
+    if action == "character-profiles" { return character_profiles_command(input) }
+    if action == "setup-policy" { return setup_policy_command(input) }
+    if action == "model-artifacts" { return model_artifacts_command(input) }
+    if action == "caption-rules" { return caption_rules_command(input) }
+    if action == "ltx23-omniforge" { return ltx23_omniforge_command(input) }
+    if action == "h3-workflow" { return h3_workflow_command(input) }
+    if action == "migration-stage" { return migration_stage_command(input) }
+    if action == "canvas-document" { return canvas_document_command(input) }
+    if action == "dataset-move" { return dataset_move_command(input) }
+    if action == "extras-graph" { return extras_graph_command(input) }
+    if action == "pipeline-plan" { return pipeline_plan_command(input) }
+    if action == "queue-history" { return queue_history_command(input) }
+    if action == "inpaint-graph" { return inpaint_graph_command(input) }
+    if action == "inpaint-build" { return inpaint_build_command(input) }
+    if action == "transfer-state" { return transfer_state_command(input) }
+    if action == "service-history" { return service_history_command(input) }
+    if action == "inpaint-preflight" { return inpaint_preflight_command(input) }
+    if action == "system-stats" { return system_stats_command(input) }
+    if action == "corpus-meta" { return corpus_meta_command(input) }
+    if action == "editor" { return editor_command(input) }
+    if action == "model-store" { return model_store_command(input) }
+    if action == "model-index" { return model_index_command(input) }
+    if action == "model-header" { return model_header_command(input) }
+    if action == "workflow-files" { return workflow_files_command(input) }
+    if action == "card-session" { return card_session_command(input) }
+    if action == "card-storage" { return card_storage_command(input) }
+    if action == "media-activity" { return media_activity_command(input) }
+    if action == "archive" { return archive_command(input) }
+    if action == "manga" { return manga_command(input) }
+    if action == "video-projects" { return video_projects_command(input) }
+    if action == "discovery-stat" { return discovery_inspect(input) }
+    if action == "trash-storage" { return trash_storage_command(input) }
+    if action == "workspace-files" { return workspace_files_command(input) }
+    if action == "transfer-plan" { return transfer_plan_command(input) }
+    if action == "gallery-scan" { return gallery_scan_command(input) }
+    if action == "canvas-files" { return canvas_files_command(input) }
+    if action == "official-workflows" { return official_workflows_command(input) }
+    if action == "studio-projects" { return studio_projects_command(input) }
+    if action == "wildcard-files" { return wildcard_files_command(input) }
+    if action == "trash-inventory" { return trash_inventory_command(input) }
+    if action == "file-tasks" { return file_tasks_command(input) }
+    if action == "inpaint-ledger" { return inpaint_ledger_command(input) }
+    if action == "history" { return history_command(input) }
+    if action == "concept" { return concept_command(input) }
+    if action == "user-config" { return user_config_command(input) }
+    if action == "gallery" { return gallery_command(input) }
+    if action == "metadata" { return metadata_command(input) }
+    if action == "aitk" { return aitk_command(input) }
+    if action == "tool-probe" { return tool_probe_command(input) }
+    if action == "portable" { return portable_command(input) }
+    if action == "receipts" { return receipts_command(input) }
+    if action == "prompter-receipt" { return prompter_receipt_command(input) }
+    if action == "prompter-lists" { return prompt_list_command(input) }
+    if action == "filesystem" { return filesystem_command(input) }
+    if action == "wildcards" { return wildcards_command(input) }
+    if action == "saved-queue" { return saved_queue_command(input) }
+    if action == "resolution-plan" {
+        if (try std.json.decode<ResolutionRequest>(input)) is .Ok(request) {
+            return resolution_command(request)
+        }
+    }
+    if action == "preferences" || action == "read-preferences" || action == "restore-preference" {
+        if (try std.json.decode<PreferencesRequest>(input)) is .Ok(request) {
+            return preferences_command(action, request) ?? failure("io", "The Studio settings database is unavailable. Try again.")
+        }
+    }
+    if action == "prepare" {
+        if (try std.json.decode<CatalogRequest>(input)) is .Ok(request) {
+            return prepare_database(request.directory) ?? failure("io", "Could not prepare Studio storage. Check disk space and permissions.")
+        }
+    }
+    if action == "corpus" {
+        if (try std.json.decode<CorpusBatch>(input)) is .Ok(request) {
+            if request.action != "reset" { return failure("request", "Tag index pages require a prepared session.") }
+            return corpus_command(request) ?? failure("io", "Tag index update failed. The previous batch and cursor were retained.")
+        }
+    }
+    if action == "catalog" {
+        if (try std.json.decode<CatalogRequest>(input)) is .Ok(request) {
+            let rows = catalog(request.directory) ?? { return failure("io", "Unable to read this dataset folder.") }
+            return std.json.encode(rows)
+        }
+    }
+    if action == "caption" || action == "save-caption" {
+        if (try std.json.decode<CaptionRequest>(input)) is .Ok(request) {
+            return caption_command(request, action == "save-caption") ?? failure("io", "Could not access the dataset caption.")
+        }
+    }
+    failure("request", "Unknown operation or invalid payload.")
+}
+
+priv fn failure(code: str, message: str) -> str {
+    std.json.encode(Problem { code: code.clone(), error: message.clone() })
+}
+
+@derive(std.Json)
+priv struct Problem { code: str, error: str }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, Sql, FsInfo, PreferenceGuard } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "session" { return serve_requests(args[1])? }
+        if args.len() != 1 { return 2 }
+        if args[0] == "downloads" { return serve_downloads()? }
+        if args[0] == "manga-file" { return serve_manga_file()? }
+        if args[0] == "official-capture" { return serve_official_capture()? }
+        if args[0] == "corpus-query" { return serve_corpus_queries()? }
+        if args[0] == "media-pixels" { return serve_media_pixels()? }
+        let bytes = std.sys.Stdio.read_all_bytes(67108864)?
+        let request = bytes.to_str() ?? { return 2 }
+        let output = dispatch(args[0], request)
+        std.sys.Stdio.write_out(output)?
+        0
+    }
+}

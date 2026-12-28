@@ -1,10 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
-import type { DanbooruRelatedOptions, DanbooruRelatedResult } from './DanbooruRelatedQuery';
+import { corpusCatalog, corpusLocaleOrder, prepareRelatedQuery, type DanbooruRelatedOptions, type DanbooruRelatedResult } from './DanbooruRelatedQuery';
+import { generationRules } from './native/GenerationRules';
+
+const workerActions = { admit: 0, request: 1, pump: 2, cancel: 3, response: 4 } as const;
 
 type PendingQuery = {
   id: string;
-  encoded: string;
+  query: ReturnType<typeof prepareRelatedQuery>;
   resolve: (result: DanbooruRelatedResult) => void;
   reject: (error: unknown) => void;
   cleanup: () => void;
@@ -21,25 +24,31 @@ export class DanbooruRelatedWorkerService {
   constructor(private readonly options: {
     sourceRoot: string;
     databasePath: string;
-    workerScriptPath?: string;
     requestTimeoutMs?: number;
     maxQueued?: number;
   }) {}
 
+  private decision(action: keyof typeof workerActions, bytes = 0, aborted = false) {
+    return generationRules().corpusWorker(workerActions[action], +this.disposed, +aborted,
+      +!!this.stopping, +!!this.active, this.queue.length, this.options.maxQueued ?? 8, bytes);
+  }
+
   query(options: DanbooruRelatedOptions, signal?: AbortSignal): Promise<DanbooruRelatedResult> {
-    if (this.disposed) return Promise.reject(new Error('Corpus query service is closed.'));
-    if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
-    if (this.queue.length >= (this.options.maxQueued ?? 8)) {
+    const admission = this.decision('admit', 0, signal?.aborted);
+    if (admission === -1) return Promise.reject(new Error('Corpus query service is closed.'));
+    if (admission === -2) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    if (admission === -3) {
       return Promise.reject(Object.assign(new Error('Corpus suggestions are busy. Please retry shortly.'), { status: 429 }));
     }
     const id = String(++this.sequence);
-    const encoded = `${JSON.stringify({ id, options })}\n`;
-    if (Buffer.byteLength(encoded) > 128 * 1024) return Promise.reject(new Error('The corpus tag request is too large.'));
+    if (!this.decision('request', Buffer.byteLength(JSON.stringify({ id, options })))) return Promise.reject(new Error('The corpus tag request is too large.'));
     return new Promise((resolve, reject) => {
+      // Reject malformed input before arming a timeout that owns the request.
+      const query = prepareRelatedQuery(options);
       const aborted = () => this.cancel(request, new DOMException('Aborted', 'AbortError'));
       const timer = setTimeout(() => this.cancel(request, Object.assign(new Error('Corpus suggestions timed out. Try a narrower tag selection.'), { status: 504 })), this.options.requestTimeoutMs ?? 60_000);
       const request: PendingQuery = {
-        id, encoded, resolve, reject,
+        id, query, resolve, reject,
         cleanup: () => { clearTimeout(timer); signal?.removeEventListener('abort', aborted); },
       };
       signal?.addEventListener('abort', aborted, { once: true });
@@ -57,19 +66,16 @@ export class DanbooruRelatedWorkerService {
   }
 
   private cancel(request: PendingQuery, error: Error): void {
-    if (this.active === request) {
-      this.active = null;
-      request.cleanup();
-      request.reject(error);
-      // Synchronous SQLite cannot observe an IPC abort while scanning. Terminate only this read-only worker.
-      void this.stopWorker();
-    } else {
-      const index = this.queue.indexOf(request);
-      if (index < 0) return;
-      this.queue.splice(index, 1);
-      request.cleanup();
-      request.reject(error);
-    }
+    const index = this.queue.indexOf(request);
+    const action = generationRules().corpusWorker(workerActions.cancel, 0, 0, 0,
+      +(this.active === request), +(index >= 0), 0, 0);
+    if (!action) return;
+    if (action === 2) this.active = null;
+    else this.queue.splice(index, 1);
+    request.cleanup();
+    request.reject(error);
+    // SQLite cannot observe abort mid-scan. Retire only the reader that owns the request.
+    if (action === 2) void this.stopWorker();
   }
 
   private stopWorker(): Promise<void> {
@@ -94,17 +100,21 @@ export class DanbooruRelatedWorkerService {
 
   private ensureWorker(): ChildProcess {
     if (this.child) return this.child;
-    const child = spawn(process.execPath, [
-      this.options.workerScriptPath || join(this.options.sourceRoot, 'backend', 'DanbooruRelatedWorkerProcess.ts'),
-      this.options.databasePath,
-    ], { cwd: this.options.sourceRoot, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const { sourceRoot } = this.options;
+    const core = join(sourceRoot, 'native', 'bin', process.platform === 'win32' ? 'umbra-core.exe' : 'umbra-core');
+    const child = spawn(core, ['corpus-query'],
+      { cwd: sourceRoot, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    return this.attachWorker(child);
+  }
+
+  private attachWorker(child: ChildProcess): ChildProcess {
     this.child = child;
     let buffer = '';
     child.stdout!.setEncoding('utf8');
     child.stdout!.on('data', (chunk: string) => {
       if (child !== this.child) return;
       buffer += chunk;
-      if (Buffer.byteLength(buffer) > 2 * 1024 * 1024) { this.failed(child, new Error('Corpus worker response exceeded its size limit.')); return; }
+      if (!this.decision('response', Buffer.byteLength(buffer))) { this.failed(child, new Error('Corpus worker response exceeded its size limit.')); return; }
       let index: number;
       while ((index = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, index);
@@ -113,10 +123,17 @@ export class DanbooruRelatedWorkerService {
         try {
           const response = JSON.parse(line);
           const request = this.active;
-          if (!request || response.id !== request.id) throw new Error('Corpus worker response did not match the active query.');
+          const reply = generationRules().corpusReply(+(response.id === request?.id), +Array.isArray(response.locale),
+            +(response.ok === true), +Array.isArray(response.result?.suggestions));
+          if (!request || reply < 0) throw new Error('Corpus worker response did not match the active query.');
+          if (reply === 1) {
+            const order = corpusLocaleOrder(response.locale);
+            child.stdin!.write(JSON.stringify({ order }) + '\n', error => { if (error) this.failed(child, error); });
+            continue;
+          }
           this.active = null;
           request.cleanup();
-          if (response.ok === true && Array.isArray(response.result?.suggestions)) request.resolve(response.result);
+          if (reply === 2) request.resolve({ ...response.result, tags: request.query.tags });
           else request.reject(new Error(String(response.error || 'Corpus query failed.')));
           this.pump();
         } catch (error) { this.failed(child, error instanceof Error ? error : new Error('Invalid corpus worker response.')); return; }
@@ -125,17 +142,21 @@ export class DanbooruRelatedWorkerService {
     child.stderr!.on('data', () => { /* Drain diagnostics without leaking request contents into app logs. */ });
     child.on('error', error => this.failed(child, error));
     child.stdin!.on('error', error => this.failed(child, error));
+    child.stdout!.on('error', error => this.failed(child, error));
+    child.stderr!.on('error', error => this.failed(child, error));
     child.on('exit', (code, signal) => this.failed(child, new Error(`Corpus query worker exited (${signal || code}). Retry the query.`)));
     return child;
   }
 
   private pump(): void {
-    if (this.disposed || this.stopping || this.active || !this.queue.length) return;
+    if (!this.decision('pump')) return;
     const request = this.queue.shift()!;
     this.active = request;
     try {
+      const catalog = this.child ? undefined : corpusCatalog();
       const child = this.ensureWorker();
-      child.stdin!.write(request.encoded, error => { if (error) this.failed(child, error); });
+      const payload = { id: request.id, ...request.query, databasePath: this.options.databasePath, catalog };
+      child.stdin!.write(JSON.stringify(payload) + '\n', error => { if (error) this.failed(child, error); });
     } catch (error) {
       this.active = null;
       request.cleanup();

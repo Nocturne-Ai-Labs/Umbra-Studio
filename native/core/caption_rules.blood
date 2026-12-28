@@ -1,0 +1,499 @@
+namespace umbra
+
+// The host authorizes folders and invokes the models. Supplying only a mode
+// and synthetic model output suffices to run these decisions without either.
+@derive(std.Json)
+priv struct CaptionInput {
+    existing: str = ""
+    result: std.json.Value = .Null
+    natural: str = ""
+    folds: Vec<DatasetFold> = []
+    categories: Vec<i64> = []
+    sourceError: str = ""
+    tagError: str = ""
+    resultError: str = ""
+    missingResult: bool = false
+    naturalError: str = ""
+}
+
+@derive(std.Json)
+priv struct CaptionPolicy {
+    action: str
+    settings: std.json.Value = .Null
+    options: Option<ConceptSettings> = .None
+    result: std.json.Value = .Null
+    existing: str = ""
+    images: Vec<CaptionInput> = []
+    batchError: str = ""
+    directory: str = ""
+    names: Vec<str> = []
+    prefix: str = ""
+    imageFirst: bool = false
+    writes: Vec<CaptionWrite> = []
+    method: str = ""
+    explicit: bool = false
+    active: u64 = 0
+    owner: str = ""
+    workspace: str = ""
+    workspaceOwner: str = ""
+    work: Vec<AutoCaptionRow> = []
+}
+
+@derive(std.Json)
+priv struct PlannedCaption {
+    caption: str = ""
+    tagCount: u64 = 0
+    lookup: Vec<str> = []
+    categoryIds: Vec<i64> = []
+    lower: Vec<str> = []
+}
+
+priv struct CaptionParts {
+    items: Vec<str> = []
+    seen: Set<str> = Set.new()
+    folds: Map<str, str> = Map.new()
+    lower: Vec<str> = []
+}
+
+priv fn caption_key(text: str, mut parts: CaptionParts) -> str {
+    dataset_special(text, parts.folds, mut parts.lower)
+    dataset_lower(text, parts.folds)
+}
+
+priv fn caption_add(raw: str, mut parts: CaptionParts) {
+    let tag = csv_trim(raw.clone())
+    if tag.is_empty() { return }
+    let key = caption_key(tag, mut parts)
+    if parts.seen.contains(key) { return }
+    parts.seen.insert(move key)
+    parts.items.push(move tag)
+}
+
+// In underscore mode existing underscores are literal, while in space mode
+// they join the same whitespace run as JS \s (including BOM, excluding NEL).
+priv fn caption_normalize(text: str, spaces: bool, replace: bool = true) -> str {
+    let value = ""
+    let pending = false
+    for c in text.chars() {
+        if csv_space(c) || (replace && spaces && c == 95) { pending = true; continue }
+        if pending && !value.is_empty() { value.push(if spaces { " " } else { "_" }) }
+        pending = false
+        value.push_char(c)
+    }
+    move value
+}
+
+priv fn caption_list(text: str, spaces: bool) -> Vec<str> {
+    let items = Vec.new<str>()
+    let commas = text.contains(",")
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        let split = i == text.len()
+        let next = i + 1
+        if i < text.len() {
+            let ch = std.text.decode_char(text, i)
+            split = if commas { ch.c == 44 } else { csv_space(ch.c) }
+            next = i + ch.len
+        }
+        if split {
+            let item = caption_normalize(text[start..i], spaces)
+            if !item.is_empty() { items.push(move item) }
+            start = next
+        }
+        i = next
+    }
+    move items
+}
+
+priv fn caption_paragraphs(value: str) -> Vec<str> {
+    // Split on two or more newlines separated only by whitespace, retaining
+    // original line endings inside each paragraph.
+    let paragraphs = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let ch = std.text.decode_char(value, i)
+        if ch.c != 10 { i += ch.len; continue }
+        let peek = i + 1
+        let blank = false
+        while peek < value.len() {
+            let next = std.text.decode_char(value, peek)
+            if !csv_space(next.c) { break }
+            if next.c == 10 { blank = true }
+            peek += next.len
+        }
+        if blank {
+            let part = csv_trim(value[start..i].clone())
+            if !part.is_empty() { paragraphs.push(move part) }
+            start = peek
+        }
+        i = peek
+    }
+    let last = csv_trim(value[start..value.len()].clone())
+    if !last.is_empty() { paragraphs.push(move last) }
+    move paragraphs
+}
+
+priv fn caption_is_tags(text: str) -> bool {
+    for suffix in [".", "!", "?", "。", "！", "？"] { if text.ends_with(suffix) { return false } }
+    if text.contains(",") { return true }
+    for c in text.chars() {
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+            || c == 95 || c == 58 || c == 40 || c == 41 || c == 45 { continue }
+        return false
+    }
+    !text.is_empty()
+}
+
+priv fn caption_replace(previous: str, incoming: str, natural: bool) -> str {
+    let parts = caption_paragraphs(previous)
+    if parts.is_empty() { return incoming.clone() }
+    let has_tags = caption_is_tags(parts[0])
+    let output = Vec.new<str>()
+    if natural && has_tags { output.push(parts[0].clone()) }
+    output.push(incoming.clone())
+    if !natural {
+        for i in 0..parts.len() {
+            if i != 0 || !has_tags { output.push(parts[i].clone()) }
+        }
+    }
+    std.text.join(output, "\n\n")
+}
+
+priv fn caption_finish(plan: PlannedCaption) -> str {
+    if plan.caption.len() > CAPTION_LIMIT { return failure("large", "Dataset caption exceeds the 1 MiB limit.") }
+    std.json.encode(plan)
+}
+
+priv fn caption_recover(req: CaptionPolicy) -> str {
+    let parts = caption_paragraphs(req.existing)
+    for key in ["tags", "natural"] {
+        let .Some(rows) = req.result.get_view(key) else { continue }
+        if !rows.is_array() { continue }
+        let i = rows.len()
+        while i > 0 {
+            i -= 1
+            let row = rows.at(i) ?? { continue }
+            if !concept_value(row, "error").is_empty() { continue }
+            let text = csv_trim(concept_value(row, "text"))
+            if text.is_empty() { continue }
+            let duplicate = req.existing.contains(text)
+            for prior in parts { if prior == text { duplicate = true; break } }
+            if !duplicate { parts.push(move text) }
+            break
+        }
+    }
+    caption_finish(PlannedCaption { caption: std.text.join(parts, "\n\n") })
+}
+
+priv fn caption_segment(text: str) -> str {
+    let value = caption_normalize(text, true, false)
+    let start: u64 = 0
+    let end = value.len()
+    while start < end && value.byte(start) == 44 { start += 1 }
+    while end > start && value.byte(end - 1) == 44 { end -= 1 }
+    csv_trim(value[start..end].clone())
+}
+
+priv fn caption_description(req: CaptionInput, settings: ConceptSettings, mut parts: CaptionParts) -> u64 {
+    let count = parts.items.len()
+    let prefix = std.text.join(parts.items, ", ")
+    let remaining = req.existing.clone()
+    if settings.preserveExisting {
+        let start: u64 = 0
+        for segment in req.existing.split(",") {
+            let text = csv_trim(segment.clone())
+            let key = caption_key(text, mut parts)
+            if !parts.seen.contains(key) { break }
+            start += segment.len() + 1
+        }
+        remaining = if start >= req.existing.len() { "" } else { req.existing[start..req.existing.len()].clone() }
+    }
+    parts.items = []
+    parts.seen = Set.new()
+    caption_add(caption_segment(prefix), mut parts)
+    caption_add(caption_segment(if settings.preserveExisting { remaining } else { req.natural }), mut parts)
+    if settings.preserveExisting { count } else { count + 1 }
+}
+
+priv fn caption_enabled(settings: ConceptSettings, kind: str) -> bool {
+    if kind == "general" { return settings.includeGeneralTags }
+    if kind == "style" { return settings.includeStyleTags }
+    if kind == "character" { return settings.includeCharacterTags }
+    if kind == "artist" { return settings.includeArtistTags }
+    if kind == "copyright" { return settings.includeCopyrightTags }
+    if kind == "meta" { return settings.includeMetaTags }
+    settings.includeRatingTags
+}
+
+priv fn caption_allowed(settings: ConceptSettings, category: i64) -> bool {
+    if category == 0 { return settings.includeGeneralTags }
+    if category == 1 { return settings.includeArtistTags }
+    if category == 3 { return settings.includeCopyrightTags }
+    if category == 4 { return settings.includeCharacterTags }
+    if category == 5 { return settings.includeMetaTags }
+    if category == 9 { return settings.includeRatingTags }
+    settings.includeGeneralTags && settings.includeArtistTags && settings.includeCopyrightTags
+        && settings.includeCharacterTags && settings.includeMetaTags && settings.includeRatingTags
+}
+
+priv fn caption_tag_value(item: std.json.Value) -> str {
+    if item.is_null() { return "" }
+    if item.is_object() { return "[object Object]" }
+    item.as_str() ?? std.json.encode(item)
+}
+
+priv fn caption_collect(req: CaptionInput, settings: ConceptSettings, mut parts: CaptionParts) -> Vec<str> {
+    let spaces = settings.replaceUnderscoresWithSpaces
+    let categorized = false
+    let any = false
+    for kind in ["character", "general", "style", "copyright", "artist", "meta", "rating"] {
+        let include = caption_enabled(settings, kind)
+        if include { any = true }
+        let .Some(entries) = req.result.get_view(kind) else { continue }
+        categorized = true
+        if !include { continue }
+        if kind == "rating" {
+            if entries is .Object { keys, values: _ } {
+                for i in 0..keys.len() { caption_add(caption_normalize(keys.get(i), spaces), mut parts) }
+            } else if entries.is_array() {
+                for i in 0..entries.len() { caption_add("$i", mut parts) }
+            }
+        } else if entries.is_array() {
+            for i in 0..entries.len() {
+                let entry = entries.at(i) ?? { continue }
+                let value = if entry.is_object() { caption_tag_value(entry.get("tag") ?? .Null) } else { entry.as_str() ?? "" }
+                caption_add(caption_normalize(value, spaces), mut parts)
+            }
+        }
+    }
+    let tags = Vec.new<str>()
+    if categorized || !any { return move tags }
+    let booru = req.result.get("booruTags") ?? .Null
+    if booru.is_array() {
+        for i in 0..booru.len() {
+            let item = booru.at(i) ?? { continue }
+            let tag = caption_normalize(caption_tag_value(item), spaces)
+            if !tag.is_empty() { tags.push(move tag) }
+        }
+    } else { tags = caption_list(concept_value(req.result, "booruTagString"), spaces) }
+    if tags.len() != req.categories.len() { return move tags }
+    for i in 0..tags.len() {
+        if caption_allowed(settings, req.categories[i]) { caption_add(tags[i], mut parts) }
+    }
+    []
+}
+
+priv fn caption_compose(req: CaptionInput, settings: ConceptSettings) -> str {
+    let parts = CaptionParts {}
+    for fold in req.folds { parts.folds.insert(fold.text.clone(), fold.lower.clone()) }
+    for source in [settings.triggerTags.clone(), settings.prependTags.clone()] {
+        for tag in caption_list(source, settings.replaceUnderscoresWithSpaces) { caption_add(tag, mut parts) }
+    }
+    let natural = settings.captionMode == "natural"
+    let count: u64 = 0
+    if natural {
+        if !settings.preserveExisting && csv_trim(req.natural.clone()).is_empty() {
+            return failure("request", "Natural caption result was missing")
+        }
+        count = caption_description(req, settings, mut parts)
+    } else {
+        if settings.preserveExisting {
+            for tag in req.existing.split(",") { caption_add(tag, mut parts) }
+        } else {
+            let lookup = caption_collect(req, settings, mut parts)
+            if !lookup.is_empty() {
+                return std.json.encode(PlannedCaption { lookup: move lookup, categoryIds: [0, 1, 3, 4, 5, 9], lower: move parts.lower })
+            }
+        }
+        count = parts.items.len()
+    }
+    if !parts.lower.is_empty() { return std.json.encode(PlannedCaption { lower: move parts.lower }) }
+    let text = std.text.join(parts.items, ", ")
+    if !settings.preserveExisting {
+        if text.is_empty() { return failure("request", "No usable caption text was produced. Review the model output and caption filters before retrying.") }
+        text = caption_replace(req.existing, text, natural)
+    }
+    caption_finish(PlannedCaption { caption: move text, tagCount: count })
+}
+// Flat datasets prefer the image-specific gallery-dl sidecar. A regular
+// but oversized/unreadable file counts as present, then the other leaf is tried.
+@derive(std.Json)
+priv struct CaptionSidecars {
+    caption: bool = false
+    captionText: str = ""
+    hasMetadata: bool = false
+    tags: Vec<std.json.Value> = []
+}
+
+priv struct SidecarTags {
+    seen: Set<str> = Set.new()
+    items: Vec<std.json.Value> = []
+}
+
+priv fn sidecar_tag(item: std.json.Value, mut tags: SidecarTags) {
+    if !item.is_object() && !item.is_array() {
+        let key = std.json.encode(item)
+        if tags.seen.contains(key) { return }
+        tags.seen.insert(move key)
+    }
+    tags.items.push(item.clone())
+}
+
+// Stop at 50 distinct entries. Do not materialize every token of a large
+// gallery-dl record just to return a short preview.
+priv fn caption_meta_words(text: str, mode: str, mut tags: SidecarTags) {
+    if tags.items.len() >= 50 { return }
+    let value = ""
+    for c in text.chars() {
+        let split = if mode == "caption" { c == 44 }
+            else if mode == "generic" { c == 44 || csv_space(c) } else { c == 32 }
+        if !split { value.push_char(c); continue }
+        if mode == "caption" { value = csv_trim(move value) }
+        if mode == "category" || !value.is_empty() { sidecar_tag(.Str { value: move value }, mut tags) }
+        if tags.items.len() >= 50 { return }
+        value = ""
+    }
+    if mode == "caption" { value = csv_trim(move value) }
+    if mode == "category" || !value.is_empty() { sidecar_tag(.Str { value: move value }, mut tags) }
+}
+
+priv fn caption_meta(meta: std.json.Value, mut tags: SidecarTags) -> bool {
+    let combined = concept_value(meta, "tag_string")
+    if !combined.is_empty() { caption_meta_words(combined, "combined", mut tags); return true }
+    for key in ["tag_string_general", "tag_string_character", "tag_string_copyright", "tag_string_artist"] {
+        let value = concept_value(meta, key)
+        if !value.is_empty() { caption_meta_words(value, "category", mut tags) }
+    }
+    let generic = meta.get("tags") ?? .Null
+    if generic.is_array() {
+        for i in 0..generic.len() {
+            if tags.items.len() >= 50 { break }
+            sidecar_tag(generic.at(i) ?? .Null, mut tags)
+        }
+    } else if generic.as_str() is .Some(text) { caption_meta_words(text, "generic", mut tags) }
+    !tags.items.is_empty()
+}
+
+priv fn caption_sidecar(directory: str, name: str) -> CaptionSidecars needs { std.sys.Fs } {
+    let row = CaptionSidecars {}
+    let .Some(stem) = image_stem(name) else { return move row }
+    for leaf in ["$name.txt", "$stem.txt"] {
+        let path = std.path.join(directory, leaf)
+        let stat = std.sys.Fs.lstat(path) ?? { continue }
+        if stat.kind != .File { continue }
+        row.caption = true
+        let .Some(text) = read_caption_file(path) else { continue }
+        row.captionText = csv_trim(move text)
+        break
+    }
+    let tags = SidecarTags {}
+    for leaf in ["$name.json", "$stem.json"] {
+        let path = std.path.join(directory, leaf)
+        let stat = std.sys.Fs.lstat(path) ?? { continue }
+        if stat.kind != .File { continue }
+        row.hasMetadata = true
+        let .Some(raw) = read_caption_file(path) else { continue }
+        let meta = std.json.decode<std.json.Value>(raw) ?? { continue }
+        if caption_meta(meta, mut tags) { break }
+    }
+    if tags.items.is_empty() { caption_meta_words(row.captionText, "caption", mut tags) }
+    row.tags = move tags.items
+    move row
+}
+
+@derive(std.Json)
+priv struct CaptionWrite { filename: str, expected: str, caption: str }
+
+@derive(std.Json)
+priv struct CaptionIssue { filename: str, error: str }
+
+priv fn caption_files(req: CaptionPolicy) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes: u64 = 0
+    if req.action == "sidecars" {
+        let items = Vec.new<CaptionSidecars>()
+        for name in req.names {
+            let item = caption_sidecar(req.directory, name)
+            bytes += item.captionText.len() + std.json.encode(item.tags).len()
+            if bytes > 8 * CAPTION_LIMIT { return failure("large", "Read fewer captions at once.") }
+            items.push(move item)
+        }
+        return std.json.encode(items)
+    }
+    let files = index_folder(req.directory)?
+    if req.action == "snapshot" {
+        let rows = Vec.new<CatalogRow>()
+        for name in req.names {
+            let .Some(stem) = image_stem(name) else { continue }
+            if inspect_image(req.directory, name, stem, files, req.imageFirst)? is .Some(row) {
+                bytes += row.caption.len()
+                if bytes > 8 * CAPTION_LIMIT { return failure("large", "Read fewer captions at once.") }
+                rows.push(move row)
+            }
+        }
+        return std.json.encode(rows)
+    }
+    // Keep the directory index local to this write chunk. caption_indexed
+    // rechecks the actual leaf, media identity and content under the lock.
+    let issues = Vec.new<CaptionIssue>()
+    for row in req.writes {
+        let .Some(stem) = image_stem(row.filename) else {
+            issues.push(CaptionIssue { filename: row.filename.clone(), error: "Invalid image filename." })
+            continue
+        }
+        let item = CaptionRequest { directory: req.directory.clone(), filename: row.filename.clone(), expected: row.expected.clone(),
+            caption: row.caption.clone(), imageFirst: req.imageFirst }
+        let problem = caption_write_issue(item, files, stem, "")
+        if !problem.is_empty() { issues.push(CaptionIssue { filename: row.filename.clone(), error: move problem }) }
+    }
+    std.json.encode(issues)
+}
+
+// Page assembly is read-only. Return an error in the affected slot rather
+// than discarding captions for unrelated images. Never publish a partial page.
+priv fn caption_plan_row(row: CaptionInput, settings: ConceptSettings, batch_error: str) -> str {
+    if !row.sourceError.is_empty() { return failure("request", row.sourceError) }
+    if !batch_error.is_empty() { return failure("request", batch_error) }
+    if !settings.preserveExisting && settings.captionMode == "tags" {
+        if !row.tagError.is_empty() { return failure("request", row.tagError) }
+        if row.missingResult { return failure("request", "Tagger returned no result for this image.") }
+        if !row.resultError.is_empty() { return failure("request", row.resultError) }
+    }
+    if !row.naturalError.is_empty() { return failure("request", row.naturalError) }
+    caption_compose(row, settings)
+}
+
+priv fn caption_plan_page(req: CaptionPolicy, settings: ConceptSettings) -> str {
+    if req.images.len() > 64 { return failure("large", "Plan fewer captions at once.") }
+    let plans: Vec<str> = []
+    let bytes = 0u64
+    for row in req.images {
+        let plan = caption_plan_row(row, settings, req.batchError)
+        bytes += plan.len()
+        if bytes > 16 * CAPTION_LIMIT && req.images.len() > 1 {
+            return failure("large", "Plan fewer captions at once.")
+        }
+        plans.push(move plan)
+    }
+    let body = std.text.join(plans, ",")
+    "[${body}]"
+}
+
+priv fn caption_rules_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<CaptionPolicy>(input) ?? { return failure("request", "Invalid caption rules request.") }
+    if req.action == "settings" {
+        let settings = concept_settings(req.settings, "")
+        settings.preserveExisting = !concept_flag(req.settings, "autoTag", true)
+        return std.json.encode(settings)
+    }
+    if req.action == "sidecars" || req.action == "snapshot" || req.action == "save" {
+        return caption_files(req) ?? failure("io", "Unable to read this dataset folder.")
+    }
+    if req.action.starts_with("autotag-") {
+        return autotag_command(req) ?? failure("io", "Could not access the dataset folder.")
+    }
+    if req.action == "recover" { return caption_recover(req) }
+    if req.action == "compose-page" && req.options is .Some(options) { return caption_plan_page(req, options) }
+    failure("request", "Unknown caption operation.")
+}

@@ -1,0 +1,139 @@
+namespace rules
+
+// The host applies the route's Unicode whitespace/case rules. Tokens are
+// deliberately case-sensitive here. Unknown sort names and "created" differ
+// when deciding whether the worker's timestamps or the index takes priority.
+@export("galleryToken")
+pub fn gallery_token(value: [u8]) -> u32 {
+    if token(value, "created") { return 1 }
+    if token(value, "modified") { return 2 }
+    if token(value, "name") { return 3 }
+    if token(value, "custom") { return 4 }
+    if token(value, "asc") { return 5 }
+    if token(value, "desc") { return 6 }
+    if token(value, "1") { return 7 }
+    if token(value, "true") { return 8 }
+    if token(value, "yes") { return 9 }
+    if token(value, "text") || token(value, "font") || token(value, "all") { return 10 }
+    if token(value, "image") { return 11 }
+    if token(value, "video") { return 12 }
+    if token(value, "gif") { return 13 }
+    if token(value, ".gif") { return 14 }
+    if token(value, ".mp4") || token(value, ".webm") || token(value, ".mov") ||
+        token(value, ".avi") || token(value, ".mkv") || token(value, ".m4v") { return 15 }
+    0
+}
+
+// 0 standalone list, 1 editor list, 2 filesystem worker, 3 standalone
+// search, 4 editor search, 5 suggestions, 6 folder metadata, 7 editor albums.
+@export("galleryFlags")
+pub fn gallery_flags(route: u32, sort: u32, direction: u32, force: u32, fast: u32, filter: u32,
+    recursive: u32, length: u32, cursor: f64) -> u32 {
+    let editor = route == 4
+    let flags = if sort >= 1 && sort <= 4 { sort } else if editor { 2 } else { 1 }
+    if (editor && direction != 5) || (!editor && direction == 6) { flags += 8 }
+    if force == 7 || (route == 1 && (force == 8 || force == 9)) { flags += 16 }
+    if route == 0 && fast == 7 && sort == 3 { flags += 32 }
+    if route == 1 && (filter == 10 || recursive == 8) { flags += 64 }
+    if length >= 2 || (route == 5 && length == 1) { flags += 128 }
+    if cursor > 0.0 || route == 2 { flags += 256 }
+    if sort == 3 && direction == 6 { flags += 512 }
+    flags
+}
+
+priv fn gallery_bounded(raw: f64, fallback: f64, lo: f64, hi: f64) -> f64 {
+    if raw != raw || raw == 0.0 { return fallback }
+    std.num.clamp(raw, lo, hi)
+}
+
+@export("galleryNumber")
+pub fn gallery_number(route: u32, field: u32, raw: f64) -> f64 {
+    if route == 7 {
+        // This endpoint uses parseInt. In particular zero clamps to one
+        // instead of selecting the default, and oversized integers saturate.
+        let limit = if raw != raw { 40.0 } else { std.num.clamp(raw, 1.0, 200.0) }
+        if field == 2 { return limit * 3.0 }
+        if field == 3 { return limit * 4.0 }
+        return limit
+    }
+    // Unbounded cursor and direct worker limit. They are clamped against
+    // the actual inventory only at the native window boundary.
+    if field == 0 || (field == 1 && route == 2) {
+        if raw > 0.0 { return std.f64.floor(raw) }
+        return 0.0
+    }
+    if field == 1 && route == 0 { return std.f64.floor(gallery_bounded(raw, 72.0, 1.0, 256.0)) }
+    if field == 1 && route == 1 { return std.f64.floor(gallery_bounded(raw, 0.0, 0.0, 1024.0)) }
+    if field == 1 && route == 5 { return std.f64.floor(gallery_bounded(raw, 18.0, 1.0, 40.0)) }
+    if field == 1 && route == 6 { return gallery_bounded(raw, 2000.0, 1.0, 5000.0) }
+    if field == 5 { return std.num.clamp(raw * (if route == 6 { 2.0 } else { 3.0 }), 64.0, 256.0) }
+    if field == 6 { return if route == 4 { std.f64.floor(raw * 0.5) } else { raw } }
+    if field == 7 { return if route == 3 { 64.0 } else { 16.0 } }
+    let n = if field == 1 { gallery_bounded(raw, 360.0, 1.0, 1200.0) }
+        else if field == 2 { gallery_bounded(raw, 120.0, 1.0, 600.0) }
+        else if field == 3 { gallery_bounded(raw, 1800.0, 1.0, 6000.0) }
+        else { gallery_bounded(raw, 1800.0, 300.0, 5000.0) }
+    if route == 4 { std.f64.floor(n) } else { n }
+}
+
+// SQL offsets count *all* rows. Always give the first page and its first
+// authorization batch a chance, including slow mounts. A short page ends
+// the lookup normally even when its final batch took us past the deadline.
+// size == 0 plans an authorization batch before probing. Otherwise a SQL
+// page was just consumed. Return the next offset, 0 for done or -1 for cap.
+@export("gallerySearchStep")
+pub fn gallery_search_step(offset: f64, elapsed: f64, budget: f64, count: f64, size: f64) -> f64 {
+    if count < size || count <= 0.0 { return 0.0 }
+    if (size > 0.0 || offset > 0.0) && elapsed >= budget { return -1.0 }
+    offset + count
+}
+
+@export("galleryOverlay")
+pub fn gallery_overlay(sort: u32, indexed: u32, kind: u32, extension: u32) -> u32 {
+    if indexed != 0 {
+        if sort == 1 || sort == 2 { return 8 }
+        if sort == 4 { return 16 }
+        return 0
+    }
+    // Explicit image wins even on a GIF. The worker intentionally exposes
+    // GIFs as images while the Gallery database distinguishes both.
+    if kind == 11 { return 1 }
+    if kind == 12 || (kind != 13 && extension == 15) { return 2 }
+    if kind == 13 || extension == 14 { return 3 }
+    1
+}
+
+@export("galleryField")
+pub fn gallery_field(kind: u32, value: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(value) { return fallback }
+    if kind == 1 { return value }
+    if value > 0.0 { std.f64.floor(value) } else { fallback }
+}
+
+@export("gallerySortValue")
+pub fn gallery_sort_value(sort: u32, created: f64, modified: f64, custom: f64) -> f64 {
+    let value = if sort == 3 { 0.0 } else if sort == 4 { custom }
+        else if sort == 1 { created } else { modified }
+    if value != value { 0.0 } else { value }
+}
+
+test "Independent editor and Gallery listing and deadline rules" {
+    assert gallery_flags(0, 3, 6, 7, 7, 0, 0, 0, 1.0) == 827
+    assert gallery_flags(1, 0, 0, 9, 7, 10, 0, 0, 0.0) == 81
+    assert gallery_number(3, 1, 7.8) == 7.8
+    assert gallery_number(4, 1, 7.8) == 7.0
+    assert gallery_search_step(0.0, 999.0, 300.0, 64.0, 0.0) == 64.0
+    assert gallery_search_step(64.0, 300.0, 300.0, 64.0, 0.0) == -1.0
+    assert gallery_search_step(0.0, 300.0, 300.0, 3.0, 3.0) == -1.0
+    assert gallery_search_step(3.0, 299.0, 300.0, 3.0, 3.0) == 6.0
+    assert gallery_search_step(3.0, 300.0, 300.0, 2.0, 3.0) == 0.0
+    assert gallery_overlay(0, 1, 0, 0) == 0 && gallery_overlay(1, 1, 0, 0) == 8
+    assert gallery_overlay(1, 0, 11, 14) == 1 && gallery_overlay(1, 0, 0, 14) == 3
+    assert gallery_sort_value(4, 1.0, 2.0, -0.1) == -0.1
+}
+
+test "Editor album discovery and tag windows share the same request limit" {
+    assert gallery_number(7,1,0.0) == 1.0
+    assert gallery_number(7,2,20.0) == 60.0
+    assert gallery_number(7,3,999.0) == 800.0
+}

@@ -1,0 +1,215 @@
+namespace umbra
+
+// Stateless planning. No database, HTTP client, timer or credentials are
+// reachable here. The host checks its cancellation token after each await.
+@derive(std.Json)
+priv struct CorpusSnapshot {
+    mode: str = "all"
+    state: str = "empty"
+    indexedPosts: u64 = 0
+    scannedPosts: u64 = 0
+    targetPosts: u64 = 2000000
+    minimumScore: u64 = 0
+    availablePosts: u64 = 0
+    availablePostsCheckedAt: Option<u64> = .None
+    lastPostId: Option<u64> = .None
+    requestCount: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CorpusPolicyRequest {
+    action: str
+    status: CorpusSnapshot = CorpusSnapshot {}
+    now: u64 = 0
+    all: Option<bool> = .None
+    score: Option<f64> = .None
+    target: Option<f64> = .None
+    delay: Option<f64> = .None
+    concurrency: Option<f64> = .None
+    force: bool = false
+    cachedScore: Option<f64> = .None
+    countBody: str = ""
+    attempt: u64 = 0
+    response: u64 = 0
+    retryAfter: str = ""
+}
+
+// Emit only query strings. The authenticated endpoint stays fixed on the host.
+priv fn corpus_query(tags: str, page: str) -> str {
+    let query = "limit=200&only=id%2Cscore%2Crating%2Ccreated_at%2Ctag_string_general%2Ctag_string_character%2Ctag_string_copyright"
+    if !tags.is_empty() { query.push("&tags=${form_url_component(tags)}") }
+    if !page.is_empty() { query.push("&page=$page") }
+    move query
+}
+
+@derive(std.Json)
+priv struct CorpusPolicy {
+    all: bool
+    score: u64
+    target: u64
+    delay: u64 = 1050
+    concurrency: u64 = 1
+    refresh: bool = false
+    countQuery: str = ""
+    complete: bool = false
+    changes: std.json.Value = .Null
+    pages: Vec<str> = []
+    cursor: u64 = 0
+    window: Option<CorpusWindow> = .None
+    wait: f64 = 0.0
+}
+
+priv fn corpus_limit(value: Option<f64>, fallback: u64, low: u64, high: u64) -> u64 {
+    let .Some(n) = value else { return fallback }
+    std.num.clamp(std.f64.floor(n), low.to_f64(), high.to_f64()).to_u64()
+}
+
+priv fn corpus_finish(mut plan: CorpusPolicy, now: u64) {
+    plan.complete = true
+    corpus_completion(mut plan.changes, now)
+}
+
+priv fn corpus_completion(mut changes: std.json.Value, now: u64) {
+    vp_str(mut changes, "state", "completed")
+    vp_u(mut changes, "completed_at", now)
+    vp_u(mut changes, "updated_at", now)
+    vp_str(mut changes, "error", "")
+}
+
+priv fn corpus_score_tags(score: u64) -> str {
+    if score > 0 { "score:>=$score" } else { "" }
+}
+
+priv fn corpus_refresh_plan(req: CorpusPolicyRequest, mut plan: CorpusPolicy, force: bool) {
+    let checked = req.status.availablePostsCheckedAt ?? 0
+    plan.refresh = force || req.status.availablePosts == 0 || checked == 0
+        || req.now >= checked + 3600000 || corpus_limit(req.cachedScore, 0, 0, 1000000) != plan.score
+    if plan.refresh && plan.score != 0 { plan.countQuery = "?tags=${form_url_component(corpus_score_tags(plan.score))}" }
+}
+
+priv fn corpus_public_count(body: str) -> u64 {
+    let data = std.json.decode<std.json.Value>(body) ?? { return 0 }
+    let counts = data.get("counts") ?? { return 0 }
+    let posts = counts.get("posts") ?? { return 0 }
+    let n = posts.as_f64() ?? (std.num.parse_f64(std.text.trim(posts.as_str() ?? "")) ?? { return 0 })
+    if !std.f64.is_finite(n) || n < 0.0 { return 0 }
+    corpus_limit(.Some(n), 0, 1, 50000000)
+}
+
+priv fn corpus_count_changes(req: CorpusPolicyRequest, mut plan: CorpusPolicy) -> u64 {
+    let count = corpus_public_count(req.countBody)
+    if count > 0 {
+        vp_u(mut plan.changes, "available_posts", count)
+        vp_u(mut plan.changes, "available_posts_checked_at", req.now)
+        vp_u(mut plan.changes, "available_posts_minimum_score", plan.score)
+    }
+    count
+}
+
+priv fn corpus_start(req: CorpusPolicyRequest, mut plan: CorpusPolicy, progress: u64) -> str {
+    if (req.status.indexedPosts > 0 || req.status.scannedPosts > 0) && plan.score != req.status.minimumScore {
+        return failure("request", "The score floor cannot change for an existing corpus. Rebuild the corpus to use a different floor.")
+    }
+    if plan.all {
+        // Check the score floor before asking the host to perform HTTP.
+        // The continuation publishes the fresh count and start together.
+        if req.action == "begin" {
+            corpus_refresh_plan(req, mut plan, req.status.scannedPosts == 0)
+            if plan.refresh { return std.json.encode(plan) }
+        }
+        let available = req.status.availablePosts
+        if req.action == "begin-count" {
+            available = corpus_count_changes(req, mut plan)
+            if available == 0 { return failure("request", "Danbooru returned an invalid public post count.") }
+        }
+        plan.target = if available > 0 { available } else { req.status.targetPosts }
+        plan.concurrency = corpus_limit(req.concurrency, 5, 1, 6)
+    }
+    plan.delay = corpus_limit(req.delay, if plan.all { 250 } else { 1050 }, 50, 30000)
+    vp_str(mut plan.changes, "corpus_mode", if plan.all { "all" } else { "sample" })
+    vp_u(mut plan.changes, "target_posts", plan.target)
+    if progress >= plan.target { corpus_finish(mut plan, req.now) }
+    else {
+        vp_str(mut plan.changes, "state", "running")
+        vp_u(mut plan.changes, "minimum_score", plan.score)
+        vp_u(mut plan.changes, "started_at", req.now)
+        // The active run's own baseline drives ETA across pause/resume.
+        vp_u(mut plan.changes, "run_started_posts", progress)
+        vp_str(mut plan.changes, "completed_at", "")
+        vp_u(mut plan.changes, "updated_at", req.now)
+        vp_str(mut plan.changes, "error", "")
+        corpus_window_plan(req, mut plan, progress)
+    }
+    std.json.encode(plan)
+}
+
+priv fn corpus_pages(req: CorpusPolicyRequest, mut plan: CorpusPolicy, progress: u64) {
+    let last = req.status.lastPostId ?? 0
+    if progress >= plan.target || (plan.all && last == 1) {
+        corpus_finish(mut plan, req.now)
+        return
+    }
+    let score = corpus_score_tags(plan.score)
+    if !plan.all || last == 0 {
+        let page = if last == 0 { "" } else { "b$last" }
+        plan.pages.push(corpus_query(score, page))
+        return
+    }
+    let high = last - 1
+    for _ in 0..corpus_limit(req.concurrency, 5, 1, 6) {
+        if high == 0 { break }
+        let low = if high > 200 { high - 199 } else { 1u64 }
+        let tags = "id:${low}..${high}"
+        if !score.is_empty() { tags.push(" "); tags.push(score) }
+        plan.pages.push(corpus_query(tags, ""))
+        plan.cursor = low
+        high = low - 1
+    }
+}
+
+priv fn corpus_window_plan(req: CorpusPolicyRequest, mut plan: CorpusPolicy, progress: u64) {
+    corpus_pages(req, mut plan, progress)
+    if !plan.complete {
+        plan.window = .Some(CorpusWindow {
+            cursor: plan.cursor, previous: req.status.lastPostId ?? 9007199254740992,
+            remaining: plan.target - progress, requests: plan.pages.len(),
+            requestCount: req.status.requestCount, scannedPosts: req.status.scannedPosts
+        })
+    }
+}
+
+priv fn corpus_policy_command(input: str) -> str {
+    let req = std.json.decode<CorpusPolicyRequest>(input) ?? { return failure("request", "Invalid corpus scan settings.") }
+    let all = req.all ?? (req.status.mode != "sample")
+    let progress = if all { req.status.scannedPosts } else { req.status.indexedPosts }
+    let plan = CorpusPolicy {
+        all, score: corpus_limit(req.score, req.status.minimumScore, 0, 1000000),
+        target: corpus_limit(req.target, req.status.targetPosts, 1, 50000000)
+    }
+    if req.action == "begin" || req.action == "begin-count" {
+        return corpus_start(req, mut plan, progress)
+    }
+    if req.action == "refresh" {
+        corpus_refresh_plan(req, mut plan, req.force)
+    } else if req.action == "count" {
+        let count = corpus_count_changes(req, mut plan)
+        if count == 0 { return failure("request", "Danbooru returned an invalid public post count.") }
+        if req.status.mode == "all" && req.status.scannedPosts == 0 && req.status.state != "running" {
+            vp_u(mut plan.changes, "target_posts", count)
+        }
+    } else if req.action == "pages" {
+        corpus_window_plan(req, mut plan, progress)
+    }
+    else if req.action == "retry" {
+        let codes: Vec<u64> = [429, 500, 502, 503, 504]
+        let delays: Vec<f64> = [5000.0, 10000.0, 20000.0, 40000.0]
+        if req.attempt < delays.len() && codes.contains(req.response) {
+            // Overflows in Node timers otherwise turn long server waits into immediate retries.
+            let seconds = std.num.parse_f64(std.text.trim(req.retryAfter)) ?? 0.0
+            if seconds > 2147483.647 { return failure("request", "Danbooru requested a retry delay beyond the timer limit.") }
+            plan.wait = if seconds > 0.0 { seconds * 1000.0 } else { delays[req.attempt] }
+        }
+    } else { return failure("request", "Invalid corpus scan action.") }
+    std.json.encode(plan)
+}
+

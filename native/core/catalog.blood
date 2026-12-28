@@ -1,0 +1,177 @@
+namespace umbra
+
+// The host resolves datasets against the approved roots. A request operates
+// on leaf names inside a single concept folder.
+@derive(std.Json)
+priv struct CatalogRequest { directory: str }
+
+@derive(std.Json)
+priv struct CaptionRequest {
+    directory: str
+    filename: str
+    imageFirst: bool = false
+    expected: str = ""
+    caption: str = ""
+}
+
+@derive(std.Json)
+priv struct CatalogRow {
+    filename: str
+    revision: f64
+    caption: str
+    captionRevision: str
+    captionSourceError: str
+    hasRecord: bool
+    hasSource: bool
+    ambiguous: bool
+    missing: bool
+}
+
+@derive(std.Json)
+priv struct SavedCaption { captionRevision: str, filename: str, caption: str, path: str }
+
+priv const CAPTION_LIMIT: u64 = 1048576
+
+priv fn image_stem(name: str) -> Option<str> {
+    let pos = std.text.rfind(name, ".") ?? { return .None }
+    if pos == 0 || name.contains("/") || name.contains("\\") || name.contains(":") { return .None }
+    for c in name.chars() { if c < 32 { return .None } }
+    let extension = std.text.ascii_lower_str(name[pos + 1..name.len()].clone())
+    if extension != "png" && extension != "jpg" && extension != "jpeg"
+        && extension != "gif" && extension != "bmp" && extension != "webp"
+        && extension != "avif" { return .None }
+    .Some(name[0..pos].clone())
+}
+
+priv fn revision_key(image: std.sys.Stat, leaf: str, present: bool, content: str) -> str {
+    // Optimistic change detection. This token never grants permission.
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("v1/${image.dev}/${image.inode}/${image.inode_hi}/${image.len}/${image.modified.ns}/$present/${leaf.len()}/")
+    bytes.push_str(leaf)
+    bytes.push_str(content)
+    std.enc.hex_32(std.hash.blake3(bytes))
+}
+
+priv fn choose_leaf(directory: str, name: str, stem: str, image_first: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let standard = "$stem.txt"
+    let specific = "$name.txt"
+    if !image_first && std.sys.Fs.exists(std.path.join(directory, standard))? { return move standard }
+    if std.sys.Fs.exists(std.path.join(directory, specific))? { return move specific }
+    move standard
+}
+
+priv fn read_caption_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, CAPTION_LIMIT) ?? { return .None }
+    let value = bytes.to_str() ?? { return .None }
+    .Some(move value)
+}
+
+priv struct FolderIndex {
+    names: Set<str>
+    stems: Map<str, u64>
+    images: Vec<str>
+}
+
+priv fn index_folder(directory: str) -> FolderIndex needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = FolderIndex { names: Set.new(), stems: Map.new(), images: [] }
+    for item in std.sys.Fs.list(directory)? {
+        files.names.insert(std.text.lower(item.name))
+        let .Some(stem) = image_stem(item.name) else { continue }
+        let key = std.text.lower(stem)
+        let previous = files.stems.get(key) ?? 0
+        files.stems.insert(move key, previous + 1)
+        if item.kind == .File { files.images.push(item.name.clone()) }
+    }
+    files.images.sort_by { a, b => std.text.cmp(a, b) }
+    move files
+}
+
+priv fn inspect_image(directory: str, name: str, stem: str, files: FolderIndex, image_first: bool) -> Option<CatalogRow>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let image_path = std.path.join(directory, name)
+    let image = std.sys.Fs.lstat(image_path) ?? { return .None }
+    if image.kind != .File { return .None }
+    let key = std.text.lower(stem)
+    let folded = std.text.lower(name)
+    let has_text = files.names.contains("$key.txt") || files.names.contains("$folded.txt")
+    let leaf = if has_text { choose_leaf(directory, name, stem, image_first)? } else { "$stem.txt" }
+    let path = std.path.join(directory, leaf)
+    let present = has_text && std.sys.Fs.exists(path)?
+    let caption = ""
+    let error = ""
+    if present {
+        if read_caption_file(path) is .Some(text) { caption = text.clone() }
+        else { error = "Caption is unreadable, is not regular UTF-8 text, or exceeds 1 MiB." }
+    }
+    let revision = if error.is_empty() { revision_key(image, leaf, present, caption) } else { "" }
+    .Some(CatalogRow {
+        filename: name.clone(), revision: image.modified.ns.to_f64() / 1000000.0,
+        caption: move caption, captionRevision: move revision, captionSourceError: move error,
+        hasRecord: files.names.contains("$folded.umbra-caption.json"),
+        hasSource: files.names.contains(".$folded.booru.json") && std.sys.Fs.exists(std.path.join(directory, ".$name.booru.json"))?,
+        ambiguous: (files.stems.get(key) ?? 0) > 1, missing: !present
+    })
+}
+
+priv fn catalog(directory: str) -> Vec<CatalogRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = index_folder(directory)?
+    let rows = Vec.new<CatalogRow>()
+    for name in files.images {
+        let .Some(stem) = image_stem(name) else { continue }
+        if inspect_image(directory, name, stem, files, false)? is .Some(row) {
+            rows.push(move row)
+        }
+    }
+    move rows
+}
+
+priv fn caption_command(req: CaptionRequest, write: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(stem) = image_stem(req.filename) else { return failure("request", "Invalid image filename.") }
+    let files = index_folder(req.directory)?
+    caption_indexed(req, write, files, stem)?
+}
+
+priv fn caption_indexed(req: CaptionRequest, write: bool, files: FolderIndex, stem: str,
+    summary: bool = false, owner: str = "") -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let name = req.filename.clone()
+    let directory = req.directory.clone()
+    let .Some(row) = inspect_image(directory, name, stem, files, req.imageFirst)? else {
+        return failure("missing", "Image not found.")
+    }
+    if !write { return std.json.encode(row) }
+    if row.ambiguous { return failure("conflict", "Multiple images share the name before the extension. Rename one image before editing captions.") }
+    if req.caption.len() > CAPTION_LIMIT { return failure("large", "Dataset caption exceeds the 1 MiB limit.") }
+    if row.captionRevision.is_empty() { return failure("conflict", row.captionSourceError) }
+    if req.expected.is_empty() || req.expected != row.captionRevision {
+        return failure("conflict", "This caption changed on disk. Your draft is still here. Reload the saved version before editing again.")
+    }
+    let leaf = choose_leaf(directory, name, stem, req.imageFirst)?
+    if !owner.is_empty() && autotag_shared(files, name, stem, leaf) {
+        return failure("conflict", "Two images share this caption file. Rename one image before captioning.")
+    }
+    let path = std.path.join(directory, leaf)
+    // Different Studio processes may have scanned the same revision.
+    // Serialize their final check and replace, without holding a DB lock.
+    let guard = portable_lock(std.path.join(directory, "umbra-captions"))? ?? { return failure("busy", "Caption storage is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    // Only automatic jobs have a pre-model folder identity. Verify it
+    // inside the same final lock as the image and caption revision.
+    if !owner.is_empty() && !autotag_current(directory, owner) {
+        return failure("conflict", "Dataset folder changed during captioning.")
+    }
+    if choose_leaf(directory, name, stem, req.imageFirst)? != leaf {
+        return failure("conflict", "The caption source changed while saving. Your draft is still here.")
+    }
+    let image = std.sys.Fs.lstat(std.path.join(directory, name))?
+    let present = std.sys.Fs.exists(path)?
+    let before = if present { read_caption_file(path) ?? { return failure("conflict", "Could not read the current caption.") } } else { "" }
+    if image.kind != .File || revision_key(image, leaf, present, before) != req.expected {
+        return failure("conflict", "The image or caption changed while saving. Your draft is still here.")
+    }
+    std.sys.Fs.write_durable(path, req.caption, .Stable)?
+    if summary { return "" }
+    std.json.encode(SavedCaption {
+        captionRevision: revision_key(image, leaf, true, req.caption),
+        filename: move name, caption: req.caption.clone(), path: move path
+    })
+}

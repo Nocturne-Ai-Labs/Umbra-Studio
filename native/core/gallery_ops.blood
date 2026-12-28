@@ -1,0 +1,614 @@
+namespace umbra
+
+// The host supplies normalized media paths and facts from stat. Blood owns
+// all SQL, cache decisions and transactions, including the order and tag
+// changes that must commit with file registration.
+@derive(std.Json)
+priv struct GalleryOp { action: str, data: str }
+
+@derive(std.Json)
+priv struct GalleryRequest {
+    directory: str
+    write: bool
+    waitMs: u64 = 5000
+    windows: bool
+    commands: Vec<GalleryOp>
+}
+
+// A single result row per file. Keep the opaque generation metadata for
+// the shared privacy classifier. The HTTP adapter never exposes it here.
+priv const GALLERY_ROW: str = r#"json_object(
+    'uid',f.uid,'path',f.path,'folderPath',f.folder_path,'name',f.file_name,'type',f.file_type,
+    'size',f.file_size,'createdMs',f.created_ms,'modifiedMs',f.modified_ms,'customOrder',coalesce(o.order_index,0),
+    'fileSig',f.file_sig,'metadataSourceRevision',f.metadata_source_revision,
+    'metadataJson',f.metadata_json,'metadataFormat',f.metadata_format,'metadataUpdatedMs',f.metadata_updated_ms,
+    'tags',json((SELECT json_group_array(tag ORDER BY tag COLLATE NOCASE) FROM file_tags WHERE uid=f.uid)))"#
+
+// Both the read probe and registration consume identical stat facts.
+// ICU case folding is supplied by the host. Keep timestamps integral so
+// file signatures match those produced by the move and copy commands.
+priv const GALLERY_FACTS: str = r#"WITH facts AS (
+    SELECT key AS seq,value->>'$.path' AS path,value->>'$.folder' AS folder,
+        value->>'$.name' AS name,value->>'$.type' AS kind,value->>'$.lowerName' AS folded,
+        max(0,coalesce(cast(value->>'$.size' AS integer),0)) AS size,
+        max(0,coalesce(cast(value->>'$.createdMs' AS integer),0)) AS created,
+        max(0,coalesce(cast(value->>'$.modifiedMs' AS integer),0)) AS modified,
+        value->>'$.revision' AS revision FROM json_each(?1,'$.items')),
+    media AS (SELECT *,folded||'|'||size||'|'||created||'|'||modified AS sig FROM facts) "#
+
+// Version-4 IDs are only needed for genuinely new files.
+priv const GALLERY_ID: str = r#"lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)
+    ||'-'||substr('89ab',(random() & 3)+1,1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))"#
+
+priv fn gallery_lookup(db: u64, data: str, cached: bool) -> str needs { Sql } fails { DbError } {
+    let order = "LEFT JOIN folder_order o ON o.uid=f.uid AND o.folder_path=f.folder_path"
+    if !cached {
+        let query = r#"FROM json_each(?1,'$.items') i CROSS JOIN files f ON f.path=i.value->>'$.path'"#
+        let valid = r#"WHERE +f.folder_path=json_extract(?1,'$.folder')"#
+        return scalar(db, "SELECT json_group_array($GALLERY_ROW ORDER BY i.key) $query $order $valid", data)?
+    }
+    // Don't send partial pages across the pipe. Even one miss requires
+    // a fresh snapshot of the whole page on the independent writer lane.
+    let valid = r#"WHERE +f.folder_path=json_extract(?1,'$.folder') AND o.order_index IS NOT NULL
+        AND f.file_name=i.name AND f.file_type=i.kind AND f.folder_path=i.folder AND f.file_sig=i.sig
+        AND (i.revision IS NULL OR i.revision IS f.metadata_source_revision
+          OR (f.metadata_json IS NULL AND f.metadata_updated_ms IS NULL AND f.metadata_source_revision IS NULL))"#
+    let count = r#"json_array_length(?1,'$.items')"#
+    let result = "CASE WHEN count(*)=$count THEN json_group_array($GALLERY_ROW ORDER BY i.seq) ELSE 'null' END"
+    scalar(db, "$GALLERY_FACTS SELECT $result FROM media i CROSS JOIN files f ON f.path=i.path $order $valid", data)?
+}
+
+// The path bounds match a complete directory segment. Percent and underscore
+// are ordinary characters, and Linux roots keep binary case sensitivity.
+priv fn gallery_scope(windows: bool) -> str {
+    let path = if windows { "lower(f.path)" } else { "f.path" }
+    let roots = r#"json_each(?1,'$.roots')"#
+    "EXISTS (SELECT 1 FROM $roots r WHERE $path=r.value OR ($path>=r.value||'/' AND $path<r.value||'0'))"
+}
+
+priv fn gallery_search(db: u64, op: GalleryOp, windows: bool) -> str needs { Sql } fails { DbError } {
+    let scope = gallery_scope(windows)
+    let folder = if windows { "lower(f.folder_path)" } else { "f.folder_path" }
+    if op.action == "search" || op.action == "retry-search" {
+        // A miss may be a move in progress. On the next capped traversal,
+        // visit unseen hits first. The RHS is materialized once, not scanned
+        // per row. Never filter or delete a hit, even on a signature match.
+        let priority = if op.action == "retry-search" {
+            // The scalar lookup is uncorrelated. A removed or replaced
+            // anchor makes this key constant, restoring the original order.
+            r#"CASE WHEN (-f.modified_ms,f.file_name COLLATE NOCASE,f.path COLLATE NOCASE,f.path) >
+                (SELECT -a.modified_ms,a.file_name,a.path,a.path FROM files a
+                 WHERE a.uid=json_extract(?1,'$.resume[0]') AND a.path=json_extract(?1,'$.resume[1]')
+                   AND a.file_sig=json_extract(?1,'$.resume[2]')) THEN 0 ELSE 1 END,
+               (f.uid,f.path,f.file_sig) IN (SELECT value->>0,value->>1,value->>2 FROM json_each(?1,'$.retry')) ASC, "#
+        } else { "" }
+        let filters = r#" AND (
+            lower(f.file_name) LIKE json_extract(?1,'$.needle') ESCAPE '\'
+            OR lower(f.path) LIKE json_extract(?1,'$.needle') ESCAPE '\'
+            OR EXISTS(SELECT 1 FROM file_tags ft WHERE ft.uid=f.uid AND lower(ft.tag) LIKE json_extract(?1,'$.needle') ESCAPE '\'))
+            ORDER BY "#
+        let ordering = r#"f.modified_ms DESC,f.file_name COLLATE NOCASE,f.path COLLATE NOCASE,f.path
+            LIMIT json_extract(?1,'$.limit') OFFSET json_extract(?1,'$.offset')"#
+        let sql = "SELECT json_group_array(json(item)) FROM (SELECT $GALLERY_ROW AS item FROM files f LEFT JOIN folder_order o ON o.uid=f.uid AND o.folder_path=f.folder_path WHERE $scope $filters $priority $ordering)"
+        return scalar(db, sql, op.data)?
+    }
+    if op.action == "metadata-search" {
+        // SQLite LIKE already folds ASCII on Studio connections. As with
+        // SQLite lower(), non-ASCII comparisons stay exact. Avoid copying
+        // and folding an entire workflow for every term in each row.
+        let filters = r#"=json_extract(?1,'$.folder') AND metadata_json IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM json_each(?1,'$.needles') term WHERE metadata_json NOT LIKE term.value ESCAPE '\')
+            ORDER BY file_name COLLATE NOCASE,path COLLATE NOCASE,path
+            LIMIT json_extract(?1,'$.limit') OFFSET json_extract(?1,'$.offset')"#
+        // Return just the five fields consumed by snippet rendering when
+        // they are unambiguous. Legacy JSON may have duplicate keys,
+        // malformed text, escaped surrogate pairs or no usable caption.
+        // The host then needs the original bytes and its Unicode rules.
+        let snippet = r#"CASE WHEN json_extract(?1,'$.snippetOnly') = 1 AND length(CAST(metadata_json AS BLOB)) > 512
+            AND instr(metadata_json,'\u')=0 AND json_valid(metadata_json)
+            THEN coalesce((SELECT json_group_object(key,value) FROM json_each(metadata_json)
+                WHERE key IN ('positive_prompt','negative_prompt','model','sampler','scheduler')
+                HAVING count(*)=count(DISTINCT key) AND min(type IN ('text','null'))=1
+                    AND max(value GLOB '*[!-~]*')=1),metadata_json)
+            ELSE metadata_json END"#
+        return scalar(db, "SELECT json_group_array(json_object('uid',uid,'path',path,'name',file_name,'folderPath',folder_path,'metadataJson',$snippet,'metadataFormat',metadata_format)) FROM (SELECT uid,path,file_name,folder_path,metadata_json,metadata_format FROM files f WHERE $folder $filters)", op.data)?
+    }
+    if op.action == "tag-summary" {
+        let filters = r#" IN (SELECT value FROM json_each(?1,'$.roots')) GROUP BY ft.tag
+            ORDER BY n DESC,ft.tag COLLATE NOCASE LIMIT json_extract(?1,'$.limit')"#
+        return scalar(db, "SELECT json_group_array(json_object('tag',tag,'count',n)) FROM (SELECT ft.tag AS tag,count(DISTINCT ft.uid) AS n FROM file_tags ft JOIN files f ON f.uid=ft.uid WHERE $folder $filters)", op.data)?
+    }
+    if op.action == "suggest" {
+        let tag_filter = r#" AND lower(ft.tag) LIKE json_extract(?1,'$.needle') ESCAPE '\'
+            GROUP BY ft.tag ORDER BY CASE WHEN lower(ft.tag)=json_extract(?1,'$.query') THEN 0
+            WHEN lower(ft.tag) LIKE json_extract(?1,'$.prefix') ESCAPE '\' THEN 1 ELSE 2 END,
+            n DESC,ft.tag COLLATE NOCASE LIMIT json_extract(?1,'$.limit')"#
+        let tags = scalar(db, "SELECT json_group_array(json_array(tag,n)) FROM (SELECT ft.tag AS tag,count(DISTINCT ft.uid) AS n FROM file_tags ft JOIN files f ON f.uid=ft.uid WHERE $scope $tag_filter)", op.data)?
+        let path_filter = r#" AND lower(f.folder_path) LIKE json_extract(?1,'$.needle') ESCAPE '\'
+            GROUP BY f.folder_path ORDER BY CASE WHEN lower(f.folder_path)=json_extract(?1,'$.query') THEN 0
+            WHEN lower(f.folder_path) LIKE json_extract(?1,'$.prefix') ESCAPE '\' THEN 1 ELSE 2 END,
+            f.folder_path COLLATE NOCASE LIMIT json_extract(?1,'$.limit')"#
+        let folders = scalar(db, "SELECT json_group_array(folder_path) FROM (SELECT f.folder_path FROM files f WHERE $scope $path_filter)", op.data)?
+        return "{\"tags\":$tags,\"folders\":$folders}"
+    }
+    fail DbError { code: 20 }
+}
+
+priv fn gallery_tags(db: u64, ids: str) -> str needs { Sql } fails { DbError } {
+    scalar(db, r#"SELECT json_group_array(json_array(i.value,
+        json((SELECT json_group_array(tag ORDER BY tag COLLATE NOCASE) FROM file_tags WHERE uid=i.value)))) FROM json_each(?) i"#, ids)?
+}
+
+priv fn gallery_read(db: u64, op: GalleryOp, windows: bool) -> str needs { Sql } fails { DbError } {
+    let action = op.action
+    if action == "cache" || action == "files" { return gallery_lookup(db, op.data, action == "cache")? }
+    if action == "tags" { return gallery_tags(db, op.data)? }
+    if action == "tag-groups" {
+        // Each UID has an ordered list, possibly empty. Return each distinct
+        // list once with its original input ordinals. The same snapshot covers
+        // the entire selection, even when a writer commits concurrently.
+        return scalar(db, r#"WITH rows AS MATERIALIZED (
+            SELECT i.key AS ordinal,(SELECT json_group_array(tag ORDER BY tag COLLATE NOCASE)
+                FROM file_tags WHERE uid=i.value) AS tags FROM json_each(?) i)
+            SELECT json_group_array(json_array(json(tags),json(positions))) FROM (
+                SELECT tags,json_group_array(ordinal) AS positions FROM rows GROUP BY tags)"#, op.data)?
+    }
+    if action == "tag-targets" {
+        // Include missing UIDs. A new file must not inherit a permission
+        // check made while its path was unknown.
+        return scalar(db, r#"SELECT json_group_array(json_array(i.value,f.path) ORDER BY i.key)
+            FROM json_each(?) i LEFT JOIN files f ON f.uid=i.value"#, op.data)?
+    }
+    if action == "paths" {
+        return scalar(db, "SELECT json_group_array(path) FROM files WHERE uid IN (SELECT value FROM json_each(?))", op.data)?
+    }
+    if action == "uids" {
+        return scalar(db, r#"SELECT json_group_array(f.uid ORDER BY i.key)
+            FROM json_each(?1,'$.paths') i JOIN files f ON i.value=f.path
+            WHERE json_extract(?1,'$.folder') IS NULL OR f.folder_path=json_extract(?1,'$.folder')"#, op.data)?
+    }
+    if action == "listing-positions" {
+        return scalar(db, r#"SELECT json_group_array(o.order_index)
+            FROM json_each(?1,'$.paths') i
+            LEFT JOIN files f ON f.path=i.value AND +f.folder_path=(SELECT json_extract(?1,'$.folder'))
+            LEFT JOIN folder_order o ON o.uid=f.uid AND o.folder_path=f.folder_path"#, op.data)?
+    }
+    if action == "listing-values" {
+        // Input is already in the host's numeric, locale-aware name order.
+        // Return provisional positions in one read snapshot. The native cursor
+        // owns ordering and stable ICU ties after this transaction ends.
+        let ranked = r#"WITH ranked AS (
+            SELECT i.key AS idx, coalesce(o.order_index, i.key + (
+                SELECT max(0,coalesce(max(order_index),-1)+1) FROM folder_order
+                WHERE folder_path=(SELECT json_extract(?1,'$.folder')))) AS position
+            FROM json_each(?1,'$.paths') i
+            LEFT JOIN files f ON f.path=i.value AND +f.folder_path=(SELECT json_extract(?1,'$.folder'))
+            LEFT JOIN folder_order o ON o.uid=f.uid AND o.folder_path=f.folder_path)"#
+        return scalar(db, "$ranked SELECT json_group_array(position ORDER BY idx) FROM ranked", op.data)?
+    }
+    if action == "metadata-revision" {
+        return scalar(db, "SELECT coalesce((SELECT revision FROM folder_metadata_revisions WHERE folder_path=json_extract(?,'$')),0)", op.data)?
+    }
+    if action == "transfer-page" { return gallery_transfer_page(db, op.data)? }
+    gallery_search(db, op, windows)?
+}
+
+@derive(std.Json)
+priv struct GalleryTransferPage {
+    source: str
+    target: str
+    cursor: str
+}
+
+// A page ends before any filesystem I/O. The writer checks the original
+// UID and path again, so a retry cannot redirect a concurrently moved row.
+// Use the same Unicode unit for length and substr, including non-BMP names.
+priv fn gallery_transfer_page(db: u64, data: str) -> str needs { Sql } fails { DbError } {
+    let page = std.json.decode<GalleryTransferPage>(data) ?? { fail DbError { code: 20 } }
+    let prefix = "${page.source}/"
+    if page.source.is_empty() || page.target.is_empty() || page.source == page.target || page.target.starts_with(prefix) {
+        return r#"{"items":[],"cursor":""}"#
+    }
+    if !page.cursor.is_empty() && !page.cursor.starts_with(prefix) { fail DbError { code: 20 } }
+    // In byte order, '0' immediately follows '/'. This range keeps LIKE
+    // metacharacters literal and excludes siblings that share the prefix.
+    scalar(db, r#"SELECT json_object(
+        'cursor',CASE WHEN count(*)=100 THEN max(path) ELSE '' END,
+        'items',json_group_array(json_object('uid',uid,'source',path,
+          'target',json_extract(?1,'$.target')||substr(path,length(json_extract(?1,'$.source'))+1)) ORDER BY path))
+        FROM (
+          SELECT uid,path FROM files WHERE path=json_extract(?1,'$.source') AND json_extract(?1,'$.cursor')=''
+          UNION ALL SELECT uid,path FROM files
+          WHERE path>coalesce(nullif(json_extract(?1,'$.cursor'),''),json_extract(?1,'$.source')||'/')
+            AND path<json_extract(?1,'$.source')||'0' ORDER BY path LIMIT 100
+        )"#, data)?
+}
+
+// Build bounded per-UID facts, never the full IDs x tags product. An
+// unchanged selection has no file_tags rows to write. Each association's
+// created_ms remains its creation time when an edit retains it.
+priv fn gallery_tag_plan(db: u64, op: GalleryOp) -> str needs { Sql } fails { DbError } {
+    // Remote edits carry the exact UID/path pairs inspected by the host.
+    // The data_version check in gallery_batch revalidates this plan after
+    // acquiring the writer. Fail the entire edit if even one row moved.
+    let ids = if scalar(db, "SELECT json_type(?,'$.checked')", op.data)? == "array" {
+        let changed = scalar(db, r#"SELECT 1 FROM json_each(?,'$.checked') i
+            LEFT JOIN files f ON f.uid=json_extract(i.value,'$[0]')
+            WHERE f.path IS NOT json_extract(i.value,'$[1]') LIMIT 1"#, op.data)?
+        if !changed.is_empty() { fail DbError { code: 10019 } }
+        scalar(db, r#"SELECT json_group_array(json_extract(i.value,'$[0]')) FROM json_each(?,'$.checked') i
+            WHERE json_extract(i.value,'$[1]') IS NOT NULL"#, op.data)?
+    } else {
+        scalar(db, "SELECT json_group_array(f.uid) FROM json_each(?,'$.ids') i JOIN files f ON f.uid=i.value", op.data)?
+    }
+    if ids == "[]" { return "[]" }
+    execute(db, "CREATE TEMP TABLE IF NOT EXISTS gallery_wanted(tag TEXT PRIMARY KEY) WITHOUT ROWID")?
+    execute(db, "DELETE FROM gallery_wanted")?
+    execute(db, "INSERT INTO gallery_wanted SELECT DISTINCT value FROM json_each(?,'$.tags')", op.data)?
+    execute(db, "CREATE TEMP TABLE IF NOT EXISTS gallery_diff(uid TEXT PRIMARY KEY,prune INTEGER,fill INTEGER) WITHOUT ROWID")?
+    execute(db, "DELETE FROM gallery_diff")?
+    execute(db, "INSERT INTO gallery_diff SELECT DISTINCT value,1,0 FROM json_each(?)", ids)?
+    let empty = scalar(db, "SELECT 1 FROM gallery_wanted LIMIT 1")?.is_empty()
+    if op.action != "remove-tags" && !empty {
+        // Aggregate over each selected UID's covering index range. A join
+        // grouped by UID can materialize and sort the entire tag product.
+        execute(db, r#"UPDATE gallery_diff SET (prune,fill)=(
+            SELECT count(ft.tag)>count(w.tag),count(w.tag)<(SELECT count(*) FROM gallery_wanted)
+            FROM file_tags ft LEFT JOIN gallery_wanted w ON w.tag=ft.tag WHERE ft.uid=gallery_diff.uid)"#)?
+    }
+    // For add, every result equals the requested set exactly when no
+    // selection has an extra tag. Avoid a union and a JSON array per UID.
+    // Non-compact clients still receive their original ordered pairs.
+    if scalar(db, "SELECT json_extract(?,'$.compact')", op.data)? == "1"
+        && (op.action == "set-tags" || (op.action == "add-tags"
+            && scalar(db, "SELECT 1 FROM gallery_diff WHERE prune LIMIT 1")?.is_empty())) {
+        return scalar(db, r#"SELECT json_object('ids',json(?),'tags',
+            json((SELECT json_group_array(tag ORDER BY tag COLLATE NOCASE) FROM gallery_wanted)))"#, ids)?
+    }
+    if op.action == "set-tags" {
+        return scalar(db, r#"SELECT json_group_array(json_array(i.value,
+            json((SELECT json_group_array(tag ORDER BY tag COLLATE NOCASE) FROM gallery_wanted)))) FROM json_each(?) i"#, ids)?
+    }
+    let combine = if op.action == "add-tags" { "UNION" } else { "EXCEPT" }
+    let target = "SELECT tag FROM file_tags WHERE uid=i.value $combine SELECT tag FROM gallery_wanted"
+    scalar(db, "SELECT json_group_array(json_array(i.value,json((SELECT json_group_array(tag ORDER BY tag COLLATE NOCASE) FROM ($target))))) FROM json_each(?) i", ids)?
+}
+
+priv fn gallery_apply_tags(db: u64, action: str, now: str) needs { Sql } fails { DbError } {
+    if action == "remove-tags" {
+        execute(db, "DELETE FROM file_tags WHERE uid IN (SELECT uid FROM gallery_diff) AND tag IN gallery_wanted")?
+        return
+    }
+    if action == "set-tags" {
+        if scalar(db, "SELECT 1 FROM gallery_wanted LIMIT 1")?.is_empty() {
+            // Check coverage *under the writer lock*. Only a large selection
+            // covering every association, including legacy or orphan rows,
+            // can use SQLite's whole-table clear. This avoids rewriting each
+            // tag index entry and a large WAL checkpoint on a global clear.
+            let large = !scalar(db, "SELECT 1 FROM gallery_diff LIMIT 1 OFFSET 511")?.is_empty()
+            if large && scalar(db, r#"SELECT 1 FROM (SELECT DISTINCT uid COLLATE BINARY AS uid FROM file_tags) f
+                WHERE NOT EXISTS(SELECT 1 FROM gallery_diff d WHERE d.uid=f.uid) LIMIT 1"#)?.is_empty() {
+                execute(db, "DELETE FROM file_tags")?
+            } else {
+                execute(db, "DELETE FROM file_tags WHERE uid IN (SELECT uid FROM gallery_diff)")?
+            }
+            return
+        }
+        execute(db, "DELETE FROM file_tags WHERE uid IN (SELECT uid FROM gallery_diff WHERE prune) AND tag NOT IN gallery_wanted")?
+    }
+    execute(db, "INSERT INTO tags(tag,created_ms,updated_ms) SELECT tag,?1,?1 FROM gallery_wanted WHERE 1 ON CONFLICT(tag) DO UPDATE SET updated_ms=excluded.updated_ms", now)?
+    execute(db, r#"INSERT INTO file_tags(uid,tag,created_ms)
+        SELECT i.uid,t.tag,? FROM gallery_diff i CROSS JOIN gallery_wanted t
+        WHERE i.fill ON CONFLICT(uid,tag) DO NOTHING"#, now)?
+}
+
+// Stage before assigning ordinals. A new file takes the next available
+// position in its own folder, even if a scan covers several subfolders.
+priv fn gallery_index(db: u64, data: str, now: str, register: bool) -> str needs { Sql } fails { DbError } {
+    execute(db, "CREATE TEMP TABLE IF NOT EXISTS scanned(seq INTEGER PRIMARY KEY,path TEXT,folder TEXT,name TEXT,kind TEXT,size INTEGER,created INTEGER,modified INTEGER,sig TEXT,uid TEXT,stale INTEGER)")?
+    execute(db, "DELETE FROM scanned")?
+    let stale = "f.uid IS NOT NULL AND (f.file_sig IS NOT i.sig OR (i.revision IS NOT NULL AND f.metadata_source_revision IS NOT i.revision))"
+    let fields = "i.seq,i.path,i.folder,i.name,i.kind,i.size,i.created,i.modified,i.sig,coalesce(f.uid,$GALLERY_ID)"
+    execute(db, "$GALLERY_FACTS INSERT INTO scanned SELECT $fields,$stale FROM media i LEFT JOIN files f ON f.path=i.path", data)?
+    // A page prefix supplies provisional stat facts. A concurrent full
+    // listing may have already refreshed this file since we planned it.
+    if register {
+        execute(db, "DELETE FROM scanned WHERE EXISTS(SELECT 1 FROM files f WHERE f.uid=scanned.uid AND f.folder_path<>scanned.folder)")?
+    } else {
+        execute(db, r#"UPDATE files AS f SET folder_path=s.folder,file_name=s.name,file_type=s.kind,file_size=s.size,
+            created_ms=s.created,modified_ms=s.modified,file_sig=s.sig,last_seen_ms=?,
+            metadata_json=iif(s.stale,NULL,f.metadata_json),metadata_format=iif(s.stale,NULL,f.metadata_format),
+            metadata_updated_ms=iif(s.stale,NULL,f.metadata_updated_ms),metadata_source_revision=iif(s.stale,NULL,f.metadata_source_revision)
+        FROM scanned s WHERE f.uid=s.uid AND (s.stale OR f.folder_path<>s.folder OR f.file_name<>s.name
+        OR f.file_type<>s.kind OR f.file_size<>s.size OR f.created_ms<>s.created OR f.modified_ms<>s.modified)"#, now)?
+    }
+    execute(db, r#"INSERT INTO files(uid,path,folder_path,file_name,file_type,file_size,created_ms,modified_ms,file_sig,first_seen_ms,last_seen_ms)
+        SELECT uid,path,folder,name,kind,size,created,modified,sig,?1,?1 FROM scanned s
+        WHERE NOT EXISTS(SELECT 1 FROM files WHERE uid=s.uid)"#, now)?
+    execute(db, r#"WITH missing AS MATERIALIZED (
+            SELECT s.folder,s.uid,(SELECT coalesce(max(order_index),-1) FROM folder_order WHERE folder_path=s.folder)
+                +row_number() OVER (PARTITION BY s.folder ORDER BY s.seq) AS position
+            FROM scanned s WHERE NOT EXISTS(SELECT 1 FROM folder_order WHERE folder_path=s.folder AND uid=s.uid))
+        INSERT INTO folder_order(folder_path,uid,order_index,updated_ms) SELECT folder,uid,position,? FROM missing"#, now)?
+    if register { return "true" }
+    let tags = scalar(db, "SELECT json_extract(?,'$.tags')", data)?
+    if !tags.is_empty() && tags != "[]" {
+        execute(db, "INSERT INTO tags(tag,created_ms,updated_ms) SELECT value,?2,?2 FROM json_each(?1) WHERE EXISTS(SELECT 1 FROM scanned) ON CONFLICT(tag) DO UPDATE SET updated_ms=excluded.updated_ms", tags, now)?
+        execute(db, "INSERT INTO file_tags(uid,tag,created_ms) SELECT i.uid,t.value,?2 FROM scanned i CROSS JOIN json_each(?1) t WHERE 1 ON CONFLICT(uid,tag) DO NOTHING", tags, now)?
+    }
+    scalar(db, "SELECT json_group_array($GALLERY_ROW ORDER BY i.seq) FROM scanned i JOIN files f ON f.uid=i.uid LEFT JOIN folder_order o ON o.uid=f.uid AND o.folder_path=f.folder_path")?
+}
+
+// Project before BEGIN IMMEDIATE, including for batches of independent
+// publications. Preserve graph JSON and zero-valued parameters. Never
+// pass arbitrary sidecar fields through to search or privacy inspection.
+priv struct GalleryMetadata { identity: str, document: str }
+
+priv fn gallery_project_metadata(db: u64, data: str) -> GalleryMetadata needs { Sql } fails { DbError } {
+    let identity = scalar(db, r#"SELECT json_set(json_remove(?1,'$.metadata'),'$.format',
+        CASE WHEN json_type(?1,'$.metadata.format')='text' THEN nullif(json_extract(?1,'$.metadata.format'),'') END)"#, data)?
+    let document = scalar(db, r#"WITH fields AS MATERIALIZED (
+        SELECT key AS ordinal,value AS field,?1->('$.metadata.'||value) AS raw
+        FROM json_each('["format","positive_prompt","negative_prompt","model","seed","steps","sampler","scheduler","cfg","width","height","workflow"]')),
+        selected AS (
+        SELECT field,CASE WHEN field='positive_prompt' AND (raw IS NULL OR raw IN ('null','""')) THEN 12 ELSE ordinal END AS ordinal,
+            CASE WHEN field='positive_prompt' AND (raw IS NULL OR raw IN ('null','""','false','0'))
+            AND json_type(?1,'$.metadata.fallback')='text' THEN ?1->'$.metadata.fallback'
+            ELSE nullif(raw,'""') END AS value FROM fields)
+        SELECT json_group_object(field,json(value) ORDER BY ordinal)
+        FROM selected WHERE value IS NOT NULL AND value<>'null'"#, data)?
+    GalleryMetadata { identity: move identity, document: move document }
+}
+
+priv fn gallery_update_metadata(db: u64, publication: GalleryMetadata) -> str needs { Sql } fails { DbError } {
+    let data = publication.identity
+    if data.is_empty() || publication.document == "{}" { fail DbError { code: 20 } }
+    execute(db, r#"WITH item AS (SELECT ?2 AS meta,
+        json_extract(?1,'$.format') AS format,
+        json_extract(?1,'$.modifiedMs') AS modified,json_extract(?1,'$.revision') AS revision)
+        UPDATE files SET metadata_json=item.meta,metadata_format=item.format,metadata_updated_ms=item.modified,
+        metadata_source_revision=item.revision FROM item
+        WHERE uid=json_extract(?1,'$.uid') AND path=json_extract(?1,'$.path') AND file_sig=json_extract(?1,'$.signature')
+        AND metadata_source_revision IS json_extract(?1,'$.previous') AND (metadata_json IS NOT item.meta
+        OR metadata_format IS NOT item.format OR metadata_updated_ms IS NOT item.modified OR metadata_source_revision IS NOT item.revision)"#, data, publication.document)?
+    if scalar(db, "SELECT changes()")? == "1" {
+        execute(db, r#"INSERT INTO folder_metadata_revisions(folder_path,revision) VALUES(json_extract(?,'$.folder'),1)
+            ON CONFLICT(folder_path) DO UPDATE SET revision=revision+1"#, data)?
+        return "true"
+    }
+    // Another parser may have committed while this job waited for the
+    // writer. Return its revision only for the same file identity.
+    scalar(db, r#"SELECT coalesce((SELECT json_object('current',metadata_source_revision)
+        FROM files WHERE uid=json_extract(?1,'$.uid') AND path=json_extract(?1,'$.path')
+        AND file_sig=json_extract(?1,'$.signature') AND metadata_source_revision IS NOT json_extract(?1,'$.revision')),
+        'true')"#, data)?
+}
+
+priv fn gallery_remove_plan(db: u64, data: str) -> str needs { Sql } fails { DbError } {
+    execute(db, "CREATE TEMP TABLE IF NOT EXISTS doomed(uid TEXT PRIMARY KEY)")?
+    execute(db, "DELETE FROM doomed")?
+    execute(db, r#"INSERT OR IGNORE INTO doomed SELECT uid FROM json_each(?) i JOIN files f
+        ON f.path=i.value OR (f.path>=i.value||'/' AND f.path<i.value||'0')"#, data)?
+    "ready"
+}
+
+priv fn gallery_remove(db: u64, data: str, prepared: str) -> str needs { Sql } fails { DbError } {
+    if prepared.is_empty() { gallery_remove_plan(db, data)? }
+    execute(db, "DELETE FROM file_tags WHERE uid IN doomed")?
+    execute(db, "DELETE FROM folder_order WHERE uid IN doomed")?
+    execute(db, r#"DELETE FROM folder_order WHERE rowid IN (SELECT o.rowid FROM json_each(?) i JOIN folder_order o
+        ON o.folder_path=i.value OR (o.folder_path>=i.value||'/' AND o.folder_path<i.value||'0'))"#, data)?
+    execute(db, "DELETE FROM files WHERE uid IN doomed")?
+    scalar(db, "SELECT changes()")?
+}
+
+// JSON table-valued functions have no index. UPDATE ... FROM json_each
+// scanned the entire JSON list once for each row of the destination folder.
+// Use a connection-local index so both possible join orders stay bounded.
+priv fn gallery_order_plan(db: u64, data: str) -> str needs { Sql } fails { DbError } {
+    execute(db, "CREATE TEMP TABLE IF NOT EXISTS gallery_positions(uid TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID")?
+    execute(db, "DELETE FROM gallery_positions")?
+    let merged = scalar(db, r#"WITH incoming AS MATERIALIZED (SELECT value AS uid,min(key) AS seq FROM json_each(?1,'$.ids') GROUP BY value)
+        SELECT json_group_array(o.uid ORDER BY i.seq IS NULL,i.seq,o.order_index)
+        FROM folder_order o JOIN files f ON o.uid=f.uid AND o.folder_path=f.folder_path
+        LEFT JOIN incoming i ON o.uid=i.uid WHERE o.folder_path=json_extract(?1,'$.folder')"#, data)?
+    execute(db, "INSERT INTO gallery_positions SELECT value,key FROM json_each(?)", merged)?
+    move merged
+}
+
+priv fn gallery_reorder(db: u64, data: str, now: str, prepared: str) -> str needs { Sql } fails { DbError } {
+    let merged = if prepared.is_empty() { gallery_order_plan(db, data)? } else { prepared.clone() }
+    let folder = scalar(db, "SELECT json_extract(?,'$.folder')", data)?
+    execute(db, r#"UPDATE folder_order AS o SET order_index=p.seq,updated_ms=?2
+        FROM gallery_positions p WHERE o.folder_path=?1 AND o.uid=p.uid AND o.order_index<>p.seq"#, folder, now)?
+    move merged
+}
+
+// Recheck uid and path after the filesystem stat calls. Retries copy to the
+// same target uid, while moves retain the original uid and all of its tags.
+priv fn gallery_transfer(db: u64, mode: str, data: str, now: str) -> str needs { Sql } fails { DbError } {
+    execute(db, r#"CREATE TEMP TABLE IF NOT EXISTS transfer(seq INTEGER PRIMARY KEY,uid TEXT,old_folder TEXT,target TEXT,new_uid TEXT,
+        folder TEXT,name TEXT,kind TEXT,size INTEGER,created INTEGER,modified INTEGER,sig TEXT)"#)?
+    execute(db, "DELETE FROM transfer")?
+    let source = r#"INSERT INTO transfer
+        SELECT i.key,f.uid,f.folder_path,i.value->>'$.target',dest.uid,
+            i.value->>'$.folder',i.value->>'$.name',f.file_type,coalesce(i.value->>'$.size',f.file_size),
+            cast(coalesce(i.value->>'$.createdMs',f.created_ms) AS integer),cast(coalesce(i.value->>'$.modifiedMs',f.modified_ms) AS integer),i.value->>'$.lowerName'
+        FROM json_each(?) i JOIN files f ON f.uid=i.value->>'$.uid' AND f.path=i.value->>'$.source'
+        LEFT JOIN files dest ON dest.path=i.value->>'$.target'"#
+    execute(db, source, data)?
+    if mode == "copy" { execute(db, "UPDATE transfer SET new_uid=$GALLERY_ID WHERE new_uid IS NULL")? }
+    execute(db, "UPDATE transfer SET sig=sig||'|'||size||'|'||created||'|'||modified")?
+    if mode == "move" {
+        execute(db, "DELETE FROM file_tags WHERE uid IN (SELECT new_uid FROM transfer)")?
+        execute(db, "DELETE FROM folder_order WHERE uid IN (SELECT new_uid FROM transfer UNION SELECT uid FROM transfer WHERE folder<>old_folder)")?
+        execute(db, "DELETE FROM files WHERE uid IN (SELECT new_uid FROM transfer)")?
+        execute(db, r#"UPDATE files AS f SET path=t.target,folder_path=t.folder,file_name=t.name,file_size=t.size,
+            created_ms=t.created,modified_ms=t.modified,file_sig=t.sig,last_seen_ms=? FROM transfer t WHERE f.uid=t.uid"#, now)?
+        execute(db, "UPDATE transfer SET new_uid=uid")?
+    } else {
+        execute(db, r#"INSERT INTO files(uid,path,folder_path,file_name,file_type,file_size,created_ms,modified_ms,file_sig,
+            metadata_json,metadata_format,metadata_updated_ms,first_seen_ms,last_seen_ms)
+            SELECT t.new_uid,t.target,t.folder,t.name,t.kind,t.size,t.created,t.modified,t.sig,
+                f.metadata_json,f.metadata_format,f.metadata_updated_ms,?1,?1 FROM transfer t JOIN files f ON f.uid=t.uid WHERE 1
+            ON CONFLICT(path) DO UPDATE SET folder_path=excluded.folder_path,file_name=excluded.file_name,
+                file_type=excluded.file_type,file_size=excluded.file_size,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms,
+                file_sig=excluded.file_sig,metadata_json=excluded.metadata_json,metadata_format=excluded.metadata_format,
+                metadata_updated_ms=excluded.metadata_updated_ms,metadata_source_revision=NULL,last_seen_ms=excluded.last_seen_ms"#, now)?
+        execute(db, r#"INSERT INTO tags(tag,created_ms,updated_ms)
+            SELECT DISTINCT ft.tag,?1,?1 FROM transfer t JOIN file_tags ft ON t.uid=ft.uid WHERE 1
+            ON CONFLICT(tag) DO UPDATE SET updated_ms=excluded.updated_ms"#, now)?
+        execute(db, r#"INSERT INTO file_tags(uid,tag,created_ms)
+            SELECT t.new_uid,ft.tag,? FROM transfer t JOIN file_tags ft ON t.uid=ft.uid WHERE 1
+            ON CONFLICT(uid,tag) DO NOTHING"#, now)?
+    }
+    execute(db, r#"WITH missing AS MATERIALIZED (
+            SELECT t.folder,t.new_uid,(SELECT coalesce(max(order_index),-1) FROM folder_order WHERE folder_path=t.folder)
+            +row_number() OVER (PARTITION BY t.folder ORDER BY t.seq) AS position
+            FROM transfer t WHERE NOT EXISTS(SELECT 1 FROM folder_order WHERE folder_path=t.folder AND uid=t.new_uid))
+        INSERT INTO folder_order(folder_path,uid,order_index,updated_ms) SELECT folder,new_uid,position,? FROM missing"#, now)?
+    scalar(db, "SELECT count(*) FROM transfer")?
+}
+
+priv fn gallery_is_tag_change(action: str) -> bool {
+    action == "add-tags" || action == "remove-tags" || action == "set-tags"
+}
+
+priv fn gallery_prepare(db: u64, op: GalleryOp) -> str needs { Sql } fails { DbError } {
+    if op.action == "reorder-selection" { return metadata_order_plan(db, op.data)? }
+    if op.action == "reorder" { return gallery_order_plan(db, op.data)? }
+    if op.action == "remove" { return gallery_remove_plan(db, op.data)? }
+    if gallery_is_tag_change(op.action) { return gallery_tag_plan(db, op)? }
+    ""
+}
+
+priv fn gallery_write(db: u64, op: GalleryOp, now: str, prepared: str) -> str needs { Sql } fails { DbError } {
+    let action = op.action
+    if action == "index" || action == "register" { return gallery_index(db, op.data, now, action == "register")? }
+    if action == "reorder-selection" {
+        let count = if prepared.is_empty() { metadata_order_plan(db, op.data)? } else { prepared.clone() }
+        if count == "null" { return "null" }
+        return gallery_reorder(db, op.data, now, count)?
+    }
+    if action == "reorder" { return gallery_reorder(db, op.data, now, prepared)? }
+    if action == "remove" { return gallery_remove(db, op.data, prepared)? }
+    if action == "move" || action == "copy" { return gallery_transfer(db, action, op.data, now)? }
+    if gallery_is_tag_change(action) {
+        let value = if prepared.is_empty() { gallery_tag_plan(db, op)? } else { prepared.clone() }
+        if value != "[]" { gallery_apply_tags(db, action, now)? }
+        return move value
+    }
+    fail DbError { code: 20 }
+}
+
+priv fn gallery_problem(code: i64) -> str {
+    if code == 5 || code == 6 { return failure("busy", "Gallery storage is busy. Please retry.") }
+    if code == 18 { return failure("large", "Gallery result is too large.") }
+    if code == 10019 { return failure("conflict", "Gallery paths changed. Refresh before editing tags.") }
+    if code == 19 { return failure("conflict", "Gallery database constraint prevented the update.") }
+    if code == 20 { return failure("request", "Invalid Gallery operation.") }
+    failure("io", "Could not access the Studio Gallery database.")
+}
+
+priv fn gallery_batch(db: u64, batch: GalleryRequest, deadline: u64) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    let prepared = ""
+    let version = ""
+    // Stage standalone edits without occupying the WAL writer. Recheck
+    // after BEGIN IMMEDIATE. A concurrent commit, even on another table,
+    // invalidates the plan. Mixed batches always see their own prior writes.
+    // Failures during staging are retried in the item's savepoint so a
+    // single bad command still receives the standard per-item error.
+    if batch.write && batch.commands.len() == 1 && (batch.commands[0].action == "reorder"
+        || batch.commands[0].action == "reorder-selection"
+        || batch.commands[0].action == "remove" || gallery_is_tag_change(batch.commands[0].action)) {
+        version = scalar(db, "PRAGMA main.data_version")?
+        prepared = gallery_prepare(db, batch.commands[0]) ?? ""
+        // No matching paths or fallback IDs. Avoid taking a writer lock for
+        // this read-only rejection, even while another connection is busy.
+        if prepared == "null" && batch.commands[0].action == "reorder-selection" {
+            return r#"[{"value":null}]"#
+        }
+    }
+    let publications: Vec<GalleryMetadata> = []
+    if batch.write {
+        for op in batch.commands {
+            if op.action == "publish-metadata" {
+                publications.push(gallery_project_metadata(db, op.data) ?? GalleryMetadata { identity: "", document: "" })
+            }
+        }
+        begin_write(db, deadline)?
+    } else { execute(db, "BEGIN")? }
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    if !prepared.is_empty() && scalar(db, "PRAGMA main.data_version")? != version {
+        prepared = ""
+        // Editor and model saves can advance data_version without changing
+        // a single Gallery row. Rebuild large plans once off the writer.
+        // Under sustained churn, finish inside the normal savepoint.
+        if batch.commands[0].data.len() > 16384 && std.sys.Clock.now() < deadline {
+            execute(db, "ROLLBACK")?
+            version = scalar(db, "PRAGMA main.data_version")?
+            prepared = gallery_prepare(db, batch.commands[0]) ?? ""
+            begin_write(db, deadline)?
+            if scalar(db, "PRAGMA main.data_version")? != version { prepared = "" }
+        }
+    }
+    let now = std.json.encode(std.sys.Clock.wall().ns.to_u64() / 1000000)
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let next_metadata = 0u64
+    for i in 0..batch.commands.len() {
+        if i != 0 { out.push_str(",") }
+        if batch.write { execute(db, "SAVEPOINT gallery_item")? }
+        let item = try {
+            let op = batch.commands[i]
+            let value = if !batch.write { gallery_read(db, op, batch.windows)? }
+                else if op.action == "publish-metadata" {
+                    next_metadata += 1
+                    gallery_update_metadata(db, publications[next_metadata - 1])?
+                } else { gallery_write(db, op, now, prepared)? }
+            if value.is_empty() { fail DbError { code: 11 } }
+            "{\"value\":$value}"
+        } catch {
+            DbError { code } => {
+                if batch.write { execute(db, "ROLLBACK TO gallery_item")? }
+                gallery_problem(code)
+            }
+        }
+        if batch.write { execute(db, "RELEASE gallery_item")? }
+        out.push_str(item)
+        if out.len() > 67108860 { fail DbError { code: 18 } }
+    }
+    out.push_str("]")
+    let result = out.to_str() ?? { fail DbError { code: 11 } }
+    execute(db, "COMMIT")?
+    result
+}
+
+priv fn gallery_dispatch(mut connection: StudioConnection, req: GalleryRequest, start: u64) -> str
+    needs { Sql, std.sys.Clock, std.sys.Fs } fails { DbError } {
+    if req.commands.is_empty() || req.commands.len() > 64 || req.waitMs > 5000 { fail DbError { code: 20 } }
+    let db = studio_handle(mut connection, req.directory, "library-v1")?
+    gallery_batch(db, req, start + req.waitMs * 1000000)?
+}
+
+priv fn gallery_request(mut connection: StudioConnection, input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    let req = std.json.decode<GalleryRequest>(input) ?? {
+        studio_close(mut connection)
+        return gallery_problem(20)
+    }
+    try { gallery_dispatch(mut connection, req, start)? }
+    catch {
+        DbError { code } => {
+            studio_close(mut connection)
+            gallery_problem(code)
+        }
+    }
+}
+
+priv fn gallery_command(input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs } {
+    let connection = StudioConnection {}
+    let result = gallery_request(mut connection, input)
+    studio_close(mut connection)
+    result
+}

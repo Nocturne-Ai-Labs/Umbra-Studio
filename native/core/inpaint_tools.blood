@@ -1,0 +1,374 @@
+namespace umbra
+
+// Inpaint tools share the job staging namespace. The provider streams
+// stay in the host. Only names, receipts and model facts cross this lane.
+@derive(std.Json)
+priv struct ToolUpload {
+    group: str, index: u64, role: str
+    safeName: str, subfolder: str
+}
+
+@derive(std.Json)
+priv struct ToolReceipt {
+    upload: ToolUpload
+    name: str = ""
+    subfolder: Option<str> = .None
+    input: bool = false
+}
+
+@derive(std.Json)
+priv struct ToolReference {
+    name: str = ""
+    maskName: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ToolRequest {
+    action: str
+    job: str = ""
+    route: str = ""
+    source: str = ""
+    receipts: Vec<ToolReceipt> = []
+    control: Option<BrushControl> = .None
+    modelName: str = ""
+    maxDimension: std.json.Value = .Null
+    size: u64 = 0
+    nodes: Vec<str> = []
+    modelInput: std.json.Value = .Null
+    requiredInputs: Vec<str> = []
+    sourceFree: bool = false
+    outputFolder: str = ""
+    architecture: str = ""
+    model: str = ""
+    checkpoint: str = ""
+    references: Vec<PreflightLayer> = []
+}
+
+priv const INPAINT_TOOL_BYTES: u64 = 268435456
+
+priv fn tool_id(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    for prefix in ["umbra-inpaint-", "control-preview-", "layer-upscale-", "background-removal-"] {
+        if !lower.starts_with(prefix) || lower.len() == prefix.len() { continue }
+        for c in lower[prefix.len()..lower.len()].chars() {
+            if !(c == 45 || c >= 48 && c <= 57 || c >= 97 && c <= 122) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn tool_clean_leaf(raw: str, fallback: str) -> str {
+    let name = trash_name(raw).replace("\\", "/")
+    if (try std.text.rfind(name, "/")) is .Ok(slash) { name = name[slash + 1..name.len()].clone() }
+    if name.is_empty() { name = fallback.clone() }
+    let dot = std.text.rfind(name, ".") ?? 0
+    let stem = if dot > 0 { name[0..dot].clone() } else { name.clone() }
+    let extension = archive_extension(name)
+    let valid = extension == "avif" || extension == "bmp" || extension == "gif" || extension == "jpeg"
+        || extension == "jpg" || extension == "png" || extension == "tif" || extension == "tiff" || extension == "webp"
+    let ext = if valid { extension.clone() } else { "png" }
+    let out = ""
+    let space = false
+    let replacement = false
+    // A run of unsafe characters and an adjacent run of spaces each
+    // contribute one underscore, matching the two original replacements.
+    for c in stem.chars() {
+        let literal = c == 45 || c == 46 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        if literal { out.push_char(c) }
+        else if c == 32 { if !space { out.push("_") } }
+        else if !replacement { out.push("_") }
+        space = c == 32
+        replacement = !literal && !space
+    }
+    let start = 0u64
+    let end = out.len()
+    while start < end && out.byte(start) == 46 { start += 1 }
+    while start < end && out.byte(end - 1) == 46 { end -= 1 }
+    let leaf = if start == end { fallback.clone() } else { out[start..std.num.min(end, start + 100)].clone() }
+    "$leaf.$ext"
+}
+
+priv struct ToolPart { group: str, role: str, index: u64 = 0 }
+
+priv fn tool_upload(job: str, name: str, part: ToolPart) -> ToolUpload {
+    let role = part.role
+    let leaf = tool_clean_leaf(name, "$role.png")
+    ToolUpload {
+        group: part.group.clone(), index: part.index, role: role.clone(),
+        safeName: "${role}_$leaf", subfolder: "umbra-ui-inpaint/$job"
+    }
+}
+
+priv fn tool_inputs(req: InpaintAdmission) -> Vec<ToolUpload> {
+    let uploads: Vec<ToolUpload> = [
+        tool_upload(req.id, req.source, ToolPart { role: "source", group: "source" }),
+        tool_upload(req.id, req.mask, ToolPart { role: "mask", group: "mask" })
+    ]
+    for i in 0..req.controlNames.len() {
+        uploads.push(tool_upload(req.id, req.controlNames[i], ToolPart { role: "control_${i + 1}", group: "control", index: i }))
+    }
+    for i in 0..req.referenceNames.len() {
+        uploads.push(tool_upload(req.id, req.referenceNames[i].name, ToolPart { role: "reference_${i + 1}", group: "reference", index: i }))
+    }
+    for i in 0..req.referenceNames.len() {
+        if req.referenceNames[i].maskName is .Some(mask) {
+            uploads.push(tool_upload(req.id, mask, ToolPart { role: "reference_mask_${i + 1}", group: "influence", index: i }))
+        }
+    }
+    uploads
+}
+
+@derive(std.Json)
+priv struct ToolBoundReference { imageInputName: str, maskInputName: str = "" }
+
+@derive(std.Json)
+priv struct ToolBindings {
+    source: str = "", mask: str = "", control: Vec<str> = [], reference: Vec<ToolBoundReference> = []
+}
+
+// Upload promises settle in arbitrary order, but Promise.all preserves
+// admission order. Influence masks are sparse and address a reference slot.
+priv fn tool_receipts(req: ToolRequest) -> str {
+    let paths = ToolBindings {}
+    let invalid = failure("request", "Invalid Inpaint upload binding.")
+    let batch = ""
+    for entry in req.receipts {
+        let role = entry.upload.role
+        let name = trash_name(entry.name)
+        if name.is_empty() || !entry.input || entry.subfolder.is_none() {
+            return failure("request", "ComfyUI returned an invalid $role upload response. Retry the operation.")
+        }
+        let raw = trash_name(entry.subfolder ?? "").replace("\\", "/")
+        let start = 0u64
+        let end = raw.len()
+        while start < end && raw.byte(start) == 47 { start += 1 }
+        while start < end && raw.byte(end - 1) == 47 { end -= 1 }
+        let folder = raw[start..end].clone()
+        if name != entry.upload.safeName || folder != entry.upload.subfolder {
+            return failure("request", "ComfyUI returned an invalid $role upload path. Retry the operation.")
+        }
+        if batch.is_empty() { batch = folder.clone() }
+        if batch != folder || folder.is_empty() { return invalid }
+        let group = entry.upload.group
+        let i = entry.upload.index
+        let path = "$folder/$name"
+        if group == "source" && i == 0 && paths.source.is_empty() { paths.source = move path }
+        else if group == "mask" && i == 0 && paths.mask.is_empty() { paths.mask = move path }
+        else if group == "control" && i == paths.control.len() { paths.control.push(move path) }
+        else if group == "reference" && i == paths.reference.len() {
+            paths.reference.push(ToolBoundReference { imageInputName: move path })
+        } else if group == "influence" && i < paths.reference.len() && paths.reference[i].maskInputName.is_empty() {
+            paths.reference[i].maskInputName = move path
+        } else { return invalid }
+    }
+    if paths.source.is_empty() || (req.receipts.len() > 1 && paths.mask.is_empty()) { return invalid }
+    std.json.encode(paths)
+}
+
+@derive(std.Json)
+priv struct ToolCleanup { parent: str = "umbra-ui-inpaint", child: str, delays: Vec<u64> = [0, 500, 1000, 1500, 2000, 2500] }
+
+@derive(std.Json)
+priv struct ToolOutput { stem: str, prefix: str, folder: str, title: str }
+
+priv fn tool_output_issue(req: ToolRequest) -> str {
+    if !req.sourceFree {
+        let check = PreflightRequest {
+            action: "architecture", model: req.model.clone(), checkpoint: req.checkpoint.clone(),
+            architecture: req.architecture.clone()
+        }
+        for layer in req.references {
+            if layer.method != "ip_adapter" { continue }
+            let issue = pf_architecture(check, layer)
+            if !issue.is_empty() { return issue }
+        }
+    }
+    ""
+}
+
+priv fn tool_output_stem(req: ToolRequest) -> str {
+    let safe = tool_clean_leaf(req.source, if req.sourceFree { "canvas.png" } else { "image.png" })
+    safe[0..(std.text.rfind(safe, ".") ?? safe.len())].clone()
+}
+
+priv fn tool_output(req: ToolRequest) -> str {
+    let issue = tool_output_issue(req)
+    if !issue.is_empty() { return failure("request", issue) }
+    let stem = tool_output_stem(req)
+    std.json.encode(ToolOutput {
+        stem: stem.clone(), prefix: "UmbraUI_Canvas_${stem}_%date%",
+        folder: pf_label(req.outputFolder, "Umbra UI/canvas"), title: "Umbra UI Canvas Output"
+    })
+}
+
+@derive(std.Json)
+priv struct ToolRequirements {
+    nodes: Vec<str>
+    queryNode: str = ""
+    queryInput: str = ""
+    modelName: str = ""
+    optionNode: str = ""
+    preprocessor: str = ""
+}
+
+priv fn tool_requirements(req: ToolRequest) -> ToolRequirements {
+    let info = ToolRequirements { nodes: ["LoadImage"] }
+    if req.route == "layer-upscale" {
+        info.queryNode = "UmbraImageUpscale"
+        info.queryInput = "upscale_model"
+        info.nodes.push(info.queryNode.clone())
+        info.modelName = trash_name(req.modelName).replace("\\", "/")
+    } else if req.route == "background-removal" {
+        info.optionNode = "Image Rembg (Remove Background)"
+        info.nodes.push(info.optionNode.clone())
+        info.modelName = pf_label(trash_name(req.modelName), "isnet-anime")
+    } else if req.control is .Some(control) {
+        info.preprocessor = pf_preprocessor(control.controlType)
+    }
+    info.nodes.push("PreviewImage")
+    if !info.preprocessor.is_empty() { info.nodes.push(info.preprocessor.clone()) }
+    move info
+}
+
+@derive(std.Json)
+priv struct ToolPlan {
+    upload: ToolUpload
+    clientId: str
+    graph: std.json.Value = .Null
+    metadataKey: str
+    metadata: std.json.Value = .Null
+    label: str
+    rejected: str
+    missingId: str
+    missingOutput: str
+    maxBytes: u64 = INPAINT_TOOL_BYTES
+}
+
+priv fn tool_graph(graph: BrushBuilder) -> std.json.Value {
+    let fields: Vec<BrushField> = []
+    for row in graph.result.edits {
+        fields.push(BrushField { key: row.id.clone(), value: brush_object([
+            brush_text("class_type", row.kind),
+            BrushField { key: "inputs", value: row.inputs.clone() },
+            BrushField { key: "_meta", value: brush_object([brush_text("title", row.title)]) }
+        ]) })
+    }
+    brush_object(fields)
+}
+
+priv fn tool_rembg(mut graph: BrushBuilder, image: PaintLink, options: Vec<str>, model: str) -> PaintLink {
+    let fields: Vec<BrushField> = [
+        brush_link("images", image), brush_flag("transparency", true), brush_text("model", model),
+        brush_flag("post_processing", true), brush_flag("only_mask", false)
+    ]
+    if options.contains("alpha_matting") { fields.push(brush_flag("alpha_matting", false)) }
+    if options.contains("alpha_matting_foreground_threshold") { fields.push(brush_number("alpha_matting_foreground_threshold", 240.0)) }
+    if options.contains("alpha_matting_background_threshold") { fields.push(brush_number("alpha_matting_background_threshold", 10.0)) }
+    if options.contains("alpha_matting_erode_size") { fields.push(brush_number("alpha_matting_erode_size", 10.0)) }
+    if options.contains("background_color") { fields.push(brush_text("background_color", "none")) }
+    brush_add(mut graph, "Image Rembg (Remove Background)", "Umbra Character Cutout", fields)
+}
+
+priv fn tool_preview(req: ToolRequest) -> str {
+    let route = req.route
+    let layer = route == "layer-upscale"
+    let control = route == "control-preview"
+    if !tool_id(req.job) || !req.job.starts_with("$route-")
+        || !layer && !control && route != "background-removal" || control && req.control.is_none() {
+        return failure("request", "Invalid inpaint tool request.")
+    }
+    let info = tool_requirements(req)
+    let model = info.modelName
+    if layer && model.is_empty() { return failure("request", "Choose an upscale model.") }
+    if req.action == "requirements" { return std.json.encode(info) }
+    let subject = if control { "control image" } else if layer { "layer image" } else { "image" }
+    if req.size == 0 { return failure("request", "The $subject is empty.") }
+    if req.size > INPAINT_TOOL_BYTES { return failure("request", "The $subject exceeds the 256 MB limit.") }
+    for missing in info.nodes {
+        if req.nodes.contains(missing) { continue }
+        if missing == info.preprocessor && req.control is .Some(settings) {
+            return failure("request", "The ${settings.controlType} control preprocessor is not installed ($missing).")
+        }
+        return failure("request", "ComfyUI is missing the required $route node: $missing.")
+    }
+    if layer && !pf_model_available(req.modelInput, model, true) { return failure("request", "The upscale model is not installed: $model") }
+    let role = if layer { "layer" } else if control { "control" } else { "cutout" }
+    let title = if layer { "Umbra Layer Source" } else if control { "Umbra Control Source" } else { "Umbra Character Source" }
+    let upload = tool_upload(req.job, req.source, ToolPart { role: role.clone(), group: "source" })
+    let graph = BrushBuilder { used: Set.new() }
+    let image = brush_image(mut graph, title, "${upload.subfolder}/${upload.safeName}")
+    let output = image.clone()
+    let preview = "Umbra Control Preview"
+    let plan = ToolPlan {
+        upload: move upload, clientId: "umbra-ui-${route}-${req.job}",
+        label: "control preprocessor", rejected: "ComfyUI rejected the control preprocessor",
+        missingId: "ComfyUI did not return a control-preprocessor prompt id.",
+        missingOutput: "ComfyUI completed control preprocessing without an image output.",
+        metadataKey: "umbra_control_preprocessor"
+    }
+    if layer {
+        let raw = req.maxDimension
+        let full = if raw.is_null() || raw.as_str() == .Some("") { 4096.0 } else { canvas_num(raw, 4096.0) }
+        let dimension = std.num.clamp(canvas_round(full), 512.0, 16384.0)
+        output = brush_add(mut graph, "UmbraImageUpscale", "Umbra Layer Upscale", [
+            brush_link("image", image), brush_text("upscale_model", model),
+            brush_number("max_dimension", dimension), brush_flag("enabled", true)
+        ])
+        preview = "Umbra Layer Upscale Preview"
+        plan.label = "layer upscale"
+        plan.rejected = "ComfyUI rejected the layer upscale"
+        plan.missingId = "ComfyUI did not return a layer-upscale prompt id."
+        plan.missingOutput = "ComfyUI completed the layer upscale without an image output."
+        plan.metadataKey = "umbra_layer_upscale"
+        plan.metadata = brush_object([brush_number("version", 1.0), brush_text("modelName", model), brush_number("maxDimension", dimension)])
+    } else if control {
+        let .Some(settings) = req.control else { return failure("request", "Invalid control preprocessor.") }
+        output = brush_preprocess(mut graph, settings, image, "Umbra Control Preprocessor")
+    } else {
+        output = tool_rembg(mut graph, image, req.requiredInputs, model)
+        preview = "Umbra Character Cutout Preview"
+        plan.label = "background removal"
+        plan.rejected = "ComfyUI rejected background removal"
+        plan.missingId = "ComfyUI did not return a background-removal prompt id."
+        plan.missingOutput = "ComfyUI completed background removal without an image output."
+        plan.metadataKey = "umbra_background_removal"
+        plan.metadata = brush_object([brush_number("version", 1.0), brush_text("model", model)])
+    }
+    let _ = brush_add(mut graph, "PreviewImage", preview, [brush_link("images", output)])
+    plan.graph = tool_graph(graph)
+    std.json.encode(plan)
+}
+
+priv fn inpaint_tools_command(input: str) -> str needs { std.sys.Fs, FsInfo, std.os.Libc } {
+    let action = std.json.Cursor.new(input).str_or("action", "") ?? ""
+    if action == "prepare" || action == "observe" || action == "probe" || action == "retire"
+        || action == "destinations" { return inpaint_files(input) }
+    let invalid = failure("request", "Invalid inpaint tool request.")
+    let req = std.json.decode<ToolRequest>(input) ?? { return invalid }
+    if req.action == "confirm" { return tool_receipts(req) }
+    if req.action == "output" { return tool_output(req) }
+    if req.action == "requirements" || req.action == "preview" { return tool_preview(req) }
+    if req.action == "cleanup" {
+        if !tool_id(req.job) { return "null" }
+        return std.json.encode(ToolCleanup { child: req.job.clone() })
+    }
+    invalid
+}
+
+test "inpaint tools constrain folder IDs and preserve mixed filename runs" {
+    assert tool_id("control-preview-001") && tool_id("umbra-inpaint-a-b")
+    assert !tool_id("umbra-inpaint-../elsewhere") && !tool_id("background-removal-")
+    assert tool_clean_leaf("x\\a ! b.JpG", "x.png") == "a___b.jpg"
+    assert tool_clean_leaf("folder/", "source.png") == "source.png"
+    assert tool_clean_leaf(".jpg", "source.png") == "jpg.png"
+}
+
+test "inpaint tools retain preflight precedence" {
+    let req = ToolRequest { action: "preview", route: "layer-upscale", job: "layer-upscale-a" }
+    assert tool_preview(req) == failure("request", "Choose an upscale model.")
+    req.modelName = "model"
+    assert tool_preview(req) == failure("request", "The layer image is empty.")
+    req.size = 1
+    assert tool_preview(req) == failure("request", "ComfyUI is missing the required layer-upscale node: LoadImage.")
+}

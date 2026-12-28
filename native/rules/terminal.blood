@@ -1,0 +1,192 @@
+namespace rules
+
+// Queue events 1..8 are decoded by trace_event. Runtime callbacks and
+// slow-build diagnostics have separate gates, including case sensitivity.
+@export("terminalEvent")
+pub fn terminal_event(name: [u16], diagnostic: u32) -> u32 {
+    if diagnostic != 0 {
+        if !boot_path(name,"promptBuild:",true) { return 0 }
+        for i in 0..name.len() {
+            if name[i] == 58 && boot_path(name[i..name.len()],":slow",true) { return 12 }
+        }
+        return 0
+    }
+    if boot_path(name,"queue_progress") { return 9 }
+    if boot_path(name,"job_progress") { return 10 }
+    if boot_path(name,"queue_saved_outputs") { return 11 }
+    0
+}
+
+// Truncate the display copy only. Coalescing uses the full identity.
+@export("terminalField")
+pub fn terminal_field(kind: u32) -> u32 {
+    if kind == 0 { 8 } else { 240 }
+}
+
+// Counts remain f64, including prompt steps and indexes above 2^32.
+// Progress memory advances only on displayed messages, never on a repeat.
+// Slots 0..3 carry prompt index, total, step and maximum. Slot 4 receives
+// the shown percentage. A negative result means no change to retained state.
+@export("terminalProgress")
+pub fn terminal_progress(mut counts: [f64], bucket: f64, elapsed: f64) -> i32 {
+    if counts.len() != 5 { return -1 }
+    let step = trace_count(counts[2],0.0)
+    let maximum = trace_count(counts[3],0.0)
+    let percent = trace_progress(step,maximum,bucket,elapsed)
+    if percent < 0.0 { return -1 }
+    counts[4] = percent
+    std.f64.floor(percent / 10.0).to_i32()*10
+}
+
+// Bridge identity is retained by the host. Repeated signatures do not
+// change their position in the eviction order.
+@export("terminalPause")
+pub fn terminal_pause(mut counts: [f64], paused: u32, prior: i32, pending: f64, active: f64) -> u32 {
+    if counts.len() != 5 { return 0 }
+    counts[0] = trace_count(counts[0],0.0)
+    if paused.to_i32() == prior && counts[0] == pending && counts[1] == active { return 0 }
+    1
+}
+
+priv fn terminal_part(mut out: [u8], start: u64, part: str) -> u64 {
+    if start+part.len() > out.len() { return out.len()+1 }
+    for i in 0..part.len() { out[start+i] = part.byte(i) }
+    start + part.len()
+}
+
+// Build a bounded display template. @r is the shortened request ID,
+// @t the type, @d the free text and @0..@4 the numeric slots. Host text
+// is interpolated once, after planning; user input is never a template.
+// This preserves JS decimal spelling and arbitrary Unicode without copying
+// complete prompts, bridge payloads or output lists into the rules memory.
+@export("terminalFormat")
+pub fn terminal_format(action: u32, paused: u32, typed: u32, detail: u32,
+    mut counts: [f64], mut out: [u8]) -> u32 {
+    if counts.len() != 5 || out.len() < 128 { return 0 }
+    for i in 0..5 { counts[i] = trace_count(counts[i],0.0) }
+    let at = 0u64
+    if action == 1 {
+        at = terminal_part(mut out,at,"Queued group req=@r prompts=@0")
+        if detail != 0 { at = terminal_part(mut out,at," target=@d") }
+    } else if action == 2 {
+        at = terminal_part(mut out,at,"Queue failed req=@r error=\"@d\"")
+    } else if action == 3 {
+        if counts[2] != 0.0 { counts[0] = counts[2] }
+        else if counts[1] != 0.0 { counts[0] = counts[1] }
+        at = terminal_part(mut out,at,"Bridge accepted req=@r queued=@0")
+        if counts[1] != 0.0 { at = terminal_part(mut out,at,"/@1") }
+    } else if action == 4 {
+        if counts[0] == 0.0 { counts[0] = counts[1] }
+        at = terminal_part(mut out,at,"Group finished req=@r completed=@0")
+        if counts[1] != 0.0 { at = terminal_part(mut out,at,"/@1") }
+        if detail != 0 { at = terminal_part(mut out,at," reason=@d") }
+    } else if action == 5 || action == 7 || action == 8 {
+        if action == 5 { at = terminal_part(mut out,at,"Control sent type=") }
+        else if action == 7 { at = terminal_part(mut out,at,"Control failed type=") }
+        else { at = terminal_part(mut out,at,"Control applied type=") }
+        if typed != 0 { at = terminal_part(mut out,at,"@t") }
+        else { at = terminal_part(mut out,at,"queue_control") }
+        if action == 5 {
+            at = terminal_part(mut out,at," requestIds=@0")
+            if detail != 0 { at = terminal_part(mut out,at," target=@d") }
+        } else {
+            at = terminal_part(mut out,at," req=@r")
+            if action == 7 { at = terminal_part(mut out,at," error=\"@d\"") }
+        }
+    } else if action == 6 {
+        if paused != 0 { at = terminal_part(mut out,at,"Bridge state paused") }
+        else { at = terminal_part(mut out,at,"Bridge state running") }
+        at = terminal_part(mut out,at," active=@1 pending=@0")
+    } else if action >= 9 && action <= 11 {
+        counts[0] += 1.0
+        if action == 9 { at = terminal_part(mut out,at,"Prompt complete req=@r prompt=@0") }
+        else if action == 10 { at = terminal_part(mut out,at,"Running req=@r prompt=@0") }
+        else {
+            if counts[1] == 0.0 { return 0 }
+            at = terminal_part(mut out,at,"Saved output req=@r prompt=@0 files=@1")
+            if detail != 0 { at = terminal_part(mut out,at," @d") }
+        }
+        if action != 11 && counts[1] != 0.0 { at = terminal_part(mut out,at,"/@1") }
+        if action == 9 {
+            if counts[2] == 0.0 { counts[2] = counts[0] }
+            at = terminal_part(mut out,at," completed=@2")
+            if counts[1] != 0.0 { at = terminal_part(mut out,at,"/@1") }
+            if detail != 0 { at = terminal_part(mut out,at," source=@d") }
+        } else if action == 10 { at = terminal_part(mut out,at," step=@2/@3 @4%") }
+    } else if action == 12 {
+        if counts[1] == 0.0 { counts[1] = counts[2] }
+        at = terminal_part(mut out,at,"Slow prompt build event=@d elapsed=@0ms prompts=@1")
+        if counts[3] != 0.0 { at = terminal_part(mut out,at," all=@3") }
+    } else if action == 13 && counts[0] != 0.0 {
+        at = terminal_part(mut out,at,"Tagged output set=@d files=@0")
+    }
+    if at > out.len() { 0 } else { at.to_u32() }
+}
+
+priv fn terminal_word(c: u16) -> bool {
+    let folded = update_fold(c)
+    c == 95 || (c >= 48 && c <= 57) || (folded >= 97 && folded <= 122)
+}
+
+// A single linear scan replaces the percentage-bar wildcard regex and
+// identifies the other noisy ComfyUI progress lines. Preserve the ASCII
+// boundary and case rules of "it/s", even beside non-ASCII filenames.
+priv fn terminal_noisy(value: [u16]) -> bool {
+    if value.is_empty() { return true }
+    let bar = false
+    let n = value.len()
+    for i in 0..n {
+        let c = value[i]
+        if c == 10 || c == 13 || c == 8232 || c == 8233 { bar = false }
+        if c == 124 {
+            if bar { return true }
+            if i >= 2 && value[i-1] == 37 {
+                let pos = i-1
+                while pos != 0 && i-pos <= 3 && value[pos-1] >= 48 && value[pos-1] <= 57 { pos -= 1 }
+                if pos < i-1 && (pos == 0 || migration_trim(value[pos-1])) { bar = true }
+            }
+        }
+        if c == 105 && i+4 <= n && boot_path(value[i..n],"it/s",true)
+            && (i == 0 || !terminal_word(value[i-1])) && (i+4 == n || !terminal_word(value[i+4])) { return true }
+        if (c == 77 || c == 109) && (update_matches(value,i,"model initializing")
+            || update_matches(value,i,"model initialization complete")) { return true }
+    }
+    false
+}
+
+// 1 passes through without touching the clock. 2 starts a new window.
+@export("terminalComfy")
+pub fn terminal_comfy(value: [u16], elapsed: f64) -> u32 {
+    if !terminal_noisy(value) { return 1 }
+    if trace_window(0,elapsed) != 0 { 2 } else { 0 }
+}
+
+test "terminal bounds and coalescing" {
+    assert terminal_field(0) == 8
+    assert terminal_field(1) == 240
+    assert trace_progress(15.0,100.0,10.0,3999.0) == -1.0
+    assert trace_progress(15.0,100.0,10.0,4000.0) == 15.0
+    assert trace_window(1,4095.0) == 0
+    assert trace_window(2,256.0) == 1
+}
+
+// WebSocket log limits count UTF-16 code units. The high half is
+// remaining room for separators, text and the per-message notice.
+@export("logAllowance")
+pub fn log_allowance(used: u32, length: u32) -> u32 {
+    let remaining = 64000u32 - std.num.min(used, 64000u32)
+    (remaining << 16) | std.num.min(length, 4000u32)
+}
+
+// A positive value starts the timer, zero keeps it, -1 flushes now.
+@export("logDeadline")
+pub fn log_deadline(lines: u32) -> i32 {
+    if lines >= 50 { -1 } else if lines == 1 { 100 } else { 0 }
+}
+
+test "tool logs keep their first deadline and never exceed the batch budget" {
+    assert log_deadline(1) == 100 && log_deadline(49) == 0 && log_deadline(50) == -1
+    assert log_allowance(0, 4001) >> 16 == 64000
+    assert log_allowance(64001, 4001) == 4000
+    assert log_allowance(63999, 2) == 65538
+}

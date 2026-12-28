@@ -1,0 +1,282 @@
+namespace umbra
+
+// The destination may be replacing GalleryDb itself. Keep both recovery
+// files compatible with earlier launchers, independent of Studio storage.
+@derive(std.Json)
+priv struct TransferOpen { action: str, directory: str }
+
+@derive(std.Json)
+priv struct TransferItem { path: str, source: str, previous: str }
+
+@derive(std.Json)
+priv struct TransferCommand {
+    action: str
+    sourceRoot: str = ""
+    destinationRoot: str = ""
+    paths: Vec<str> = []
+    items: Vec<TransferItem> = []
+    id: str = "0"
+    phase: str = ""
+    identity: str = ""
+}
+
+priv fn transfer_lock(owner: u64) needs { Sql } fails { DbError } {
+    execute(owner, "PRAGMA busy_timeout=0")?
+    execute(owner, "CREATE TABLE IF NOT EXISTS ownership(id INTEGER PRIMARY KEY)")?
+    execute(owner, "BEGIN EXCLUSIVE")?
+}
+
+priv fn transfer_prepare(db: u64) needs { Sql } fails { DbError } {
+    if scalar(db, "PRAGMA journal_mode=WAL")? != "wal" { fail DbError { code: 10 } }
+    execute(db, "PRAGMA synchronous=FULL")?
+    execute(db, "CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, complete INTEGER NOT NULL DEFAULT 0)")?
+    execute(db, r#"CREATE TABLE IF NOT EXISTS entries(
+        id INTEGER PRIMARY KEY, run INTEGER NOT NULL, path TEXT NOT NULL,
+        phase TEXT NOT NULL, source TEXT NOT NULL, previous TEXT, staged TEXT,
+        backup TEXT, UNIQUE(run,path))"#)?
+    execute(db, "INSERT INTO runs(complete) SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM runs)")?
+    execute(db, "CREATE INDEX IF NOT EXISTS transfer_page ON entries(run,id)")?
+}
+
+// The plan is the only multi-request transaction. A failed walk, a lost
+// pipe or an interrupted worker cannot leave a partial new inventory.
+priv fn transfer_plan(db: u64, req: TransferCommand) -> str needs { Sql } fails { DbError } {
+    if req.action == "missing" && !req.paths.is_empty() && req.paths.len() <= 256 {
+        // A complete run is retained when there are no new source files.
+        execute(db, "INSERT INTO runs(complete) SELECT 0 WHERE (SELECT complete FROM runs ORDER BY id DESC LIMIT 1)=1")?
+        return scalar(db, r#"SELECT json_group_array(value) FROM json_each(?)
+            WHERE NOT EXISTS(SELECT 1 FROM entries WHERE run=(SELECT max(id) FROM runs) AND path=value)"#,
+            std.json.encode(req.paths))?
+    }
+    if req.action == "add" && !req.items.is_empty() && req.items.len() <= 256 {
+        execute(db, r#"INSERT INTO entries(run,path,phase,source,previous)
+            SELECT (SELECT id FROM runs WHERE id=(SELECT max(id) FROM runs) AND complete=0),
+                value->>'path','planned',value->>'source',value->>'previous'
+            FROM json_each(?) ORDER BY key"#, std.json.encode(req.items))?
+        return JOURNAL_OK
+    }
+    failure("request", "Invalid migration inventory batch.")
+}
+
+// Each UPDATE is one FULL-synchronous autocommit. Never acknowledge an
+// absent entry, a skipped phase or an update against a completed run.
+priv fn transfer_advance(db: u64, req: TransferCommand) -> str needs { Sql } fails { DbError } {
+    let change = if req.phase == "staged" {
+        "staged=?2,phase='staged' WHERE phase='planned' AND json_type(?2)='object'"
+    } else if req.phase == "backed_up" {
+        "backup=?2,phase='backed_up' WHERE phase='staged' AND json_type(?2)=CASE WHEN previous='null' OR previous IS NULL THEN 'null' ELSE 'object' END"
+    } else if req.phase == "published" {
+        "phase='published' WHERE phase='backed_up'"
+    } else if req.phase == "complete" {
+        "phase='complete' WHERE phase='published'"
+    } else { return failure("request", "Unsupported migration receipt phase.") }
+    let sql = "UPDATE entries SET $change AND id=?1 AND run=(SELECT id FROM runs WHERE id=(SELECT max(id) FROM runs) AND complete=0) RETURNING 1"
+    if scalar(db, sql, req.id, req.identity)? != "1" {
+        return failure("conflict", "Migration receipt changed. Stop and review the retained files.")
+    }
+    JOURNAL_OK
+}
+
+priv fn transfer_query(db: u64, req: TransferCommand) -> str needs { Sql } fails { DbError } {
+    let run = scalar(db, "SELECT max(id) FROM runs")?
+    if req.action == "progress" {
+        return scalar(db, r#"SELECT json_object(
+            'totalFiles',count(*),'processedFiles',count(*) FILTER(WHERE phase='complete'),
+            'totalBytes',coalesce(sum(bytes),0),'processedBytes',coalesce(sum(bytes) FILTER(WHERE phase='complete'),0),
+            'currentItem',coalesce((SELECT path FROM entries WHERE run=?1 AND phase!='complete' ORDER BY id LIMIT 1),''))
+            FROM (SELECT phase,CASE WHEN source->>'kind'='file' THEN CAST(source->>'size' AS INTEGER) ELSE 0 END AS bytes
+                FROM entries WHERE run=?1)"#, run)?
+    }
+    if req.action == "summary" {
+        return scalar(db, r#"SELECT json_object('run',id,
+            'user',EXISTS(SELECT 1 FROM entries WHERE run=?1 AND path LIKE 'User/%'),
+            'tools',EXISTS(SELECT 1 FROM entries WHERE run=?1 AND path LIKE 'Tools/%'),
+            'conflicts',(SELECT count(*) FROM entries WHERE run=?1 AND phase='complete' AND previous!='null'))
+            FROM runs WHERE id=?1"#, run)?
+    }
+    if req.action == "imports" {
+        return scalar(db, r#"SELECT json_object('run',?1,
+            'gallery',count(*) FILTER(WHERE path='User/Config/GalleryDb.db' COLLATE NOCASE),
+            'editor',count(*) FILTER(WHERE path='User/Config/EditorDb.db' COLLATE NOCASE),
+            'downloads',count(*) FILTER(WHERE path='User/Config/ModelManager/Downloads/jobs.sqlite' COLLATE NOCASE),
+            'corpus',count(*) FILTER(WHERE path='User/Config/DataForge/DanbooruTagCorpus.db' COLLATE NOCASE))
+            FROM entries WHERE run=?1 AND phase='complete' AND (SELECT complete FROM runs WHERE id=?1)=0"#, run)?
+    }
+    if req.action == "entries" {
+        let select = r#"SELECT json_group_array(json_object('id',CAST(id AS TEXT),'path',path,'phase',phase,
+            'source',source,'previous',previous,'staged',staged,'backup',backup))
+            FROM (SELECT * FROM entries WHERE run=?1 AND id>?2"#
+        return scalar(db, "$select ORDER BY id LIMIT 256)", run, req.id)?
+    }
+    if req.action == "complete" {
+        if scalar(db, "UPDATE runs SET complete=1 WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM entries WHERE run=?1 AND phase!='complete') RETURNING 1", run)? != "1" {
+            return failure("conflict", "Migration still has unfinished transfers.")
+        }
+        return JOURNAL_OK
+    }
+    failure("request", "Unknown migration journal operation.")
+}
+
+@derive(std.Json)
+priv struct TransferReportRow { id: str, path: str, phase: str, previous: str, backup: str }
+
+@derive(std.Json)
+priv struct TransferReportIdentity { dev: str, ino: str, size: str, mtime: str, kind: str, target: Option<str> = .None }
+
+priv fn transfer_report_identity(text: str) -> Option<TransferReportIdentity> {
+    let row = std.json.decode<TransferReportIdentity>(text) ?? { return .None }
+    if row.kind != "file" && !(row.kind == "link" && row.target is .Some(_)) { return .None }
+    let stamp = std.text.strip_prefix(row.mtime, "-") ?? row.mtime
+    if row.dev.len() > 32 || row.ino.len() > 32 || row.size.len() > 32 || stamp.len() > 32
+        || !archive_digits(row.dev, false) || !archive_digits(row.ino, false) || !archive_digits(row.size, false)
+        || !archive_digits(stamp, false) { return .None }
+    .Some(move row)
+}
+
+// Never list a displaced file as recoverable from the receipt alone.
+priv fn transfer_retained(root: str, row: TransferReportRow) -> Option<str> needs { std.sys.Fs } {
+    let prior = transfer_report_identity(row.previous)?
+    let backup = transfer_report_identity(row.backup)?
+    if prior.kind != backup.kind || (prior.kind == "file" && prior.size != backup.size) { return .None }
+    let relative = std.path.join_in(std.path.host_flavor(), row.id, "previous")
+    let path = std.path.join_in(std.path.host_flavor(), root, relative)
+    if !migration_stage_safe(path) { return .None }
+    let info = std.sys.Fs.lstat(path) ?? { return .None }
+    let actual = migration_identity(info)
+    if backup.dev != actual.dev || backup.ino != actual.ino || backup.mtime != actual.mtime || backup.size != actual.size { return .None }
+    if backup.kind == "file" {
+        if info.kind != .File { return .None }
+    } else {
+        if info.kind != .Symlink || (std.sys.Fs.read_link(path) ?? { return .None }) != (backup.target ?? { return .None })
+            || (std.sys.Fs.lstat(path) ?? { return .None }) != info { return .None }
+    }
+    .Some(move relative)
+}
+
+// Keep file identities in the destination owner. Each keyset page is freed
+// before reading the next, including when every transferred file conflicts.
+priv fn transfer_report_pages(db: u64, root: str, run: str, stage: std.sys.AtomicFile, req: TransferCommand) -> str
+    needs { Sql, std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("io", "Could not read migration recovery receipts.")
+    let progress = transfer_query(db, TransferCommand { action: "progress" }) ?? { return invalid }
+    let source = std.json.encode(req.sourceRoot)
+    let destination = std.json.encode(req.destinationRoot)
+    let header = "{\"version\":1,\"run\":$run,\"sourceRoot\":$source,\"destinationRoot\":$destination,"
+    std.sys.AtomicFile.write_all(stage, header)?
+    let fields = std.text.strip_prefix(progress, "{") ?? { return invalid }
+    std.sys.AtomicFile.write_all(stage, std.text.strip_suffix(fields, "}") ?? { return invalid })?
+    std.sys.AtomicFile.write_all(stage, ",\"items\":[")?
+    let cursor = 0i64
+    loop {
+        let lower = if cursor == 0 { "-9223372036854775808" } else { "${cursor + 1}" }
+        let page = scalar(db, r#"SELECT json_group_array(json_object('id',CAST(id AS TEXT),'path',path,'phase',phase,
+            'previous',coalesce(previous,'null'),'backup',coalesce(backup,'null')))
+            FROM (SELECT id,path,phase,previous,backup FROM entries WHERE run=?1 AND id>=?2
+                AND (previous!='null' OR phase!='complete') ORDER BY id LIMIT 256)"#, run, lower) ?? { return invalid }
+        let rows = std.json.decode<Vec<TransferReportRow>>(page) ?? { return invalid }
+        let buffer = std.bytes.Bytes.new()
+        for row in rows {
+            let id = std.num.parse_i64(row.id) ?? 0
+            if id <= cursor || row.id != "$id" { return failure("invalid", "Invalid migration receipt ID.") }
+            if cursor != 0 { buffer.push_str(",") }
+            cursor = id
+            let path = std.json.encode(row.path)
+            let phase = std.json.encode(row.phase)
+            let retained = std.json.encode(transfer_retained(root, row))
+            buffer.push_str("\n    {\"path\":$path,\"phase\":$phase,\"retainedDestination\":$retained}")
+            if buffer.len() >= 65536 {
+                std.sys.AtomicFile.write_all(stage, buffer.view_of())?
+                buffer.clear()
+            }
+        }
+        if buffer.len() != 0 { std.sys.AtomicFile.write_all(stage, buffer.view_of())? }
+        if rows.len() < 256 || cursor == 9223372036854775807 { break }
+    }
+    std.sys.AtomicFile.write_all(stage, "]}\n")?
+    JOURNAL_OK
+}
+
+priv fn transfer_report(db: u64, root: str, req: TransferCommand) -> str needs { Sql, std.sys.Fs } fails { std.sys.IoError } {
+    let run = scalar(db, "SELECT max(id) FROM runs") ?? { return failure("io", "Could not read migration receipts.") }
+    let number = std.num.parse_i64(run) ?? 0
+    if number < 1 || number > 9007199254740991 || run != "$number" { return failure("invalid", "Invalid migration recovery run.") }
+    let path = std.path.join(root, "recovery-$run.json")
+    let original = dataset_zip_directory(root) ?? { return failure("io", "Missing migration recovery folder.") }
+    if !migration_stage_safe(path) || !portable_leaf(path) { return failure("invalid", "Invalid migration report path.") }
+    let stage = std.sys.AtomicFile.create(path, 384u32)?
+    {
+        errdefer { std.sys.AtomicFile.abort(move stage) }
+        let result = transfer_report_pages(db, root, run, stage, req)?
+        if result != JOURNAL_OK {
+            std.sys.AtomicFile.abort(move stage)
+            return result
+        }
+        if !migration_stage_safe(path) || !portable_leaf(path) || (dataset_zip_directory(root) ?? "") != original {
+            std.sys.AtomicFile.abort(move stage)
+            return failure("conflict", "Migration recovery folder changed.")
+        }
+    }
+    std.sys.AtomicFile.commit_durable(move stage, .Stable)?
+    JOURNAL_OK
+}
+
+@derive(Copy)
+priv struct TransferSession { db: u64, planning: bool = false }
+
+priv fn transfer_request(mut session: TransferSession, req: TransferCommand) -> str needs { Sql } fails { DbError } {
+    let db = session.db
+    if session.planning {
+        if req.action == "commit" || req.action == "rollback" {
+            execute(db, if req.action == "commit" { "COMMIT" } else { "ROLLBACK" })?
+            session.planning = false
+            return JOURNAL_OK
+        }
+        return transfer_plan(db, req)?
+    }
+    if req.action == "begin" {
+        execute(db, "BEGIN IMMEDIATE")?
+        session.planning = true
+        return JOURNAL_OK
+    }
+    if req.action == "advance" { return transfer_advance(db, req)? }
+    transfer_query(db, req)?
+}
+
+priv fn serve_migration_journal() -> u8 needs { Sql, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let line = read_session_request()? ?? { return 0 }
+    let req = std.json.decode<TransferOpen>(line) ?? { return 2 }
+    if req.action != "open" || req.directory.is_empty() { return 2 }
+    let parent = std.path.parent(req.directory) ?? { return 2 }
+    let owner = Sql.open(std.path.join(parent, "owner.sqlite"))
+    defer Sql.close(owner)
+    if owner == 0 || !((try transfer_lock(owner)) is .Ok(_)) {
+        write_session_reply(failure("conflict", "A migration already owns this destination, or its ownership database is unavailable."))?
+        return 1
+    }
+    let db = Sql.open(std.path.join(req.directory, "receipts.sqlite"))
+    defer Sql.close(db)
+    if db == 0 || !((try transfer_prepare(db)) is .Ok(_)) {
+        write_session_reply(failure("io", "Could not open the migration journal. Check permissions and free space."))?
+        return 1
+    }
+    let session = TransferSession { db: db }
+    write_session_reply(JOURNAL_OK)?
+    loop {
+        let input = read_session_request()? ?? { return 0 }
+        let command = std.json.decode<TransferCommand>(input) ?? {
+            write_session_reply(failure("request", "Invalid migration receipt request."))?
+            continue
+        }
+        if !session.planning && command.action == "recovery" {
+            let result = transfer_report(db, req.directory, command) ?? failure("io", "Could not save the migration recovery report.")
+            write_session_reply(result)?
+            continue
+        }
+        let output = transfer_request(mut session, command) ?? {
+            write_session_reply(failure("io", "Could not access migration receipts. Check permissions and free space before retrying."))?
+            continue
+        }
+        write_session_reply(output)?
+    }
+}
+

@@ -1,0 +1,198 @@
+namespace umbra
+
+// A lookup is a single auto-committed read. The revision includes the
+// complete SQLite row, even if the file is absent, damaged or unsupported.
+priv fn model_media_read(db: u64, url: str) -> str needs { Sql } fails { DbError } {
+    let row = MODEL_MEDIA_ROW
+    scalar(db, "SELECT $row FROM model_manager_media_cache WHERE media_url=?", url)?
+}
+
+priv fn model_media_revision(raw: str) -> str {
+    std.enc.hex_32(std.hash.blake3(raw))
+}
+
+priv fn model_media_lookup(db: u64, req: ModelMediaRequest) -> str needs { Sql, std.sys.Fs } fails { DbError } {
+    let raw = model_media_read(db, req.mediaUrl)?
+    let hit: Option<ModelMediaHit> = if raw.is_empty() { .None } else { model_media_hit(req.cache, model_media_root(req.cache), raw) }
+    if req.action == "check" {
+        let .Some(current) = hit else { return "false" }
+        return std.json.encode(current.revision == req.revision)
+    }
+    std.json.encode(ModelMediaLookup { hit: move hit, revision: model_media_revision(raw) })
+}
+
+// Do the filesystem work before BEGIN. Read again inside the short write
+// transaction so a second process can never replace the winner of a race.
+// A missing row after an observed stale one means the URL was retired.
+priv fn model_media_commit(db: u64, req: ModelMediaRequest, record: str, deadline: u64)
+    -> bool needs { Sql, std.sys.Clock } fails { DbError } {
+    begin_write(db, deadline)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    let same = model_media_revision(model_media_read(db, req.mediaUrl)?) == req.revision
+    if same {
+        execute(db, "INSERT INTO model_manager_media_cache(media_url,local_path,mime_type,size_bytes,fetched_at) VALUES (?1->>'$.mediaUrl',?1->>'$.localPath',?1->>'$.mimeType',?1->>'$.sizeBytes',?1->>'$.fetchedAt') ON CONFLICT(media_url) DO UPDATE SET local_path=excluded.local_path,mime_type=excluded.mime_type,size_bytes=excluded.size_bytes,fetched_at=excluded.fetched_at", record)?
+    }
+    execute(db, "COMMIT")?
+    same
+}
+
+priv fn model_media_within_budget(db: u64, count: u64, size: u64) -> bool needs { Sql } fails { DbError } {
+    scalar(db, "SELECT COUNT(*)<=$count AND COALESCE(SUM(size_bytes),0)<=$size FROM model_manager_media_cache")? == "1"
+}
+
+// Probe only after COMMIT, including when another publisher won. A failed
+// maintenance probe schedules the ordinary best-effort trim and cannot
+// turn a verified publication into a failed download.
+priv fn model_media_winner(db: u64, req: ModelMediaRequest, raw: str) -> str needs { Sql, std.sys.Fs } {
+    let hit = model_media_hit(req.cache, req.root, raw) ?? { return "null" }
+    let within = model_media_within_budget(db, req.maxEntries, req.maxBytes) ?? false
+    hit.needsTrim = !within
+    std.json.encode(hit)
+}
+
+priv fn model_media_publish(db: u64, req: ModelMediaRequest, deadline: u64)
+    -> str needs { Sql, std.sys.Clock, std.sys.Fs, PreferenceGuard } fails { DbError } {
+    let changed = failure("missing", "Cached media unavailable")
+    let ext = model_media_extension(req.mimeType)
+    if ext.is_empty() || req.sizeBytes == 0 || req.sizeBytes > 83886080 || req.revision.len() != 64 {
+        return failure("request", "Invalid model media publication.")
+    }
+    let stage = model_media_stage_path(req)
+    let staged = model_media_staged(req) ?? { return changed }
+    let raw = model_media_read(db, req.mediaUrl)?
+    if model_media_revision(raw) != req.revision {
+        model_media_unlink(req.cache, req.root, stage, staged)
+        return model_media_winner(db, req, raw)
+    }
+    let path = std.path.join_in(std.path.host_flavor(), req.cache, model_media_name(req.mediaUrl, req.nonce, staged, ext))
+    let previous = std.json.decode<ModelMediaRow>(raw) ?? ModelMediaRow {
+        mediaUrl: "", localPath: "", mimeType: .None, sizeBytes: 0, fetchedAt: 0
+    }
+    let stale = model_media_file(req.cache, req.root, previous)
+    if (model_media_staged(req) ?? { return changed }) != staged { return changed }
+    if PreferenceGuard.create(stage, path) != 1 { return failure("io", "Unable to publish model media.") }
+    let current = model_media_stat(req.cache, req.root, path) ?? { return changed }
+    if !dataset_same_file(current, staged) { return changed }
+    let published = false
+    defer {
+        if !published { model_media_unlink(req.cache, req.root, path, current) }
+    }
+    let record = std.json.encode(ModelMediaRow {
+        mediaUrl: req.mediaUrl.clone(), localPath: path.clone(), mimeType: .Some(req.mimeType.clone()),
+        sizeBytes: req.sizeBytes.to_i64(), fetchedAt: std.sys.Clock.wall().ns / 1000000
+    })
+    published = model_media_commit(db, req, record, deadline)?
+    if published && previous.localPath != path && stale is .Some(owned) {
+        if scalar(db, "SELECT 1 FROM model_manager_media_cache WHERE local_path=? LIMIT 1", previous.localPath)?.is_empty() {
+            model_media_unlink(req.cache, req.root, previous.localPath, owned)
+        }
+    }
+    // A winner in another process is reusable only after checking its
+    // published generation. Revalidate our own file after writer waits too.
+    let winner = model_media_read(db, req.mediaUrl)?
+    model_media_winner(db, req, winner)
+}
+
+// Both eviction and trim observe rows and physical identities before the
+// writer wait. Rank outside the transaction. Bound each trim to a single
+// page, then let the host yield to queued writes before asking for more.
+priv fn model_media_victims(db: u64, req: ModelMediaRequest) -> str needs { Sql } fails { DbError } {
+    let row = MODEL_MEDIA_ROW
+    if req.action == "evict" {
+        return scalar(db, "SELECT json_group_array($row) FROM model_manager_media_cache WHERE media_url IN (SELECT value FROM json_each(?))", std.json.encode(req.urls))?
+    }
+    model_media_rank(db, req.mediaUrl, req.maxEntries, req.maxBytes, true)?
+}
+
+// Use the primary key for candidate lookup, then compare the entire
+// observed row. This catches repairs that retained the path and timestamp
+// but changed MIME type or expected length during the writer wait.
+priv fn model_media_retire(db: u64, raw: str, deadline: u64) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    let row = MODEL_MEDIA_ROW
+    let selected = "media_url IN (SELECT value->>'$.mediaUrl' FROM json_each(?1)) AND $row IN (SELECT value FROM json_each(?1))"
+    begin_write(db, deadline)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    let removed = scalar(db, "SELECT json_group_array($row) FROM model_manager_media_cache WHERE $selected", raw)?
+    execute(db, "DELETE FROM model_manager_media_cache WHERE $selected", raw)?
+    execute(db, "COMMIT")?
+    removed
+}
+
+priv struct ModelMediaVictim { path: str, stat: std.sys.Stat }
+
+priv fn model_media_remove(db: u64, req: ModelMediaRequest, deadline: u64)
+    -> str needs { Sql, std.sys.Clock, std.sys.Fs } fails { DbError } {
+    let raw = model_media_victims(db, req)?
+    if raw == "[]" { return "false" }
+    let rows = std.json.decode<Vec<ModelMediaRow>>(raw) ?? { return failure("damaged", "Invalid model media records.") }
+    let root = model_media_root(req.cache)
+    let files: Vec<ModelMediaVictim> = []
+    for row in rows {
+        if model_media_file(req.cache, root, row) is .Some(stat) {
+            files.push(ModelMediaVictim { path: row.localPath.clone(), stat: stat })
+        }
+    }
+    let reply = model_media_retire(db, raw, deadline)?
+    let removed = std.json.decode<Vec<ModelMediaRow>>(reply) ?? { return failure("io", "Unable to retire model media.") }
+    if !files.is_empty() && !removed.is_empty() {
+        // Some legacy URL aliases share a path. The last reference owns
+        // the unlink, even if the first alias appeared in this batch.
+        let refs = scalar(db, "SELECT json_group_array(local_path) FROM model_manager_media_cache WHERE local_path IN (SELECT value->>'$.localPath' FROM json_each(?))", reply)?
+        let retained = std.json.decode<Vec<str>>(refs) ?? { return failure("io", "Unable to check model media ownership.") }
+        let paths = Set.new<str>()
+        for row in removed { paths.insert(row.localPath.clone()) }
+        for path in retained { paths.remove(path) }
+        for file in files {
+            if paths.contains(file.path) { model_media_unlink(req.cache, root, file.path, file.stat) }
+        }
+    }
+    std.json.encode(req.action == "trim" && rows.len() == 80 && removed.len() > 0)
+}
+
+priv fn model_media_request(mut connection: StudioConnection, input: str)
+    -> str needs { Sql, std.sys.Clock, std.sys.Fs, PreferenceGuard } {
+    let invalid = failure("request", "Invalid model media request.")
+    let req = std.json.decode<ModelMediaRequest>(input) ?? { return invalid }
+    if !file_task_target(req.cache, std.path.host_flavor()) || req.waitMs > 5000
+        || req.urls.len() > 80 || req.maxEntries > 2000 || req.maxBytes > 2147483648 {
+        return invalid
+    }
+    if req.action == "discard" {
+        if model_media_staged(req) is .Some(staged) {
+            model_media_unlink(req.cache, req.root, model_media_stage_path(req), staged)
+        }
+        return "null"
+    }
+    if req.action == "stage" { return model_media_stage(req) }
+    if req.action != "evict" && std.text.trim(req.mediaUrl).is_empty() { return invalid }
+    if !portable_directory_safe(req.cache) { return failure("missing", "Cached media unavailable") }
+    let deadline = std.sys.Clock.now() + req.waitMs * 1000000
+    try {
+        let db = studio_handle(mut connection, req.directory, "library-v1")?
+        if req.action == "lookup" || req.action == "check" { model_media_lookup(db, req)? }
+        else if req.action == "publish" { model_media_publish(db, req, deadline)? }
+        else if req.action == "trim" || req.action == "evict" { model_media_remove(db, req, deadline)? }
+        else { invalid }
+    } catch {
+        DbError { code } => {
+            studio_close(mut connection)
+            if code == 5 || code == 6 { failure("busy", "Studio model media storage is busy. Try again.") }
+            else { failure("io", "Could not access the Studio model media cache.") }
+        }
+    }
+}
+
+priv fn model_media_command(input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs, PreferenceGuard } {
+    let connection = StudioConnection {}
+    defer studio_close(mut connection)
+    model_media_request(mut connection, input)
+}
+
+priv fn serve_model_media() -> u8 needs { Sql, std.sys.Clock, std.sys.Fs, std.sys.Stdio, PreferenceGuard } fails { std.sys.IoError } {
+    let connection = StudioConnection {}
+    defer studio_close(mut connection)
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(model_media_request(mut connection, line))?
+    }
+}

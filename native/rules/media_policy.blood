@@ -1,0 +1,74 @@
+namespace rules
+
+// The bridge can decode more formats than the set that is automatically
+// resized for remote clients. Unknown and animated formats stay untouched.
+@export("mediaOption")
+pub fn media_option(key: [u8]) -> u32 {
+    if token(key, ".bmp") || token(key, ".jpg") || token(key, ".jpeg")
+        || token(key, ".png") || token(key, ".webp") { return 1 }
+    if token(key, ".avif") || token(key, ".heic") || token(key, ".heif")
+        || token(key, ".tiff") || token(key, ".tif") { return 2 }
+    if token(key, "grid") { return 3 }
+    if token(key, "viewer-webp") || token(key, "original-webp") { return 4 }
+    if token(key, "small") { return 5 }
+    if token(key, "medium") { return 6 }
+    if token(key, "large") { return 7 }
+    0
+}
+
+// Lane 1 serves Studio, 2 rewrites bridge query parameters, 3 runs inside
+// Gallery. The flags select a grid, viewer, remote variant and URL rewrite.
+@export("mediaPreview")
+pub fn media_preview(lane: u32, mode: u32, format: u32, enabled: i32,
+    download: i32, ranged: i32, resize: i32) -> u32 {
+    if lane == 3 {
+        return if mode == 3 && resize != 0 && (format == 1 || format == 2) { 1 } else { 0 }
+    }
+    if download != 0 { return 0 }
+    let remote = enabled != 0 && ranged == 0 && format == 1
+    if lane == 2 && !remote { return 0 }
+    if remote && (mode == 0 || mode == 4) { return 13 }
+    if remote { return if mode == 3 { 5 } else { 4 } }
+    if mode == 3 && resize != 0 { return 1 }
+    if mode == 4 { return 2 }
+    0
+}
+
+@export("mediaSide")
+pub fn media_side(lane: u32, n: f64, present: i32, remote: i32) -> f64 {
+    if lane == 3 {
+        return if n == 0.0 || std.f64.is_nan(n) { 512.0 } else { std.num.clamp(n, 128.0, 2048.0) }
+    }
+    if lane == 2 && !std.f64.is_finite(n) { return 1536.0 }
+    if lane == 1 && present == 0 { return if remote != 0 { 1536.0 } else { 512.0 } }
+    let side = if std.f64.is_finite(n) { std.f64.round(std.num.clamp(n, 128.0, 2048.0)) } else { 512.0 }
+    if remote != 0 || lane == 2 { std.num.min(side, 1536.0) } else { side }
+}
+
+@export("mediaQuality")
+pub fn media_quality(lane: u32, n: f64, remote: i32, thumb: i32) -> f64 {
+    if lane == 3 {
+        if n == 0.0 || std.f64.is_nan(n) { return if thumb != 0 { 70.0 } else { 90.0 } }
+        return std.num.clamp(n, if thumb != 0 { 35.0 } else { 40.0 }, 95.0)
+    }
+    if thumb != 0 || lane == 2 {
+        let limit = if remote == 0 { 100.0 } else if thumb != 0 { 64.0 } else { 78.0 }
+        return if std.f64.is_finite(n) { std.num.clamp(n, 1.0, limit) } else { limit }
+    }
+    let q = if std.f64.is_finite(n) { std.f64.round(std.num.clamp(n, 40.0, 100.0)) } else { 90.0 }
+    if remote != 0 { std.num.min(q, 78.0) } else { q }
+}
+
+@export("mediaThumb")
+pub fn media_thumb(size: u32, gallery: i32) -> u32 {
+    if size == 7 { return 768 }
+    if size == 6 { return 512 }
+    if size == 5 || gallery != 0 { 256 } else { 512 }
+}
+
+@export("remoteEvent")
+pub fn remote_event(preview: i32, elapsed: f64, progress: f64, total: f64) -> i32 {
+    if preview != 0 { return if elapsed < 500.0 { 0 } else { 1 } }
+    if elapsed >= 250.0 { return 1 }
+    if total >= 1.0 && std.f64.floor(progress) >= std.f64.floor(total) { 1 } else { 0 }
+}

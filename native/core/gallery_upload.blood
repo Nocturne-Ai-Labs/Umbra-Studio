@@ -1,0 +1,218 @@
+namespace umbra
+
+// One operation per lane. The HTTP process owns multipart reading, allowed
+// roots and cancellation. Raw chunks start with a little-endian byte count.
+// Zero is explicit end of input. Closing the channel always aborts staging.
+@derive(std.Json)
+priv struct GalleryUpload {
+    action: str
+    directory: str
+    name: str = ""
+    stage: str = ""
+    size: u64 = 0
+    strategy: str = ""
+    expected: str = ""
+}
+
+priv fn gallery_upload_stamp(info: std.sys.Stat) -> str {
+    "${info.dev}:${info.inode}:${info.inode_hi}:${info.len}:${info.modified.ns}:${info.changed.ns}"
+}
+
+priv fn gallery_upload_error() -> str { failure("conflict", "Invalid staged upload") }
+
+priv fn gallery_upload_data(fd: std.os.Fd, size: u64, compare: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.new()
+    let offset = 0u64
+    loop {
+        write_session_reply("\"next\"")?
+        frame.clear()
+        while frame.len() < 4 {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return false }
+        }
+        let count = std.bytes.load_u32_le(frame.view_of(), 0).to_u64()
+        if count > 131072 || count > size - offset { return false }
+        while frame.len() < count + 4 {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return false }
+        }
+        if frame.len() != count + 4 { return false }
+        if count == 0 { return offset == size }
+        let part = frame.view_of()[4..count + 4]
+        if compare {
+            bytes.clear()
+            if std.sys.Fs.read_at(fd, offset, count, mut bytes)? != count || !std.bytes.eq(bytes, part) { return false }
+        } else { std.sys.Fs.write_all(fd, part)? }
+        offset += count
+    }
+}
+
+priv fn gallery_upload_compare(req: GalleryUpload, path: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let changed = failure("conflict", "Upload target changed during comparison")
+    let before = request_file_info(path)? ?? { return "\"missing\"" }
+    if before.kind != .File { return changed }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !migration_same_object(before, opened) { return changed }
+    if opened.len != req.size || !gallery_upload_data(fd, req.size, true)? { return "false" }
+    let after = request_file_info(path)? ?? { return "\"missing\"" }
+    std.json.encode(after == opened && std.sys.Fs.stat_fd(fd)? == opened && portable_directory_safe(req.directory))
+}
+
+priv fn gallery_upload_stage(req: GalleryUpload, path: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let directory = dataset_zip_directory(req.directory) ?? { return gallery_upload_error() }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 438u32)?
+    let original = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); return gallery_upload_error() }
+    let retained = false
+    defer {
+        if !retained && migration_stage_safe(path) && (dataset_zip_directory(req.directory) ?? "") == directory {
+            if (try std.sys.Fs.lstat(path)) is .Ok(current) && migration_same_object(original, current) {
+                std.sys.Fs.remove(path) ?? ()
+            }
+        }
+    }
+    {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        if !gallery_upload_data(fd, req.size, false)? {
+            std.sys.Fs.close_quiet(move fd)
+            return gallery_upload_error()
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    let stat = std.sys.Fs.lstat(path)?
+    if !migration_same_object(original, stat) || stat.len != req.size || stat.nlink != 1
+        || !migration_stage_safe(path) || (dataset_zip_directory(req.directory) ?? "") != directory {
+        return gallery_upload_error()
+    }
+    let receipt = gallery_upload_stamp(stat)
+    retained = true
+    "{\"stagedIdentity\":\"$receipt\"}"
+}
+
+// Some network volumes support neither no-replace rename nor hard links.
+// Only publish an exclusive copy after the byte comparator verifies it.
+priv fn gallery_upload_fallback(path: str, target: str, original: std.sys.Stat) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move input) }
+    if std.sys.Fs.stat_fd(input)? != original || (!std.os.windows() && (original.mode.to_u32() & 3072u32) != 0) {
+        fail std.sys.io_of(std.os.EPERM, path)
+    }
+    let dest = std.path.OsPath.from_str(target)
+    let output = match try std.sys.Fs.open_mode_os(dest, .ReadWriteCreateNew, 384u32) {
+        .Ok(fd) => move fd,
+        .Err(error) => {
+            if error.kind is .Exists { return false }
+            fail error
+        },
+    }
+    let result = try migration_write_verified(input, output, original)
+    let stamp = try std.sys.Fs.stat_fd(output)
+    std.sys.Fs.close(move output)?
+    let ready = stamp?
+    let published = std.sys.Fs.lstat(target)?
+    if !migration_same_object(ready, published) || published.len != ready.len { fail std.sys.io_of(std.os.EPERM, target) }
+    if !(result is .Ok(true)) || ready.len != original.len || !copy_matches(path, original) {
+        if migration_stage_safe(target) && copy_matches(target, published) { std.sys.Fs.remove(target) ?? () }
+        fail std.sys.io_of(std.os.EPERM, target)
+    }
+    true
+}
+
+priv fn gallery_upload_publish(req: GalleryUpload, path: str) -> str
+    needs { std.sys.Fs, PreferenceGuard, std.os.Libc } fails { std.sys.IoError } {
+    let invalid = gallery_upload_error()
+    let original = request_file_info(path)? ?? { return invalid }
+    if original.kind != .File || original.nlink != 1 || (!req.expected.is_empty() && gallery_upload_stamp(original) != req.expected) {
+        return invalid
+    }
+    if req.action == "discard" {
+        if req.expected.is_empty() { return invalid }
+        if migration_stage_safe(path) && std.sys.Fs.lstat(path)? == original { std.sys.Fs.remove(path)? }
+        return "true"
+    }
+    if !valid_upload_name(req.name, std.os.windows()) || (req.strategy != "keepBoth" && req.strategy != "replace") {
+        return invalid
+    }
+    let directory = dataset_zip_directory(req.directory) ?? { return invalid }
+    let consumed = false
+    defer {
+        if !consumed && migration_stage_safe(path) && (dataset_zip_directory(req.directory) ?? "") == directory {
+            if (try std.sys.Fs.lstat(path)) is .Ok(now) && now == original { std.sys.Fs.remove(path) ?? () }
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let pos = std.text.rfind(req.name, ".") ?? req.name.len()
+    if pos == 0 { pos = req.name.len() }
+    let stem = req.name[0..pos].clone()
+    let ext = req.name[pos..req.name.len()].clone()
+    for counter in 0..10000 {
+        let target = if counter == 0 {
+            std.path.join_in(flavor, req.directory, req.name)
+        } else {
+            let name = upload_numbered(stem, ext, counter, std.os.windows()) ?? {
+                return failure("request", "Upload filename is too long to keep both files")
+            }
+            std.path.join_in(flavor, req.directory, name)
+        }
+        let occupied = request_file_info(target)?
+        if req.strategy == "keepBoth" && occupied.is_some() { continue }
+        if occupied is .Some(current) && current.kind != .File {
+            return failure("conflict", "Cannot replace a folder or linked file with an upload")
+        }
+        if !migration_stage_safe(path) || (dataset_zip_directory(req.directory) ?? "") != directory
+            || std.sys.Fs.lstat(path)? != original { return invalid }
+        if req.strategy == "replace" {
+            if path == target { return invalid }
+            std.sys.Fs.rename(path, target)?
+        } else if PreferenceGuard.create(path, target) != 1 {
+            // A simultaneous publisher can take a name after the probe.
+            if (request_file_info(target)?).is_some() { continue }
+            if (try std.os.link_bytes(path, target)) is .Err(_) {
+                if (request_file_info(target)?).is_some() { continue }
+                if !gallery_upload_fallback(path, target, original)? { continue }
+                let destination = std.json.encode(target)
+                return "{\"path\":$destination}"
+            }
+            if copy_matches(path, original) && copy_matches(target, original) { std.sys.Fs.remove(path)? }
+        }
+        consumed = true
+        if !copy_matches(target, original) { return failure("conflict", "Upload publication could not be confirmed.") }
+        let destination = std.json.encode(target)
+        return "{\"path\":$destination}"
+    }
+    failure("conflict", "Too many existing files with this name. Rename the upload and retry.")
+}
+
+priv fn gallery_upload_command(req: GalleryUpload) -> str
+    needs { std.sys.Fs, std.sys.Stdio, PreferenceGuard, std.os.Libc } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    if req.action == "compare" {
+        if !valid_upload_name(req.name, std.os.windows()) { return gallery_upload_error() }
+        let file = std.path.join_in(flavor, req.directory, req.name)
+        if !migration_stage_safe(file) { return gallery_upload_error() }
+        return gallery_upload_compare(req, file)?
+    }
+    if !mutation_stage(req.stage) { return gallery_upload_error() }
+    let path = std.path.join_in(flavor, req.directory, req.stage)
+    if !migration_stage_safe(path) { return gallery_upload_error() }
+    if req.action == "stage" { return gallery_upload_stage(req, path)? }
+    if req.action == "discard" || req.action == "publish" { return gallery_upload_publish(req, path)? }
+    gallery_upload_error()
+}
+
+priv fn serve_gallery_upload() -> u8 needs { std.sys.Fs, std.sys.Stdio, PreferenceGuard, std.os.Libc } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<GalleryUpload>(line) ?? {
+            write_session_reply(gallery_upload_error())?
+            continue
+        }
+        let reply = gallery_upload_command(req) ?? failure("io", "Could not access upload files.")
+        write_session_reply(reply)?
+    }
+}

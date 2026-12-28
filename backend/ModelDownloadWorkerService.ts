@@ -1,3 +1,6 @@
+import { generationRules } from './native/GenerationRules';
+import { workerLines } from './native/FileWorker';
+import { DownloadRequests } from './native/DownloadLifecycle';
 import { join } from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 
@@ -10,6 +13,7 @@ export interface ModelDownloadJob {
   fileName: string;
   modelType: string;
   destinationRoot: string;
+  useExactDestination?: boolean;
   destinationFolder: string;
   destinationPath: string;
   bytesTotal: number;
@@ -22,7 +26,7 @@ export interface ModelDownloadJob {
   createdAt: number;
 }
 
-type ModelDownloadWorkerRequest =
+export type ModelDownloadWorkerRequest =
   | { id: string; type: 'list'; payload: Record<string, never> }
   | { id: string; type: 'dismiss'; payload: { jobIds: string[] } }
   | {
@@ -55,23 +59,17 @@ type ModelDownloadWorkerRequest =
       };
     };
 
-type ModelDownloadWorkerResponse =
+export type ModelDownloadWorkerResponse =
   | { id: string; ok: true; result: unknown }
   | { id: string; ok: false; error: string; stack?: string };
 
-type PendingRequest = {
-  resolve: (value: unknown) => void;
-  reject: (reason?: unknown) => void;
-  timeout: ReturnType<typeof setTimeout>;
-};
-
-const WORKER_REQUEST_TIMEOUT_MS = 60_000;
+const workerEvents = { acquire: 0, receive: 1, exit: 2, error: 3, retry: 4, shutdown: 5 } as const;
 
 export class ModelDownloadWorkerService {
   private child: ChildProcess | null = null;
-  private buffer = '';
+  private inputClosed = false;
   private nextRequestId = 1;
-  private readonly pending = new Map<string, PendingRequest>();
+  private readonly requests = new DownloadRequests();
   private readonly workerScriptPath: string;
   private readonly cwd: string;
   private readonly env: NodeJS.ProcessEnv;
@@ -108,129 +106,127 @@ export class ModelDownloadWorkerService {
     });
   }
 
-  dispose() {
-    this.disposed = true;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-    this.failPending(new Error('Model download worker disposed'));
-    if (this.child && !this.child.killed) {
-      try {
-        this.child.kill('SIGTERM');
-      } catch {
-        // best effort
-      }
-    }
-    this.child = null;
+  private policy(event: keyof typeof workerEvents, current = true, code: number | null = null) {
+    const child = this.child;
+    const running = child?.exitCode === null && child.signalCode === null;
+    const writable = !this.inputClosed && child?.stdin && !child.stdin.destroyed && !child.stdin.writableEnded;
+    return generationRules().downloadWorker(workerEvents[event], +this.disposed, +current, +!!child,
+      +running, +!!child?.killed, +!!writable, +!!this.restartTimer, code ?? -1);
   }
 
-  private failPending(error: Error) {
-    for (const [, pending] of this.pending) {
-      clearTimeout(pending.timeout);
-      pending.reject(error);
+  private cancelRestart() {
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+  }
+
+  async shutdown(): Promise<void> {
+    this.disposed = true;
+    this.cancelRestart();
+    this.requests.fail(new Error('Model download worker shutting down'));
+    const child = this.child;
+    const grace = this.policy('shutdown');
+    if (!child || !grace) return;
+    const exited = new Promise<void>(resolve => {
+      const timer = setTimeout(() => {
+        if (this.policy('error', this.child === child) === 2) child.kill('SIGTERM');
+      }, grace);
+      child.once('close', () => { clearTimeout(timer); resolve(); });
+    });
+    child.stdin?.end();
+    await exited;
+    if (this.child === child) this.child = null;
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.cancelRestart();
+    this.retire(new Error('Model download worker disposed'));
+  }
+
+  private retire(error: Error) {
+    const child = this.child;
+    const action = this.policy('error');
+    this.child = null;
+    this.requests.fail(error);
+    if (action === 2) {
+      try { child?.kill('SIGTERM'); } catch { /* Already exited. */ }
     }
-    this.pending.clear();
+  }
+
+  private spawnWorker(): ChildProcess {
+    return spawn(process.execPath, [this.workerScriptPath], {
+      cwd: this.cwd, env: this.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    });
   }
 
   private ensureWorker() {
-    if (this.disposed) {
-      throw new Error('Model download worker service has been disposed');
-    }
-    if (this.child && !this.child.killed && this.child.exitCode === null && this.child.signalCode === null && this.child.stdin && !this.child.stdin.destroyed) {
-      return this.child;
-    }
-
-    const bunExecutable = process.execPath;
-    const previousChild = this.child;
-    if (previousChild) {
-      this.child = null;
-      this.failPending(new Error('Model download worker connection was lost'));
-      if (previousChild.exitCode === null && !previousChild.killed) previousChild.kill('SIGTERM');
-    }
-    const child = spawn(bunExecutable, [this.workerScriptPath], {
-      cwd: this.cwd,
-      env: this.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    const action = this.policy('acquire');
+    if (action < 0) throw new Error('Model download worker service has been disposed');
+    if (action === 1) return this.child!;
+    // A new request supersedes the previous worker's delayed retry.
+    this.cancelRestart();
+    if (action >= 3) this.retire(new Error('Model download worker connection was lost'));
+    const child = this.spawnWorker();
     this.child = child;
-    this.buffer = '';
-
+    this.inputClosed = false;
+    const pendingLines: string[] = [];
+    child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: Buffer | string) => {
-      if (this.child !== child) return;
-      this.buffer += String(chunk);
-      while (true) {
-        const newlineIndex = this.buffer.indexOf('\n');
-        if (newlineIndex === -1) break;
-        const line = this.buffer.slice(0, newlineIndex).trim();
-        this.buffer = this.buffer.slice(newlineIndex + 1);
+      if (!this.policy('receive', this.child === child)) return;
+      for (const line of workerLines(pendingLines, String(chunk))) {
         if (!line) continue;
-
         try {
           const response = JSON.parse(line) as ModelDownloadWorkerResponse;
-          const pending = this.pending.get(response.id);
+          const pending = this.requests.take(response.id);
           if (!pending) continue;
-
-          this.pending.delete(response.id);
-          clearTimeout(pending.timeout);
-          if (response.ok === true) {
-            pending.resolve(response.result);
-          } else {
+          if (response.ok === true) pending.resolve(response.result);
+          else {
             const error = new Error(response.error || 'Model download worker error');
-            if (response.stack) {
-              (error as Error & { stack?: string }).stack = response.stack;
-            }
+            if (response.stack) error.stack = response.stack;
             pending.reject(error);
           }
-        } catch (error) {
-          console.error('[ModelDownloadWorkerService] Failed to parse worker response:', error, line);
+        } catch {
+          // Do not copy arbitrary response fragments to the app log.
+          console.error('[ModelDownloadWorkerService] Invalid worker response');
         }
       }
     });
-
     child.stderr?.on('data', (chunk: Buffer | string) => {
+      if (this.child !== child) return;
       const text = String(chunk).trim();
-      if (!text) return;
-      console.error(`[ModelDownloadWorker] ${text}`);
+      if (text) console.error(`[ModelDownloadWorker] ${text}`);
     });
 
     const onWorkerError = (error: Error) => {
-      if (this.child !== child) return;
-      this.child = null;
-      this.failPending(error);
-      if (child.exitCode === null && !child.killed) {
-        try { child.kill('SIGTERM'); } catch { /* The process may already be gone. */ }
-      }
+      if (this.child === child) this.retire(error);
     };
     child.on('error', onWorkerError);
     child.stdin?.on('error', onWorkerError);
-
-    child.on('exit', (code, signal) => {
-      if (this.child !== child) return;
-      const exitMessage = `Model download worker exited (code=${code}, signal=${signal})`;
-      if (this.disposed) {
-        this.failPending(new Error(exitMessage));
-        return;
-      }
-
-      this.child = null;
-      this.failPending(new Error(exitMessage));
-
-      if (!this.restartTimer) {
-        this.restartTimer = setTimeout(() => {
-          this.restartTimer = null;
-          try {
-            this.ensureWorker();
-          } catch (error) {
-            console.error('[ModelDownloadWorkerService] Failed to restart worker:', error);
-          }
-        }, 300);
-      }
+    child.stdout?.on('error', onWorkerError);
+    child.stderr?.on('error', onWorkerError);
+    child.stdin?.on('close', () => {
+      if (!this.policy('receive', this.child === child)) return;
+      this.inputClosed = true;
+      this.requests.fail(new Error('Model download worker stdin closed'));
     });
 
+    child.on('exit', (code, signal) => {
+      const retry = this.policy('exit', this.child === child, code);
+      if (!retry) return;
+      this.child = null;
+      this.requests.fail(new Error(`Model download worker exited (code=${code}, signal=${signal})`));
+      if (retry === 1) return;
+      const timer = setTimeout(() => {
+        if (!this.policy('retry', this.restartTimer === timer)) return;
+        this.restartTimer = null;
+        try { this.ensureWorker(); }
+        catch (error) { console.error('[ModelDownloadWorkerService] Failed to restart worker:', error); }
+      }, retry);
+      this.restartTimer = timer;
+    });
     return child;
   }
+
 
   private sendRequest<TRequestType extends ModelDownloadWorkerRequest['type']>(
     request: Omit<Extract<ModelDownloadWorkerRequest, { type: TRequestType }>, 'id'>,
@@ -240,27 +236,9 @@ export class ModelDownloadWorkerService {
     const payload = { ...request, id } as ModelDownloadWorkerRequest;
     const encoded = `${JSON.stringify(payload)}\n`;
 
-    return new Promise<any>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Model download worker request timed out: ${request.type}`));
-      }, WORKER_REQUEST_TIMEOUT_MS);
-
-      this.pending.set(id, { resolve, reject, timeout });
-
-      if (!child.stdin || child.stdin.destroyed) {
-        clearTimeout(timeout);
-        this.pending.delete(id);
-        reject(new Error('Model download worker stdin is unavailable'));
-        return;
-      }
-
-      child.stdin.write(encoded, (error) => {
-        if (!error) return;
-        clearTimeout(timeout);
-        this.pending.delete(id);
-        reject(error);
-      });
-    });
+    if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
+      throw new Error('Model download worker stdin is unavailable');
+    }
+    return this.requests.send(child.stdin, id, request.type, encoded);
   }
 }

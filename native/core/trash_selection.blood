@@ -1,0 +1,245 @@
+namespace umbra
+
+// Authorization is performed by the host. Denied entries are placeholders
+// with no filesystem paths. They retain a slot in the public response but
+// must never enter a probe, overlap check or worker queue.
+@derive(std.Json)
+priv struct TrashOutcome { index: u64, path: str, error: str }
+
+@derive(std.Json)
+priv struct TrashSelection {
+    items: Vec<RecycleInput> = []
+    rejected: Vec<TrashOutcome> = []
+    revision: str = ""
+    manifest: str = ""
+    indexed: bool = false
+    attempts: Vec<u64> = []
+}
+
+priv fn trash_remove_mode(mode: str) -> bool {
+    mode == "direct" || mode == "system" || mode == "permanent" || mode == "empty"
+}
+
+priv fn trash_selection(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let invalid = failure("request", "Invalid Trash selection.")
+    if !trash_remove_mode(req.mode) && req.mode != "expire" && req.mode != "stage" { return invalid }
+    let plan = TrashSelection {}
+    let batch = RecycleRequest {
+        action: "plan", mode: req.mode.clone(), directory: req.directory.clone(),
+        protected: req.protected.clone(), items: []
+    }
+    for i in 0..req.items.len() {
+        let row = req.items[i]
+        if row.index != i { return invalid }
+        if !row.error.is_empty() { continue }
+        if row.path.is_empty() || row.fullPath.is_empty() || row.physical.is_empty() { return invalid }
+        if req.mode == "expire" && row.path != row.requestedPath { continue }
+        if row.path.starts_with("User/Trash/") { plan.indexed = true }
+        batch.items.push(row.clone())
+    }
+    // Empty/permanent pin their revision before the inventory read. Ordinary
+    // removals never depend on a possibly damaged, unrelated manifest.
+    if req.mode == "empty" || req.mode == "permanent" {
+        plan.indexed = true
+        plan.revision = req.expected.clone()
+    } else if plan.indexed && trash_remove_mode(req.mode) {
+        let output = trash_storage_access(TrashStorageRequest {
+            action: "revision", directory: req.config.clone()
+        }) ?? { return failure("io", "Could not access Trash metadata.") }
+        plan.revision = std.json.decode<str>(output) ?? { return move output }
+    }
+    let rows = recycle_plan(batch)
+    let cursor = 0u64
+    for item in req.items {
+        let message = item.error.clone()
+        if message.is_empty() {
+            if req.mode == "expire" && item.path != item.requestedPath { continue }
+            let row = rows[cursor]
+            cursor += 1
+            if row.error.is_empty() {
+                let chosen = item.clone()
+                chosen.stamp = row.stamp.clone()
+                plan.items.push(move chosen)
+                continue
+            }
+            message = row.error.clone()
+        }
+        plan.rejected.push(TrashOutcome { index: item.index, path: item.requestedPath.clone(), error: move message })
+    }
+    if req.mode == "expire" { return trash_claim(req, mut plan) }
+    if req.mode == "permanent" && !plan.rejected.is_empty() { return std.json.encode(plan) }
+    if plan.indexed && trash_remove_mode(req.mode) {
+        let output = trash_storage_access(TrashStorageRequest {
+            action: "guard", directory: req.config.clone(), expected: plan.revision.clone()
+        }) ?? { return failure("io", "Could not access Trash metadata.") }
+        plan.manifest = std.json.decode<str>(output) ?? { return move output }
+    }
+    // Re-probe after planning the entire batch and pinning the manifest.
+    // Keep verification failures in their original positions for settlement.
+    // A missing permanent entry still needs settlement, but no worker call.
+    let checked = recycle_settle(RecycleRequest {
+        action: "verify", mode: req.mode.clone(), directory: req.directory.clone(),
+        protected: req.protected.clone(), items: plan.items.clone()
+    })
+    if req.mode == "stage" {
+        let eligible = Vec.new<RecycleInput>()
+        for i in 0..plan.items.len() {
+            let item = plan.items[i]
+            if checked.errors[i].is_empty() { eligible.push(item.clone()) }
+            else {
+                plan.rejected.push(TrashOutcome {
+                    index: item.index, path: item.requestedPath.clone(), error: checked.errors[i].clone()
+                })
+            }
+        }
+        plan.items = move eligible
+    } else {
+        for i in 0..plan.items.len() {
+            plan.items[i].error = checked.errors[i].clone()
+            if !checked.errors[i].is_empty() { continue }
+            if req.worker && plan.items[i].stamp.is_empty() { continue }
+            plan.attempts.push(i)
+        }
+    }
+    std.json.encode(plan)
+}
+
+// Explicit JSON members keep optional fields absent, including success
+// on Empty Trash failures and requestedPath outside the direct route.
+priv fn trash_result(mode: str, row: TrashOutcome, requested: str) -> str {
+    let path = row.path
+    let error = row.error
+    let text = "{\"path\":"
+    text.push(std.json.encode(path))
+    if !requested.is_empty() && mode == "direct" {
+        text.push(",\"requestedPath\":")
+        text.push(std.json.encode(requested))
+    }
+    if error.is_empty() { text.push(",\"success\":true") }
+    else {
+        if mode != "empty" { text.push(",\"success\":false") }
+        text.push(",\"error\":")
+        text.push(std.json.encode(error))
+    }
+    text.push("}")
+    move text
+}
+
+// Join receipts in the same invocation as the revision-guarded write.
+// A cache miss or metadata conflict never replays a completed operation.
+priv fn trash_finish(req: TrashTransaction, settled: RecycleSettlement) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let count = req.items.len() + req.rejected.len()
+    let system = req.mode == "system"
+    let empty = req.mode == "empty"
+    let success = settled.indices.len() == count
+    let output = Vec.new<str>()
+    if system { for _ in 0..count { output.push("") } }
+    let seen = Set.new<u64>()
+    let invalid = failure("request", "Invalid Trash receipt order.")
+    for denied in req.rejected {
+        if denied.index >= count || seen.contains(denied.index) || denied.error.is_empty() { return invalid }
+        seen.insert(denied.index)
+        let row = trash_result(req.mode, denied, "")
+        if system { output[denied.index] = move row } else { output.push(move row) }
+    }
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        if item.index >= count || seen.contains(item.index) { return invalid }
+        seen.insert(item.index)
+        if empty && settled.errors[i].is_empty() { continue }
+        let path = if system { item.requestedPath.clone() } else { item.path.clone() }
+        let row = trash_result(req.mode, TrashOutcome {
+            index: item.index, path: move path, error: settled.errors[i].clone()
+        }, item.requestedPath)
+        if system { output[item.index] = move row } else { output.push(move row) }
+    }
+    let warning = ""
+    if !settled.paths.is_empty() || (success && empty) {
+        let plan = TrashStorageRequest {
+            directory: req.config.clone(), expected: req.expected.clone(), paths: settled.paths.clone(),
+            action: if success && empty { "clear" } else { "remove" }
+        }
+        warning = trash_commit_warning(plan)
+    }
+    let body = if success { "{\"success\":true" } else { "{\"success\":false" }
+    if empty && !success {
+        body.push(",\"error\":\"Some trash items could not be deleted.\",\"deletedPaths\":")
+        body.push(std.json.encode(settled.paths))
+        body.push(",\"failed\":[")
+    } else if !empty {
+        if !system { body.push(",\"deleted\":${settled.indices.len()}") }
+        body.push(",\"results\":[")
+    }
+    if !empty || !success {
+        for i in 0..output.len() {
+            if i > 0 { body.push(",") }
+            body.push(output[i])
+        }
+        body.push("]")
+    }
+    body.push("}")
+    "{\"body\":$body,\"indices\":${std.json.encode(settled.indices)},\"warning\":${std.json.encode(warning)}}"
+}
+
+@derive(std.Json)
+priv struct TrashClaim { revision: str, indices: Vec<u64> }
+
+// Bind a first attempt to the durable no-follow stamp before dispatch.
+// Stale and denied children stay outside the claims and protect parents.
+// Duplicate rows may settle together but issue only one OS call per path.
+priv fn trash_claim(req: TrashTransaction, mut plan: TrashSelection) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if req.due.len() != req.items.len() { return failure("request", "Invalid Trash schedule.") }
+    if plan.items.is_empty() { return std.json.encode(plan) }
+    let prepare = TrashStorageRequest {
+        action: "prepare", directory: req.config.clone(), expected: req.expected.clone()
+    }
+    for item in plan.items {
+        prepare.expired.push(req.due[item.index])
+        prepare.stamps.push(item.stamp.clone())
+    }
+    let output = trash_storage_access(prepare) ?? { return failure("io", "Could not access Trash metadata.") }
+    let claim = std.json.decode<TrashClaim>(output) ?? { return move output }
+    let allowed = Set.new<u64>()
+    for i in claim.indices { allowed.insert(i) }
+    let seen = Set.new<str>()
+    let eligible = Vec.new<RecycleInput>()
+    for item in plan.items {
+        let index = req.due[item.index]
+        if !allowed.contains(index) { continue }
+        let row = item.clone()
+        row.index = index
+        if !row.stamp.is_empty() && !seen.contains(row.path) {
+            seen.insert(row.path.clone())
+            plan.attempts.push(eligible.len())
+        }
+        eligible.push(move row)
+    }
+    plan.items = move eligible
+    plan.revision = claim.revision.clone()
+    let guard = trash_storage_access(TrashStorageRequest {
+        action: "guard", directory: req.config.clone(), expected: plan.revision.clone()
+    }) ?? { return failure("io", "Could not access Trash metadata.") }
+    plan.manifest = std.json.decode<str>(guard) ?? { return move guard }
+    std.json.encode(plan)
+}
+
+priv fn trash_expired(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if req.mode != "expire" { return failure("request", "Invalid Trash schedule.") }
+    let done = Set.new<str>()
+    for path in req.paths { done.insert(path.clone()) }
+    let batch = trash_recycle_batch(req, "settle")
+    for i in 0..batch.items.len() {
+        let ok = req.items[i].stamp.is_empty() || done.contains(req.items[i].path)
+        batch.items[i].success = ok
+    }
+    let settled = recycle_settle(batch)
+    if settled.indices.is_empty() { return "[]" }
+    let patch = TrashStorageRequest {
+        action: "cleanup", directory: req.config.clone(), expected: req.expected.clone()
+    }
+    for i in settled.indices { patch.expired.push(req.items[i].index) }
+    let output = trash_storage_access(patch) ?? { return failure("io", "Could not access Trash metadata.") }
+    if output != "true" { return move output }
+    std.json.encode(patch.expired)
+}
+

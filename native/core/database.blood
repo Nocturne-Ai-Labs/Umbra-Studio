@@ -1,0 +1,102 @@
+namespace umbra
+
+// Only this module opens SQLite. Operation names and statements are internal.
+// Neither a database name nor SQL text is accepted by the HTTP API.
+priv extern service Sql {
+    fn open(path: [u8]) -> u64 = "studio_sql_open"
+    fn existing(path: [u8]) -> u64 = "studio_sql_existing"
+    fn readonly(path: [u8]) -> u64 = "studio_sql_readonly"
+    fn close(handle: u64) = "studio_sql_close"
+    fn run(handle: u64, statement: [u8], a: [u8], b: [u8]) -> i64 = "studio_sql_run"
+    fn copy(handle: u64, mut destination: [u8]) -> i32 = "studio_sql_copy"
+}
+
+@derive(Copy)
+priv struct DbError { code: i64 }
+
+priv fn scalar(db: u64, statement: str, a: str = "", b: str = "") -> str needs { Sql } fails { DbError } {
+    let size = Sql.run(db, statement, a, b)
+    if size < 0 { fail DbError { code: -size } }
+    if size == 0 { return "" }
+    let bytes = std.bytes.Bytes.zeroed(size.to_u64())
+    if Sql.copy(db, mut bytes) != 1 { fail DbError { code: 11 } }
+    bytes.to_str() ?? { fail DbError { code: 11 } }
+}
+
+priv fn execute(db: u64, statement: str, a: str = "", b: str = "") needs { Sql } fails { DbError } {
+    let status = Sql.run(db, statement, a, b)
+    if status < 0 { fail DbError { code: -status } }
+}
+
+// SQLite counts requested sleep intervals for busy_timeout. Windows can
+// oversleep each interval. Only retry BEGIN, before any mutation, against
+// the monotonic deadline passed down from the pipe.
+priv fn begin_write(db: u64, deadline: u64) needs { Sql, std.sys.Clock } fails { DbError } {
+    execute(db, "PRAGMA busy_timeout=0")?
+    let delay: u64 = 2000000
+    loop {
+        let status = Sql.run(db, "BEGIN IMMEDIATE", "", "")
+        if status == 0 { return }
+        if status != -5 && status != -6 { fail DbError { code: -status } }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail DbError { code: 5 } }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(delay, deadline - now)))
+        // A long sleep here misses the gaps between back-to-back indexing
+        // transactions. Cap contention sleeps without extending the deadline.
+        delay = std.num.min(delay * 2, 12000000)
+    }
+}
+
+priv fn configure_database(db: u64) needs { Sql } fails { DbError } {
+    if scalar(db, "PRAGMA journal_mode=WAL")? != "wal" { fail DbError { code: 10 } }
+    execute(db, "PRAGMA synchronous=FULL")?
+    execute(db, "PRAGMA temp_store=MEMORY")?
+    execute(db, "PRAGMA foreign_keys=ON")?
+    execute(db, "CREATE TABLE IF NOT EXISTS studio_migrations(name TEXT PRIMARY KEY, completed_at INTEGER NOT NULL)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS studio_preferences(id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, files TEXT NOT NULL)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS studio_preferences_pending(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS studio_downloads(id TEXT PRIMARY KEY, receipt TEXT NOT NULL)")?
+}
+
+priv fn prepare_database(directory: str) -> str needs { Sql, std.sys.Fs, std.sys.Clock, PreferenceGuard } fails { DbError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    // Serialize first opens before WAL negotiation or any schema change.
+    // A second launch can wait here during a long first import, without
+    // opening an old read snapshot or racing PRAGMA journal_mode.
+    let guard = std.sys.Fs.lock_path(std.path.join(directory, "umbra-preferences"))?
+    defer std.sys.Fs.Lock.release(move guard)
+    let db = Sql.open(std.path.join(directory, "GalleryDb.db"))
+    if db == 0 { return failure("io", "Could not open the Studio database.") }
+    defer Sql.close(db)
+    configure_database(db)?
+    let recovery = recover_preferences(db, directory, std.sys.Clock.now() + 4000000000)
+    if !recovery.is_empty() { return recovery }
+    // Recovery can switch off SQLite sleeps while acquiring its writer.
+    execute(db, "PRAGMA busy_timeout=4000")?
+    migrate_storage(db, directory) ?? { return failure("damaged", "Studio could not import the tag index or download journal. The source files are intact. Check free space and close other Studio instances before retrying.") }
+    import_editor(db, directory) ?? { return failure("damaged", "Could not import EditorDb.db. Your original edits and presets were retained. Check disk space and file access before reopening Studio.") }
+    migrate_library(db) ?? { return failure("damaged", "Studio could not prepare the Gallery and model library. Check disk space and database access.") }
+    // Moving and removing files look up folder_order by uid alone. The
+    // folder-first primary key otherwise forces a full scan for every file.
+    execute(db, "CREATE INDEX IF NOT EXISTS idx_folder_order_uid ON folder_order(uid)")?
+    std.json.encode(StorageReady { sqlite: scalar(db, "SELECT sqlite_version()")?, mode: scalar(db, "PRAGMA journal_mode")? })
+}
+
+@derive(std.Json)
+priv struct StorageReady { sqlite: str, mode: str }
+
+test "database binding returns UTF-8 verbatim and rolls back an interrupted batch" {
+    provide { Sql } {
+        let db = Sql.open(":memory:")
+        assert db != 0
+        defer Sql.close(db)
+        execute(db, "CREATE TABLE docs(name TEXT PRIMARY KEY, content TEXT)")?
+        execute(db, "INSERT INTO docs VALUES (?,?)", "trial", "é›ª, 'quotes' and ;")?
+        assert scalar(db, "SELECT content FROM docs WHERE name=?", "trial")? == "é›ª, 'quotes' and ;"
+        execute(db, "BEGIN IMMEDIATE")?
+        execute(db, "DELETE FROM docs")?
+        execute(db, "ROLLBACK")?
+        assert scalar(db, "SELECT count(*) FROM docs")? == "1"
+        assert scalar(db, "SELECT sqlite_compileoption_used('ENABLE_FTS5')")? == "1"
+    }
+}

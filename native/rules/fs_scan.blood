@@ -1,0 +1,123 @@
+namespace rules
+
+// Reuse the first warm reader. The writer has one separate slot.
+@export("fsScanLane")
+pub fn fs_scan_lane(write: u32, busy: u32) -> u32 {
+    if write != 0 { return if busy & 16 == 0 { 16 } else { 0 } }
+    if busy & 1 == 0 { return 1 }
+    if busy & 2 == 0 { return 2 }
+    if busy & 4 == 0 { return 4 }
+    if busy & 8 == 0 { return 8 }
+    0
+}
+
+// Parent-first forest of [parent, notification] pairs. A parent index is
+// 1-based, zero ends a branch. Use 1 for refresh, 2 for
+// mutation and 3 for recursive mkdir (new intermediate directories).
+// The output at each node is a mask: bit 0 evicts its immediate inventory,
+// bits 1..9 evict trees of depth 0..8. Only mutations evict descendants.
+// No path text or platform-specific case rules cross the ABI.
+@export("fsScanInvalidate")
+pub fn fs_scan_invalidate(mut nodes: [u32]) -> u32 {
+    let size = nodes.len()
+    if size % 2 != 0 || size > 16384 { return 0 }
+    let cursor = size
+    while cursor > 0 {
+        cursor -= 2
+        let parent = nodes[cursor].to_u64() * 2
+        if parent > cursor { return 0 }
+        let state = nodes[cursor + 1]
+        let change = state & 3
+        let recursive = change == 3 || state & 4096 != 0
+        let child = (state >> 2) & 1023
+        let mask = if recursive || change != 0 { 1023u32 } else { child }
+        nodes[cursor + 1] = if change >= 2 { mask | 1024 } else { mask }
+        if parent > 0 {
+            // A tree at depth d includes directories at distance d+1.
+            let ancestor = if change != 0 { 1023u32 } else { (mask << 1) & 1020 }
+            nodes[parent - 1] = nodes[parent - 1] | (ancestor << 2)
+            if recursive { nodes[parent - 1] = nodes[parent - 1] | 4096 }
+        }
+    }
+    for i in 0..size / 2 {
+        let parent = nodes[i * 2].to_u64() * 2
+        if parent > 0 && nodes[parent - 1] & 1024 != 0 {
+            nodes[i * 2 + 1] = 2047
+        }
+    }
+    1
+}
+
+// Partition a sorted page in place. Low bit distinguishes directories,
+// remaining bits carry UTF-16 name length on input, stable ordinal on output.
+// The host keeps names, ICU ordering and the final entry objects.
+@export("fsScanPage")
+pub fn fs_scan_page(mut rows: [u32]) -> f64 {
+    let folders = 0u32
+    let media = 0u32
+    let weight = 0.0
+    for row in mut rows {
+        let packed = row
+        weight += 96.0 + (packed & 4294967294u32).to_f64()
+        if packed & 1 != 0 {
+            row = folders * 2 + 1
+            folders += 1
+        } else {
+            row = media * 2
+            media += 1
+        }
+    }
+    weight
+}
+
+@export("fsScanAction")
+pub fn fs_scan_action(op: u32, flags: u32, value: f64) -> u32 {
+    if op == 0 {
+        if !std.f64.is_finite(value) || value <= 0.0 { return 0 }
+        return if value >= 8.0 { 8 } else { std.f64.floor(value).to_u32() }
+    }
+    if op == 1 {
+        if flags & 4 == 0 {
+            if flags & 1 != 0 { return 1 }
+            if flags & 2 != 0 { return 2 }
+        }
+        return 3
+    }
+    // Invalidated scans cannot publish. Let an attached reader join the
+    // replacement, bounding retries if a folder never stops changing.
+    if op == 2 {
+        if flags & 1 != 0 { return 1 }
+        if value < 2.0 { return 2 }
+    }
+    0
+}
+
+test "worker admission keeps four readers and one writer independent" {
+    assert fs_worker_plan(std.bytes.of_str("move").view_of()) == 3
+    assert fs_worker_plan(std.bytes.of_str("list-progressive").view_of()) == 60000 * 256 + 4
+    assert fs_worker_plan(std.bytes.of_str("write").view_of()) == 1
+    assert fs_worker_plan(std.bytes.of_str("tree").view_of()) == 60000 * 256
+    assert fs_scan_lane(1, 15) == 16
+    assert fs_scan_lane(1, 16) == 0
+    assert fs_scan_lane(0, 29) == 2
+    assert fs_scan_lane(0, 15) == 0
+    assert fs_scan_action(0, 0, 12.0) == 8
+    assert fs_scan_action(1, 7, 0.0) == 3
+    assert fs_scan_action(1, 2, 0.0) == 2
+    assert fs_scan_action(2, 0, 2.0) == 0
+}
+
+test "scan invalidation propagates by distance and subtree" {
+    let slots: Vec<u32> = [0,0, 1,0, 2,2, 3,0, 2,0]
+    assert fs_scan_invalidate(mut slots) == 1
+    assert slots[1] == 1020
+    assert slots[3] == 1023
+    assert slots[7] == 2047
+    assert slots[9] == 0
+    let nested: Vec<u32> = [0,0, 1,0, 2,3, 1,0]
+    assert fs_scan_invalidate(mut nested) == 1
+    assert nested[1] == 1023 && nested[7] == 0
+    let page: Vec<u32> = [10, 17, 1, 4]
+    assert fs_scan_page(mut page) == 414.0
+    assert page[0] == 0 && page[1] == 1 && page[2] == 3 && page[3] == 2
+}

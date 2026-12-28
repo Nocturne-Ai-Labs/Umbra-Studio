@@ -1,0 +1,194 @@
+namespace rules
+
+// Exact class, title, family and role labels only. Do not inspect model
+// names, prompt strings, socket values or the document's embedded images.
+@export("workflowNode")
+pub fn workflow_node(label: [u8], field: u32) -> u32 {
+    if field == 0 {
+        if token(label, "IrisModelLoader") { return 1 }
+        if token(label, "IrisKSampler") { return 2 }
+        if token(label, "IrisSamplerCustomAdvanced") { return 3 }
+        if token(label, "ManualSigmas") { return 4 }
+        if label.len() >= 3 && token(label[0..3], "VAE") { return 5 }
+        if token(label, "Anima38BV2Loader") { return 6 }
+        if token(label, "CLIPLoader") { return 7 }
+        if token(label, "AnimaQwen35Loader") { return 8 }
+        if token(label, "Anima38BV2Prompt") { return 9 }
+        if token(label, "UmbraAnima38BV2RetainedPrompt") { return 10 }
+    }
+    if field == 1 && token(label, "Iris 3B Turbo") { return 16 }
+    if field == 2 {
+        if token(label, "img2img_sampler") { return 32 }
+        if token(label, "iris_turbo_sampler") { return 64 }
+    }
+    if field == 3 && token(label, "Anima Native Qwen3 0.6B Encoder") { return 128 }
+    0
+}
+
+// Stage 0 aggregates the whole graph before stage 1 or 2 emits any
+// edits. Flags persist across bounded pages. Iris accepts only records
+// with a string class, input record and absent/record metadata (bit 8).
+// The two Anima encoder edits must target the first qualifying pair.
+@export("workflowProjection")
+pub fn workflow_projection(mut rows: [u32], stage: u32, state: u32) -> u32 {
+    let flags = state
+    if stage == 0 {
+        for word in rows {
+            let kind = word & 15
+            if word & 256 != 0 {
+                if kind == 1 { flags = flags | 1 }
+                if kind == 5 { flags = flags | 2 }
+                if kind == 3 { flags = flags | 4 }
+                if word & 16 != 0 { flags = flags | 8 }
+            }
+            if kind == 6 { flags = flags | 16 }
+            if kind == 7 && word & 128 != 0 { flags = flags | 32 }
+            if kind == 8 { flags = flags | 64 }
+            if kind == 10 { flags = flags | 128 }
+        }
+        return flags
+    }
+    if stage == 1 {
+        let turbo = flags & 12 == 12
+        for word in mut rows {
+            let kind = word & 15
+            let patches = 0u32
+            if word & 256 != 0 {
+                if kind == 1 { patches = if turbo { 3 } else { 1 } }
+                if kind == 2 || kind == 3 {
+                    patches = if kind == 2 { 20 } else { 4 }
+                    if word & 32 != 0 { patches += 8 }
+                }
+                if turbo && word & 64 != 0 { patches += 32 }
+                if turbo && kind == 4 { patches += 64 }
+            }
+            word = patches
+        }
+        return flags
+    }
+    if stage == 2 {
+        let cpu = flags & 256 != 0
+        if flags & 16 == 0 { return 0 }
+        if cpu && flags & 96 != 96 { return 65536 }
+        for word in mut rows {
+            let kind = word & 15
+            if cpu && kind == 7 && word & 128 != 0 && flags & 1024 == 0 {
+                word = 1
+                flags = flags | 1024
+            } else if cpu && kind == 8 && flags & 2048 == 0 {
+                word = 2
+                flags = flags | 2048
+            } else if flags & 512 != 0 && kind == 9 {
+                word = 4
+            } else { word = 0 }
+        }
+        return flags
+    }
+    if stage == 3 {
+        // Loader-only pipelines without a VAE cannot tile. The official
+        // turbo checkpoint fixes four Euler steps and unit guidance.
+        let result = if flags & 3 == 1 { 1u32 } else { 0u32 }
+        if flags & 12 == 12 { result += 2 }
+        return result
+    }
+    if stage == 4 {
+        if rows.len() == 0 { return 0 }
+        for word in rows { if word != 3 { return 0 } }
+        return 1
+    }
+    if stage == 5 && flags & 128 != 0 && flags & 256 == 0 { return 1 }
+    0
+}
+
+// The host applies this ordered edit script after resource and role
+// binding. Image and video flags are independent for mixed workflows.
+@export("workflowAssembly")
+pub fn workflow_assembly(mut edits: [u32], stage: u32, flags: u32) -> u32 {
+    if stage == 0 {
+        // Embedded workflow precedence is nullish, not truthy. A present
+        // scalar falls back to the prompt graph, never a lower-priority UI.
+        if flags & 1 != 0 { return 1 }
+        if flags & 2 != 0 { return 2 }
+        if flags & 4 != 0 { return 3 }
+        return 0
+    }
+    if edits.len() < 10 { return 0 }
+    if flags & 192 == 64 { edits[0] = 13; return 1 }
+    edits[0] = 1
+    let n = 1u64
+    if flags & 1 != 0 {
+        edits[1] = 2
+        edits[2] = 3
+        edits[3] = 4
+        edits[4] = if flags & 16 != 0 { 6 } else { 5 }
+        edits[5] = 7
+        edits[6] = 8
+        n = 7
+    }
+    if flags & 6 == 6 { edits[n] = 9; n += 1 }
+    if flags & 10 == 10 {
+        edits[n] = if flags & 32 != 0 { 11 } else { 10 }
+        edits[n+1] = 12
+        n += 2
+    }
+    n.to_u32()
+}
+
+// Captured documents never enter adapted compilation. OmniForge validates
+// its rebuilt graph and staged media every time. H3 checks the accelerated
+// graph for each generation and can never prime the unmodified graph cache.
+@export("workflowValidation")
+pub fn workflow_validation(mut checks: [u32], stage: u32, flags: u32) -> u32 {
+    if stage == 0 {
+        if flags & 3 == 0 { return 0 }
+        if flags & 6 != 6 { return 2 }
+        return 1
+    }
+    if checks.len() < 8 { return 0 }
+    let pinned = flags & 16 != 0
+    if flags & 1 != 0 {
+        checks[0] = 9
+        if pinned { checks[1] = 5; checks[2] = 10; return 3 }
+        checks[1] = 10
+        return 2
+    }
+    let n = 0u64
+    let video = flags & 6 == 6
+    if video && flags & 8 != 0 {
+        checks[0] = 2
+        checks[1] = 3
+        n = 2
+    } else if flags & 32 == 0 { checks[0] = 1; n = 1 }
+    if video { checks[n] = 4; n += 1 }
+    if pinned { checks[n] = 5; n += 1 }
+    checks[n] = 6
+    n += 1
+    if flags & 192 == 192 { checks[n] = 7; n += 1 }
+    checks[n] = 8
+    (n + 1).to_u32()
+}
+
+test "workflow assembly and validation scripts" {
+    let words: Vec<u32> = [0,0,0,0,0,0,0,0,0,0]
+    assert workflow_assembly(mut words, 1, 63) == 10
+    assert words[4] == 6 && words[7] == 9 && words[8] == 11 && words[9] == 12
+    assert workflow_validation(mut words, 1, 254) == 7
+    assert words[0] == 2 && words[1] == 3 && words[6] == 8
+    assert workflow_validation(mut words, 1, 17) == 3
+    assert words[0] == 9 && words[2] == 10
+    assert workflow_validation(mut words, 0, 1) == 2
+    assert workflow_validation(mut words, 0, 7) == 1
+    assert workflow_assembly(mut words, 1, 64) == 1 && words[0] == 13
+}
+
+test "workflow node planning honors split markers and first encoder" {
+    let rows: Vec<u32> = [257,259,272,260,258+32]
+    let flags = workflow_projection(mut rows,0,0)
+    assert workflow_projection(mut rows,3,flags) == 3
+    assert workflow_projection(mut rows,1,flags) == flags
+    assert rows[0] == 3 && rows[3] == 64 && rows[4] == 28
+    let encoders: Vec<u32> = [6,135,135,8,8,9]
+    let graph = workflow_projection(mut encoders,0,0)
+    assert workflow_projection(mut encoders,2,graph | 768) > 0
+    assert encoders[1] == 1 && encoders[2] == 0 && encoders[3] == 2 && encoders[4] == 0 && encoders[5] == 4
+}

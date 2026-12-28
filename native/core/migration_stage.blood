@@ -1,0 +1,158 @@
+namespace umbra
+
+// Existing Bun receipts use decimal strings for every number, including
+// nanosecond timestamps and file IDs too large for JS numbers.
+@derive(std.Json, std.Eq)
+priv struct MigrationIdentity {
+    dev: str
+    ino: str
+    size: str
+    mtime: str
+    kind: str
+}
+
+@derive(std.Json)
+priv struct MigrationStage {
+    source: str
+    destination: str
+    expected: MigrationIdentity
+    copyOnly: bool = false
+}
+
+priv fn migration_identity(stat: std.sys.Stat) -> MigrationIdentity {
+    // Bun uses the DWORD volume serial from BY_HANDLE_FILE_INFORMATION.
+    // Keep the full volume and both inode words for internal comparisons.
+    let dev = if std.os.windows() { stat.dev & 4294967295u64 } else { stat.dev }
+    MigrationIdentity {
+        dev: "$dev", ino: "${stat.inode}", size: "${stat.len}", mtime: "${stat.modified.ns}", kind: "file"
+    }
+}
+
+priv fn migration_same_object(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == .File && b.kind == .File && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn migration_stage_safe(path: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if !file_task_target(path, flavor) { return false }
+    let parent = std.path.parent_in(flavor, path) ?? { return false }
+    loop {
+        if (std.sys.Fs.lstat(parent) ?? { return false }).kind != .Dir { return false }
+        let next = std.path.parent_in(flavor, parent) ?? { break }
+        if next.is_empty() || next == parent { break }
+        parent = move next
+    }
+    true
+}
+
+priv fn migration_copy_required(code: i32) -> bool {
+    // Linux EMLINK has no named constant in this SDK.
+    code == std.os.EXDEV || code == std.os.EPERM || code == std.os.ENOTSUP
+        || (!std.os.windows() && code == 31)
+}
+
+priv fn migration_write_verified(input: std.os.Fd, output: std.os.Fd, source: std.sys.Stat)
+    -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let left = std.bytes.Bytes.new()
+    let offset = 0u64
+    while offset < source.len {
+        let count = std.num.min(source.len - offset, 1048576u64)
+        left.clear()
+        if std.sys.Fs.read_at(input, offset, count, mut left)? != count { return false }
+        std.sys.Fs.write_all(output, left.view_of())?
+        offset += count
+    }
+    // Apply permissions through the exclusive descriptor. This also handles
+    // read-only Windows files without reopening them writable.
+    let mode = source.mode.to_u32() & 1023u32
+    if (try std.os.fchmod(output.borrow().raw_fd(), mode)) is .Err(error) {
+        fail std.sys.io_of(error.code, "")
+    }
+    std.sys.Fs.sync(output, .Stable)?
+    let staged = std.sys.Fs.stat_fd(output)?
+    if staged.kind != .File || staged.len != source.len || staged.mode != source.mode { return false }
+    // Compare every byte after the flush. Never read a substituted path,
+    // put media on the pipe or keep a whole model in memory.
+    return verify_file_bytes(input, output, source, staged)?
+}
+
+// A caller may have unlinked the original during a move. Always compare
+// the descriptors captured by that caller, including their final stamps.
+priv fn verify_file_block(input: std.os.Fd, output: std.os.Fd, offset: u64, count: u64,
+    mut left: std.bytes.Bytes, mut right: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    left.clear()
+    right.clear()
+    if std.sys.Fs.read_at(input, offset, count, mut left)? != count
+        || std.sys.Fs.read_at(output, offset, count, mut right)? != count
+        || !std.bytes.eq(left, right) { return false }
+    true
+}
+
+priv fn verify_file_bytes(input: std.os.Fd, output: std.os.Fd, source: std.sys.Stat, staged: std.sys.Stat)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if source.len != staged.len { return false }
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    let offset = 0u64
+    while offset < source.len {
+        let count = std.num.min(source.len - offset, 1048576u64)
+        if !verify_file_block(input, output, offset, count, mut left, mut right)? { return false }
+        offset += count
+    }
+    std.sys.Fs.stat_fd(input)? == source && std.sys.Fs.stat_fd(output)? == staged
+}
+
+priv fn migration_stage_file(req: MigrationStage) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let changed = failure("conflict", "Migration file changed; retained for manual recovery: ${req.source}")
+    let source = std.sys.Fs.lstat(req.source)?
+    if source.kind != .File || migration_identity(source) != req.expected { return changed }
+    // NTFS limits hard links per file and maps exhaustion to a generic I/O error.
+    let copy = req.copyOnly || (std.os.windows() && source.nlink >= 1023)
+    if !copy {
+        if (try std.os.link_bytes(req.source, req.destination)) is .Err(error) {
+            if !migration_copy_required(error.code) { fail std.sys.io_of(error.code, req.destination) }
+            copy = true
+        }
+    }
+    let staged = source
+    if copy {
+        // Never transfer set-ID bits to a potentially different file owner.
+        // A file needing these bits must be preserved by its administrator.
+        if !std.os.windows() && (source.mode.to_u32() & 3072u32) != 0 {
+            return failure("conflict", "Migration retained a file with special permission bits: ${req.source}")
+        }
+        let input = std.sys.Fs.open(req.source, .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close(move input) ?? () }
+        if std.sys.Fs.stat_fd(input)? != source { return changed }
+        // Only the journal owner can discard a failed stage on retry, after
+        // rechecking source identity. Never unlink by name on an error here.
+        let target = std.path.OsPath.from_str(req.destination)
+        let output = std.sys.Fs.open_mode_os(target, .ReadWriteCreateNew, 384u32)?
+        let result = try migration_write_verified(input, output, source)
+        let check = try std.sys.Fs.stat_fd(output)
+        std.sys.Fs.close(move output)?
+        if !result? { return failure("conflict", "Migration copy verification failed.") }
+        staged = check?
+    }
+    let after = std.sys.Fs.lstat(req.source)?
+    let final = std.sys.Fs.lstat(req.destination)?
+    if !migration_same_object(source, after) || !migration_same_object(staged, final)
+        || after.modified != source.modified || after.len != source.len || final.len != source.len
+        || after.mode != source.mode || final.mode != source.mode
+        || (!copy && final.modified != source.modified) || (copy && !std.os.windows() && staged != final)
+        || !migration_stage_safe(req.destination) || !migration_stage_safe(req.source) {
+        return changed
+    }
+    std.json.encode(migration_identity(final))
+}
+
+priv fn migration_stage_command(input: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let invalid = failure("request", "Invalid migration staging request.")
+    let req = std.json.decode<MigrationStage>(input) ?? { return invalid }
+    if req.expected.kind != "file" || req.source == req.destination
+        || !migration_stage_safe(req.source) || !migration_stage_safe(req.destination) { return invalid }
+    match try migration_stage_file(req) {
+        .Ok(reply) => move reply,
+        .Err(error) => failure("io", "Migration staging failed: ${error.kind.message()} (${req.source} to ${req.destination})"),
+    }
+}

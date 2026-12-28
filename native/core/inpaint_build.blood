@@ -1,0 +1,816 @@
+namespace umbra
+
+// New nodes and explicit input edits only. The host owns prompt text,
+// detailer JSON, exact sampler seeds, upload names and all custom inputs.
+@derive(std.Json)
+priv struct BrushControl {
+    name: str = ""
+    imageInputName: str = ""
+    modelName: str = ""
+    adapterType: str = ""
+    controlMode: str = ""
+    weight: f64 = 1.0
+    beginStepPercent: f64 = 0.0
+    endStepPercent: f64 = 1.0
+    controlType: str
+    processorResolution: f64 = 512.0
+    lowThreshold: f64 = 100.0
+    highThreshold: f64 = 200.0
+    detectHands: bool = false
+    detectBody: bool = false
+    detectFace: bool = false
+    safeMode: bool = false
+    maxFaces: f64 = 10.0
+    minimumConfidence: f64 = 0.5
+    scoreThreshold: f64 = 0.1
+    distanceThreshold: f64 = 0.1
+    normalStrength: f64 = 6.283185307179586
+    backgroundThreshold: f64 = 0.1
+    processorSeed: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct BrushReference {
+    name: str
+    method: str
+    imageInputName: str
+    maskInputName: str = ""
+    modelName: str = ""
+    visionModelName: str = ""
+    crop: str = "center"
+    strengthType: str = "multiply"
+    weight: f64 = 1.0
+    beginStepPercent: f64 = 0.0
+    endStepPercent: f64 = 1.0
+    ipAdapterWeightType: str = "linear"
+    ipAdapterCombineEmbeds: str = "concat"
+    ipAdapterEmbedsScaling: str = "V only"
+}
+
+@derive(std.Json)
+priv struct BrushHires {
+    enabled: bool = false
+    upscaler: str = "Latent"
+    resizeMode: str = "scale"
+    scaleBy: f64 = 2.0
+    targetWidth: f64 = 0.0
+    targetHeight: f64 = 0.0
+    steps: f64 = 0.0
+    cfg: f64 = 0.0
+    samplerName: str = "Use same"
+    scheduler: str = "Use same"
+    denoise: f64 = 0.35
+}
+
+@derive(std.Json)
+priv struct BrushSettings {
+    anima: bool = false
+    seamlessX: bool = false
+    seamlessY: bool = false
+    expand: bool = false
+    maskedFill: bool = false
+    differential: bool = false
+    colorMatchAvailable: bool = false
+    softComposite: bool = false
+    hiresAvailable: bool = false
+    detailerAvailable: bool = false
+    detailer: bool = false
+    maskGrow: f64 = 0.0
+    maskFeather: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    fillMode: str = ""
+    infillColor: str = ""
+    infillTileSize: f64 = 32.0
+    inpaintModelName: str = ""
+    inpaintAdapter: str = ""
+    adapterModelName: str = ""
+    softInpaintEnabled: bool = false
+    differentialStrength: f64 = 0.0
+    colorMatch: f64 = 0.0
+    outputOnlyMaskedRegions: bool = false
+    semanticCutout: bool = false
+    softInpaintPreservation: f64 = 0.5
+    softInpaintTransitionContrast: f64 = 2.0
+    softInpaintMaskInfluence: f64 = 0.0
+    steps: f64 = 35.0
+    cfg: f64 = 4.0
+    denoise: f64 = 0.8
+    samplerName: str = "er_sde"
+    scheduler: str = "simple"
+    hiresFix: BrushHires = BrushHires {}
+    operationMode: str = "inpaint"
+    outputFolder: str = ""
+    stem: str = ""
+}
+
+// Only fields participating in a native reference contract are described.
+// A grouped source may be present even without a flat image_1 input.
+@derive(std.Json)
+priv struct BrushSink {
+    id: str
+    role: str
+    kind: str
+    slot: f64 = 0.0
+    method: str = ""
+    exactQwen: bool = false
+    adapter: str = ""
+    mode: str = ""
+    fields: Vec<str> = []
+    links: Vec<PaintInput> = []
+    groupedSource: Option<PaintLink> = .None
+}
+
+@derive(std.Json)
+priv struct BrushTiling { kinds: Vec<str>, tileSize: f64 = 512.0, overlap: f64 = 64.0 }
+
+@derive(std.Json)
+priv struct BrushRequest {
+    output: Option<ToolRequest> = .None
+    tiling: Option<BrushTiling> = .None
+    action: str
+    ids: Vec<str>
+    numbers: Vec<f64> = []
+    settings: BrushSettings = BrushSettings {}
+    controls: Vec<BrushControl> = []
+    references: Vec<BrushReference> = []
+    sinks: Vec<BrushSink> = []
+    bindings: Option<PaintBindings> = .None
+    image: Option<PaintLink> = .None
+    title: str = ""
+}
+
+@derive(std.Json)
+priv struct BrushEdit {
+    id: str
+    kind: str = ""
+    title: str = ""
+    inputs: std.json.Value = .Null
+    remove: Vec<str> = []
+    host: str = ""
+}
+
+@derive(std.Json)
+priv struct BrushResult {
+    edits: Vec<BrushEdit> = []
+    processed: Option<PaintLink> = .None
+    flux3: Vec<str> = []
+    tiles: Vec<PaintTile> = []
+}
+
+priv struct BrushBuilder { used: Set<str>, next: u64 = 1, result: BrushResult = BrushResult {} }
+
+priv struct BrushField { key: str, value: std.json.Value }
+priv fn brush_text(key: str, value: str) -> BrushField {
+    BrushField { key: key.clone(), value: .Str { value: value.clone() } }
+}
+priv fn brush_flag(key: str, value: bool) -> BrushField {
+    BrushField { key: key.clone(), value: .Bool { value } }
+}
+priv fn brush_number(key: str, value: f64) -> BrushField {
+    BrushField { key: key.clone(), value: std.json.Value.from_f64(value) }
+}
+priv fn brush_link(key: str, pin: PaintLink) -> BrushField {
+    BrushField { key: key.clone(), value: paint_pair(pin.id, pin.slot) }
+}
+priv fn brush_out(pin: PaintLink, slot: f64) -> PaintLink {
+    PaintLink { id: pin.id.clone(), slot }
+}
+priv fn brush_object(fields: Vec<BrushField>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for field in fields {
+        keys.push(field.key.clone())
+        values.push(field.value.clone())
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+// The initial maximum is taken before source-free reference removal.
+// Exact string occupancy is taken after removal. Both the node builder
+// and final output composites must follow the same safe-integer rollover.
+priv fn brush_builder(ids: Vec<str>, numbers: Vec<f64>) -> BrushBuilder {
+    let graph = BrushBuilder { used: Set.new() }
+    for id in ids { graph.used.insert(id.clone()) }
+    for n in numbers {
+        if n >= 0.0 && n < 9007199254740991.0 {
+            graph.next = std.num.max(graph.next, std.f64.floor(n).to_u64() + 1)
+        }
+    }
+    move graph
+}
+
+priv fn brush_reserve(mut graph: BrushBuilder) -> str {
+    if graph.next >= 9007199254740991 { graph.next = 1 }
+    while graph.used.contains("${graph.next}") { graph.next += 1 }
+    let id = "${graph.next}"
+    graph.used.insert(id.clone())
+    graph.next += 1
+    move id
+}
+
+priv fn brush_add(mut graph: BrushBuilder, kind: str, title: str, fields: Vec<BrushField>, host: str = "") -> PaintLink {
+    let id = brush_reserve(mut graph)
+    graph.result.edits.push(BrushEdit { id: id.clone(), kind: kind.clone(), title: title.clone(),
+        inputs: brush_object(fields), host: host.clone() })
+    PaintLink { id: move id }
+}
+
+priv fn brush_enable(flag: bool) -> str {
+    if flag { "enable" } else { "disable" }
+}
+
+priv fn brush_preprocess(mut graph: BrushBuilder, control: BrushControl, image: PaintLink, title: str) -> PaintLink {
+    let kind = control.controlType
+    if kind == "raw" { return image.clone() }
+    let resolution = brush_number("resolution", paint_rounded(control.processorResolution, 64.0, 4096.0))
+    let fields: Vec<BrushField> = [brush_link("image", image)]
+    let node = ""
+    if kind == "canny" {
+        node = "CannyEdgePreprocessor"
+        let low = paint_rounded(control.lowThreshold, 0.0, 255.0)
+        let high = paint_rounded(control.highThreshold, 0.0, 255.0)
+        fields.push(brush_number("low_threshold", std.num.min(low, high)))
+        fields.push(brush_number("high_threshold", std.num.max(low, high)))
+    } else if kind == "depth" {
+        node = "DepthAnythingV2Preprocessor"
+        fields.push(brush_text("ckpt_name", "depth_anything_v2_vits.pth"))
+    } else if kind == "pose" {
+        node = "DWPreprocessor"
+        fields.push(brush_text("detect_hand", brush_enable(control.detectHands)))
+        fields.push(brush_text("detect_body", brush_enable(control.detectBody)))
+        fields.push(brush_text("detect_face", brush_enable(control.detectFace)))
+        fields.push(move resolution)
+        fields.push(brush_text("bbox_detector", "yolox_l.onnx"))
+        fields.push(brush_text("pose_estimator", "dw-ll_ucoco_384.onnx"))
+        fields.push(brush_text("scale_stick_for_xinsr_cn", "disable"))
+        return brush_add(mut graph, node, title, fields)
+    } else if kind == "lineart" {
+        node = "LineArtPreprocessor"
+        fields.push(brush_text("coarse", "disable"))
+    } else if kind == "lineart_anime" {
+        node = "AnimeLineArtPreprocessor"
+    } else if kind == "softedge" || kind == "scribble" || kind == "pidi" {
+        node = if kind == "softedge" { "HEDPreprocessor" } else if kind == "scribble" { "FakeScribblePreprocessor" } else { "PiDiNetPreprocessor" }
+        fields.push(brush_text("safe", brush_enable(control.safeMode)))
+    } else if kind == "face_mesh" {
+        node = "MediaPipe-FaceMeshPreprocessor"
+        fields.push(brush_number("max_faces", paint_rounded(control.maxFaces, 1.0, 50.0)))
+        fields.push(brush_number("min_confidence", std.num.clamp(control.minimumConfidence, 0.1, 1.0)))
+    } else if kind == "mlsd" {
+        node = "M-LSDPreprocessor"
+        fields.push(brush_number("score_threshold", std.num.clamp(control.scoreThreshold, 0.01, 2.0)))
+        fields.push(brush_number("dist_threshold", std.num.clamp(control.distanceThreshold, 0.01, 20.0)))
+    } else if kind == "normal_map" {
+        node = "MiDaS-NormalMapPreprocessor"
+        fields.push(brush_number("a", std.num.clamp(control.normalStrength, 0.0, 15.707963267948966)))
+        fields.push(brush_number("bg_threshold", std.num.clamp(control.backgroundThreshold, 0.0, 1.0)))
+    } else {
+        let raw = control.processorSeed
+        let seed = if raw >= 4503599627370496.0 { std.num.min(raw, 9007199254740991.0) } else {
+            paint_rounded(raw, 0.0, 9007199254740991.0)
+        }
+        fields.push(move resolution)
+        fields.push(brush_number("seed", seed))
+        return brush_add(mut graph, "ShufflePreprocessor", title, fields)
+    }
+    fields.push(move resolution)
+    brush_add(mut graph, node, title, fields)
+}
+
+priv fn brush_image(mut graph: BrushBuilder, title: str, image: str) -> PaintLink {
+    brush_add(mut graph, "LoadImage", title, [brush_text("image", image)])
+}
+
+priv fn brush_mask(mut graph: BrushBuilder, title: str, image: str) -> PaintLink {
+    brush_add(mut graph, "LoadImageMask", title, [brush_text("image", image), brush_text("channel", "red")])
+}
+
+priv fn brush_control_image(mut graph: BrushBuilder, control: BrushControl) -> PaintLink {
+    let pin = brush_image(mut graph, "${control.name} Control Image", control.imageInputName)
+    let label = control.controlType.replace("_", " ")
+    brush_preprocess(mut graph, control, pin, "${control.name} $label")
+}
+
+priv fn brush_ip(mut graph: BrushBuilder, row: BrushReference, image: PaintLink, model: PaintLink) -> PaintLink {
+    let name = row.name
+    let loader = brush_add(mut graph, "IPAdapterModelLoader", "$name IP Adapter Model", [brush_text("ipadapter_file", row.modelName)])
+    let vision = brush_add(mut graph, "CLIPVisionLoader", "$name IP Adapter Vision", [brush_text("clip_name", row.visionModelName)])
+    let fields: Vec<BrushField> = [
+        brush_link("model", model), brush_link("ipadapter", loader), brush_link("image", image),
+        brush_number("weight", row.weight), brush_text("weight_type", row.ipAdapterWeightType),
+        brush_text("combine_embeds", row.ipAdapterCombineEmbeds),
+        brush_number("start_at", std.num.min(row.beginStepPercent, row.endStepPercent)),
+        brush_number("end_at", std.num.max(row.beginStepPercent, row.endStepPercent)),
+        brush_text("embeds_scaling", row.ipAdapterEmbedsScaling), brush_link("clip_vision", vision)
+    ]
+    if !row.maskInputName.is_empty() {
+        let mask = brush_mask(mut graph, "$name IP Adapter Influence Mask", row.maskInputName)
+        fields.push(brush_link("attn_mask", mask))
+    }
+    brush_add(mut graph, "IPAdapterAdvanced", "Apply $name IP Adapter", fields)
+}
+
+priv fn brush_style(mut graph: BrushBuilder, row: BrushReference, image: PaintLink, positive: PaintLink, edit: bool) -> PaintLink {
+    let name = row.name
+    let vision = brush_add(mut graph, "CLIPVisionLoader", "$name Vision Encoder", [brush_text("clip_name", row.visionModelName)])
+    let features = brush_add(mut graph, "CLIPVisionEncode", if edit { "$name Redux Features" } else { "$name Vision Features" },
+        [brush_link("clip_vision", vision), brush_link("image", image), brush_text("crop", row.crop)])
+    let style = brush_add(mut graph, "StyleModelLoader", if edit { "$name Redux Model" } else { "$name Style Model" },
+        [brush_text("style_model_name", row.modelName)])
+    let title = if row.method == "flux_redux" { "Apply $name Redux" } else { "Apply $name" }
+    brush_add(mut graph, "StyleModelApply", title, [
+        brush_link("conditioning", positive), brush_link("style_model", style), brush_link("clip_vision_output", features),
+        brush_number("strength", row.weight), brush_text("strength_type", row.strengthType)
+    ])
+}
+
+priv fn brush_rgb(text: str) -> f64 {
+    if text.len() != 7 || !text.starts_with("#") { return 8355711.0 }
+    let result: u64 = 0
+    for i in 1..7 {
+        let c = text.byte(i).to_u64()
+        result *= 16
+        if c >= 48 && c <= 57 { result += c - 48 }
+        else if c >= 65 && c <= 70 { result += c - 55 }
+        else if c >= 97 && c <= 102 { result += c - 87 }
+        else { return 8355711.0 }
+    }
+    result.to_f64()
+}
+
+priv fn brush_composite(mut graph: BrushBuilder, title: str, base: PaintLink, source: PaintLink, mask: PaintLink, resize: bool) -> PaintLink {
+    brush_add(mut graph, "ImageCompositeMasked", title, [
+        brush_link("destination", base), brush_link("source", source), brush_number("x", 0.0),
+        brush_number("y", 0.0), brush_flag("resize_source", resize), brush_link("mask", mask)
+    ])
+}
+
+priv fn brush_fill(mut graph: BrushBuilder, s: BrushSettings, image: PaintLink, mask: PaintLink) -> PaintLink {
+    if s.fillMode == "lama" {
+        let loader = brush_add(mut graph, "INPAINT_LoadInpaintModel", "Load LaMa / MAT Infill Model",
+            [brush_text("model_name", s.inpaintModelName)])
+        return brush_add(mut graph, "INPAINT_InpaintWithModel", "Model Prefill Masked Area", [
+            brush_link("inpaint_model", loader), brush_link("image", image), brush_link("mask", mask)
+        ], "seed")
+    }
+    if s.fillMode == "color" {
+        let color = brush_add(mut graph, "EmptyImage", "Solid Infill Color", [
+            brush_number("width", s.width), brush_number("height", s.height),
+            brush_number("batch_size", 1.0), brush_number("color", brush_rgb(s.infillColor))
+        ])
+        return brush_composite(mut graph, "Color Prefill Masked Area", image, color, mask, false)
+    }
+    if s.fillMode == "tile" {
+        return brush_add(mut graph, "UmbraTileInfill", "Tile Prefill Masked Area", [
+            brush_link("image", image), brush_link("mask", mask), brush_number("tile_size", paint_rounded(s.infillTileSize, 8.0, 512.0))
+        ], "seed")
+    }
+    if (s.fillMode == "telea" || s.fillMode == "navier-stokes") && s.maskedFill {
+        return brush_add(mut graph, "INPAINT_MaskedFill", "Prefill Masked Area", [
+            brush_link("image", image), brush_link("mask", mask), brush_text("fill", s.fillMode),
+            brush_number("falloff", paint_rounded(s.maskFeather, 0.0, 2048.0))
+        ])
+    }
+    image.clone()
+}
+
+priv fn brush_hires_choice(value: str) -> str {
+    if value.is_empty() || std.text.ascii_lower_str(js_trim(value)) == "use_same" { return "Use same" }
+    value.clone()
+}
+
+priv fn brush_classic(mut graph: BrushBuilder, req: BrushRequest, bindings: PaintBindings) -> str {
+    let s = req.settings.clone()
+    if req.output is .Some(output) {
+        let issue = tool_output_issue(output)
+        if !issue.is_empty() { return issue }
+        s.stem = tool_output_stem(output)
+    }
+    s.samplerName = pf_label(js_trim(s.samplerName), "er_sde")
+    s.scheduler = pf_label(js_trim(s.scheduler), "simple")
+    s.hiresFix.upscaler = pf_label(js_trim(s.hiresFix.upscaler), "Latent")
+    s.hiresFix.samplerName = brush_hires_choice(s.hiresFix.samplerName)
+    s.hiresFix.scheduler = brush_hires_choice(s.hiresFix.scheduler)
+    let model = bindings.model.clone()
+    let vae = bindings.vae.clone()
+    if s.seamlessX || s.seamlessY {
+        model = brush_add(mut graph, "UmbraSeamlessTiling", "Seamless X/Y Model + VAE", [
+            brush_link("model", model), brush_link("vae", vae), brush_flag("seamless_x", s.seamlessX), brush_flag("seamless_y", s.seamlessY)
+        ])
+        vae = brush_out(model, 1.0)
+    }
+    let source = brush_add(mut graph, "LoadImage", "Umbra Inpaint Working Image", [], "source")
+    let mask = brush_add(mut graph, "LoadImageMask", "Umbra Inpaint Mask", [brush_text("image", ""), brush_text("channel", "red")], "mask")
+    if s.expand && (s.maskGrow > 0.0 || s.maskFeather > 0.0) {
+        mask = brush_add(mut graph, "INPAINT_ExpandMask", "Grow + Feather Mask", [
+            brush_link("mask", mask), brush_number("grow", paint_rounded(s.maskGrow, 0.0, 2048.0)),
+            brush_number("blur", paint_rounded(s.maskFeather, 0.0, 2048.0)), brush_text("blur_type", "gaussian")
+        ])
+    }
+    let pixels = brush_fill(mut graph, s, source, mask)
+    let positive = bindings.positive.clone()
+    let negative = bindings.negative.clone()
+    for row in req.references {
+        let image = brush_image(mut graph, "${row.name} Reference Image", row.imageInputName)
+        if row.method == "ip_adapter" { model = brush_ip(mut graph, row, image, model) }
+        else if row.method == "style_model" || row.method == "flux_redux" {
+            positive = brush_style(mut graph, row, image, positive, false)
+        } else { return "${row.name} requests an unsupported conditioning reference method: ${row.method}." }
+    }
+    for row in req.controls {
+        let name = row.name
+        let image = brush_control_image(mut graph, row)
+        let start = std.num.min(row.beginStepPercent, row.endStepPercent)
+        let end = std.num.max(row.beginStepPercent, row.endStepPercent)
+        if row.adapterType == "anima_lllite" {
+            if !s.anima { return "$name requires the Anima model family for Anima LLLite." }
+            model = brush_add(mut graph, "AnimaLLLiteApply", "Apply $name Anima LLLite", [
+                brush_link("model", model), brush_text("lllite_name", row.modelName), brush_link("image", image),
+                brush_number("strength", row.weight), brush_number("start_percent", start), brush_number("end_percent", end),
+                brush_flag("preserve_wrapper", true), brush_link("mask", mask)
+            ])
+        } else {
+            let loader = brush_add(mut graph, "ControlNetLoader", "$name ControlNet", [brush_text("control_net_name", row.modelName)])
+            positive = brush_add(mut graph, "ControlNetApplyAdvanced", "Apply $name", [
+                brush_link("positive", positive), brush_link("negative", negative), brush_link("control_net", loader),
+                brush_link("image", image), brush_number("strength", row.weight), brush_number("start_percent", start),
+                brush_number("end_percent", end), brush_link("vae", vae)
+            ])
+            negative = brush_out(positive, 1.0)
+        }
+    }
+    let qwen = s.inpaintAdapter == "qwen_image_controlnet"
+    if s.softInpaintEnabled && !qwen && s.differential && s.differentialStrength > 0.0 {
+        model = brush_add(mut graph, "DifferentialDiffusion", "Differential Inpaint Blend", [
+            brush_link("model", model), brush_number("strength", std.num.clamp(s.differentialStrength, 0.0, 1.0))
+        ])
+    }
+    let latent = pixels.clone()
+    if qwen {
+        let loader = brush_add(mut graph, "ControlNetLoader", "Qwen Image Inpainting ControlNet", [brush_text("control_net_name", s.adapterModelName)])
+        positive = brush_add(mut graph, "ControlNetInpaintingAliMamaApply", "Apply Qwen Image Inpainting ControlNet", [
+            brush_link("positive", positive), brush_link("negative", negative), brush_link("control_net", loader),
+            brush_link("vae", vae), brush_link("image", pixels), brush_link("mask", mask), brush_number("strength", 1.0),
+            brush_number("start_percent", 0.0), brush_number("end_percent", 1.0)
+        ])
+        let encode = brush_add(mut graph, "VAEEncode", "Encode Qwen Inpaint Source", [brush_link("pixels", pixels), brush_link("vae", vae)])
+        latent = brush_add(mut graph, "SetLatentNoiseMask", "Apply Qwen Inpaint Noise Mask", [brush_link("samples", encode), brush_link("mask", mask)])
+    } else {
+        let title = if s.inpaintAdapter == "flux_fill" { "FLUX Fill Conditioning" } else { "Umbra Inpaint Conditioning" }
+        positive = brush_add(mut graph, "InpaintModelConditioning", title, [
+            brush_link("positive", positive), brush_link("negative", negative), brush_link("vae", vae),
+            brush_link("pixels", pixels), brush_link("mask", mask), brush_flag("noise_mask", true)
+        ])
+        latent = brush_out(positive, 2.0)
+    }
+    negative = brush_out(positive, 1.0)
+    let sampler = PaintBindings { model: move model, vae: move vae, clip: bindings.clip.clone(),
+        positive: move positive, negative: move negative }
+    brush_sample(mut graph, s, sampler, source, mask, latent)
+}
+
+priv fn brush_output(mut graph: BrushBuilder, s: BrushSettings, source: PaintLink, generated: PaintLink, mask: PaintLink) -> PaintLink {
+    if s.outputOnlyMaskedRegions {
+        let invert = brush_add(mut graph, "InvertMask", "Transparent Outside Generated Mask", [brush_link("mask", mask)])
+        if !s.semanticCutout {
+            return brush_add(mut graph, "JoinImageWithAlpha", "Masked Region RGBA Output", [
+                brush_link("image", generated), brush_link("alpha", invert)
+            ])
+        }
+        let cut = brush_add(mut graph, "Image Rembg (Remove Background)", "Extract Generated Subject", [
+            brush_link("images", generated), brush_flag("transparency", true), brush_text("model", "isnet-anime"),
+            brush_flag("post_processing", true), brush_flag("only_mask", false), brush_flag("alpha_matting", true),
+            brush_number("alpha_matting_foreground_threshold", 240.0), brush_number("alpha_matting_background_threshold", 10.0),
+            brush_number("alpha_matting_erode_size", 5.0), brush_text("background_color", "none")
+        ])
+        let split = brush_add(mut graph, "SplitImageWithAlpha", "Separate Subject Transparency", [brush_link("image", cut)])
+        let alpha = brush_add(mut graph, "MaskComposite", "Clip Cutout To Generated Region", [
+            brush_link("destination", invert), brush_link("source", brush_out(split, 1.0)), brush_number("x", 0.0),
+            brush_number("y", 0.0), brush_text("operation", "add")
+        ])
+        return brush_add(mut graph, "JoinImageWithAlpha", "Semantic Cutout RGBA Output", [brush_link("image", split), brush_link("alpha", alpha)])
+    }
+    if s.softInpaintEnabled && s.softComposite {
+        return brush_add(mut graph, "UmbraSoftInpaintComposite", "Adaptive Soft Inpaint Composite", [
+            brush_link("original", source), brush_link("generated", generated), brush_link("mask", mask),
+            brush_number("preservation", std.num.clamp(s.softInpaintPreservation, 0.0, 1.0)),
+            brush_number("transition_contrast", std.num.clamp(s.softInpaintTransitionContrast, 0.25, 8.0)),
+            brush_number("mask_influence", std.num.clamp(s.softInpaintMaskInfluence, 0.0, 1.0))
+        ])
+    }
+    brush_composite(mut graph, "Non-Destructive Inpaint Composite", source, generated, mask, false)
+}
+
+priv fn brush_sample(mut graph: BrushBuilder, s: BrushSettings, b: PaintBindings, source: PaintLink,
+    mask: PaintLink, latent: PaintLink) -> str {
+    let steps = paint_rounded(s.steps, 1.0, 10000.0)
+    let cfg = std.num.clamp(s.cfg, 0.0, 100.0)
+    let sampler = brush_add(mut graph, "KSampler", "Umbra Inpaint Sampler", [
+        brush_link("model", b.model), brush_number("seed", 0.0), brush_number("steps", steps), brush_number("cfg", cfg),
+        brush_text("sampler_name", s.samplerName), brush_text("scheduler", s.scheduler),
+        brush_link("positive", b.positive), brush_link("negative", b.negative), brush_link("latent_image", latent),
+        brush_number("denoise", std.num.clamp(s.denoise, 0.01, 1.0))
+    ], "seed")
+    let generated = brush_add(mut graph, "VAEDecode", "Decode Inpaint Sample", [brush_link("samples", sampler), brush_link("vae", b.vae)])
+    if s.colorMatchAvailable && s.colorMatch > 0.0 {
+        generated = brush_add(mut graph, "INPAINT_ColorMatch", "Match Source Color", [
+            brush_link("target", generated), brush_link("reference", source), brush_link("exclude_mask", mask),
+            brush_number("strength", std.num.clamp(s.colorMatch, 0.0, 1.0))
+        ])
+    }
+    let output = brush_output(mut graph, s, source, generated, mask)
+    let hires = s.hiresFix
+    if hires.enabled {
+        if !s.hiresAvailable { return "Canvas Hires Fix requires the current Umbra-Nodes build. Update Umbra-Nodes and try again." }
+        let encode = brush_add(mut graph, "VAEEncode", "Encode Canvas Composite For Hires Fix", [brush_link("pixels", output), brush_link("vae", b.vae)])
+        let mode = if hires.resizeMode == "dimensions" { "resize to" } else { "upscale by" }
+        let high = brush_add(mut graph, "UmbraKSamplerHiResFix", "Canvas Hires Fix", [
+            brush_link("model", b.model), brush_link("vae", b.vae), brush_link("positive", b.positive), brush_link("negative", b.negative),
+            brush_link("latent_image", encode), brush_number("seed", 0.0), brush_number("steps", steps), brush_number("cfg", cfg),
+            brush_text("sampler_name", s.samplerName), brush_text("scheduler", s.scheduler), brush_number("denoise", 0.0),
+            brush_flag("enabled", true), brush_text("upscaler", hires.upscaler), brush_text("resize_mode", mode),
+            brush_number("scale_by", std.num.clamp(hires.scaleBy, 1.0, 8.0)),
+            brush_number("resize_width", paint_rounded(hires.targetWidth, 0.0, 16384.0)),
+            brush_number("resize_height", paint_rounded(hires.targetHeight, 0.0, 16384.0)),
+            brush_number("hires_steps", paint_rounded(hires.steps, 0.0, 10000.0)), brush_number("hires_cfg", std.num.clamp(hires.cfg, 0.0, 100.0)),
+            brush_text("hires_sampler_name", hires.samplerName), brush_text("hires_scheduler", hires.scheduler),
+            brush_number("hires_denoise", std.num.clamp(hires.denoise, 0.0, 1.0))
+        ], "seed")
+        output = brush_add(mut graph, "VAEDecode", "Decode Canvas Hires Fix", [brush_link("samples", high), brush_link("vae", b.vae)])
+    }
+    if s.detailer {
+        if !s.detailerAvailable { return "Canvas detailers require the current Umbra-Nodes build. Update Umbra-Nodes and try again." }
+        let clip = b.clip ?? { return "The selected Canvas pipeline does not expose the CLIP connection required by detailers." }
+        output = brush_add(mut graph, "UmbraImageDetailer", "Canvas Detailer Pipeline", [
+            brush_link("image", output), brush_link("model", b.model), brush_link("clip", clip), brush_link("vae", b.vae),
+            brush_link("positive", b.positive), brush_link("negative", b.negative), brush_number("seed", 0.0),
+            brush_text("pipeline_json", ""), brush_flag("person_detail", false), brush_flag("face_detail", false),
+            brush_flag("eye_detail", false), brush_flag("hand_detail", false)
+        ], "detailer")
+    }
+    if !s.outputOnlyMaskedRegions {
+        output = brush_composite(mut graph, "Final Inpaint Mask Preservation", source, output, mask, true)
+    }
+    let label = if s.operationMode == "outpaint" { "Outpaint" } else { "Inpaint" }
+    let folder = if !s.outputFolder.is_empty() { s.outputFolder.clone() }
+        else if s.operationMode == "outpaint" { "Umbra UI/outpainting" } else { "Umbra UI/inpainting" }
+    let _output = brush_add(mut graph, "UmbraLabSaveImage", "Umbra UI Inpainting Output", [
+        brush_link("images", output), brush_text("filename_prefix", "UmbraUI_${label}_${s.stem}_%date%"),
+        brush_text("positive_prompt", ""), brush_text("negative_prompt", ""), brush_link("positive", b.positive),
+        brush_link("negative", b.negative), brush_text("output_folder", folder), brush_flag("save_to_yyyy_mm_dd_folder", true),
+        brush_flag("save_to_set_subfolder", false), brush_text("set_subfolder", ""), brush_text("save_set_to_style_subfolder", ""),
+        brush_text("model_name", ""), brush_number("seed", 0.0), brush_number("steps", steps), brush_number("cfg", cfg),
+        brush_text("sampler_name", s.samplerName), brush_text("scheduler", s.scheduler)
+    ], "save")
+    ""
+}
+
+priv fn brush_sink(req: BrushRequest, role: str) -> Option<BrushSink> {
+    for row in req.sinks { if row.role == role { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn brush_input(node: BrushSink, field: str) -> Option<PaintLink> {
+    for item in node.links { if item.field == field { return item.link.clone() } }
+    .None
+}
+
+priv fn brush_has(node: BrushSink, field: str) -> bool {
+    for name in node.fields { if name == field { return true } }
+    false
+}
+
+priv fn brush_pin(node: BrushSink) -> PaintLink {
+    PaintLink { id: node.id.clone(), slot: paint_slot(node.slot) }
+}
+
+priv fn brush_source(link: Option<PaintLink>, source: BrushSink) -> bool {
+    let pin = link ?? { return false }
+    pin.id == source.id && pin.slot == paint_slot(source.slot)
+}
+
+priv fn brush_patch(mut graph: BrushBuilder, sink: BrushSink, fields: Vec<BrushField>, remove: Vec<str> = []) {
+    graph.result.edits.push(BrushEdit { id: sink.id.clone(), inputs: brush_object(fields), remove: remove.clone() })
+}
+
+priv fn brush_image_key(name: str) -> bool {
+    let raw = std.text.strip_prefix(name, "images.") ?? name.clone()
+    let digits = std.text.strip_prefix(raw, "image_") ?? { return false }
+    for c in digits.chars() { if c < 48 || c > 57 { return false } }
+    !digits.is_empty()
+}
+
+// Qwen 2.1 must drop all stale autogrow slots, including on source-only edits.
+priv fn brush_qwen21(mut graph: BrushBuilder, node: BrushSink, source: BrushSink) -> str {
+    if !node.exactQwen { return "Qwen Image 2.1 requires its exact reference contract." }
+    if !brush_source(node.groupedSource, source) || brush_input(node, "clip").is_none() || brush_input(node, "vae").is_none()
+        || !brush_has(node, "prompt") || !brush_has(node, "negative_prompt") {
+        return "Qwen Image 2.1 is missing its source, CLIP, VAE, or prompt binding."
+    }
+    let remove: Vec<str> = []
+    for key in node.fields { if key == "images" || brush_image_key(key) { remove.push(key.clone()) } }
+    brush_patch(mut graph, node, [brush_link("images.image_1", brush_pin(source))], remove)
+    ""
+}
+
+priv fn brush_qwen_pair(mut graph: BrushBuilder, node: BrushSink, source: BrushSink, images: Vec<PaintLink>, label: str) -> str {
+    if node.kind != "TextEncodeQwenImageEditPlus" || node.method != "qwen_image_reference" {
+        return "The Qwen $label reference role is not an exact TextEncodeQwenImageEditPlus contract."
+    }
+    if !brush_source(brush_input(node, "image1"), source) {
+        return "The Qwen $label reference encoder does not reserve image1 for the declared inpaint source."
+    }
+    if brush_input(node, "clip").is_none() || brush_input(node, "vae").is_none() || !brush_has(node, "prompt") {
+        return "The Qwen $label reference encoder is missing its connected CLIP, VAE, or prompt binding."
+    }
+    let fields: Vec<BrushField> = []
+    for i in 0..images.len() { fields.push(brush_link("image${i + 2}", images[i])) }
+    brush_patch(mut graph, node, fields, ["image2", "image3"])
+    ""
+}
+
+priv fn brush_grouped(mut graph: BrushBuilder, req: BrushRequest, source: BrushSink, images: Vec<PaintLink>, qwen: bool) -> str {
+    let node = brush_sink(req, "inpaint_reference_sink")
+    let fields: Vec<BrushField> = []
+    let remove: Vec<str> = []
+    if qwen {
+        let error = "Qwen Image 2.1 requires its native encoder and at most nine additional reference images."
+        let sink = node ?? { return error }
+        if sink.kind != "TextEncodeQwenImage21" || images.len() > 9 { return error }
+    } else {
+        if images.len() > 9 { return "HiDream-O1 supports at most nine additional reference layers because image_1 is reserved for the editable source." }
+        let error = "The HiDream-O1 native edit workflow does not declare an exact reference-images sink."
+        let sink = node ?? { return error }
+        if sink.kind != "HiDreamO1ReferenceImages" || sink.method != "hidream_o1_reference" { return error }
+        if brush_input(sink, "positive").is_none() || brush_input(sink, "negative").is_none() {
+            return "The HiDream-O1 reference sink does not expose connected positive and negative conditioning inputs."
+        }
+        if !brush_source(sink.groupedSource, source) {
+            return "The HiDream-O1 reference sink must reserve image_1 for the declared inpaint source."
+        }
+        remove.push("images")
+        remove.push("image_1")
+        fields.push(brush_link("images.image_1", brush_pin(source)))
+        for i in 2..11 {
+            remove.push("image_$i")
+            remove.push("images.image_$i")
+        }
+    }
+    let sink = node ?? { return "Missing reference sink." }
+    for i in 0..images.len() { fields.push(brush_link("images.image_${i + 2}", images[i])) }
+    brush_patch(mut graph, sink, fields, remove)
+    ""
+}
+
+priv fn brush_reference_chain(mut graph: BrushBuilder, req: BrushRequest, images: Vec<PaintLink>, method: str) -> str {
+    if method == "ip_adapter" {
+        let error = "The IP Adapter workflow does not declare an exact model sink."
+        let sink = brush_sink(req, "inpaint_reference_model_sink") ?? { return error }
+        if sink.method != method { return error }
+        let model = brush_input(sink, "model") ?? { return "The IP Adapter sink does not expose a connected model input." }
+        for i in 0..images.len() {
+            let row = req.references[i]
+            if row.modelName.is_empty() || row.visionModelName.is_empty() { return "${row.name} is missing its IP Adapter model or vision encoder." }
+            model = brush_ip(mut graph, row, images[i], model)
+        }
+        brush_patch(mut graph, sink, [brush_link("model", model)])
+        return ""
+    }
+    let redux = method == "flux_redux"
+    let contract = if redux { "The FLUX Redux workflow does not declare an exact conditioning sink." }
+        else { "The FLUX native edit workflow does not declare its reference sink and VAE roles." }
+    let sink = brush_sink(req, "inpaint_reference_sink") ?? { return contract }
+    let vae = brush_sink(req, "inpaint_reference_vae")
+    if !redux && vae.is_none() { return contract }
+    if sink.method != method {
+        if redux { return contract }
+        return "The FLUX native edit workflow does not declare the requested $method reference method."
+    }
+    let field = if brush_has(sink, "positive") { "positive" } else { "conditioning" }
+    let pin = brush_input(sink, field) ?? {
+        if redux { return "The FLUX Redux sink does not expose a connected positive or conditioning input." }
+        return "The FLUX native reference sink does not expose a connected positive or conditioning input."
+    }
+    for i in 0..images.len() {
+        let row = req.references[i]
+        if redux {
+            if row.modelName.is_empty() || row.visionModelName.is_empty() {
+                return "${row.name} is missing its FLUX Redux style model or vision encoder."
+            }
+            pin = brush_style(mut graph, row, images[i], pin, true)
+        } else {
+            let encoder = vae ?? { return contract }
+            let encode = brush_add(mut graph, "VAEEncode", "Encode ${row.name} Reference", [
+                brush_link("pixels", images[i]), brush_link("vae", brush_pin(encoder))
+            ])
+            pin = brush_add(mut graph, "ReferenceLatent", "Apply ${row.name} Reference", [
+                brush_link("conditioning", pin), brush_link("latent", encode)
+            ])
+        }
+    }
+    brush_patch(mut graph, sink, [brush_link(field, pin)])
+    ""
+}
+
+priv fn brush_native_references(mut graph: BrushBuilder, req: BrushRequest, source: BrushSink) -> str {
+    if brush_sink(req, "inpaint_reference_sink") is .Some(sink) && sink.kind == "TextEncodeQwenImage21" {
+        let error = brush_qwen21(mut graph, sink, source)
+        if !error.is_empty() { return error }
+    }
+    if req.references.is_empty() { return "" }
+    let method = req.references[0].method
+    let invalid = "The native edit workflow requires one exact reference method per request."
+    if method != "ip_adapter" && method != "flux_redux" && method != "flux2_reference" && method != "flux_kontext"
+        && method != "flux3_reference" && method != "qwen_image_reference" && method != "qwen_image21_reference"
+        && method != "hidream_o1_reference" { return invalid }
+    let images: Vec<PaintLink> = []
+    // Edit graphs load all images first. Classic mode interleaves the image
+    // and adapter nodes, so it intentionally uses a different allocation order.
+    for row in req.references {
+        if row.method != method { return invalid }
+        let pin = brush_image(mut graph, "${row.name} Native Reference", row.imageInputName)
+        if method == "flux3_reference" { graph.result.flux3.push(pin.id.clone()) }
+        images.push(move pin)
+    }
+    if method == "flux3_reference" { return "" }
+    if method == "qwen_image_reference" {
+        if images.len() > 2 {
+            return "Qwen Image Edit Plus supports at most two additional reference layers because image1 is reserved for the source image."
+        }
+        let contract = "The Qwen native edit workflow does not declare paired positive and negative reference encoder roles."
+        let pos = brush_sink(req, "inpaint_reference_positive_encoder") ?? { return contract }
+        let neg = brush_sink(req, "inpaint_reference_negative_encoder") ?? { return contract }
+        let error = brush_qwen_pair(mut graph, pos, source, images, "positive")
+        if !error.is_empty() { return error }
+        return brush_qwen_pair(mut graph, neg, source, images, "negative")
+    }
+    if method == "qwen_image21_reference" || method == "hidream_o1_reference" {
+        return brush_grouped(mut graph, req, source, images, method == "qwen_image21_reference")
+    }
+    brush_reference_chain(mut graph, req, images, method)
+}
+
+priv fn brush_edit(mut graph: BrushBuilder, req: BrushRequest) -> str {
+    let source = brush_sink(req, "inpaint_source") ?? { return "Missing native edit source." }
+    let issue = brush_native_references(mut graph, req, source)
+    if !issue.is_empty() || req.controls.is_empty() { return issue }
+    let contract = "The native edit graph does not declare an exact Z-Image model-patch sink and VAE binding."
+    let sink = brush_sink(req, "inpaint_control_model_sink") ?? { return contract }
+    let vae = brush_sink(req, "inpaint_control_vae") ?? { return contract }
+    let mask = brush_sink(req, "inpaint_mask") ?? { return "Missing native edit mask." }
+    if sink.adapter != "z_image_control" || sink.mode != "balanced" { return contract }
+    let model = brush_input(sink, "model") ?? { return "The Z-Image control sink does not expose a connected model input." }
+    for row in req.controls {
+        let name = row.name
+        if row.adapterType != "z_image_control" || row.controlMode != "balanced" {
+            return "$name is not compatible with the declared Z-Image control contract."
+        }
+        if std.f64.abs(row.beginStepPercent) > 0.0001 || std.f64.abs(row.endStepPercent - 1.0) > 0.0001 {
+            return "$name must use the full fixed step range for Z-Image Control."
+        }
+        let image = brush_control_image(mut graph, row)
+        let loader = brush_add(mut graph, "ModelPatchLoader", "$name Z-Image Model Patch", [brush_text("name", row.modelName)])
+        model = brush_add(mut graph, "ZImageFunControlnet", "Apply $name Z-Image Control", [
+            brush_link("model", model), brush_link("model_patch", loader), brush_link("vae", brush_pin(vae)),
+            brush_number("strength", row.weight), brush_link("image", image), brush_link("inpaint_image", brush_pin(source)),
+            brush_link("mask", brush_pin(mask))
+        ])
+    }
+    brush_patch(mut graph, sink, [brush_link("model", model)])
+    ""
+}
+
+priv fn inpaint_build_command(input: str) -> str {
+    let invalid = failure("request", "Invalid Inpaint construction request.")
+    let req = std.json.decode<BrushRequest>(input) ?? { return invalid }
+    // Host Number(key) retains ECMAScript hex and exponent spellings.
+    let graph = brush_builder(req.ids, req.numbers)
+    if req.action == "processor" {
+        if req.controls.len() != 1 { return invalid }
+        let image = req.image ?? { return invalid }
+        let pin = brush_preprocess(mut graph, req.controls[0], image, req.title)
+        graph.result.processed = .Some(move pin)
+    } else if req.action == "classic" {
+        let bindings = req.bindings ?? { return invalid }
+        let issue = brush_classic(mut graph, req, bindings)
+        if !issue.is_empty() { return failure("request", issue) }
+        // Class names align with the original IDs. New nodes already live
+        // here, so tiled workflows need no second graph projection.
+        if req.tiling is .Some(tiling) {
+            if tiling.kinds.len() != req.ids.len() { return invalid }
+            let tiles: Vec<PaintTile> = []
+            for i in 0..req.ids.len() {
+                paint_tile(mut tiles, req.ids[i], tiling.kinds[i], tiling.tileSize, tiling.overlap)
+            }
+            for edit in graph.result.edits {
+                paint_tile(mut tiles, edit.id, edit.kind, tiling.tileSize, tiling.overlap)
+            }
+            graph.result.tiles = move tiles
+        }
+    } else if req.action == "edit" {
+        let issue = brush_edit(mut graph, req)
+        if !issue.is_empty() { return failure("request", issue) }
+    } else { return invalid }
+    std.json.encode(graph.result)
+}

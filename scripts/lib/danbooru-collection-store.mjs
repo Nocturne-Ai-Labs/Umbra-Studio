@@ -1,6 +1,5 @@
-import { Database } from 'bun:sqlite';
-import { mkdirSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { collectionBatch, collectionStorage, createCollectionQueue } from './danbooru-native.mjs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { CHARACTER_PROFILE_POLICY } from './danbooru-character-profile.mjs';
 
 export function collectionPolicy(options) {
@@ -24,82 +23,101 @@ export function characterSampleCacheFile(outFile) {
   return join(cacheDir, '.collection-state', 'character-samples.sqlite');
 }
 
+const record = row => ({ tag: row.tag, payload: payload(row) });
+
+// No SQLite handles are exposed to JavaScript. Opening explicitly lets the
+// CLI validate resume settings before any discovery or checkpoint write.
 export class CollectionStore {
+  static async open(file, policy, resume) {
+    const store = new CollectionStore(file, policy, resume);
+    await store.ready;
+    return store;
+  }
   constructor(file, policy, resume) {
-    mkdirSync(dirname(file), { recursive: true });
-    this.db = new Database(file);
-    this.db.run('PRAGMA journal_mode=WAL');
-    this.db.run('PRAGMA busy_timeout=3000');
-    this.db.run('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-    this.db.run('CREATE TABLE IF NOT EXISTS entries (tag TEXT PRIMARY KEY, payload TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0)');
-    this.db.run('CREATE TABLE IF NOT EXISTS cursors (category INTEGER PRIMARY KEY, payload TEXT NOT NULL)');
-    const existing = this.meta('policy');
-    if (resume && !existing) { this.close(); throw new Error('This CSV has no resumable collection state. Start a fresh collection with a new filename; the existing CSV is preserved.'); }
-    if (resume && existing !== policy) { this.close(); throw new Error('Collection settings changed. Use a new filename for a fresh collection, or restore the original settings to resume. Existing results are preserved.'); }
-    if (!resume) this.db.transaction(() => {
-      this.db.run('DELETE FROM entries'); this.db.run('DELETE FROM cursors'); this.db.run('DELETE FROM metadata');
-      this.setMeta('policy', policy); this.setMeta('batchNumber', '1');
-    })();
+    this.path = resolve(file);
+    this.policy = policy;
+    this.ready = collectionStorage({ action: 'openStore', path: this.path, policy, resume: !!resume });
+    this.commit = createCollectionQueue(rows => this.run('completeRows', { records: JSON.stringify(rows) }));
   }
-  meta(key) { return this.db.query('SELECT value FROM metadata WHERE key=?').get(key)?.value; }
-  setMeta(key, value) { this.db.query('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(key, value); }
-  cursor(category) { const r = this.db.query('SELECT payload FROM cursors WHERE category=?').get(category); return r ? JSON.parse(r.payload) : null; }
+  async run(action, fields) {
+    await this.ready;
+    if (this.closed) throw new Error('The collection store is closed.');
+    return collectionStorage({ action, path: this.path, policy: this.policy, ...fields });
+  }
+  async meta(key) { return (await this.run('meta', { key })) ?? undefined; }
+  setMeta(key, value) { return this.run('setMeta', { key, value: String(value) }); }
+  async cursor(category) {
+    const value = await this.run('cursor', { key: String(category) });
+    return value == null ? null : JSON.parse(value);
+  }
   recordPage(category, rows, cursor) {
-    this.db.transaction(() => {
-      const insert = this.db.query('INSERT OR IGNORE INTO entries(tag,payload) VALUES (?,?)');
-      for (const row of rows) insert.run(row.tag, payload(row));
-      this.db.query('INSERT OR REPLACE INTO cursors VALUES (?,?)').run(category, JSON.stringify(cursor));
-    })();
+    return this.run('recordPage', { key: String(category), records: JSON.stringify(rows.map(record)), value: JSON.stringify(cursor) });
   }
-  rows(kind, options) {
-    const condition = kind === 'processed' ? 'processed=1' : kind === 'active' ? 'processed=0 AND active=1' : 'processed=0 AND active=0';
-    return this.db.query(`SELECT payload FROM entries WHERE ${condition} ORDER BY rowid`).all().map(r => ({ ...JSON.parse(r.payload), options }));
+  async rows(kind, options) {
+    const rows = [];
+    let after = 0;
+    for (;;) {
+      const page = await this.run('rows', { key: kind, after });
+      for (const [id, value] of page) {
+        after = id;
+        rows.push({ ...JSON.parse(value), options });
+      }
+      if (page.length < 1024) return rows;
+    }
   }
-  beginBatch(rows, batchNumber) {
-    this.db.transaction(() => {
-      this.setMeta('batchNumber', String(batchNumber));
-      for (const row of rows) this.db.query('UPDATE entries SET active=1 WHERE tag=?').run(row.tag);
-    })();
+  beginBatch(rows, batch) {
+    return this.run('beginBatch', { records: JSON.stringify(rows.map(row => row.tag)), batch });
   }
-  completeRow(row) {
-    this.db.query('UPDATE entries SET payload=?,processed=1 WHERE tag=?').run(payload(row), row.tag);
+  completeRow(row) { return this.commit(record(row)); }
+  completeBatch(rows, batch) {
+    return this.run('completeBatch', { records: JSON.stringify(rows.map(record)), batch });
   }
-  completeBatch(rows, batchNumber) {
-    this.db.transaction(() => {
-      for (const row of rows) this.completeRow(row);
-      this.db.run('UPDATE entries SET active=0 WHERE processed=1');
-      this.setMeta('batchNumber', String(batchNumber + 1));
-    })();
+  // The production collector awaits every individual profile commit. Only
+  // ordinary entries remain to finalize. Never retransmit 50k full profiles.
+  completeSavedBatch(rows, batch) {
+    return this.run('finishSaved', { records: JSON.stringify(rows.map(row => row.tag)), batch });
   }
-  close() { this.db.close(); }
+  close() { this.closed = true; }
 }
 
 export class CharacterSampleCache {
+  static async open(file) {
+    const cache = new CharacterSampleCache(file);
+    await cache.ready;
+    return cache;
+  }
   constructor(file) {
-    mkdirSync(dirname(file), { recursive: true });
-    this.db = new Database(file);
-    this.db.run('PRAGMA journal_mode=WAL'); this.db.run('PRAGMA busy_timeout=3000');
-    this.db.run('CREATE TABLE IF NOT EXISTS samples (key TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL)');
-    this.db.query('DELETE FROM samples WHERE expires<?').run(Date.now());
+    this.path = resolve(file);
+    this.ready = collectionStorage({ action: 'openCache', path: this.path, value: String(Date.now()) }, 'samples');
+    this.read = createCollectionQueue(rows => this.run('cacheGet', rows), 8);
+    this.write = createCollectionQueue(rows => this.run('cachePut', rows), 8);
+  }
+  async run(action, rows) {
+    await this.ready;
+    if (this.closed) throw new Error('The sample cache is closed.');
+    return collectionStorage({ action, path: this.path, records: JSON.stringify(rows) }, 'samples');
   }
   key(character, filter, limit) { return JSON.stringify([1, character, filter.trim().split(/\s+/).sort().join(' '), limit]); }
-  get(character, filter, limit, now = Date.now()) {
-    const value = this.db.query('SELECT payload FROM samples WHERE key=? AND expires>?').get(this.key(character, filter, limit), now);
-    return value ? JSON.parse(value.payload) : null;
+  async get(character, filter, limit, now = Date.now()) {
+    const value = await this.read({ key: this.key(character, filter, limit), now });
+    return value == null ? null : JSON.parse(value);
   }
-  put(character, filter, limit, posts, now = Date.now()) {
+  async put(character, filter, limit, posts, now = Date.now()) {
     if (!Array.isArray(posts)) throw new Error('Only successful post arrays can be cached.');
     const metadata = posts.map(({ id, rating, tag_string_general, tag_string_character, tag_string_copyright }) => ({ id, rating, tag_string_general, tag_string_character, tag_string_copyright }));
-    this.db.query('INSERT OR REPLACE INTO samples VALUES (?,?,?)').run(this.key(character, filter, limit), now + (posts.length ? 7 : 1) * 86400000, JSON.stringify(metadata));
+    await this.write({ key: this.key(character, filter, limit), now, payload: JSON.stringify(metadata) });
   }
-  close() { this.db.close(); }
+  close() { this.closed = true; }
 }
 
-export function mergeCharacterSamples(local, live, limit) {
-  const unique = new Map();
-  for (const post of [...live, ...local]) {
-    if (!Number.isSafeInteger(Number(post.id)) || Number(post.id) <= 0) continue;
-    if (!unique.has(Number(post.id))) unique.set(Number(post.id), post);
-  }
-  return [...unique.values()].sort((a,b) => Number(b.id) - Number(a.id)).slice(0,limit);
+function mergeRequest(posts, limit = posts.length) {
+  limit = Math.max(0, Math.min(posts.length, Math.trunc(Number(limit)) || 0));
+  return { action: 'merge', limit, posts: posts.map(post => {
+    const number = Number(post.id);
+    return { number: Number.isSafeInteger(number) && number > 0 ? number : 0 };
+  }) };
+}
+export async function mergeSamples(local, live, limit) {
+  const posts = [...live, ...local];
+  return (await collectionBatch(mergeRequest(posts, limit))).map(i => posts[i]);
 }

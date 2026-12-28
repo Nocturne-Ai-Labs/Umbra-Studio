@@ -1,0 +1,73 @@
+namespace rules
+
+// Each word describes a request at selection time. The low three pairs
+// describe controller, worker and queued ownership. Bit 6 is an edit hold,
+// bit 7 marks a clear-future candidate with submitted work. Emit the device
+// action and the pass (bit 3) so every protected worker is stopped first.
+@export("controlPlan")
+pub fn control_plan(mut rows: [u32], clear: u32, ui: u32) -> u32 {
+    let command = if clear != 0 { 4u32 } else if ui != 0 { 2u32 } else { 1u32 }
+    for row in mut rows {
+        let worker = (row >> 2) & 3
+        let protect = command == 4 && (row & 128) != 0 && worker != 0
+        let operation = if protect { 3u32 } else { command }
+        let action = queue_control(operation, row & 3, 0, worker, (row >> 4) & 3,
+                                   (row >> 6) & 1, 0, 0, 0, 0)
+        row = if protect && action == 1 { action | 8 } else { action }
+    }
+    command
+}
+
+// Before a side effect, reject owners that have changed since planning.
+// A stop-all interrupt has an additional boundary after stop notification.
+// Report a lost target as unconfirmed rather than interrupting its successor.
+@export("controlApply")
+pub fn control_apply(action: u32, notified: u32, same_worker: u32, same_prompt: u32,
+                     held: u32, same_controller: u32) -> u32 {
+    if action == 0 || action > 4 { return 0 }
+    if notified != 0 && action != 2 { return 0 }
+    if same_worker == 0 || same_controller == 0 || held != 0 || (action != 4 && same_prompt == 0) {
+        return if action == 2 { 5 } else { 0 }
+    }
+    action
+}
+
+// Decide a pause transition only for the intent captured before callbacks.
+// Stages: 1 idle, 2 defer to submitted render, 3 clear future after checking
+// the remaining controller, queue and workers. An explicit pause or saved
+// load can supersede a cancellation even when paused stays true throughout.
+@export("controlPause")
+pub fn control_pause(stage: u32, current: u32, paused: u32, live: u32, orphan: u32,
+                     busy: u32, admitting: u32) -> u32 {
+    if current == 0 || paused == 0 { return 0 }
+    if stage == 3 { return if live == 0 { 5 } else { 0 } }
+    if stage != 1 && stage != 2 { return 0 }
+    controller_pause(stage + 1, paused, 0, 0, 0, 0, 0, live, orphan, busy, admitting)
+}
+
+// Compose socket results with the intent token. A stale cancellation still
+// gets its original acknowledgement, but cannot arm a deferred resume.
+// 1 check idle or defer, 2 inspect uncleared work, 3 start the resume drain.
+@export("controlReply")
+pub fn control_reply(current: u32, paused: u32, release: u32, check: u32, drain: u32) -> u32 {
+    if current == 0 { return 0 }
+    if drain != 0 { return if paused == 0 { 3 } else { 0 } }
+    if paused == 0 { return 0 }
+    if release != 0 { return 1 }
+    if check != 0 { return 2 }
+    0
+}
+
+test "Control policy respects edit holds, order, owner changes and newer pause requests" {
+    assert control_apply(2, 1, 0, 1, 0, 1) == 5
+    assert control_apply(2, 1, 1, 0, 0, 1) == 5
+    assert control_apply(3, 0, 1, 1, 1, 1) == 0
+    assert control_apply(2, 1, 1, 1, 0, 1) == 2
+    assert control_pause(1, 1, 1, 0, 0, 0, 1) == 0
+    assert control_pause(2, 1, 1, 0, 0, 1, 0) == 6
+    assert control_pause(3, 0, 1, 0, 0, 0, 0) == 0
+    assert control_pause(3, 1, 1, 0, 0, 0, 0) == 5
+    assert control_reply(1, 1, 1, 0, 0) == 1
+    assert control_reply(0, 1, 0, 1, 0) == 0
+    assert control_reply(1, 0, 0, 0, 1) == 3
+}

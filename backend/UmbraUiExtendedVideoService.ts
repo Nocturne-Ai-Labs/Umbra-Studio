@@ -1,60 +1,20 @@
-import { spawn } from 'child_process';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'fs/promises';
-import { basename, dirname, extname, join } from 'path';
+import { dirname, join } from 'path';
 import { resolveMediaExecutable } from './MediaExecutables';
-
-const VIDEO_EXTENSIONS = new Set(['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.webm']);
+import { MediaExport, exportVideo, exportVideoPath } from './native/MediaExport';
 
 export function resolveUmbraExtendedVideoFfmpeg(comfyRoot: string): string {
   return resolveMediaExecutable('ffmpeg', { comfyRoot, runtimeRoot: dirname(dirname(comfyRoot)) }).executable;
 }
 
-function runProcess(command: string, args: string[], cwd: string, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal?.throwIfAborted();
-    const child = spawn(command, args, {
-      cwd,
-      windowsHide: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const abort = () => {
-      child.kill();
-      killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
-    };
-    const cleanup = () => {
-      signal?.removeEventListener('abort', abort);
-      if (killTimer) clearTimeout(killTimer);
-    };
-    signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
-    let stderr = '';
-    child.stderr?.on('data', (chunk) => {
-      stderr += String(chunk || '');
-      if (stderr.length > 24000) stderr = stderr.slice(-24000);
-    });
-    child.once('error', error => { cleanup(); reject(error); });
-    child.once('close', (code) => {
-      cleanup();
-      if (signal?.aborted) {
-        reject(signal.reason || new Error('Video finalization cancelled.'));
-        return;
-      }
-      if (code === 0) {
-        resolve();
-        return;
-      }
-      reject(new Error(stderr.trim() || `${basename(command)} exited with code ${code}.`));
-    });
-  });
-}
-
 function quoteConcatPath(path: string): string {
+  if (/[\0\r\n]/.test(path)) throw new Error('Invalid clip path in extended video.');
   return path.replace(/\\/g, '/').replace(/'/g, "'\\''");
 }
 
 export function isUmbraExtendedVideoOutputPath(path: string): boolean {
-  return VIDEO_EXTENSIONS.has(extname(path).toLowerCase());
+  return exportVideoPath(path, false);
 }
 
 export async function concatenateUmbraExtendedVideoClips(options: {
@@ -69,48 +29,17 @@ export async function concatenateUmbraExtendedVideoClips(options: {
     throw new Error('An extended video needs at least two completed clips to merge.');
   }
   await fs.mkdir(options.workDirectory, { recursive: true });
-  await fs.mkdir(dirname(options.outputPath), { recursive: true });
-  const concatListPath = join(options.workDirectory, 'clips.txt');
-  await fs.writeFile(
-    concatListPath,
-    `${options.clipPaths.map((path) => `file '${quoteConcatPath(path)}'`).join('\n')}\n`,
-    'utf8',
-  );
-  const ffmpeg = resolveUmbraExtendedVideoFfmpeg(options.comfyRoot);
+  const sourcePath = join(options.workDirectory, 'clips-' + randomUUID() + '.txt');
+  const list = options.clipPaths.map(path => "file '" + quoteConcatPath(path) + "'\n").join('');
+  const manifest = await fs.open(sourcePath, 'wx');
   try {
-    await runProcess(ffmpeg, [
-      '-hide_banner',
-      '-loglevel', 'error',
-      '-y',
-      '-f', 'concat',
-      '-safe', '0',
-      '-i', concatListPath,
-      '-map', '0',
-      '-c', 'copy',
-      '-movflags', '+faststart',
-      options.outputPath,
-    ], options.workDirectory, options.signal);
-  } catch {
-    options.signal?.throwIfAborted();
-    await runProcess(ffmpeg, [
-      '-hide_banner',
-      '-loglevel', 'error',
-      '-y',
-      '-f', 'concat',
-      '-safe', '0',
-      '-i', concatListPath,
-      '-map', '0:v:0',
-      '-map', '0:a?',
-      '-c:v', 'libx264',
-      '-preset', 'medium',
-      '-crf', '18',
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac',
-      '-b:a', '192k',
-      '-movflags', '+faststart',
-      options.outputPath,
-    ], options.workDirectory, options.signal);
+    try {
+      await manifest.writeFile(list, { encoding: 'utf8', signal: options.signal });
+    } finally {
+      await manifest.close();
+    }
+    await exportVideo(MediaExport.Copy, { ...options, sourcePath });
   } finally {
-    await fs.rm(concatListPath, { force: true }).catch(() => undefined);
+    await fs.rm(sourcePath, { force: true }).catch(() => undefined);
   }
 }

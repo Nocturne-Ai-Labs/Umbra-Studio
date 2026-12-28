@@ -1,0 +1,187 @@
+namespace rules
+
+// Workers 0, 1 and 2 are ffprobe, preview and detector respectively.
+// Preview byte and time budgets are supplied by the requesting operation.
+@export("mediaWorkerLimit")
+pub fn media_worker_limit(kind: u32, field: u32) -> u32 {
+    if field == 0 { return if kind == 2 { 1 } else { 2 } }
+    if field == 1 { return 64 }
+    if field == 2 { return if kind == 2 { 33554432 } else { 2097152 } }
+    if field == 3 { return if kind == 2 { 300000 } else { 10000 } }
+    if field == 4 { return if kind == 2 { 65536 } else { 16384 } }
+    0
+}
+
+// States: collecting, stopping (slot still occupied), closed. A stop
+// always retains its first error through late data, errors and close.
+// Event 5 carries a live PID flag. Event 6 carries a zero exit flag.
+@export("mediaWorkerEvent")
+pub fn media_worker_event(kind: u32, event: u32, state: u32, bytes: f64, limit: f64, ok: u32) -> u32 {
+    if state == 2 { return 0 }
+    if event == 6 {
+        if state == 1 { return 8 }
+        if ok == 0 { return 9 }
+        if bytes == 0.0 { return if kind == 2 { 12 } else { 10 } }
+        return 11
+    }
+    if state != 0 { return 0 }
+    if event == 1 { return if bytes > limit { 3 } else { 1 } }
+    if event == 2 { return 2 }
+    if event == 3 { return 4 }
+    if event == 4 { return 5 }
+    if event == 5 { return if ok != 0 { 6 } else { 7 } }
+    // Successful detector output must contain an array of results.
+    if event == 7 && kind == 2 && ok == 0 { return 12 }
+    0
+}
+
+// Each path probe is lazy. Managed tools precede the optional ffprobe
+// sibling, and imageio in the managed environment is ffmpeg-only.
+@export("mediaToolPriority")
+pub fn media_tool_priority(probe: u32, configured: u32, sibling: u32, previous: u32) -> u32 {
+    if previous < 1 && configured != 0 { return 1 }
+    if previous < 2 { return 2 }
+    if previous < 3 && probe != 0 && sibling != 0 { return 3 }
+    if previous < 4 { return 4 }
+    if previous < 5 && probe == 0 { return 5 }
+    if previous < 6 { return 6 }
+    0
+}
+
+@export("mediaProbeRevision")
+pub fn media_probe_revision(kind: u32, phase: u32, same: u32) -> u32 {
+    if same != 0 { return 0 }
+    if kind == 2 { return if phase == 0 { 3 } else { 4 } }
+    if phase == 0 { 1 } else { 2 }
+}
+
+// A positive subpixel stream value still overrides sidecar metadata.
+// Return -1 when the corresponding sidecar dimension must be retained.
+@export("mediaProbeDimension")
+pub fn media_probe_dimension(value: f64) -> f64 {
+    if !std.f64.is_finite(value) || value <= 0.0 { return -1.0 }
+    let floor = std.f64.floor(value)
+    if value - floor >= 0.5 { floor + 1.0 } else { floor }
+}
+
+@export("mediaProbeField")
+pub fn media_probe_field(key: [u16], field: u32) -> u32 {
+    if field == 0 {
+        if key.len() != 4 && key.len() != 5 { return 0 }
+        if dataset_equals(key,".mp4") || dataset_equals(key,".webm") || dataset_equals(key,".mov")
+            || dataset_equals(key,".avi") || dataset_equals(key,".mkv") || dataset_equals(key,".m4v")
+            || dataset_equals(key,".flv") || dataset_equals(key,".wmv") || dataset_equals(key,".gif") { return 1 }
+        return 0
+    }
+    if dataset_equals(key,"prompt") || dataset_equals(key,"workflow") || dataset_equals(key,"umbra_api_workflow")
+        || dataset_equals(key,"umbra_power_prompter") || dataset_equals(key,"umbra_inpaint")
+        || dataset_equals(key,"umbra_metadata") || dataset_equals(key,"parameters")
+        || dataset_equals(key,"cozyui") || dataset_equals(key,"source_file") { return 1 }
+    0
+}
+
+// The fallback recovers only the first exact occurrence of each quoted
+// field, matching the original malformed-comment contract. UTF-16 offsets
+// preserve astral symbols and unmatched surrogate code units exactly.
+priv fn media_comment_key(text: [u16], at: u64, name: str) -> bool {
+    if at + name.len() >= text.len() || text[at + name.len()] != 34 { return false }
+    for j in 0..name.len() {
+        if text[at + j].to_u32() != name.byte(j).to_u32() { return false }
+    }
+    true
+}
+
+@export("mediaCommentSpan")
+pub fn media_comment_span(text: [u16], mut spans: [u32]) -> u32 {
+    if text.len() > 2097152 || spans.len() != 6 { return 0 }
+    for j in 0u64..6u64 { spans[j] = 0 }
+    let found = 0u32
+    let n = text.len()
+    for i in 0..n {
+        if text[i] != 34 { continue }
+        let key = i + 1
+        let pos = 0u64
+        let j = key
+        if spans[0] == 0 && media_comment_key(text,key,"positive_prompt") { j += 16 }
+        else if spans[2] == 0 && media_comment_key(text,key,"negative_prompt") { pos = 2; j += 16 }
+        else if spans[4] == 0 && media_comment_key(text,key,"parameters") { pos = 4; j += 11 }
+        else { continue }
+        while j < n && migration_trim(text[j]) { j += 1 }
+        if j == n || text[j] != 58 { continue }
+        j += 1
+        while j < n && migration_trim(text[j]) { j += 1 }
+        if j == n || text[j] != 34 { continue }
+        j += 1
+        let start = j
+        while j < n && text[j] != 34 { j += 1 }
+        if j == n { continue }
+        spans[pos] = start.to_u32()
+        spans[pos+1] = j.to_u32()
+        found += 1
+        if found == 3 { break }
+    }
+    found
+}
+
+// Specialists are licensed separately, and only use managed ComfyUI.
+// 1: isolated helper, 2..4: Python311, 5..8: managed venv then .venv.
+@export("detectorRuntime")
+pub fn detector_runtime(windows: u32, specialist: u32, previous: u32) -> u32 {
+    if specialist == 0 {
+        if previous < 3 { return previous + 1 }
+        if previous < 4 && windows == 0 { return 4 }
+    }
+    if previous < 5 { return 5 }
+    if previous < 6 && windows == 0 { return 6 }
+    if previous < 7 { return 7 }
+    if previous < 8 && windows == 0 { return 8 }
+    0
+}
+
+// One verification/install per model set. Every downloaded stream must
+// have a successful status and a matching digest before atomic replacement.
+@export("detectorInstall")
+pub fn detector_install(stage: u32, active: u32, matches: u32, response: u32, body: u32) -> u32 {
+    if stage == 0 { return if active != 0 { 1 } else { 2 } }
+    if stage == 1 { return if matches != 0 { 3 } else { 4 } }
+    if stage == 2 {
+        if response == 0 { return 5 }
+        if body == 0 { return 6 }
+        return 7
+    }
+    if matches == 0 { return 6 }
+    8
+}
+
+@export("detectorArguments")
+pub fn detector_arguments(bundled: u32, paired: u32, model: u32, script: u32, review: u32) -> i32 {
+    if paired != 0 && model == 0 { return -1 }
+    if script == 0 { return -2 }
+    let flags = 0i32
+    if bundled != 0 { flags += 1 }
+    if paired != 0 { flags += 2 }
+    if review != 0 { flags += 4 }
+    flags
+}
+
+test "media worker close retains the first failure and detector isolation" {
+    assert media_worker_event(2,1,0,14.0,14.0,0) == 1
+    assert media_worker_event(2,1,0,15.0,14.0,0) == 3
+    assert media_worker_event(2,1,1,15.0,14.0,0) == 0
+    assert media_worker_event(2,6,1,15.0,14.0,1) == 8
+    assert media_worker_event(2,6,0,0.0,14.0,1) == 12
+    assert media_worker_event(0,6,0,0.0,14.0,1) == 10
+    assert media_worker_event(0,6,2,1.0,14.0,1) == 0
+    assert media_probe_dimension(0.49999999999999994) == 0.0
+    assert media_probe_dimension(4.5) == 5.0
+    assert media_probe_revision(0,1,0) == 2
+    assert media_tool_priority(1,1,1,2) == 3
+    assert detector_runtime(1,1,0) == 5
+    assert detector_runtime(1,1,5) == 7
+    assert detector_runtime(0,1,7) == 8
+    assert detector_arguments(0,1,0,0,0) == -1
+    assert detector_arguments(1,0,0,1,1) == 5
+    assert detector_install(2,0,0,1,0) == 6
+    assert detector_install(3,0,0,1,1) == 6
+    assert detector_install(3,0,1,1,1) == 8
+}

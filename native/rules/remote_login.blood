@@ -1,0 +1,56 @@
+namespace rules
+
+// All clocks are milliseconds. A successful login clears only the client
+// window. The socket window is shared by all clients behind one proxy.
+@export("remoteRetry")
+pub fn remote_retry(client_count: u32, client_left: f64, socket_count: u32, socket_left: f64) -> f64 {
+    let wait = 0.0
+    if client_count >= 6 && client_left > wait { wait = client_left }
+    if socket_count >= 60 && socket_left > wait { wait = socket_left }
+    std.f64.ceil(wait / 1000.0)
+}
+
+@export("remoteWindow")
+pub fn remote_window(now: f64, until: f64) -> f64 {
+    if until > now { return until }
+    now + 300000.0
+}
+
+// One password operation runs at a time. Leave space for a local setup
+// even when the queue of ordinary requests is full.
+@export("remoteQueue")
+pub fn remote_queue(pending: u32, setup: u32, aborted: u32) -> u32 {
+    if aborted != 0 { return 2 }
+    if pending >= 9 || (pending >= 8 && setup == 0) { return 1 }
+    0
+}
+
+// Neither credentials nor opaque tokens cross this boundary. Use only
+// the result of the host's constant-time comparisons and current policy.
+@export("remoteClaim")
+pub fn remote_claim(stopped: u32, enabled: u32, unchanged: u32, username: u32, password: u32) -> u32 {
+    if stopped != 0 { return 1 }
+    if enabled == 0 || unchanged == 0 { return 2 }
+    if username == 0 { return 3 }
+    if password == 0 { return 4 }
+    0
+}
+
+test "remote windows, bounded work and fresh identity" {
+    assert remote_retry(5,1000.0,59,2000.0) == 0.0
+    assert remote_retry(6,1000.0,60,2001.0) == 3.0
+    assert remote_retry(6,0.0,60,-1.0) == 0.0
+    assert remote_window(42.0,43.0) == 43.0
+    assert remote_window(42.0,42.0) == 300042.0
+    assert remote_queue(7,0,0) == 0
+    assert remote_queue(8,0,0) == 1
+    assert remote_queue(8,1,0) == 0
+    assert remote_queue(9,1,0) == 1
+    assert remote_queue(9,1,1) == 2
+    assert remote_claim(0,1,1,1,1) == 0
+    assert remote_claim(0,1,0,1,1) == 2
+    assert remote_claim(0,0,1,1,1) == 2
+    assert remote_claim(0,1,1,0,0) == 3
+    assert remote_claim(0,1,1,1,0) == 4
+    assert remote_claim(1,1,1,1,1) == 1
+}

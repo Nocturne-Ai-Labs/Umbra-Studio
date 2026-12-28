@@ -1,0 +1,440 @@
+namespace umbra
+
+// All actual filesystem paths, the storage root and the manifest directory
+// are supplied by the authorized host. Never use virtual names, hints or
+// worker output as a removal target.
+@derive(std.Json)
+priv struct TrashUndo {
+    item: RecoveryInput
+    requested: str
+    originalPath: str
+    restoredPath: str
+    folder: bool
+    fallback: bool
+}
+
+@derive(std.Json)
+priv struct TrashUndoFailure { trashPath: str, error: str }
+
+@derive(std.Json)
+priv struct TrashTransaction {
+    action: str
+    directory: str
+    mode: str = ""
+    config: str = ""
+    day: str = ""
+    now: str = ""
+    days: i64 = 0
+    expected: str = ""
+    manifest: str = ""
+    protected: Vec<str> = []
+    paths: Vec<str> = []
+    ids: Vec<str> = []
+    items: Vec<RecycleInput> = []
+    worker: bool = false
+    replies: Vec<std.json.Value> = []
+    errors: Vec<str> = []
+    undo: Vec<TrashUndo> = []
+    failures: Vec<TrashUndoFailure> = []
+    rejected: Vec<TrashOutcome> = []
+    due: Vec<u64> = []
+}
+
+// A metadata conflict after publication is a warning, never a reason
+// to repeat an acknowledged destructive command or hide a recovery path.
+priv fn trash_commit_warning(plan: TrashStorageRequest) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let output = trash_storage_access(plan) ?? { return "Could not access Trash metadata." }
+    if output == "true" { return "" }
+    let problem = std.json.decode<Problem>(output) ?? { return "Trash metadata could not be saved" }
+    move problem.error
+}
+
+priv fn trash_recycle_batch(req: TrashTransaction, action: str) -> RecycleRequest {
+    RecycleRequest {
+        action: action.clone(), mode: req.mode.clone(), directory: req.directory.clone(),
+        protected: req.protected.clone(), items: req.items.clone()
+    }
+}
+
+@derive(std.Json)
+priv struct TrashSlot { leaf: str = "", error: str = "" }
+
+// Keep the original selection order. A later literal name can collide
+// with a suffix reserved for an earlier item. Exclusive publication still
+// rejects files created after this pass.
+priv fn trash_slots(req: TrashTransaction, directory: str) -> str needs { std.sys.Fs } {
+    let names = TransferNames { used: Set.new(), next: Map.new() }
+    let checked = recycle_settle(trash_recycle_batch(req, "verify"))
+    let slots = Vec.new<TrashSlot>()
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        let row = TrashSlot { error: checked.errors[i].clone() }
+        if row.error.is_empty() {
+            let name = std.path.file_name_in(std.path.host_flavor(), item.fullPath) ?? ""
+            let folder = item.stamp.starts_with("d/")
+            match try trash_reserve_name(mut names, directory, name, folder, false) {
+                .Ok(leaf) => {
+                    if leaf.is_empty() { row.error = "Invalid Trash destination." }
+                    else { row.leaf = move leaf }
+                },
+                .Err(_) => { row.error = "Could not inspect Trash destination." },
+            }
+        }
+        slots.push(move row)
+    }
+    std.json.encode(slots)
+}
+
+@derive(std.Json)
+priv struct StagedItem { trashPath: str, originalPath: str, requestedPath: str, name: str }
+
+@derive(std.Json)
+priv struct StagingFailure { path: str, error: str }
+
+@derive(std.Json)
+priv struct TrashStage {
+    items: Vec<StagedItem> = []
+    failed: Vec<StagingFailure> = []
+    indices: Vec<u64> = []
+    warning: str = ""
+}
+
+// Reject an optimistic worker receipt if the original is still present,
+// the destination disappeared or its kind/length disagrees with preflight.
+// A different file arriving at the old name belongs to another operation.
+priv fn trash_stage_published(item: RecycleInput, row: TrashReceipt) -> bool needs { std.sys.Fs } {
+    if !row.success || !file_task_safe(row.newPath) || !file_task_safe(item.fullPath) { return false }
+    let fields = item.stamp.split("/")
+    if fields.len() != 7 { return false }
+    let target = std.sys.Fs.lstat(row.newPath) ?? { return false }
+    if fields[0] == "f" {
+        if target.kind != .File || fields[4] != "${target.len}" || row.type == "folder" { return false }
+    } else if fields[0] == "d" {
+        if target.kind != .Dir || row.type != "folder" { return false }
+    } else if fields[0] != "l" || target.kind != .Symlink { return false }
+    match try std.sys.Fs.lstat(item.fullPath) {
+        .Err(error) => error.kind is .NotFound,
+        .Ok(info) => fields[1] != "${info.dev}" || fields[2] != "${info.inode_hi}" || fields[3] != "${info.inode}",
+    }
+}
+
+priv fn trash_stage(req: TrashTransaction, directory: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let invalid = failure("request", "Invalid Trash publication.")
+    if req.items.len() != req.ids.len() || req.paths.len() != req.items.len()
+        || req.days < 1 || req.days > 3650 { return invalid }
+    let stamp = trash_timestamp(req.now) ?? { return invalid }
+    let expires = std.time.format_date(std.time.add_days(std.time.utc(stamp).date, req.days))
+    expires.push(req.now[10..24])
+    let input = TrashActionRequest { action: "move", directory: directory.clone(), replies: req.replies.clone() }
+    for item in req.items {
+        input.paths.push(item.path.clone())
+        let leaf = std.path.file_name_in(std.path.host_flavor(), item.fullPath) ?? { return invalid }
+        input.names.push(leaf.clone())
+    }
+    let rows = trash_confirmation_rows(input)
+    let result = TrashStage {}
+    let incoming = Vec.new<TrashStorageItem>()
+    for i in 0..rows.len() {
+        let item = req.items[i]
+        let row = rows[i]
+        let leaf = std.path.file_name_in(std.path.host_flavor(), row.newPath) ?? ""
+        if !row.success || !trash_leaf(leaf) || !trash_stage_published(item, row) {
+            let message = if !row.error.is_empty() { row.error.clone() }
+                else { "Move to Trash was not confirmed. Refresh Trash before retrying." }
+            result.failed.push(StagingFailure { path: req.paths[i].clone(), error: move message })
+            continue
+        }
+        let path = "User/Trash/${req.day}/$leaf"
+        result.items.push(StagedItem {
+            trashPath: path.clone(), originalPath: item.path.clone(), requestedPath: req.paths[i].clone(), name: input.names[i].clone()
+        })
+        result.indices.push(i)
+        incoming.push(TrashStorageItem {
+            id: req.ids[i].clone(), originalPath: item.path.clone(), trashPath: move path,
+            name: input.names[i].clone(), type: row.type.clone(), size: row.size ?? 0.0,
+            deletedAt: req.now.clone(), expiresAt: expires.clone()
+        })
+    }
+    if !incoming.is_empty() {
+        let plan = TrashStorageRequest { action: "append", directory: req.config.clone(), expected: req.expected.clone() }
+        let additions = try std.json.decode<Vec<std.json.Value>>(std.json.encode(incoming))
+        if additions is .Ok(values) {
+            plan.add = move values
+            result.warning = trash_commit_warning(plan)
+        } else { result.warning = "Trash metadata could not be saved" }
+    }
+    std.json.encode(result)
+}
+
+priv fn trash_check_manifest(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let guard = TrashStorageRequest {
+        directory: req.config.clone(), action: "guard", expected: req.expected.clone(), stamp: req.manifest.clone()
+    }
+    let check = trash_storage_access(guard) ?? { return "Could not access Trash metadata." }
+    if (try std.json.decode<str>(check)) is .Ok(_) { return "" }
+    let problem = std.json.decode<Problem>(check) ?? { return "Could not access Trash metadata." }
+    move problem.error
+}
+
+// This action is read-only. Only one concurrent group can be outstanding
+// before the host dispatches its OS calls. The worker repeats its own stamp
+// check immediately before invoking a system tool, including on retries.
+priv fn trash_system_preflight(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if req.items.len() > 3 || req.mode != "system" { return failure("request", "Invalid Trash recycle batch.") }
+    let checked = recycle_settle(trash_recycle_batch(req, "verify"))
+    let manifest = ""
+    let verified = false
+    for i in 0..req.items.len() {
+        if req.items[i].path.starts_with("User/Trash/") {
+            if !verified { manifest = trash_check_manifest(req); verified = true }
+            if !manifest.is_empty() { checked.errors[i] = manifest.clone() }
+        }
+    }
+    std.json.encode(checked.errors)
+}
+
+// A stamped selection existed when it was planned. A missing entry on
+// pickup is a stale request, distinct from an already-absent permanent item.
+priv fn trash_purge_error(message: str) -> str {
+    if message == "Path does not exist" { return "Path changed before deletion. Refresh before retrying." }
+    if message == "Refusing to delete an unsafe path" { return "Unsafe filesystem path" }
+    message.clone()
+}
+
+// The local fallback uses the same eight-entry upper bound and no-follow
+// retry implementation as FsWorker. Validate both physical and lexical
+// locations. The file task verifies the full stamp on entry, after earlier
+// slow removals, so no second directory walk is necessary for planning.
+priv fn trash_local_purge(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if req.items.len() > 8 || !(req.mode == "empty" || req.mode == "direct" || req.mode == "permanent") {
+        return failure("request", "Invalid Trash removal batch.")
+    }
+    let batch = trash_recycle_batch(req, "verify")
+    let keys = Vec.new<TransferBatchKey>()
+    let rejected = Set.new<u64>()
+    for i in 0..batch.items.len() {
+        keys.push(TransferBatchKey { index: i, path: transfer_batch_key(batch.items[i].fullPath) })
+    }
+    if keys.len() > 1 { transfer_batch_overlaps(mut keys, mut rejected, true) }
+    let errors = Vec.new<str>()
+    let pending = Vec.new<u64>()
+    let tasks = FileTasks { action: "delete", force: true, paths: [] }
+    for i in 0..batch.items.len() {
+        let item = batch.items[i]
+        if rejected.contains(i) { errors.push("Overlapping deletion paths"); continue }
+        let error = recycle_guard(item, batch)
+        if !error.is_empty() { errors.push(move error); continue }
+        if transfer_batch_key(item.physical) != transfer_batch_key(item.fullPath) {
+            let lexical = item.clone()
+            lexical.physical = lexical.fullPath.clone()
+            error = recycle_guard(lexical, batch)
+            if !error.is_empty() { errors.push(move error); continue }
+        }
+        // Non-regular entries share a stamp prefix. Permit actual links
+        // only when the original planner would also allow them.
+        if item.stamp.starts_with("l/") {
+            let row = recycle_probe(item, req.mode, i)
+            if !row.error.is_empty() { errors.push(row.error.clone()); continue }
+        }
+        let tracked = item.path.starts_with("User/Trash/")
+        if tracked {
+            let message = trash_check_manifest(req)
+            if !message.is_empty() { errors.push(move message); continue }
+        }
+        if item.stamp.is_empty() {
+            let row = recycle_probe(item, req.mode, i)
+            if req.mode == "permanent" && row.missing { errors.push("") }
+            else { errors.push("Path changed before deletion. Refresh before retrying.") }
+            continue
+        }
+        if !tracked {
+            pending.push(i)
+            tasks.paths.push(item.fullPath.clone())
+            tasks.stamps.push(item.stamp.clone())
+            errors.push("")
+            continue
+        }
+        // Keep the manifest check next to each tracked destructive operation.
+        let output = file_task_delete(FileTasks {
+            action: "delete", force: true, paths: [item.fullPath.clone()], stamps: [item.stamp.clone()]
+        })
+        let verdict = std.json.decode<Vec<str>>(output) ?? Vec.new<str>()
+        if verdict.len() == 1 { errors.push(trash_purge_error(verdict[0])) }
+        else { errors.push("Deletion was not confirmed.") }
+    }
+    // Ordinary paths share the same retry budget, even if all are busy.
+    if !pending.is_empty() {
+        let output = file_task_delete(tasks)
+        let verdict = std.json.decode<Vec<str>>(output) ?? Vec.new<str>()
+        for i in 0..pending.len() {
+            errors[pending[i]] = if verdict.len() == pending.len() { trash_purge_error(verdict[i]) } else { "Deletion was not confirmed." }
+        }
+    }
+    std.json.encode(errors)
+}
+
+// Worker results may be reordered, duplicated or missing. Rejoin by the
+// authorized source identity. Only the paths confirmed absent at settlement
+// can change the index or invalidate thumbnails.
+priv fn trash_removed(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !trash_remove_mode(req.mode) {
+        return failure("request", "Invalid Trash removal mode.")
+    }
+    let batch = trash_recycle_batch(req, "settle")
+    let request = TrashActionRequest { action: "delete", replies: req.replies.clone() }
+    let ready = Vec.new<u64>()
+    for i in 0..batch.items.len() {
+        let item = batch.items[i]
+        if !item.error.is_empty() { batch.items[i].success = false; continue }
+        ready.push(i)
+        if req.worker && !item.stamp.is_empty() { request.paths.push(item.path.clone()) }
+    }
+    if !req.worker && req.errors.len() != ready.len() {
+        return failure("request", "Incomplete Trash confirmation")
+    }
+    let rows = trash_confirmation_rows(request)
+    let cursor = 0u64
+    for n in 0..ready.len() {
+        let i = ready[n]
+        if req.worker {
+            if batch.items[i].stamp.is_empty() {
+                batch.items[i].success = req.mode == "permanent"
+            } else {
+                batch.items[i].success = rows[cursor].success
+                batch.items[i].error = rows[cursor].error.clone()
+                cursor += 1
+            }
+        } else {
+            batch.items[i].success = req.errors[n].is_empty()
+            batch.items[i].error = req.errors[n].clone()
+        }
+    }
+    let settled = recycle_settle(batch)
+    if req.action == "finish" { return trash_finish(req, settled) }
+    std.json.encode(settled)
+}
+
+@derive(std.Json)
+priv struct TrashRestored { trashPath: str, originalPath: str, restoredPath: str, type: str, fallback: bool }
+
+@derive(std.Json)
+priv struct TrashUndoResult {
+    restored: Vec<TrashRestored> = []
+    failed: Vec<TrashUndoFailure> = []
+    indices: Vec<u64> = []
+    warning: str = ""
+}
+
+// A replaced source is a completed restore with a retained manifest row.
+// Report failures in original request order, including authorization errors
+// gathered asynchronously, and remove only the settled entries.
+priv fn trash_undo(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let input = TrashActionRequest { action: "restore", replies: req.replies.clone() }
+    if req.worker {
+        for row in req.undo {
+            if !row.item.error.is_empty() { continue }
+            input.paths.push(row.item.path.clone())
+            input.targets.push(row.item.target.clone())
+        }
+    }
+    let receipts = trash_confirmation_rows(input)
+    let cursor = 0u64
+    let failed = Map.new<str, str>()
+    for row in req.failures { failed.insert(row.trashPath.clone(), row.error.clone()) }
+    let result = TrashUndoResult {}
+    let plan = TrashStorageRequest { action: "remove", directory: req.config.clone(), expected: req.expected.clone() }
+    for i in 0..req.undo.len() {
+        let candidate = req.undo[i]
+        let item = candidate.item.clone()
+        if req.worker && item.error.is_empty() {
+            item.success = receipts[cursor].success
+            item.error = receipts[cursor].error.clone()
+            cursor += 1
+        }
+        let checked = recovery_check(item, req.directory, true)
+        if !checked.error.is_empty() {
+            failed.insert(candidate.requested.clone(), checked.error.clone())
+            continue
+        }
+        if checked.retain { result.warning = "Trash changed during restore. Refresh Trash before retrying." }
+        else { plan.paths.push(item.path.clone()) }
+        result.indices.push(i)
+        result.restored.push(TrashRestored {
+            trashPath: item.path.clone(), originalPath: candidate.originalPath.clone(), restoredPath: candidate.restoredPath.clone(),
+            type: if candidate.folder { "folder" } else { "file" }, fallback: candidate.fallback
+        })
+    }
+    for path in req.paths {
+        if (try failed.get(path)) is .Ok(message) {
+            result.failed.push(TrashUndoFailure { trashPath: path.clone(), error: message.clone() })
+        }
+    }
+    if !plan.paths.is_empty() {
+        let warning = trash_commit_warning(plan)
+        if !warning.is_empty() { result.warning = move warning }
+    }
+    std.json.encode(result)
+}
+
+// Pin metadata before looking at the directory. Only an initially absent
+// directory counts as empty. A failed listing must never clear the index.
+priv fn trash_empty_snapshot(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let output = trash_storage_access(TrashStorageRequest {
+        action: "revision", directory: req.config.clone()
+    }) ?? { return failure("io", "Could not access Trash metadata.") }
+    let revision = std.json.decode<str>(output) ?? { return move output }
+    let paths = "[]"
+    match try std.sys.Fs.lstat(req.directory) {
+        .Err(error) => {
+            if !(error.kind is .NotFound) { return failure("io", "Could not list the Trash directory.") }
+        },
+        .Ok(_) => {
+            paths = trash_entries(req.directory) ?? { return failure("io", "Could not list the Trash directory.") }
+            if !paths.starts_with("[") { return move paths }
+        },
+    }
+    "{\"revision\":\"$revision\",\"paths\":$paths}"
+}
+
+// Abort the whole sweep on a superseded manifest. A replaced or missing
+// individual source instead skips just that OS call, retaining its claim.
+priv fn trash_expiry_preflight(req: TrashTransaction) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if req.items.len() != 1 || req.items[0].stamp.is_empty() || req.manifest.is_empty() {
+        return failure("request", "Invalid Trash expiry attempt.")
+    }
+    let guard = trash_storage_access(TrashStorageRequest {
+        action: "guard", directory: req.config.clone(), expected: req.expected.clone(), stamp: req.manifest.clone()
+    }) ?? { return failure("io", "Could not access Trash metadata.") }
+    if (try std.json.decode<str>(guard)) is .Err(_) { return move guard }
+    let checked = recycle_settle(trash_recycle_batch(req, "verify"))
+    std.json.encode(checked.indices.len() == 1)
+}
+
+priv fn trash_transaction_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let invalid = failure("request", "Invalid Trash transaction.")
+    let req = std.json.decode<TrashTransaction>(input) ?? { return invalid }
+    if !file_task_target(req.directory, std.path.host_flavor()) { return invalid }
+    if req.action == "inventory" && req.mode == "empty" { return trash_empty_snapshot(req) }
+    if req.action == "preflight" && req.mode == "expire" { return trash_expiry_preflight(req) }
+    if req.action == "preflight" { return trash_system_preflight(req) }
+    if req.action == "purge" { return trash_local_purge(req) }
+    if req.action == "expire" { return trash_expired(req) }
+    if req.action == "select" { return trash_selection(req) }
+    if req.action == "finish" || req.action == "removed" { return trash_removed(req) }
+    if req.action == "undo" { return trash_undo(req) }
+    if (req.action == "stage" || req.action == "reserve") && req.mode == "stage" && trash_leaf(req.day) {
+        let directory = std.path.join_in(std.path.host_flavor(), req.directory, req.day)
+        if !file_task_safe(directory) || !portable_directory_safe(directory) {
+            if req.action == "reserve" { return invalid }
+            let denied = TrashStage {}
+            for path in req.paths {
+                denied.failed.push(StagingFailure { path: path.clone(), error: "Trash folder changed. Refresh Trash before retrying." })
+            }
+            return std.json.encode(denied)
+        }
+        if req.action == "reserve" { return trash_slots(req, directory) }
+        return trash_stage(req, directory)
+    }
+    invalid
+}
+

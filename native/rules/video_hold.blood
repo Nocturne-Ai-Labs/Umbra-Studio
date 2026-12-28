@@ -1,0 +1,60 @@
+namespace rules
+
+// One byte per prompt in the first half, issue codes in the second half.
+// Low three bits select no capture, H3-26, H3-VSA, LTX or invalid.
+// Other prompt bits are explicit video (8), image (16), nonempty controls
+// (32) and video output (64). The shared browser parser validates capture IDs.
+priv fn video_hold_issue(row: u8, graph: u32) -> i32 {
+    let capture = row & 7
+    let video = (row & 8) != 0
+    if capture >= 4 { return 3 }
+    if capture != 0 {
+        if !video { return 1 }
+        if (graph & 32) == 0 { return 0 }
+        if (graph & 1) == 0 { return -1 }
+        let expected: u32 = if capture == 3 { 8 } else { 4 }
+        return if (graph & 12) == expected { 0 } else { 2 }
+    }
+    if video { return 5 }
+    if (row & 48) == 32 || (row & 64) != 0 || (graph & 64) != 0 { return 4 }
+    if (graph & 32) == 0 { return 0 }
+    if (graph & 2) == 0 { return -2 }
+    if (graph & 16) != 0 { return 4 }
+    0
+}
+
+// Negative results request a graph observation only when it can change a
+// decision. 1 route, 2 video evidence, 3 both. Graph bits 4/8 name the
+// connected route, 16 video evidence, 32 present, 64 video pipeline.
+// A nonnegative result is the first issue in prompt order, or zero.
+@export("videoHoldPage")
+pub fn video_hold_page(mut page: [u8], graph: u32) -> i32 {
+    if page.len() % 2 != 0 || page.len() > 2048 { return -4 }
+    let count = page.len() / 2
+    let first: i32 = 0
+    let need: i32 = 0
+    for i in 0..count {
+        let issue = video_hold_issue(page[i], graph)
+        if issue < 0 {
+            need = need | (0 - issue)
+        } else {
+            page[count + i] = issue.to_u8()
+            if first == 0 { first = issue }
+        }
+    }
+    if need != 0 { return 0 - need }
+    first
+}
+
+test "Video hold probes, official captures, image settings and first failure" {
+    let page: Vec<u8> = [9, 11, 48, 32, 4, 0, 0, 0, 0, 0]
+    assert video_hold_page(mut page, 32) == -3
+    assert video_hold_page(mut page, 39) == 2
+    assert page[5] == 0 && page[6] == 2 && page[7] == 0
+    assert page[8] == 4 && page[9] == 3
+    assert video_hold_issue(8, 0) == 5
+    assert video_hold_issue(2, 0) == 1
+    assert video_hold_issue(10, 0) == 0
+    assert video_hold_issue(16, 64) == 4
+    assert video_hold_issue(0, 50) == 4
+}

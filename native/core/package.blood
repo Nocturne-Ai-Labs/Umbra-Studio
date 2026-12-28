@@ -1,0 +1,12 @@
+Package {
+    name: "umbra"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    entry: "umbra.main"
+    ffi: Ffi {
+        symbols: ["studio_sql_open", "studio_sql_existing", "studio_sql_readonly", "studio_sql_close", "studio_sql_run", "studio_sql_copy", "studio_fs_info", "studio_fs_realpath", "studio_pref_guard", "studio_pref_release", "studio_pref_create"]
+        common: Link { c_sources: ["sqlite_abi.c", "filesystem_abi.c"] }
+        windows: Link { libs: ["umbra_sqlite"], lib_dirs: ["vendor/windows"] }
+        linux: Link { libs: ["umbra_sqlite", "m", "dl", "pthread"], lib_dirs: ["vendor/linux"] }
+    }
+}

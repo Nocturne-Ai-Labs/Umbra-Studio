@@ -1,3 +1,5 @@
+import { generationRules } from './native/GenerationRules';
+
 export function resolveUmbraUiInpaintBaseSeed(
   requestedSeed: unknown,
   seedIncrement: number,
@@ -7,7 +9,8 @@ export function resolveUmbraUiInpaintBaseSeed(
   const seed = requestedSeed === null || requestedSeed === undefined || requestedSeed === ''
     ? NaN
     : Number(requestedSeed);
-  if (!Number.isFinite(seed) || seed < 0) return randomSeed();
-  const maximumBase = Number.MAX_SAFE_INTEGER - seedIncrement * Math.max(0, samples - 1);
-  return Math.min(maximumBase, Math.floor(seed));
+  const rules = generationRules();
+  const base = rules.inpaintSeed(seed, seedIncrement, samples);
+  // Reserve the complete range even when a random draw is near MAX_SAFE_INTEGER.
+  return base >= 0 ? base : rules.inpaintSeed(randomSeed(), seedIncrement, samples);
 }

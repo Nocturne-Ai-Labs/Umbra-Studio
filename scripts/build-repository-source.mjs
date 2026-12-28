@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isPrivateDevelopmentSource, isModelWeightPath } from './release-source-policy.mjs';
+import { bloodNotices } from '../shared/bloodRuntime.mjs';
 
 const root = process.cwd();
 const outputArgIndex = process.argv.indexOf('--output');
@@ -53,6 +54,7 @@ const SOURCE_DIRECTORIES = [
   'frontend',
   'gallery',
   'launcher',
+  'native',
   'scripts',
   'shared',
   'setup',
@@ -80,6 +82,7 @@ const SOURCE_FILES = [
   'start_umbra.bat',
   'start_umbra.sh',
   'tsconfig.json',
+  'tsconfig.tools.json',
   'UmbraServer.ts',
   'UmbraSetup.bat',
   'UmbraStudio',
@@ -153,7 +156,11 @@ function isPrivateWildcardAuthoringScript(name) {
 }
 
 function copyTree(source, target, allowGeneratedPublic = false) {
-  if (isPrivateDevelopmentSource(path.relative(root, source))) return;
+  const relative = path.relative(root, source).split(path.sep).join('/');
+  if (isPrivateDevelopmentSource(relative)) return;
+  // Only source, self-contained tests and notices belong in the native tree.
+  // Avoid descending into downloaded SDKs, SQLite vendor files or build caches.
+  if (relative.startsWith('native/') && !/^native\/(?:\.gitignore|core|rules|tests|licenses|rules\/[^/]+\.blood|core\/[^/]+\.(?:blood|c|h)|tests\/[^/]+\.(?:py|ts|mjs)|licenses\/[^/]+\.txt)$/.test(relative)) return;
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink()) throw new Error(`Refusing to copy symlink into repository source: ${source}`);
   if (stat.isFile()) {
@@ -214,6 +221,22 @@ function verifyOutput() {
     'frontend/public/assets/UMBRA.ico',
     'scripts/build-webapp-folder.mjs',
     'scripts/build-linux-folder.mjs',
+    'scripts/build-blood.py',
+    'scripts/blood_sdk.py',
+    'scripts/build-blood.mjs',
+    'scripts/package-blood.mjs',
+    'shared/bloodRuntime.mjs',
+    'tsconfig.tools.json',
+    'native/.gitignore',
+    'native/core/package.blood',
+    'native/rules/package.blood',
+    'native/rules/main.blood',
+    'native/core/main.blood',
+    'native/core/sqlite_abi.c',
+    'native/core/filesystem_abi.c',
+    'native/tests/run.mjs',
+    'native/tests/test_storage.py',
+    ...bloodNotices.map(name => 'native/licenses/' + name),
     'REQUIREMENTS.md',
     'MODELS.md',
     'UMBRA_UI_TOUR.md',
@@ -231,7 +254,7 @@ function verifyOutput() {
     }
   }
 
-  for (const forbidden of ['Models', 'Runtime', 'Umbra-Nodes', 'node_modules', 'public', 'dist-webapp', '.snapshots', 'defaults/PowerPrompter/Wildcards']) {
+  for (const forbidden of ['Models', 'Runtime', 'Umbra-Nodes', 'node_modules', 'public', 'dist-webapp', '.snapshots', 'defaults/PowerPrompter/Wildcards', 'native/bin', 'native/build', 'native/core/vendor']) {
     if (fs.existsSync(path.join(outputRoot, forbidden))) {
       throw new Error(`Clean repository source contains forbidden runtime path: ${forbidden}`);
     }

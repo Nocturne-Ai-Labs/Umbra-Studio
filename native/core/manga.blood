@@ -1,0 +1,203 @@
+namespace umbra
+
+// Projects are portable files. Their revision is the SHA-256 of the exact
+// UTF-8 bytes on disk, including whitespace in externally edited documents.
+priv const MANGA_PROJECT_LIMIT: u64 = 100000000
+priv const MANGA_FONT_LIMIT: u64 = 20000000
+
+@derive(std.Json)
+priv struct MangaRequest {
+    action: str
+    directory: str
+    name: str = ""
+    expected: str = ""
+}
+
+@derive(std.Json)
+priv struct MangaFont { id: str, filename: str, label: str, url: str }
+
+@derive(std.Json)
+priv struct MangaFonts { fonts: Vec<MangaFont>, issues: Vec<str>, folder: str = "User/Fonts" }
+
+priv fn manga_filename(name: str) -> bool {
+    if name.is_empty() || !preset_fits(name, 120) || name.ends_with(".") || name.ends_with(" ") { return false }
+    for c in name.chars() {
+        if c < 32 || c == 60 || c == 62 || c == 58 || c == 34 || c == 47 || c == 92 || c == 124 || c == 63 || c == 42 { return false }
+    }
+    let base = std.text.ascii_lower_str(name.split(".")[0])
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return false }
+    !(base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base.byte(3) >= 49 && base.byte(3) <= 57)
+}
+
+priv fn manga_font_magic(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    let magic = std.enc.hex_str(data[0..4])
+    magic == "00010000" || magic == "4f54544f" || magic == "774f4646" || magic == "774f4632" || magic == "74727565"
+}
+
+priv fn manga_fonts(directory: str, wanted: str, mut body: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = MangaFonts { fonts: [], issues: [] }
+    let seen: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(directory)? {
+        let name = entry.name.clone()
+        let pos = std.text.rfind(name, ".") ?? { continue }
+        if pos == 0 { continue }
+        let ext = std.text.ascii_lower_str(name[pos..name.len()].clone())
+        if ext != ".ttf" && ext != ".otf" && ext != ".woff" && ext != ".woff2" { continue }
+        if result.fonts.len() >= 100 {
+            result.issues.push("Only the first 100 supported fonts are loaded.")
+            break
+        }
+        if !manga_filename(name) { result.issues.push("$name: Invalid Manga file name."); continue }
+        let path = std.path.join(directory, name)
+        let stat = std.sys.Fs.lstat(path) ?? { result.issues.push("$name: Font unreadable."); continue }
+        if stat.kind != .File { result.issues.push("$name: Linked Manga files are not allowed."); continue }
+        if stat.len > MANGA_FONT_LIMIT { result.issues.push("$name: Manga file exceeds its supported size."); continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MANGA_FONT_LIMIT) ?? { result.issues.push("$name: Font unreadable."); continue }
+        if !manga_font_magic(bytes) { result.issues.push("$name: Unsupported or invalid font data."); continue }
+        let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+        // Serve exactly the bytes hashed during this scan, including the
+        // inventory's extension, validity, deduplication and count rules.
+        if wanted == hash {
+            body.push_bytes(bytes)
+            return "{\"ext\":\"$ext\"}"
+        }
+        if seen.contains(hash) { continue }
+        seen.insert(hash.clone())
+        result.fonts.push(MangaFont { id: "user-font:$hash", filename: name.clone(), label: name[0..pos].clone(), url: "/api/manga/fonts/$hash" })
+    }
+    if !wanted.is_empty() { return failure("missing", "Font not found in User/Fonts.") }
+    std.json.encode(result)
+}
+
+priv fn manga_project(req: MangaRequest, data: [u8], large: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(req.directory, req.name)
+    if !portable_directory_safe(req.directory) || !portable_leaf(path) {
+        return failure("forbidden", "Linked Manga files are not allowed.")
+    }
+    let etag = ""
+    if std.sys.Fs.exists(path)? {
+        let stat = std.sys.Fs.lstat(path)?
+        if stat.len > MANGA_PROJECT_LIMIT { return failure("large", "Manga file exceeds its supported size.") }
+        if !large && stat.len > 16777216 { return r#"{"large":true}"# }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MANGA_PROJECT_LIMIT)?
+        etag = std.enc.hex_32(std.crypto.sha256(bytes))
+        if req.action == "get" {
+            if !large && bytes.len() > 16777216 { return r#"{"large":true}"# }
+            if !json_one_document(bytes) { return failure("request", "Invalid Manga project JSON.") }
+            let document = bytes.to_str() ?? { return failure("request", "Invalid Manga project text.") }
+            return "{\"etag\":\"$etag\",\"project\":$document}"
+        }
+    } else if req.action == "get" { return failure("missing", "Saved Manga project not found.") }
+    if req.expected != etag {
+        return failure("conflict", "This saved project changed elsewhere. Open it again or save a new copy; your current work is preserved.")
+    }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    let next = std.enc.hex_32(std.crypto.sha256(data))
+    "{\"etag\":\"$next\"}"
+}
+
+// The caller has decoded the image and applied metadata. Derive the
+// content address here, never from a caller-provided filename.
+priv fn manga_transfer(req: MangaRequest, data: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let ext = req.name
+    if (ext != "png" && ext != "jpg" && ext != "webp") || data.is_empty() {
+        return failure("request", "Invalid Manga image data.")
+    }
+    let limit: u64 = 32100000
+    if data.len() > limit { return failure("large", "Manga file exceeds its supported size.") }
+    let hash = std.enc.hex_32(std.crypto.sha256(data))
+    let name = "$hash.$ext"
+    let path = std.path.join(req.directory, name)
+    let forbidden = failure("forbidden", "Linked Manga files are not allowed.")
+    if !portable_leaf(std.path.join(req.directory, ".umbra-transfer.lock")) { return forbidden }
+    let guard = std.sys.Fs.lock_path_within(std.path.join(req.directory, "umbra-transfer"), std.time.seconds(4)) ?? {
+        return failure("busy", "Manga transfer storage is busy. Please retry.")
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(req.directory) || !portable_leaf(path) { return forbidden }
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.lstat(path)?.len > limit { return failure("large", "Manga file exceeds its supported size.") }
+        let prior = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+        if !std.bytes.eq(prior, data) {
+            return failure("conflict", "Manga transfer file changed; remove the conflicting copy before retrying.")
+        }
+    } else {
+        std.sys.Fs.write_durable(path, data, .Stable)?
+    }
+    "{\"name\":\"$name\"}"
+}
+
+priv fn manga_run(req: MangaRequest, data: [u8], large: bool, mut body: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if req.directory.is_empty() || req.directory.contains("\0") { return failure("request", "Invalid Manga storage root.") }
+    if !portable_directory(req.directory)? { return failure("forbidden", "Manga storage folders must not be links.") }
+    if req.action == "fonts" { return manga_fonts(req.directory, "", mut body)? }
+    if large && req.action == "font" && req.name.len() == 64 { return manga_fonts(req.directory, req.name, mut body)? }
+    if large && req.action == "transfer" { return manga_transfer(req, data)? }
+    let suffix = ".umbra-manga.json"
+    if req.action == "list" {
+        let names: Vec<str> = []
+        for item in std.sys.Fs.list(req.directory)? {
+            if item.name.ends_with(suffix) { names.push(item.name.clone()) }
+        }
+        return std.json.encode(names)
+    }
+    if !manga_filename(req.name) { return failure("request", "Invalid Manga file name.") }
+    if !req.name.ends_with(suffix) { return failure("request", "Use a .umbra-manga.json project file.") }
+    if req.action == "get" { return manga_project(req, data, large)? }
+    if req.action != "save" || !large { return failure("request", "Invalid Manga operation.") }
+    if data.len() > MANGA_PROJECT_LIMIT { return failure("large", "Manga projects support up to 100 MB.") }
+    if (try data.to_str()) is .Err(_) { return failure("request", "Invalid Manga project text.") }
+    if !json_one_document(data) { return failure("request", "Invalid Manga project JSON.") }
+
+    // A directory lock covers aliases on case-insensitive volumes and
+    // independent Studio servers. No database lock is held during file I/O.
+    if !portable_leaf(std.path.join(req.directory, ".umbra-manga.lock")) { return failure("forbidden", "Linked Manga files are not allowed.") }
+    let guard = std.sys.Fs.lock_path_within(std.path.join(req.directory, "umbra-manga"), std.time.seconds(4)) ?? {
+        return failure("busy", "Manga project storage is busy. Please retry.")
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    manga_project(req, data, true)?
+}
+
+priv fn manga_dispatch(input: str, data: [u8], large: bool, mut body: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<MangaRequest>(input) ?? { return failure("request", "Invalid Manga file request.") }
+    // std.path.parent walks slash-separated ancestors. Check every Windows
+    // component for junctions, preserving literal backslashes on Linux.
+    if std.os.windows() { req.directory = req.directory.replace("\\", "/") }
+    manga_run(req, data, large, mut body) ?? failure("io", "Could not access Manga Studio files.")
+}
+
+priv fn manga_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let body = std.bytes.Bytes.new()
+    manga_dispatch(input, "", false, mut body)
+}
+
+// The LF delimiter applies only to the JSON header. Image and font
+// payloads may contain arbitrary binary data. JSON-only replies retain
+// the original project protocol.
+priv fn serve_manga_file() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(MANGA_PROJECT_LIMIT + 262144)?
+    let pos: u64 = 0
+    while pos < bytes.len() && bytes.byte(pos) != 10 {
+        pos += 1
+        if pos > 262143 { return 2 }
+    }
+    if pos == bytes.len() { return 2 }
+    let input = bytes.view_of()[0..pos].to_str() ?? { return 2 }
+    let body = std.bytes.Bytes.new()
+    let output = manga_dispatch(input, bytes.view_of()[pos + 1..bytes.len()], true, mut body)
+    std.sys.Stdio.write_out(output)?
+    if !body.is_empty() {
+        std.sys.Stdio.write_out("\n")?
+        std.sys.Stdio.write_out_no_sigpipe(body.view_of())?
+    }
+    0
+}
+
+test "Manga paths preserve Unicode and reject traversal and reserved devices" {
+    assert manga_filename("雲 🌙.umbra-manga.json")
+    assert !manga_filename("../bad.ttf") && !manga_filename("folder\\name.otf")
+    assert !manga_filename("CoM9.woff") && !manga_filename("nul.umbra-manga.json")
+    assert manga_font_magic("wOF2") && !manga_font_magic("wOF")
+}

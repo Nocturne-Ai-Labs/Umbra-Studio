@@ -1,7 +1,10 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'path';
+import { canonicalCandidate, isInsidePhysicalRoot } from './CanonicalCandidate';
+import { isAbsolute, relative, resolve } from 'path';
 import { settingsManager } from './settings/SettingsManager';
 import { normalizeGalleryDirectoryPath } from './GalleryDirectoryPath';
+import {
+  runtimeDatasetPath, runtimeDrive, runtimeRoot, runtimeSegment, runtimeSpelling, runtimeUnder,
+} from './native/RuntimePaths';
 
 export interface ResolvedPath {
   fullPath: string;
@@ -25,13 +28,26 @@ export function createRuntimePathHelpers(options: RuntimePathOptions) {
   const DATASETS_ROOT = resolve(ROOT_DIR_RESOLVED, options.datasetsRelativeRoot || 'User/Datasets');
 
   function isAbsolutePathInput(input: string): boolean {
-    return isAbsolute(input) || /^[a-zA-Z]:[\\/]/.test(input);
+    return runtimeDrive(input, isAbsolute(input)) === 1;
+  }
+
+  function comparisonKey(resolved: string, publicSpelling = false): string {
+    // A backslash in an absolute POSIX filename is not a separator.
+    // Keep display normalization separate from authorization.
+    if (!publicSpelling && process.platform !== 'win32' && resolved.includes('\\')) return resolved;
+    const normalized = runtimeSpelling(resolved, 'compare');
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
   }
 
   function normalizePathForCompare(input: string): string {
-    const normalized = resolve(input).replace(/\\/g, '/').replace(/\/+$/, '');
-    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    return comparisonKey(resolve(input), true);
   }
+
+  // Only these lexical roots are immutable. Re-read configured locations
+  // and recheck physical ancestry on every operation.
+  let workspaceKey: string | undefined;
+  let datasetsKey: string | undefined;
+  const workspace = (target: string) => runtimeUnder(target, workspaceKey ??= comparisonKey(ROOT_DIR_RESOLVED));
 
   function normalizeConfiguredPath(value: unknown): string {
     if (typeof value !== 'string') return '';
@@ -48,19 +64,16 @@ export function createRuntimePathHelpers(options: RuntimePathOptions) {
   }
 
   function normalizeOutputPathInput(inputPath: string): string {
-    const normalized = String(inputPath || '').replace(/\\/g, '/');
-    if (normalized === LEGACY_OUTPUT_ROOT || normalized.startsWith(`${LEGACY_OUTPUT_ROOT}/`)) {
-      const defaultRoot = getDefaultOutputRootPath();
-      return `${defaultRoot}${normalized.slice(LEGACY_OUTPUT_ROOT.length)}`;
-    }
-    return normalized;
+    const normalized = runtimeSpelling(String(inputPath || ''), 'slashes');
+    return runtimeUnder(normalized, LEGACY_OUTPUT_ROOT)
+      ? COMFY_OUTPUT_ROOT + normalized.slice(LEGACY_OUTPUT_ROOT.length) : normalized;
   }
 
   function resolvePathCandidate(candidate: string): string {
-    const outputPath = normalizeOutputPathInput(candidate);
-    const normalized = /^[a-z]:$/i.test(outputPath) ? `${outputPath}/` : outputPath;
-    if (isAbsolutePathInput(normalized)) return resolve(normalized);
-    return resolve(ROOT_DIR_RESOLVED, normalized.replace(/^\/+/, ''));
+    const path = normalizeOutputPathInput(candidate);
+    const kind = runtimeDrive(path, isAbsolute(path));
+    if (kind === 2) return resolve(path + '/');
+    return kind === 1 ? resolve(path) : resolve(ROOT_DIR_RESOLVED, path);
   }
 
   function getResolvedTrashStorageDir(): string {
@@ -87,92 +100,46 @@ export function createRuntimePathHelpers(options: RuntimePathOptions) {
   }
 
   function isPathInsideRoot(fullPath: string): boolean {
-    const root = normalizePathForCompare(ROOT_DIR_RESOLVED);
-    const target = normalizePathForCompare(fullPath);
-    return target === root || target.startsWith(`${root}/`);
+    return Boolean(workspace(comparisonKey(resolve(fullPath))));
   }
 
-  function isPathInsideAllowedRoots(fullPath: string): boolean {
-    if (isPathInsideRoot(fullPath)) return true;
-    const target = normalizePathForCompare(fullPath);
-    const trashRoot = normalizePathForCompare(getResolvedTrashStorageDir());
-    if (target === trashRoot || target.startsWith(`${trashRoot}/`)) return true;
-    const externalRoots = getConfiguredExternalRoots();
-    for (const rootPath of externalRoots) {
-      const root = normalizePathForCompare(resolvePathCandidate(rootPath));
-      if (target === root || target.startsWith(`${root}/`)) return true;
+  function external(target: string): boolean {
+    for (const root of getConfiguredExternalRoots()) {
+      if (runtimeUnder(target, comparisonKey(resolvePathCandidate(root)))) return true;
     }
     return false;
   }
 
+  function isPathInsideAllowedRoots(fullPath: string): boolean {
+    const target = comparisonKey(resolve(fullPath));
+    return Boolean(workspace(target) || runtimeUnder(target, comparisonKey(getResolvedTrashStorageDir())) || external(target));
+  }
+
+  // Permission and presentation use the same spelling of the configured
+  // trash location. Never save a permission decision for a later request.
+  function project(fullPath: string, outside: boolean, trash = getResolvedTrashStorageDir()): string | null {
+    const target = comparisonKey(fullPath);
+    const inTrash = runtimeUnder(target, comparisonKey(trash));
+    const inProject = workspace(target);
+    let kind = runtimeRoot(inTrash, inProject, outside);
+    if (kind === 5) kind = runtimeRoot(inTrash, inProject, outside, external(target));
+    if (kind === 1) return runtimeSpelling(relative(ROOT_DIR_RESOLVED, fullPath), 'slashes') || '.';
+    if (kind === 2) return TRASH_ROOT;
+    if (kind === 3) {
+      const suffix = runtimeSpelling(relative(trash, fullPath), 'slashes');
+      return suffix && suffix !== '.' ? (TRASH_ROOT + '/' + suffix).replace(/\/+/, '/') : TRASH_ROOT;
+    }
+    return kind === 4 ? runtimeSpelling(fullPath, 'slashes') : null;
+  }
+
   function toClientPath(fullPath: string): string {
-    const resolvedPath = resolve(fullPath);
-    const normalizedTarget = normalizePathForCompare(resolvedPath);
-    const trashRoot = normalizePathForCompare(getResolvedTrashStorageDir());
-    if (normalizedTarget === trashRoot) return TRASH_ROOT;
-    if (normalizedTarget.startsWith(`${trashRoot}/`)) {
-      const suffix = relative(getResolvedTrashStorageDir(), resolvedPath).replace(/\\/g, '/');
-      return suffix && suffix !== '.' ? `${TRASH_ROOT}/${suffix}`.replace(/\/+/, '/') : TRASH_ROOT;
-    }
-
-    if (isPathInsideRoot(fullPath)) {
-      const rel = relative(ROOT_DIR_RESOLVED, fullPath).replace(/\\/g, '/');
-      return rel && rel !== '.' ? rel : '.';
-    }
-    return resolvedPath.replace(/\\/g, '/');
+    return project(resolve(fullPath), true)!;
   }
 
-  function sanitizeDatasetSegment(raw: unknown): string {
-    const value = String(raw ?? '').trim();
-    if (!value || value.includes('\0')) return '';
-    const normalized = value.replace(/\\/g, '/');
-    if (!normalized || normalized === '.' || normalized === '..') return '';
-    if (normalized.includes('/')) return '';
-    if (normalized.includes('..')) return '';
-    return normalized;
-  }
+  const sanitizeDatasetSegment = runtimeSegment;
+  const sanitizeDatasetRelativePath = runtimeDatasetPath;
 
-  function sanitizeDatasetRelativePath(raw: unknown): string {
-    const normalized = String(raw ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
-    if (!normalized || normalized.includes('\0')) return '';
-    const parts = normalized.split('/').filter(Boolean);
-    if (parts.length <= 0) return '';
-    const safeParts: string[] = [];
-    for (const part of parts) {
-      const safePart = sanitizeDatasetSegment(part);
-      if (!safePart) return '';
-      safeParts.push(safePart);
-    }
-    return safeParts.join('/');
-  }
-
-  // Resolve existing ancestors so a junction or symlink inside User/Datasets cannot
-  // redirect a dataset operation outside the configured datasets root. Missing
-  // descendants are kept lexical so new dataset and concept paths still work.
-  function canonicalizeNearestExisting(input: string): string | null {
-    let ancestor = input;
-    const missing: string[] = [];
-    while (true) {
-      try {
-        lstatSync(ancestor);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
-        const parent = dirname(ancestor);
-        if (parent === ancestor) return null;
-        missing.push(basename(ancestor));
-        ancestor = parent;
-        continue;
-      }
-      try {
-        return resolve(realpathSync.native(ancestor), ...missing.reverse());
-      } catch {
-        // A dangling link or an inaccessible ancestor must never be treated as missing.
-        return null;
-      }
-    }
-  }
-
-  function resolveDatasetPathSafe(...segments: Array<unknown>): string | null {
+  async function resolveDatasetPathSafe(...segments: Array<unknown>): Promise<string | null> {
     const safeSegments: string[] = [];
     for (const rawSegment of segments) {
       if (rawSegment == null || rawSegment === '') continue;
@@ -181,17 +148,12 @@ export function createRuntimePathHelpers(options: RuntimePathOptions) {
       safeSegments.push(safeSegment);
     }
     const candidate = resolve(DATASETS_ROOT, ...safeSegments);
-    const datasetsRootNormalized = normalizePathForCompare(DATASETS_ROOT);
-    const candidateNormalized = normalizePathForCompare(candidate);
-    if (candidateNormalized !== datasetsRootNormalized && !candidateNormalized.startsWith(`${datasetsRootNormalized}/`)) {
-      return null;
-    }
-    const canonicalRoot = canonicalizeNearestExisting(DATASETS_ROOT);
-    const canonicalCandidate = canonicalizeNearestExisting(candidate);
-    if (!canonicalRoot || !canonicalCandidate) return null;
-    const fromRoot = relative(canonicalRoot, canonicalCandidate);
-    if (fromRoot === '..' || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot)) return null;
-    return candidate;
+    if (!runtimeUnder(comparisonKey(candidate), datasetsKey ??= comparisonKey(DATASETS_ROOT))) return null;
+    const root = await canonicalCandidate(DATASETS_ROOT).catch(() => null);
+    if (!root) return null;
+    if (candidate === DATASETS_ROOT) return candidate;
+    const physical = await canonicalCandidate(candidate).catch(() => null);
+    return physical && isInsidePhysicalRoot(root, physical) ? candidate : null;
   }
 
   function resolvePath(inputPath: string, resolveOptions: { allowOutsideRoot?: boolean } = {}): ResolvedPath | null {
@@ -200,30 +162,14 @@ export function createRuntimePathHelpers(options: RuntimePathOptions) {
     raw = raw.trim();
     if (!raw) return null;
 
-    const allowOutsideRoot = resolveOptions.allowOutsideRoot === true;
     const absolute = isAbsolutePathInput(raw);
-    if (!absolute) {
-      raw = normalizeOutputPathInput(raw);
-    }
-
-    let fullPath = absolute ? resolve(raw) : resolve(ROOT_DIR_RESOLVED, raw.replace(/^\/+/, ''));
-
-    if (!absolute) {
-      const normalized = raw.replace(/\\/g, '/');
-      if (normalized === TRASH_ROOT || normalized.startsWith(`${TRASH_ROOT}/`)) {
-        const suffix = normalized.slice(TRASH_ROOT.length).replace(/^\/+/, '');
-        const trashRoot = getResolvedTrashStorageDir();
-        fullPath = suffix ? resolve(trashRoot, suffix) : resolve(trashRoot);
-      }
-    }
-
-    if (!allowOutsideRoot && !isPathInsideAllowedRoots(fullPath)) return null;
-
-    return {
-      fullPath,
-      baseDir: ROOT_DIR_RESOLVED,
-      relativePath: toClientPath(fullPath),
-    };
+    const logical = absolute ? raw : normalizeOutputPathInput(raw);
+    const trash = !absolute && runtimeUnder(logical, TRASH_ROOT) ? getResolvedTrashStorageDir() : undefined;
+    const fullPath = absolute ? resolve(logical)
+      : trash ? resolve(trash, logical.slice(TRASH_ROOT.length).replace(/^\/+/, ''))
+        : resolve(ROOT_DIR_RESOLVED, logical.replace(/^\/+/, ''));
+    const relativePath = project(fullPath, resolveOptions.allowOutsideRoot === true, trash);
+    return relativePath === null ? null : { fullPath, baseDir: ROOT_DIR_RESOLVED, relativePath };
   }
 
   return {

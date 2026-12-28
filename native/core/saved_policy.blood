@@ -1,0 +1,283 @@
+namespace umbra
+
+// Each supplementary scalar is transported as two UTF-16 units, so a legacy
+// length limit may split a pair without producing an invalid JSON string.
+priv fn saved_title(text: str, queue: bool) -> str {
+    let value = text
+    if queue {
+        let lower = std.text.ascii_lower_str(text)
+        if lower.ends_with(".ppqueue.json") { value = text[0..text.len()-13] }
+        else if lower.ends_with(".json") { value = text[0..text.len()-5] }
+    }
+    let limit = if queue { 120u64 } else { 80u64 }
+    let result = ""
+    let count = 0u64
+    let separator = false
+    for c in value.chars() {
+        if csv_space(c) || (queue && (c < 32 || c == 60 || c == 62 || c == 58 || c == 34 || c == 47 || c == 92 || c == 124 || c == 63 || c == 42)) {
+            separator = count > 0
+            continue
+        }
+        if separator {
+            result.push(" ")
+            count += 1
+            if count == limit { break }
+            separator = false
+        }
+        result.push_char(c)
+        count += 1
+        if count == limit { break }
+    }
+    if queue && result.is_empty() { return "Saved Queue" }
+    move result
+}
+
+priv fn saved_slug(value: str, limit: u64) -> str {
+    let result = ""
+    let separator = false
+    for c in portable_lower(value, "").chars() {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95 {
+            if separator && !result.is_empty() {
+                result.push("-")
+                if result.len() >= limit { break }
+            }
+            result.push_char(c)
+            if result.len() >= limit { break }
+            separator = false
+        } else { separator = true }
+    }
+    move result
+}
+
+priv fn saved_leaf_id(value: str, history: bool) -> str {
+    let lower = std.text.ascii_lower_str(value)
+    if history {
+        let stem = std.text.strip_suffix(lower, ".pphistory.json") ?? lower
+        return saved_slug(stem, 140)
+    }
+    if value == "." || value == ".." { return "" }
+    for c in value.chars() {
+        if c == 47 || c == 92 || c == 58 || c < 32 { return "" }
+    }
+    let stem = std.text.strip_suffix(lower, ".ppqueue.json") ?? (std.text.strip_suffix(lower, ".json") ?? lower)
+    saved_slug(stem, 96)
+}
+
+@derive(std.Json)
+priv struct SavedIdentity { name: str, id: str }
+
+priv fn saved_identity(raw: str, stamp: str, suffix: str) -> SavedIdentity {
+    let name = saved_title(raw, true)
+    let history = !stamp.is_empty()
+    // A saved queue feeds the sanitized name into the slug builder. This
+    // matters for repeated extensions and trailing spaces.
+    let source = if history { name.clone() } else { saved_title(name, true) }
+    let base = saved_slug(source, if history { 72 } else { 87 })
+    if base.is_empty() { base = "saved-queue" }
+    let id = if history { saved_leaf_id("$stamp-$base-$suffix", true) } else { "$base-$suffix" }
+    SavedIdentity { name: move name, id: move id }
+}
+
+@derive(std.Json)
+priv struct SavedPreview {
+    path: str
+    lower: str = ""
+    id: Option<str> = .None
+    name: str = ""
+    kind: str = ""
+    mediaKind: str = ""
+    promptIndex: Option<f64> = .None
+    promptId: str = ""
+    setId: Option<f64> = .None
+    modified: Option<f64> = .None
+}
+
+priv fn saved_preview_kind(raw: str, path: str) -> str {
+    let kind = std.text.ascii_lower_str(csv_trim(raw.clone()))
+    if kind == "gif" || kind == "video" { return move kind }
+    // A GIF match wins even when another suffix occurs inside the query.
+    let video = false
+    let i = path.len()
+    while true {
+        if i == path.len() || path.byte(i) == 63 || path.byte(i) == 35 {
+            let prefix = path[0..i]
+            if prefix.ends_with(".gif") { return "gif" }
+            if prefix.ends_with(".mp4") || prefix.ends_with(".webm") || prefix.ends_with(".mov") ||
+                prefix.ends_with(".avi") || prefix.ends_with(".mkv") || prefix.ends_with(".m4v") { video = true }
+        }
+        if i == 0 { break }
+        i = std.text.char_start_before(path, i)
+        let ch = std.text.decode_char(path, i).c
+        if ch == 10 || ch == 13 || ch == 8232 || ch == 8233 { break }
+    }
+    if video { "video" } else { "image" }
+}
+
+@derive(std.Json)
+priv struct SavedPreviews { keys: Vec<str>, rows: Vec<SavedPreview> = [], full: bool = false }
+
+priv fn saved_previews(rows: Vec<SavedPreview>, keys: Vec<str>) -> str {
+    let seen: Set<str> = Set.new()
+    let result = SavedPreviews { keys: keys.clone() }
+    for key in keys { seen.insert(key.clone()) }
+    for row in rows {
+        if result.full { break }
+        let text = csv_trim(row.path.clone())
+        if text.is_empty() { continue }
+        let lower = if row.lower.is_empty() { std.text.ascii_lower_str(text) } else { csv_trim(row.lower.clone()) }
+        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") || lower.starts_with("blob:") { continue }
+        let key = lower.replace("\\", "/")
+        if seen.contains(key) { continue }
+        seen.insert(key.clone())
+        let path = text.replace("\\", "/")
+        let name = csv_trim(row.name.clone())
+        if name.is_empty() {
+            let start = path.len()
+            while start > 0 && path.byte(start-1) != 47 { start -= 1 }
+            name = if start < path.len() { path[start..path.len()].clone() } else { "Output preview" }
+        }
+        let prompt = csv_trim(row.promptId.clone())
+        let id = if row.id is .Some(value) { csv_trim(value.clone()) } else { prompt.clone() }
+        let item = SavedPreview {
+            path: path.clone(), name: move name, kind: saved_preview_kind(row.kind, std.text.ascii_lower_str(path)),
+            id: .Some(if id.is_empty() { move path } else { move id }),
+            promptId: move prompt, mediaKind: csv_trim(row.mediaKind.clone())
+        }
+        if row.promptIndex is .Some(n) { if n >= 0.0 { item.promptIndex = .Some(std.f64.floor(n)) } }
+        if row.setId is .Some(n) { if n >= 1.0 { item.setId = .Some(std.f64.floor(n)) } }
+        if row.modified is .Some(n) { if n > 0.0 { item.modified = .Some(n) } }
+        result.keys.push(move key)
+        result.rows.push(move item)
+        result.full = result.keys.len() >= 20
+    }
+    std.json.encode(result)
+}
+
+@derive(std.Json)
+priv struct SavedAnnotation {
+    folder: str
+    style: str
+    shape: str = ""
+    prompt: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SavedSnapshot {
+    file: str = ""
+    targetBridgeId: str = ""
+    dispatchDelayMs: f64 = 0.0
+    schema: f64 = 0.0
+    grouped: bool = false
+    rows: Vec<SavedAnnotation> = []
+}
+
+priv fn saved_annotations(mut page: SavedSnapshot) -> str {
+    page.file = csv_trim(page.file.clone())
+    page.targetBridgeId = csv_trim(page.targetBridgeId.clone())
+    page.dispatchDelayMs = std.num.max(0.0, std.f64.floor(page.dispatchDelayMs))
+    page.schema = if page.grouped { std.num.max(2.0, page.schema) } else { 0.0 }
+    for row in mut page.rows {
+        row.folder = csv_trim(row.folder.clone())
+        row.style = csv_trim(row.style.clone())
+        if row.shape != "object" && row.shape != "tokens" {
+            row.shape = ""
+            row.prompt = .None
+        } else if row.prompt is .Some(text) { row.prompt = .Some(csv_trim(text.clone())) }
+    }
+    std.json.encode(page)
+}
+
+@derive(std.Json)
+priv struct SavedCard {
+    id: str
+    kind: str
+    created: str
+    order: Option<f64> = .None
+    label: str = ""
+    variant: str = ""
+}
+
+@derive(std.Json)
+priv struct SavedCardPlan {
+    indices: Vec<u64> = []
+    duplicates: Vec<u64> = []
+    labels: Vec<str> = []
+    variants: Vec<str> = []
+    model: str
+    color: str
+}
+
+priv fn saved_card_color(raw: str) -> str {
+    let value = csv_trim(raw.clone())
+    let digits = if value.starts_with("#") { value[1..value.len()].clone() } else { move value }
+    if digits.len() != 6 { return "#38bdf8" }
+    for c in digits.chars() {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102 || c >= 65 && c <= 70) { return "#38bdf8" }
+    }
+    "#${std.text.ascii_lower_str(digits)}"
+}
+
+priv fn saved_cards(cards: Vec<SavedCard>, model: str, color: str) -> str {
+    let plan = SavedCardPlan { model: saved_title(model, false), color: saved_card_color(color) }
+    let seen: Set<str> = Set.new()
+    let orders: Vec<f64> = []
+    for i in 0..cards.len() {
+        let card = cards[i]
+        if seen.contains(card.id) { plan.duplicates.push(i) }
+        else { seen.insert(card.id.clone()) }
+        let label = csv_trim(card.label.clone())
+        if label.is_empty() {
+            label = match card.kind {
+                "character" => "Character",
+                "location" => "Location",
+                "expression" => "Expression",
+                "action" => "Action",
+                "style" => "Style",
+                _ => "Custom"
+            }
+        }
+        plan.labels.push(move label)
+        plan.variants.push(saved_title(card.variant, false))
+        plan.indices.push(i)
+        orders.push(std.num.max(0.0, std.f64.floor(card.order ?? i.to_f64())))
+    }
+    // Dates are already canonical ECMAScript ISO strings, with a sortable
+    // sign prefix for years outside the four-digit range.
+    plan.indices.sort_by { i,j =>
+        if orders[i] < orders[j] { .Less }
+        else if orders[i] > orders[j] { .Greater }
+        else if cards[i].created == cards[j].created { i.cmp(j) }
+        else { std.text.cmp(cards[i].created, cards[j].created) }
+    }
+    std.json.encode(plan)
+}
+
+@derive(std.Json)
+priv struct SavedPolicy {
+    action: str
+    value: str = ""
+    color: str = ""
+    suffix: str = ""
+    stamp: str = ""
+    names: Vec<str> = []
+    previews: Vec<SavedPreview> = []
+    keys: Vec<str> = []
+    snapshot: SavedSnapshot = SavedSnapshot {}
+    cards: Vec<SavedCard> = []
+}
+
+priv fn saved_policy_command(input: str) -> str {
+    let req = std.json.decode<SavedPolicy>(input) ?? { return failure("request", "Invalid queue metadata.") }
+    if req.action == "previews" { return saved_previews(req.previews, req.keys) }
+    if req.action == "cards" { return saved_cards(req.cards, req.value, req.color) }
+    if req.action == "snapshot" { return saved_annotations(mut req.snapshot) }
+    if req.action == "id" || req.action == "history" { return std.json.encode(saved_leaf_id(req.value, req.action == "history")) }
+    if req.action == "create" { return std.json.encode(saved_identity(req.value, req.stamp, req.suffix)) }
+    if req.action == "names" {
+        let names: Vec<str> = []
+        for name in req.names { names.push(saved_title(name, true)) }
+        return std.json.encode(names)
+    }
+    failure("request", "Unknown queue policy.")
+}
+

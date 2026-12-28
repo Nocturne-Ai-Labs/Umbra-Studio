@@ -1,0 +1,385 @@
+namespace umbra
+
+// The portable files are still used by setup, the launcher and older installs.
+// An empty string in the database denotes an absent file, never an empty one.
+@derive(std.Json)
+priv struct Preferences {
+    app: str = ""
+    prompter: str = ""
+    bundle: str = ""
+}
+
+@derive(std.Json)
+priv struct PreferencesRequest {
+    directory: str
+    expected: str = ""
+    writes: Preferences = Preferences {}
+    target: str = ""
+    waitMs: u64 = 4000
+}
+
+@derive(std.Json)
+priv struct PreferencesSnapshot { revision: str, files: Preferences }
+
+@derive(std.Json)
+priv struct PendingPreferences { version: u64, before: Preferences, after: Preferences }
+
+priv const APP_FILE: str = "settings.json"
+priv const PROMPTER_FILE: str = "powerprompter-settings.json"
+priv const BUNDLE_FILE: str = "umbra-user-settings.json"
+priv const PREFERENCE_LIMIT: u64 = 8388608
+
+priv fn object_field(obj: std.json.Value, name: str, nullable: bool = false) -> bool {
+    let value = obj.get(name) ?? { return true }
+    value.is_object() || (nullable && value.is_null())
+}
+
+priv fn valid_preference(text: str, filename: str) -> bool {
+    if text.is_empty() || text.len() > PREFERENCE_LIMIT { return false }
+    let stripped = std.text.strip_prefix(text, "\u{feff}") ?? text.clone()
+    let obj = std.json.decode<std.json.Value>(stripped) ?? { return false }
+    if !obj.is_object() { return false }
+    if filename == APP_FILE {
+        return object_field(obj, "app") && object_field(obj, "servers")
+            && object_field(obj, "paths") && object_field(obj, "training")
+    }
+    if filename == PROMPTER_FILE {
+        return object_field(obj, "colors") && object_field(obj, "autocomplete")
+    }
+    if filename != BUNDLE_FILE { return false }
+    if (try obj.get("schemaVersion")) is .Ok(version) {
+        if std.json.encode(version) != "1" { return false }
+    }
+    if !object_field(obj, "appSettings") || !object_field(obj, "powerPrompterSettings")
+        || !object_field(obj, "themeSettings", true) { return false }
+    if (try obj.get("themeSettings")) is .Ok(theme) {
+        if !theme.is_null() && !object_field(theme, "state") { return false }
+        if (try theme.get("state")) is .Ok(state) {
+            if !object_field(state, "colors") || !object_field(state, "cursorSettings") { return false }
+        }
+        return true
+    }
+    if (try obj.get("appSettings")) is .Ok(_) { return true }
+    if (try obj.get("powerPrompterSettings")) is .Ok(_) { return true }
+    false
+}
+
+priv fn preferences_key(files: Preferences) -> str {
+    std.enc.hex_32(std.hash.blake3(std.json.encode(files)))
+}
+
+priv fn preference_problem(filename: str) -> str {
+    failure("damaged", "Cannot read $filename safely. The file was preserved. Repair it or restore a verified copy before saving.")
+}
+
+priv fn portable_read(directory: str, filename: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(directory, filename)
+    let identity = preference_identity(path) ?? { return .None }
+    if identity.is_empty() { return .Some("") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, PREFERENCE_LIMIT) ?? { return .None }
+    let value = bytes.to_str() ?? { return .None }
+    if !valid_preference(value, filename) { return .None }
+    .Some(move value)
+}
+
+priv fn valid_files(files: Preferences) -> bool {
+    (files.bundle.is_empty() || valid_preference(files.bundle, BUNDLE_FILE))
+        && (files.prompter.is_empty() || valid_preference(files.prompter, PROMPTER_FILE))
+        && (files.app.is_empty() || valid_preference(files.app, APP_FILE))
+}
+
+// The portable files are outside the database transaction. Hold a Windows
+// replacement guard through the write because the host's durable rename can
+// retry internally. A separate editor can still replace a path by rename.
+priv extern service PreferenceGuard {
+    fn acquire(path: [u8]) -> u64 = "studio_pref_guard"
+    fn release(handle: u64) = "studio_pref_release"
+    fn create(temp: [u8], path: [u8]) -> i32 = "studio_pref_create"
+}
+
+priv struct Change { before: str, after: str }
+
+@derive(Copy)
+priv enum Mirror { Saved, Sharing, Conflict, Io }
+
+priv fn preference_identity(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => {
+            if info.kind != .File { return .None }
+            .Some("${info.dev}/${info.inode}/${info.inode_hi}/${info.len}/${info.modified.ns}")
+        },
+        .Err(error) => {
+            if error.kind is .NotFound { return .Some("") }
+            .None
+        },
+    }
+}
+
+// The journal must never authorize replacing a newly arrived file.
+// Flush a unique sibling before publishing it without replacement.
+priv fn create_preference(directory: str, path: str, content: str) -> bool needs { std.sys.Fs, PreferenceGuard } fails { std.sys.IoError } {
+    let pending = std.sys.AtomicFile.create(path, 384u32)?
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move pending)
+    let published = false
+    defer { if !published { std.sys.Fs.remove_os(temp) ?? () } }
+    {
+        errdefer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    let staging = temp.to_str() ?? { return false }
+    if PreferenceGuard.create(staging, path) != 1 { return false }
+    published = true
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(directory))?
+    true
+}
+
+priv fn mirror(directory: str, name: str, change: Change, identity: str, rollback: bool) -> Mirror needs { std.sys.Fs, PreferenceGuard } {
+    let path = std.path.join(directory, name)
+    let current = preference_identity(path) ?? { return .Io }
+    if current != identity { return .Conflict }
+    if current.is_empty() {
+        if rollback && change.after.is_empty() { return .Saved }
+        if !change.before.is_empty() { return .Conflict }
+        if !(create_preference(directory, path, change.after) ?? { return .Io }) { return .Io }
+        return .Saved
+    }
+    if rollback && (portable_read(directory, name) ?? { return .Io }) == change.after { return .Saved }
+    let guard = PreferenceGuard.acquire(path)
+    if guard == 0 { return .Sharing }
+    if guard == 0xffffffffffffffffu64 { return .Io }
+    defer PreferenceGuard.release(guard)
+    let actual = portable_read(directory, name) ?? { return .Io }
+    if actual != change.before || (preference_identity(path) ?? { return .Io }) != current { return .Conflict }
+    if change.after.is_empty() {
+        std.sys.Fs.remove(path) ?? { return .Io }
+    } else {
+        std.sys.Fs.write_durable(path, change.after, .Stable) ?? { return .Io }
+    }
+    .Saved
+}
+
+priv fn save_mirror(directory: str, name: str, change: Change, rollback: bool = false) -> Mirror needs { std.sys.Fs, std.sys.Clock, PreferenceGuard } {
+    if change.before == change.after { return .Saved }
+    let identity = preference_identity(std.path.join(directory, name)) ?? { return .Io }
+    let deadline = std.sys.Clock.now() + 750000000
+    let delay: u64 = 4000000
+    loop {
+        let status = mirror(directory, name, change, identity, rollback)
+        if !(status is .Sharing) { return status }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return status }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(delay, deadline - now)))
+        delay = std.num.min(delay * 2, 48000000)
+    }
+}
+
+priv fn recoverable_file(directory: str, name: str, change: Change) -> bool needs { std.sys.Fs } {
+    if change.before == change.after { return true }
+    let actual = portable_read(directory, name) ?? { return false }
+    actual == change.before || actual == change.after
+}
+
+priv fn matching_preferences(directory: str, files: Preferences) -> bool needs { std.sys.Fs } {
+    (portable_read(directory, APP_FILE) ?? { return false }) == files.app
+        && (portable_read(directory, PROMPTER_FILE) ?? { return false }) == files.prompter
+        && (portable_read(directory, BUNDLE_FILE) ?? { return false }) == files.bundle
+}
+
+priv fn clear_pending(db: u64, raw: str, expected: str) needs { Sql } fails { DbError } {
+    execute(db, "DELETE FROM studio_preferences_pending WHERE id=1 AND payload=? AND (SELECT revision FROM studio_preferences WHERE id=1)=?", raw, expected)?
+    if scalar(db, "SELECT changes()")? != "1" { fail DbError { code: 19 } }
+}
+
+priv fn recover_pending(db: u64, directory: str, deadline: u64) -> bool
+    needs { Sql, std.sys.Fs, std.sys.Clock, PreferenceGuard } fails { DbError } {
+    let raw = scalar(db, "SELECT coalesce(nullif(payload,''),'!') FROM studio_preferences_pending WHERE id=1")?
+    if raw.is_empty() { return true }
+    let log = std.json.decode<PendingPreferences>(raw) ?? { return false }
+    if log.version != 1 || !valid_files(log.before) || !valid_files(log.after) { return false }
+    let committed = scalar(db, "SELECT revision FROM studio_preferences WHERE id=1")?
+    if committed != preferences_key(log.before) { return false }
+    // Check the entire set before reverting any of it. Each mirror then
+    // rechecks its own file in case a separate editor has changed it.
+    let app_change = Change { before: log.after.app, after: log.before.app }
+    let pp_change = Change { before: log.after.prompter, after: log.before.prompter }
+    let bundle_change = Change { before: log.after.bundle, after: log.before.bundle }
+    if !recoverable_file(directory, APP_FILE, app_change) || !recoverable_file(directory, PROMPTER_FILE, pp_change)
+        || !recoverable_file(directory, BUNDLE_FILE, bundle_change) { return false }
+    let app = save_mirror(directory, APP_FILE, app_change, true)
+    let pp = save_mirror(directory, PROMPTER_FILE, pp_change, true)
+    let bundle = save_mirror(directory, BUNDLE_FILE, bundle_change, true)
+    if !(app is .Saved && pp is .Saved && bundle is .Saved) { return false }
+    // The before images are back. A blocked cleanup leaves the journal
+    // intact for a later, idempotent pass under the same preferences lock.
+    begin_write(db, deadline)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    clear_pending(db, raw, committed)?
+    execute(db, "COMMIT")?
+    true
+}
+
+priv fn recover_preferences(db: u64, directory: str, deadline: u64) -> str
+    needs { Sql, std.sys.Fs, std.sys.Clock, PreferenceGuard } {
+    try {
+        if !recover_pending(db, directory, deadline)? { return recovery_problem() }
+        ""
+    } catch {
+        DbError { code } => {
+            if code == 5 || code == 6 {
+                return failure("busy", "Studio storage is busy. Preference recovery is pending. Try again.")
+            }
+            failure("io", "Could not finish preference recovery in the Studio database. Check storage and try again.")
+        }
+    }
+}
+
+// SQLITE_BUSY and SQLITE_LOCKED are safe to retry before any file changed.
+// All other failures take the normal I/O and pending-record recovery path.
+priv fn preference_write(db: u64, sql: str, a: str, b: str = "") -> bool needs { Sql } fails { DbError } {
+    let status = Sql.run(db, sql, a, b)
+    if status == -5 || status == -6 { return false }
+    if status < 0 { fail DbError { code: -status } }
+    true
+}
+
+priv fn storage_busy() -> str {
+    failure("busy", "Another operation is writing to Studio storage. Try saving your settings again.")
+}
+
+priv fn store_preferences(db: u64, files: Preferences) -> bool needs { Sql } fails { DbError } {
+    preference_write(db, "INSERT INTO studio_preferences(id,revision,files) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,files=excluded.files", preferences_key(files), std.json.encode(files))?
+}
+
+priv fn publish_preferences(db: u64, files: Preferences, expected: str, log: str, deadline: u64)
+    needs { Sql, std.sys.Clock } fails { DbError } {
+    begin_write(db, deadline)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    clear_pending(db, log, expected)?
+    if !store_preferences(db, files)? { fail DbError { code: 5 } }
+    if scalar(db, "SELECT changes()")? != "1" { fail DbError { code: 19 } }
+    execute(db, "COMMIT")?
+}
+
+priv fn recovery_problem() -> str {
+    failure("damaged", "An interrupted preference save could not be recovered safely. Close other editors and check the portable files. The recovery record was kept.")
+}
+
+priv fn preference_begin(db: u64, deadline: u64) -> bool needs { Sql, std.sys.Clock } fails { DbError } {
+    try {
+        begin_write(db, deadline)?
+        true
+    } catch {
+        DbError { code } => {
+            if code == 5 || code == 6 { return false }
+            fail DbError { code }
+        }
+    }
+}
+
+priv fn commit_preferences(db: u64, req: PreferencesRequest, before: Preferences, deadline: u64) -> str
+    needs { Sql, std.sys.Fs, std.sys.Clock, PreferenceGuard } fails { DbError } {
+    if req.expected != preferences_key(before) || req.expected != scalar(db, "SELECT revision FROM studio_preferences WHERE id=1")? {
+        return failure("conflict", "Settings changed on disk. Reload the latest settings before saving.")
+    }
+    if !valid_files(req.writes) { return failure("request", "Invalid or oversized preference section.") }
+    let after = before.clone()
+    if !req.writes.app.is_empty() { after.app = req.writes.app.clone() }
+    if !req.writes.prompter.is_empty() { after.prompter = req.writes.prompter.clone() }
+    if !req.writes.bundle.is_empty() { after.bundle = req.writes.bundle.clone() }
+    if preferences_key(after) == req.expected { return r#"{"saved":true}"# }
+    let log = std.json.encode(PendingPreferences { version: 1, before: before.clone(), after: after.clone() })
+    if log.len() > 67108864 { return failure("large", "Preferences exceed the recovery record limit.") }
+    // Two short SQLite commits. No writer remains open during file I/O.
+    if !preference_begin(db, deadline)? { return storage_busy() }
+    execute(db, "INSERT INTO studio_preferences_pending(id,payload) VALUES(1,?)", log)?
+    if scalar(db, "SELECT changes()")? != "1" {
+        return failure("io", "Could not record preference recovery data. Files were not changed.")
+    }
+    execute(db, "COMMIT")?
+    let status = save_mirror(req.directory, BUNDLE_FILE, Change { before: before.bundle.clone(), after: after.bundle.clone() })
+    if status is .Saved {
+        status = save_mirror(req.directory, PROMPTER_FILE, Change { before: before.prompter.clone(), after: after.prompter.clone() })
+    }
+    if status is .Saved {
+        status = save_mirror(req.directory, APP_FILE, Change { before: before.app.clone(), after: after.app.clone() })
+    }
+    // A different editor might have changed an earlier mirror while
+    // another file was blocked. Recheck the set before publishing it.
+    if status is .Saved && !matching_preferences(req.directory, after) { status = .Conflict }
+    // Only retry BEGIN, never a mutation or a possibly committed operation.
+    // A fresh monotonic budget covers publication and any rollback cleanup.
+    let finish = std.sys.Clock.now() + 4000000000
+    let problem = failure("io", "Could not write a portable settings file. The previous settings have been restored. Check file access.")
+    if status is .Saved {
+        match try publish_preferences(db, after, req.expected, log, finish) {
+            .Ok(_) => { return r#"{"saved":true}"# },
+            .Err(error) => {
+                if error.code == 5 || error.code == 6 { problem = storage_busy() }
+                else { problem = failure("io", "Could not publish settings in the Studio database. The previous settings have been restored.") }
+            },
+        }
+    } else if status is .Sharing {
+        problem = failure("busy", "Another program is using a settings file. Close it and try saving again.")
+    } else if status is .Conflict {
+        problem = failure("conflict", "Settings changed during the save. Reload the latest settings before saving.")
+    }
+    let recovery = recover_preferences(db, req.directory, finish)
+    if !recovery.is_empty() { return recovery }
+    // An I/O failure during COMMIT can leave the actual outcome uncertain.
+    // Do not promise restoration without verifying both durable copies.
+    if scalar(db, "SELECT revision FROM studio_preferences WHERE id=1")? != req.expected
+        || !matching_preferences(req.directory, before) {
+        return failure("conflict", "Settings changed during save. Reload the latest settings to verify the result.")
+    }
+    move problem
+}
+
+priv fn preferences_command(action: str, req: PreferencesRequest, relocation: Option<PortableRequest> = .None) -> str
+    needs { Sql, std.sys.Fs, std.sys.Clock, PreferenceGuard } fails { std.sys.IoError, DbError } {
+    if req.waitMs > 4000 { return failure("request", "Invalid settings lock timeout.") }
+    let deadline = std.sys.Clock.now() + req.waitMs * 1000000
+    let guard = portable_lock_until(std.path.join(req.directory, "umbra-preferences"), deadline)? ?? {
+        return storage_busy()
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    let db = Sql.existing(std.path.join(req.directory, "GalleryDb.db"))
+    if db == 0 { return failure("io", "Could not open the Studio database.") }
+    defer Sql.close(db)
+    let now = std.sys.Clock.now()
+    let ms = if now >= deadline { 0u64 } else { (deadline - now) / 1000000 }
+    execute(db, "PRAGMA busy_timeout=$ms")?
+    execute(db, "PRAGMA synchronous=FULL")?
+    let recovery = recover_preferences(db, req.directory, deadline)
+    if !recovery.is_empty() { return recovery }
+    if action == "restore-preference" { return restore_preference(db, req)? }
+    let app = portable_read(req.directory, APP_FILE) ?? { return preference_problem(APP_FILE) }
+    let pp = portable_read(req.directory, PROMPTER_FILE) ?? { return preference_problem(PROMPTER_FILE) }
+    let bundle = portable_read(req.directory, BUNDLE_FILE) ?? { return preference_problem(BUNDLE_FILE) }
+    let files = Preferences { app: move app, prompter: move pp, bundle: move bundle }
+    if action == "preferences" { return commit_preferences(db, req, files, deadline)? }
+    let revision = preferences_key(files)
+    if scalar(db, "SELECT revision FROM studio_preferences WHERE id=1")? != revision {
+        // A vanished file must not erase the only last-known-good copy.
+        let old = scalar(db, "SELECT files FROM studio_preferences WHERE id=1")?
+        if !old.is_empty() {
+            let previous = std.json.decode<Preferences>(old) ?? { return recovery_problem() }
+            if !previous.app.is_empty() && files.app.is_empty() { return preference_problem(APP_FILE) }
+            if !previous.prompter.is_empty() && files.prompter.is_empty() { return preference_problem(PROMPTER_FILE) }
+            if !previous.bundle.is_empty() && files.bundle.is_empty() { return preference_problem(BUNDLE_FILE) }
+        }
+        if !preference_begin(db, deadline)? { return storage_busy() }
+        if !store_preferences(db, files)? { return storage_busy() }
+        execute(db, "COMMIT")?
+    }
+    if relocation is .Some(plan) {
+        let writes = match try portable_preferences(files, plan) {
+            .Ok(value) => move value,
+            .Err(error) => { return portable_problem(error.code) },
+        }
+        let commit = PreferencesRequest { directory: req.directory.clone(), writes: move writes, expected: move revision }
+        return commit_preferences(db, commit, files, deadline)?
+    }
+    std.json.encode(PreferencesSnapshot { revision: move revision, files: move files })
+}

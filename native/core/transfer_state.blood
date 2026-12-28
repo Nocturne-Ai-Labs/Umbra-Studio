@@ -1,0 +1,412 @@
+namespace umbra
+
+// Transfer decisions are pure. Nothing in this module can launch a worker,
+// open a path, publish a file or rerun an operation from the journal.
+@derive(std.Json)
+priv struct GalleryTransferInput {
+    action: str
+    id: str = ""
+    job: std.json.Value = .Null
+    previous: std.json.Value = .Null
+    paths: Vec<str> = []
+    invalid: Vec<str> = []
+    replies: Vec<std.json.Value> = []
+    events: Vec<std.json.Value> = []
+    units: f64 = 0.0
+    now: f64 = 0.0
+}
+
+priv fn gt_count(row: std.json.Value, key: str) -> Option<f64> {
+    let .Some(field) = row.get_view(key) else { return .None }
+    let n = field.as_f64() ?? { return .None }
+    if std.f64.is_finite(n) && n >= 0.0 { .Some(n) } else { .None }
+}
+
+priv fn gt_text(row: std.json.Value, key: str) -> str {
+    let .Some(field) = row.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn gt_flag(row: std.json.Value, key: str) -> Option<bool> {
+    let .Some(field) = row.get_view(key) else { return .None }
+    field.as_bool()
+}
+
+priv fn gt_path(path: str) -> bool {
+    !std.text.trim(path).is_empty() && !path.contains("\0")
+}
+
+@derive(std.Json)
+priv struct GalleryTransferResult {
+    path: str
+    success: bool = false
+    @std.Json(omit_empty) error: str = ""
+    @std.Json(omit_empty) newPath: str = ""
+    @std.Json(omit_empty) isDirectory: Option<bool> = .None
+    @std.Json(omit_empty) size: Option<f64> = .None
+}
+
+priv fn gt_result(path: str, row: std.json.Value) -> GalleryTransferResult {
+    let success = gt_flag(row, "success")
+    if success == .Some(false) {
+        let message = gt_text(row, "error")
+        if std.text.trim(message).is_empty() { message = "File transfer failed" }
+        return GalleryTransferResult { path: path.clone(), error: move message }
+    }
+    let target = gt_text(row, "newPath")
+    if success == .Some(true) && gt_path(path) && gt_path(target) && path != target {
+        return GalleryTransferResult {
+            path: path.clone(), success: true, newPath: move target,
+            isDirectory: gt_flag(row, "isDirectory"), size: gt_count(row, "size")
+        }
+    }
+    GalleryTransferResult {
+        path: path.clone(),
+        error: "Transfer result was not confirmed. Check source and destination before retrying; files may already have transferred."
+    }
+}
+
+@derive(std.Json)
+priv struct GalleryProgress {
+    phase: str
+    totalUnits: f64
+    completedUnits: f64
+    @std.Json(omit_empty) currentPath: str = ""
+    @std.Json(omit_empty) fileBytes: Option<f64> = .None
+    @std.Json(omit_empty) fileTotalBytes: Option<f64> = .None
+    @std.Json(omit_empty) lastProgressAt: Option<f64> = .None
+}
+
+priv fn gt_progress(req: GalleryTransferInput) -> GalleryProgress {
+    let p = GalleryProgress {
+        phase: gt_text(req.job, "phase"),
+        totalUnits: gt_count(req.job, "totalUnits") ?? 0.0,
+        completedUnits: gt_count(req.job, "completedUnits") ?? 0.0
+    }
+    if p.phase == "sidecars" || p.phase == "indexing" || p.phase == "cancelled" || p.phase == "completed" {
+        return move p
+    }
+    let accepted = false
+    let prior_path = gt_text(req.job, "currentPath")
+    let prior_bytes = gt_count(req.job, "fileBytes")
+    let prior_size = gt_count(req.job, "fileTotalBytes")
+    for event in req.events {
+        let phase = gt_text(event, "phase")
+        // Delayed file reports must not overwrite a newer path, byte count
+        // or liveness timestamp even when unit/phase maxima stay unchanged.
+        if phase == "preparing" && p.phase == "transferring" { continue }
+        let reported = gt_count(event, "completedUnits")
+        if reported is .Some(n) && n < p.completedUnits { continue }
+        let path = gt_text(event, "currentPath")
+        let bytes = gt_count(event, "fileBytes")
+        let size = gt_count(event, "fileTotalBytes")
+        // Byte offsets are comparable only within one file and unit.
+        // A new path or a completed unit legitimately resets them to zero.
+        let same = if p.currentPath.is_empty() { path == prior_path } else { path == p.currentPath }
+        if same && !path.is_empty() && reported == .Some(p.completedUnits)
+            && size == prior_size && bytes is .Some(next) && prior_bytes is .Some(last) && next < last { continue }
+        prior_bytes = bytes
+        prior_size = size
+        accepted = true
+        if phase == "transferring" || (phase == "preparing" && p.phase != "transferring") { p.phase = move phase }
+        p.totalUnits = std.num.max(p.totalUnits, gt_count(event, "totalUnits") ?? 0.0)
+        let completed = reported ?? 0.0
+        if p.totalUnits > 0.0 { completed = std.num.min(completed, p.totalUnits) }
+        p.completedUnits = std.num.max(p.completedUnits, completed)
+        if !path.is_empty() { p.currentPath = move path }
+        if bytes is .Some(n) { p.fileBytes = .Some(n) }
+        if size is .Some(n) { p.fileTotalBytes = .Some(n) }
+    }
+    if accepted {
+        p.lastProgressAt = .Some(std.num.max(req.now, gt_count(req.job, "lastProgressAt") ?? 0.0))
+    }
+    if req.action == "settle" {
+        p.phase = "sidecars"
+        p.totalUnits = std.num.max(p.completedUnits, std.num.max(req.units, p.totalUnits))
+        p.completedUnits = p.totalUnits
+    }
+    move p
+}
+
+@derive(std.Json)
+priv struct GallerySettlement {
+    progress: GalleryProgress
+    results: Vec<GalleryTransferResult> = []
+    confirmed: u64 = 0
+}
+
+// The worker can omit replies or return them in any order. Never choose one
+// of multiple replies for a source. Locally rejected sources take precedence.
+priv fn gt_settle(req: GalleryTransferInput) -> GallerySettlement {
+    let plan = GallerySettlement { progress: gt_progress(req) }
+    let invalid: Set<str> = Set.new()
+    let indices: Map<str, u64> = Map.new()
+    let repeated: Set<str> = Set.new()
+    let targets: Set<str> = Set.new()
+    let conflicts: Set<str> = Set.new()
+    for path in req.invalid { invalid.insert(path.clone()) }
+    for i in 0..req.replies.len() {
+        let path = gt_text(req.replies[i], "path")
+        if indices.contains(path) { indices.insert(move path, req.replies.len()) }
+        else { indices.insert(move path, i) }
+    }
+    // A single reply cannot confirm more than one request.
+    let seen: Set<str> = Set.new()
+    for path in req.paths {
+        if seen.contains(path) { repeated.insert(path.clone()) }
+        seen.insert(path.clone())
+    }
+    for path in req.paths {
+        let i = indices.get(path) ?? req.replies.len()
+        let result = if invalid.contains(path) {
+            GalleryTransferResult { path: path.clone(), error: "Invalid source path" }
+        } else if i < req.replies.len() && !repeated.contains(path) {
+            gt_result(path, req.replies[i])
+        } else { gt_result(path, .Null) }
+        if result.success {
+            if targets.contains(result.newPath) { conflicts.insert(result.newPath.clone()) }
+            targets.insert(result.newPath.clone())
+            plan.confirmed += 1
+        }
+        plan.results.push(move result)
+    }
+    // One final destination cannot confirm two distinct sources.
+    if conflicts.len() > 0 {
+        for i in 0..plan.results.len() {
+            if conflicts.contains(plan.results[i].newPath) {
+                plan.results[i] = gt_result(req.paths[i], .Null)
+                plan.confirmed -= 1
+            }
+        }
+    }
+    move plan
+}
+
+priv fn gt_id(id: str, move_only: bool) -> bool {
+    if id.len() <= 7 || !(id.starts_with("fsmove-") || (!move_only && id.starts_with("fscopy-"))) { return false }
+    for i in 7..id.len() {
+        let b = id.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+priv fn gt_valid_record(job: std.json.Value, id: str) -> bool {
+    if !gt_id(id, false) || gt_text(job, "id") != id { return false }
+    // Legacy snapshots did not have a version. A present version must be
+    // understood before we mark an interrupted snapshot or touch its history.
+    if job.get_view("version") is .Some(v) && v.as_f64() != .Some(1.0) { return false }
+    let status = gt_text(job, "status")
+    if status != "running" && status != "completed" && status != "failed" { return false }
+    let moving = id.starts_with("fsmove-")
+    let mode = gt_text(job, "transferMode")
+    if moving && mode != "default" && mode != "cloud" { return false }
+    for key in ["destination", "currentPath"] {
+        let .Some(field) = job.get_view(key) else { return false }
+        if field.as_str() is .None { return false }
+    }
+    for key in ["totalUnits", "completedUnits", "startedAt"] {
+        if gt_count(job, key) is .None { return false }
+    }
+    for key in ["finishedAt", "fileBytes", "fileTotalBytes", "lastProgressAt"] {
+        if job.get_view(key) is .Some(_) && gt_count(job, key) is .None { return false }
+    }
+    for key in ["error", "phase"] {
+        if job.get_view(key) is .Some(field) && field.as_str() is .None { return false }
+    }
+    if job.get_view("cancelRequested") is .Some(flag) && flag.as_bool() is .None { return false }
+    for key in ["undoOf", "undoJobId"] {
+        if job.get_view(key) is .Some(field) {
+            let link = field.as_str() ?? { return false }
+            if !moving || !gt_id(link, true) || link == id { return false }
+        }
+    }
+    if job.get_view("undonePaths") is .Some(done) {
+        let .List { items } = done else { return false }
+        for i in 0..items.len() { if items.get(i).as_str() is .None { return false } }
+    }
+    if job.get_view("restoreTargets") is .Some(targets) {
+        let .Object { keys: _, values } = targets else { return false }
+        for i in 0..values.len() { if values.get(i).as_str() is .None { return false } }
+    }
+    let .Some(paths) = job.get_view("paths") else { return false }
+    let .List { items: sources } = paths else { return false }
+    let requested: Set<str> = Set.new()
+    for i in 0..sources.len() {
+        let source = sources.get(i).as_str() ?? { return false }
+        requested.insert(move source)
+    }
+    let .Some(rows) = job.get_view("results") else { return false }
+    let .List { items: results } = rows else { return false }
+    let successes: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let targets: Set<str> = Set.new()
+    for i in 0..results.len() {
+        let result = results.get(i)
+        let .Some(source) = result.get_view("path") else { return false }
+        let path = source.as_str() ?? { return false }
+        if !requested.contains(path) || successes.contains(path) { return false }
+        for key in ["newPath", "error"] {
+            if result.get_view(key) is .Some(field) && field.as_str() is .None { return false }
+        }
+        let ok = gt_flag(result, "success") ?? { return false }
+        if ok {
+            let target = gt_text(result, "newPath")
+            if !gt_path(path) || !gt_path(target) || path == target || seen.contains(path) || targets.contains(target) { return false }
+            targets.insert(move target)
+            successes.insert(path.clone())
+        }
+        seen.insert(move path)
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct GalleryDecision {
+    @std.Json(omit_empty) status: str = ""
+    @std.Json(omit_empty) phase: str = ""
+    @std.Json(omit_empty) finishedAt: Option<f64> = .None
+    @std.Json(omit_empty) error: str = ""
+}
+
+@derive(std.Json)
+priv struct GalleryTransition { patch: GalleryDecision }
+
+priv fn gt_transition(req: GalleryTransferInput) -> str {
+    let status = gt_text(req.job, "status")
+    let phase = gt_text(req.job, "phase")
+    let patch = GalleryDecision {}
+    if req.action == "recover" {
+        if !gt_valid_record(req.job, req.id) {
+            return failure("damaged", "Saved transfer record is invalid. Transfer history and files have not been changed.")
+        }
+        if status == "running" {
+            patch.status = "failed"
+            patch.error = "Transfer tracking was interrupted by a server restart. Check source and destination before retrying; files may already have transferred."
+            patch.finishedAt = .Some(req.now)
+        }
+    } else if req.action == "reconcile" {
+        if status != "failed" || phase != "indexing" {
+            return failure("conflict", "This transfer does not have pending indexing")
+        }
+        patch.status = "running"
+    } else if req.action == "indexed" {
+        if status != "running" || phase != "indexing" { return failure("conflict", "Invalid transfer completion.") }
+        patch.status = "completed"
+        patch.phase = if gt_flag(req.job, "cancelRequested") == .Some(true) { "cancelled" } else { "completed" }
+    } else { return failure("request", "Invalid transfer state action.") }
+    std.json.encode(GalleryTransition { patch: move patch })
+}
+
+@derive(std.Json)
+priv struct GalleryUndo {
+    reuse: str = ""
+    undonePaths: Vec<str> = []
+    pending: Vec<u64> = []
+}
+
+priv fn gt_undo(req: GalleryTransferInput) -> str {
+    let id = gt_text(req.job, "id")
+    if !gt_id(id, true) || !gt_text(req.job, "undoOf").is_empty() { return failure("missing", "Move history is unavailable") }
+    if gt_text(req.job, "status") == "running" { return failure("conflict", "Wait for the move to finish") }
+    if !gt_valid_record(req.job, id) { return failure("damaged", "Saved move history is invalid.") }
+    let plan = GalleryUndo {}
+    let done: Set<str> = Set.new()
+    if req.job.get_view("undonePaths") is .Some(paths) {
+        if paths is .List { items } {
+            for i in 0..items.len() {
+                let path = items.get(i).as_str() ?? ""
+                if !done.contains(path) {
+                    done.insert(path.clone())
+                    plan.undonePaths.push(move path)
+                }
+            }
+        }
+    }
+    let previous = gt_text(req.job, "undoJobId")
+    if !previous.is_empty() {
+        if gt_text(req.previous, "undoOf") != id || gt_text(req.previous, "id") != previous {
+            return failure("conflict", "Previous undo history is unavailable; check restored files before retrying")
+        }
+        if gt_text(req.previous, "status") == "running" || gt_text(req.previous, "phase") == "indexing" {
+            plan.reuse = move previous
+            return std.json.encode(plan)
+        }
+        if !gt_valid_record(req.previous, previous) { return failure("damaged", "Previous undo history is invalid.") }
+        if req.previous.get_view("results") is .Some(prior) {
+            if prior is .List { items } {
+                for i in 0..items.len() {
+                    let row = items.get(i)
+                    if gt_flag(row, "success") != .Some(true) { continue }
+                    let path = gt_text(row, "path")
+                    if !done.contains(path) {
+                        done.insert(path.clone())
+                        plan.undonePaths.push(move path)
+                    }
+                }
+            }
+        }
+    }
+    if req.job.get_view("results") is .Some(rows) {
+        if rows is .List { items } {
+            for i in 0..items.len() {
+                let row = items.get(i)
+                if gt_flag(row, "success") == .Some(true) && !done.contains(gt_text(row, "newPath")) { plan.pending.push(i) }
+            }
+        }
+    }
+    if plan.pending.is_empty() {
+        if previous.is_empty() { return failure("request", "No successfully moved items to undo") }
+        plan.reuse = move previous
+    }
+    std.json.encode(plan)
+}
+
+priv fn transfer_state_command(input: str) -> str {
+    let req = std.json.decode<GalleryTransferInput>(input) ?? { return failure("request", "Invalid transfer state.") }
+    if req.action == "progress" { return std.json.encode(gt_progress(req)) }
+    if req.action == "settle" { return std.json.encode(gt_settle(req)) }
+    if req.action == "undo" { return gt_undo(req) }
+    gt_transition(req)
+}
+
+test "gallery transfer state confirms each unique source in order" {
+    let req = std.json.decode<GalleryTransferInput>(r#"{"action":"settle","paths":["a","b","c","d","e"],"invalid":["d"],"replies":[{"path":"b","success":true,"newPath":"B"},{"path":"a","success":true,"newPath":"A"},{"path":"a","success":false},{"path":"d","success":true,"newPath":"D"},{"path":"e","success":false,"error":"occupied"}]}"#) ?? GalleryTransferInput { action: "" }
+    let plan = gt_settle(req)
+    assert plan.confirmed == 1 && plan.results.len() == 5
+    assert !plan.results[0].success && plan.results[1].newPath == "B"
+    assert !plan.results[2].success && plan.results[3].error == "Invalid source path"
+    assert plan.results[4].error == "occupied"
+}
+
+test "gallery transfer state progress ignores delayed earlier phases" {
+    let req = std.json.decode<GalleryTransferInput>(r#"{"action":"progress","events":[{"phase":"transferring","totalUnits":8,"completedUnits":7},{"phase":"preparing","totalUnits":5,"completedUnits":2}]}"#) ?? GalleryTransferInput { action: "" }
+    let p = gt_progress(req)
+    assert p.phase == "transferring" && p.completedUnits == 7.0 && p.totalUnits == 8.0
+}
+
+test "gallery transfer state keeps path and byte ownership on late reports" {
+    let req = std.json.decode<GalleryTransferInput>(r#"{"action":"progress","now":12,"events":[{"phase":"transferring","totalUnits":8,"completedUnits":7,"currentPath":"new","fileBytes":21,"fileTotalBytes":24},{"phase":"preparing","currentPath":"old","fileBytes":0,"fileTotalBytes":0},{"phase":"transferring","completedUnits":3,"currentPath":"older","fileBytes":1,"fileTotalBytes":2}]}"#) ?? GalleryTransferInput { action: "" }
+    let p = gt_progress(req)
+    assert p.currentPath == "new" && p.fileBytes == .Some(21.0) && p.fileTotalBytes == .Some(24.0)
+    assert p.completedUnits == 7.0 && p.lastProgressAt == .Some(12.0)
+    let late = std.json.decode<GalleryTransferInput>(r#"{"action":"progress","now":20,"job":{"phase":"transferring","completedUnits":7,"totalUnits":8},"events":[{"phase":"transferring","completedUnits":2,"currentPath":"late","fileBytes":1}]}"#) ?? GalleryTransferInput { action: "" }
+    let patch = gt_progress(late)
+    assert patch.currentPath.is_empty() && patch.fileBytes == .None && patch.lastProgressAt == .None
+    let retry = std.json.decode<GalleryTransferInput>(r#"{"action":"progress","now":22,"job":{"phase":"transferring","completedUnits":7,"totalUnits":8,"currentPath":"x","fileBytes":7,"fileTotalBytes":10},"events":[{"phase":"transferring","completedUnits":7,"currentPath":"x","fileBytes":2,"fileTotalBytes":10}]}"#) ?? GalleryTransferInput { action: "" }
+    let ignored = gt_progress(retry)
+    assert ignored.fileBytes == .None && ignored.lastProgressAt == .None
+    let finish = std.json.decode<GalleryTransferInput>(r#"{"action":"progress","now":23,"events":[{"phase":"transferring","completedUnits":7,"currentPath":"x","fileBytes":8,"fileTotalBytes":10},{"phase":"transferring","completedUnits":8,"currentPath":"x","fileBytes":0,"fileTotalBytes":10}]}"#) ?? GalleryTransferInput { action: "" }
+    let reset = gt_progress(finish)
+    assert reset.fileBytes == .Some(0.0) && reset.completedUnits == 8.0
+}
+
+test "gallery transfer state recovery never reruns a worker" {
+    let out = transfer_state_command(r#"{"action":"recover","id":"fscopy-a","job":{"id":"fscopy-a","status":"running","phase":"indexing","paths":[],"results":[],"destination":"dest","currentPath":"","totalUnits":0,"completedUnits":0,"startedAt":1}}"#)
+    assert out.contains("failed") && out.contains("interrupted") && !out.contains("running")
+}
+
+test "gallery transfer state retries only the outstanding undo paths" {
+    let out = transfer_state_command(r#"{"action":"undo","job":{"id":"fsmove-a","status":"completed","undoJobId":"fsmove-b","paths":["a","b"],"results":[{"path":"a","success":true,"newPath":"x"},{"path":"b","success":true,"newPath":"y"}],"transferMode":"default","destination":"dest","currentPath":"","totalUnits":2,"completedUnits":2,"startedAt":5},"previous":{"id":"fsmove-b","undoOf":"fsmove-a","status":"completed","paths":["x","y"],"results":[{"path":"x","success":true,"newPath":"a"},{"path":"y","success":false}],"transferMode":"default","destination":"src","currentPath":"","totalUnits":2,"completedUnits":2,"startedAt":7}}"#)
+    assert out.contains(r#""pending":[1]"#) && out.contains(r#""undonePaths":["x"]"#)
+}

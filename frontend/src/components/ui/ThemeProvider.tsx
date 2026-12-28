@@ -1,69 +1,10 @@
-import React, { useEffect, useLayoutEffect, useRef } from 'react';
-import { applyThemeSettingsSnapshot, getThemeSettingsSnapshot, useThemeStore } from '@/store/useThemeStore';
+import React, { useEffect, useLayoutEffect } from 'react';
+import { startThemeSync } from '@/lib/themeSync';
+import { useThemeStore } from '@/store/useThemeStore';
 
 export const ThemeProvider = ({ children }: { children: React.ReactNode }) => {
   const theme = useThemeStore();
-  const hasHydrated = useThemeStore((state) => state.hasHydrated);
-  const syncChannelRef = useRef<BroadcastChannel | null>(null);
-  const lastSavedThemeSnapshotRef = useRef('');
-
-  useEffect(() => {
-    const syncFromBackend = () => {
-      fetch('/api/settings/bundle', { cache: 'no-store' })
-        .then((response) => response.ok ? response.json() : null)
-        .then((payload) => {
-          applyThemeSettingsSnapshot(payload?.bundle?.themeSettings ?? null);
-          lastSavedThemeSnapshotRef.current = JSON.stringify(getThemeSettingsSnapshot());
-          useThemeStore.getState().setHasHydrated(true);
-        })
-        .catch(() => {
-          useThemeStore.getState().setHasHydrated(true);
-        });
-    };
-
-    if (typeof BroadcastChannel !== 'undefined') {
-      const channel = new BroadcastChannel('umbra-theme-sync');
-      syncChannelRef.current = channel;
-      channel.onmessage = () => syncFromBackend();
-    }
-    syncFromBackend();
-
-    return () => {
-      if (syncChannelRef.current) {
-        syncChannelRef.current.close();
-        syncChannelRef.current = null;
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!hasHydrated) return;
-    const snapshot = JSON.stringify(getThemeSettingsSnapshot());
-    if (snapshot === lastSavedThemeSnapshotRef.current) return;
-
-    const timer = window.setTimeout(() => {
-      fetch('/api/settings/bundle', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          bundle: {
-            schemaVersion: 1,
-            themeSettings: JSON.parse(snapshot),
-          },
-        }),
-      })
-        .then((response) => {
-          if (!response.ok) throw new Error(`Theme save failed (${response.status})`);
-          lastSavedThemeSnapshotRef.current = snapshot;
-          syncChannelRef.current?.postMessage({ type: 'theme-updated' });
-        })
-        .catch((error) => {
-          console.warn('[ThemeProvider] Failed to save theme settings:', error);
-        });
-    }, 600);
-
-    return () => window.clearTimeout(timer);
-  }, [hasHydrated, theme]);
+  useEffect(startThemeSync, []);
 
   // Use useLayoutEffect to apply CSS variables synchronously before paint
   // This ensures the boot screen has correct theme values immediately

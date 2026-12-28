@@ -1,0 +1,393 @@
+namespace umbra
+
+// Inpaint project versions 1–19. Preserve the editor's extension fields,
+// snapshots, raw image URLs and job parameters. Only fields defined by this
+// migration are materialized. Nothing here reads a path or writes a file.
+@derive(std.Json)
+priv struct ProjectCurves {
+    master: Vec<Vec<u64>> = [[0, 0], [255, 255]]
+    r: Vec<Vec<u64>> = [[0, 0], [255, 255]]
+    g: Vec<Vec<u64>> = [[0, 0], [255, 255]]
+    b: Vec<Vec<u64>> = [[0, 0], [255, 255]]
+}
+
+@derive(std.Json)
+priv struct ProjectAdjustments {
+    enabled: bool
+    mode: str
+    brightness: f64
+    contrast: f64
+    saturation: f64
+    temperature: f64
+    tint: f64
+    sharpness: f64
+    curves: ProjectCurves
+}
+
+@derive(std.Json)
+priv struct ProjectLayerPatch {
+    visible: bool
+    locked: bool
+    opacity: f64
+    blendMode: std.json.Value
+    @std.Json(omit_empty) groupId: str = ""
+    @std.Json(omit_empty) smoothing: Option<std.json.Value> = .None
+    @std.Json(omit_empty) transparencyLocked: Option<bool> = .None
+    @std.Json(omit_empty) adjustments: Option<ProjectAdjustments> = .None
+    @std.Json(omit_empty) purpose: str = ""
+    @std.Json(omit_empty) noiseLevel: Option<f64> = .None
+    @std.Json(omit_empty) denoiseLimit: Option<f64> = .None
+    @std.Json(omit_empty) method: Option<std.json.Value> = .None
+    @std.Json(omit_empty) crop: str = ""
+    @std.Json(omit_empty) strengthType: str = ""
+    @std.Json(omit_empty) weight: Option<f64> = .None
+    @std.Json(omit_empty) beginStepPercent: Option<f64> = .None
+    @std.Json(omit_empty) endStepPercent: Option<f64> = .None
+    @std.Json(omit_empty) ipAdapterWeightType: Option<std.json.Value> = .None
+    @std.Json(omit_empty) ipAdapterCombineEmbeds: Option<std.json.Value> = .None
+    @std.Json(omit_empty) ipAdapterEmbedsScaling: Option<std.json.Value> = .None
+    @std.Json(omit_empty) maskLayerId: str = ""
+}
+
+// JavaScript Number(value) || 0, before clamping. Missing opacity and
+// denoiseLimit are distinct from an explicit zero, null or invalid value.
+priv fn project_number(value: std.json.Value) -> f64 {
+    if value.as_str_view() is .Some(text) {
+        let trimmed = trash_name(text)
+        // All clamped editor fields have bounds within a single byte.
+        if trimmed == "Infinity" || trimmed == "+Infinity" { return 255.0 }
+        if trimmed == "-Infinity" { return -255.0 }
+    }
+    canvas_num(value, 0.0)
+}
+
+priv fn project_value(row: std.json.Value, key: str, missing: f64 = 0.0) -> f64 {
+    let .Some(v) = row.get_view(key) else { return missing }
+    project_number(v)
+}
+
+priv fn project_unit(row: std.json.Value, key: str, missing: f64 = 0.0) -> f64 {
+    std.num.clamp(project_value(row, key, missing), 0.0, 1.0)
+}
+
+// First sample at each rounded byte wins, like stable sorting followed
+// by deduplication. Select 32 before adding the missing boundary points.
+priv fn project_curve(data: [u8]) -> Vec<Vec<u64>> fails { std.json.Bad } {
+    if data[0] != 91 { return [[0, 0], [255, 255]] }
+    let levels: Vec<u64> = []
+    for _ in 0..256 { levels.push(256) }
+    let lowest = 0u64
+    let samples = std.json.Cursor.new(data)
+    loop {
+        let sample = samples.next_elem()? ?? { break }
+        let raw = sample.raw()?
+        if raw[0] != 91 { continue }
+        let pair = std.json.Cursor.new(raw)
+        let first = pair.next_elem()? ?? { continue }
+        let value = std.json.decode_bytes<std.json.Value>(first.raw()?)?
+        let x = canvas_round(std.num.clamp(project_number(value), 0.0, 255.0)).to_u64()
+        if levels[x] != 256 { continue }
+        let second = pair.next_elem()? ?? { continue }
+        let y = std.json.decode_bytes<std.json.Value>(second.raw()?)?
+        levels[x] = canvas_round(std.num.clamp(project_number(y), 0.0, 255.0)).to_u64()
+        if x < 32 { lowest += 1 }
+        if lowest == 32 { break }
+    }
+    let points: Vec<Vec<u64>> = []
+    let count = 0u64
+    let last = 0u64
+    for x in 0..256 {
+        let y = levels[x]
+        if y == 256 { continue }
+        if count == 0 && x != 0 { points.push([0, y]) }
+        points.push([x, y])
+        count += 1
+        last = x
+        if count == 32 { break }
+    }
+    if count == 0 { return [[0, 0], [255, 255]] }
+    if last != 255 { points.push([255, levels[last]]) }
+    move points
+}
+
+priv fn project_channels(data: [u8], mut curves: ProjectCurves) fails { std.json.Bad } {
+    if data[0] != 123 { return }
+    let fields = std.json.Cursor.new(data)
+    loop {
+        let field = fields.next_field()? ?? { break }
+        if field.key_eq("master") { curves.master = project_curve(field.value.raw()?)? }
+        else if field.key_eq("r") { curves.r = project_curve(field.value.raw()?)? }
+        else if field.key_eq("g") { curves.g = project_curve(field.value.raw()?)? }
+        else if field.key_eq("b") { curves.b = project_curve(field.value.raw()?)? }
+    }
+}
+
+priv fn project_adjustments(data: [u8]) -> ProjectAdjustments fails { std.json.Bad } {
+    let channels = ProjectCurves {}
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    if data[0] == 123 {
+        let fields = std.json.Cursor.new(data)
+        loop {
+            let field = fields.next_field()? ?? { break }
+            let key = field.key_str()?
+            if key == "curves" { project_channels(field.value.raw()?, mut channels)? }
+            else if key == "enabled" || key == "mode" || key == "brightness" || key == "contrast"
+                || key == "saturation" || key == "temperature" || key == "tint" || key == "sharpness" {
+                keys.push(move key)
+                values.push(std.json.decode_bytes<std.json.Value>(field.value.raw()?)?)
+            }
+        }
+    }
+    let adjust = std.json.Value.Object { keys: move keys, values: move values }
+    ProjectAdjustments {
+        enabled: canvas_bool(adjust, "enabled"),
+        mode: if canvas_literal(adjust, "mode") == "curves" { "curves" } else { "simple" },
+        brightness: std.num.clamp(project_value(adjust, "brightness"), -1.0, 1.0),
+        contrast: std.num.clamp(project_value(adjust, "contrast"), -1.0, 1.0),
+        saturation: std.num.clamp(project_value(adjust, "saturation"), -1.0, 1.0),
+        temperature: std.num.clamp(project_value(adjust, "temperature"), -1.0, 1.0),
+        tint: std.num.clamp(project_value(adjust, "tint"), -1.0, 1.0),
+        sharpness: project_unit(adjust, "sharpness"),
+        curves: move channels
+    }
+}
+
+priv fn project_choice(row: std.json.Value, key: str, choices: Vec<str>) -> std.json.Value {
+    if choices.contains(canvas_string(row, key)) { return row.get(key) ?? .Null }
+    .Str { value: choices[0].clone() }
+}
+
+priv fn project_reference(row: std.json.Value, mut patch: ProjectLayerPatch) {
+    let method = project_choice(row, "method", ["style_model", "ip_adapter", "flux_redux", "flux_kontext",
+        "flux2_reference", "flux3_reference", "qwen_image_reference", "qwen_image21_reference", "hidream_o1_reference"])
+    let name = method.as_str() ?? ""
+    let weight = project_value(row, "weight")
+    if name == "ip_adapter" {
+        patch.weight = .Some(std.num.clamp(weight, -1.0, 5.0))
+        patch.maskLayerId = trash_name(canvas_string(row, "maskLayerId"))
+    } else if name == "style_model" || name == "flux_redux" {
+        patch.weight = .Some(std.num.clamp(weight, 0.0, 10.0))
+    } else { patch.weight = .Some(1.0) }
+    patch.method = .Some(move method)
+    patch.crop = if canvas_literal(row, "crop") == "none" { "none" } else { "center" }
+    patch.strengthType = if canvas_literal(row, "strengthType") == "attn_bias" { "attn_bias" } else { "multiply" }
+    let begin = project_unit(row, "beginStepPercent")
+    let end = project_value(row, "endStepPercent")
+    patch.beginStepPercent = .Some(begin)
+    patch.endStepPercent = .Some(if end == 0.0 { 1.0 } else { std.num.clamp(end, begin, 1.0) })
+    patch.ipAdapterWeightType = .Some(project_choice(row, "ipAdapterWeightType", [
+        "linear", "ease in", "ease out", "ease in-out", "reverse in-out", "weak input", "weak output", "weak middle",
+        "strong middle", "style transfer", "composition", "strong style transfer", "style and composition",
+        "style transfer precise", "composition precise"
+    ]))
+    patch.ipAdapterCombineEmbeds = .Some(project_choice(row, "ipAdapterCombineEmbeds", ["concat", "add", "subtract", "average", "norm average"]))
+    patch.ipAdapterEmbedsScaling = .Some(project_choice(row, "ipAdapterEmbedsScaling", ["V only", "K+V", "K+V w/ C penalty", "K+mean(V) w/ C penalty"]))
+}
+
+priv fn project_patch(row: std.json.Value, kind: str) -> ProjectLayerPatch {
+    let patch = ProjectLayerPatch {
+        visible: canvas_bool(row, "visible", true), locked: canvas_bool(row, "locked"),
+        opacity: project_unit(row, "opacity", 1.0), groupId: trash_name(canvas_string(row, "groupId")),
+        blendMode: project_choice(row, "blendMode", ["source-over", "darken", "multiply", "color-burn", "lighten",
+            "screen", "color-dodge", "overlay", "soft-light", "hard-light", "difference", "exclusion",
+            "hue", "saturation", "color", "luminosity"])
+    }
+    if kind == "raster" {
+        patch.smoothing = .Some(project_choice(row, "smoothing", ["high", "none", "low", "medium"]))
+        patch.transparencyLocked = .Some(canvas_bool(row, "transparencyLocked"))
+    } else if kind == "mask" {
+        let purpose = canvas_literal(row, "purpose")
+        patch.purpose = if purpose == "reference" || purpose == "layer" { move purpose } else { "inpaint" }
+        patch.noiseLevel = .Some(project_unit(row, "noiseLevel"))
+        patch.denoiseLimit = .Some(project_unit(row, "denoiseLimit", 1.0))
+    } else if kind == "reference" {
+        project_reference(row, mut patch)
+    }
+    move patch
+}
+
+priv struct ProjectMaskLinks { removed: Set<str>, used: Set<str> }
+priv struct ProjectMaskLink { owner: str, target: str }
+
+priv fn project_trimmed(row: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let field = row.get_field(key)? ?? { return "" }
+    let value = std.json.decode_bytes<std.json.Value>(field.raw()?)?
+    if value.is_null() || value.as_bool() == .Some(false) || value.as_f64() == .Some(0.0) { return "" }
+    trash_name(canvas_scalar(value))
+}
+
+// References can occur on either side of their mask. Only IP-Adapter
+// references retain maskLayerId. Preserve links from extension layer kinds,
+// and ignore links from masks owned by obsolete regional guidance.
+priv fn project_links(data: [u8]) -> ProjectMaskLinks fails { std.json.Bad } {
+    let links = ProjectMaskLinks { removed: Set.new(), used: Set.new() }
+    let masks: Vec<ProjectMaskLink> = []
+    let layers = std.json.Cursor.new(data)
+    loop {
+        let layer = layers.next_elem()? ?? { break }
+        if layer.raw()?[0] != 123 { continue }
+        let target = layer.get_field("maskLayerId")? ?? { continue }
+        let kind = layer.str_or("kind", "") ?? ""
+        if kind == "regional_guidance" {
+            let id = project_trimmed(layer, "maskLayerId")?
+            if !id.is_empty() { let _ = links.removed.insert(move id) }
+        } else if kind == "reference" {
+            if (layer.str_or("method", "") ?? "") == "ip_adapter" {
+                let id = project_trimmed(layer, "maskLayerId")?
+                if !id.is_empty() { let _ = links.used.insert(move id) }
+            }
+        } else {
+            let id = target.as_str() ?? { continue }
+            if id.is_empty() { continue }
+            if kind == "mask" { masks.push(ProjectMaskLink { owner: project_trimmed(layer, "id")?, target: move id }) }
+            else { let _ = links.used.insert(move id) }
+        }
+    }
+    for mask in masks {
+        if !links.removed.contains(mask.owner) { let _ = links.used.insert(mask.target.clone()) }
+    }
+    move links
+}
+
+priv fn project_rewrites(key: str, kind: str) -> bool {
+    if key == "visible" || key == "locked" || key == "opacity" || key == "blendMode" || key == "groupId" { return true }
+    if kind == "raster" { return key == "smoothing" || key == "transparencyLocked" }
+    if kind == "mask" { return key == "purpose" || key == "noiseLevel" || key == "denoiseLimit" }
+    kind == "reference" && (key == "method" || key == "crop" || key == "strengthType" || key == "weight"
+        || key == "beginStepPercent" || key == "endStepPercent" || key == "ipAdapterWeightType"
+        || key == "ipAdapterCombineEmbeds" || key == "ipAdapterEmbedsScaling" || key == "maskLayerId")
+}
+
+priv fn project_emit_layer(data: [u8], kind: str, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(data)
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let adjustments: Option<ProjectAdjustments> = .None
+    out.push_str("{")
+    loop {
+        let field = fields.next_field()? ?? { break }
+        if kind == "reference" && field.key_eq("regionLayerId") { continue }
+        let key = field.key_str()?
+        let bytes = field.value.raw()?
+        if kind == "raster" && key == "adjustments" { adjustments = .Some(project_adjustments(bytes)?) }
+        else if project_rewrites(key, kind) {
+            keys.push(move key)
+            values.push(std.json.decode_bytes<std.json.Value>(bytes)?)
+        } else {
+            out.push_str("\"")
+            out.push_bytes(field.key_raw)
+            out.push_str("\":")
+            out.push_bytes(bytes)
+            out.push_str(",")
+        }
+    }
+    let row = std.json.Value.Object { keys: move keys, values: move values }
+    let changes = project_patch(row, kind)
+    if kind == "raster" {
+        if adjustments is .None { adjustments = .Some(project_adjustments("{}")?) }
+        changes.adjustments = move adjustments
+    }
+    let patch = std.json.encode(changes)
+    out.push_bytes(patch[1..patch.len()])
+}
+
+priv fn project_emit_layers(data: [u8], mut out: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    if data[0] != 91 { return true }
+    let links = project_links(data)?
+    let layers = std.json.Cursor.new(data)
+    let first = true
+    loop {
+        let layer = layers.next_elem()? ?? { break }
+        let raw = layer.raw()?
+        let kind = layer.str_or("kind", "") ?? ""
+        if kind == "regional_guidance" { continue }
+        if kind == "mask" {
+            if links.removed.contains(project_trimmed(layer, "id")?) { continue }
+            if (layer.str_or("purpose", "") ?? "") == "reference" && !links.used.contains(layer.str_or("id", "") ?? "") { continue }
+        }
+        if !first { out.push_str(",") }
+        first = false
+        if raw[0] == 123 { project_emit_layer(raw, kind, mut out)? }
+        else { project_emit_layer("{}", "", mut out)? }
+        if out.len() > 67108860 { return false }
+    }
+    true
+}
+
+priv fn project_header(input: str, mut out: std.bytes.Bytes) -> std.json.Value fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(input)
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let staging = false
+    let pending = false
+    loop {
+        let field = fields.next_field()? ?? { break }
+        if field.key_eq("layers") { continue }
+        let key = field.key_str()?
+        let bytes = field.value.raw()?
+        if key == "version" || key == "width" || key == "height" || key == "generationRegionAspectRatio" {
+            keys.push(move key)
+            values.push(std.json.decode_bytes<std.json.Value>(bytes)?)
+            continue
+        }
+        if key == "staging" || key == "pendingJobs" {
+            if bytes[0] != 91 { continue }
+            if key == "staging" { staging = true } else { pending = true }
+        }
+        out.push_str("\"")
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        out.push_bytes(bytes)
+        out.push_str(",")
+    }
+    if !staging { out.push_str("\"staging\":[],") }
+    if !pending { out.push_str("\"pendingJobs\":[],") }
+    .Object { keys: move keys, values: move values }
+}
+
+// Only an explicit schema rejection can classify a stored document as
+// invalid. Decoder, transport and capacity errors keep recovery files intact.
+priv fn project_migrate(input: str) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"project\":{")
+    let header = project_header(input, mut out)?
+    let raw_version = trash_name(canvas_string(header, "version"))
+    if raw_version == "Infinity" || raw_version == "+Infinity" {
+        return r#"{"invalid":"version","version":"Infinity"}"#
+    }
+    let version = canvas_round(project_value(header, "version"))
+    if version > 19.0 {
+        let v = std.json.encode(version)
+        return "{\"invalid\":\"version\",\"version\":$v}"
+    }
+    let w = canvas_stamp(header, "width")
+    let h = canvas_stamp(header, "height")
+    if w < 1.0 || h < 1.0 { return "{\"invalid\":\"dimensions\"}" }
+    if w > 16384.0 || h > 16384.0 || w * h > 67108864.0 {
+        let reason = if w > 16384.0 || h > 16384.0 { "side" } else { "pixels" }
+        let width = std.json.encode(w)
+        let height = std.json.encode(h)
+        return "{\"invalid\":\"$reason\",\"width\":$width,\"height\":$height}"
+    }
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let ratio = std.json.encode(std.num.clamp(project_value(header, "generationRegionAspectRatio"), 0.0, 32.0))
+    out.push_str("\"width\":$width,\"height\":$height,\"version\":19,\"generationRegionAspectRatio\":$ratio,\"layers\":[")
+    if std.json.Cursor.new(input).get_field("layers")? is .Some(layers) {
+        if !project_emit_layers(layers.raw()?, mut out)? { return failure("large", "The inpaint project document exceeds the 32 MB limit.") }
+    }
+    out.push_str("]}}")
+    std.bytes.Bytes.into_str(move out) ?? failure("io", "Could not encode the Inpaint project.")
+}
+
+priv fn canvas_project_command(input: str) -> str {
+    project_migrate(input) ?? failure("io", "Could not inspect the Inpaint project.")
+}
+
+test "Inpaint curves preserve the first value after byte rounding" {
+    let curve = project_curve(r#"[[4,10],null,[3.8,25],[1,-5],[200,301]]"#)?
+    assert curve.len() == 5
+    assert curve[0][0] == 0 && curve[0][1] == 0 && curve[2][0] == 4 && curve[2][1] == 10
+    assert curve[4][0] == 255 && curve[4][1] == 255
+}

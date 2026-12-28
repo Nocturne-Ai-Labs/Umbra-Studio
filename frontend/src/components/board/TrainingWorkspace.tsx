@@ -1,45 +1,49 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, Wrench } from 'lucide-react';
 import { AIToolkitTab } from './AIToolkitTab';
-import { FizgigTab, type FizgigStatus } from './FizgigTab';
+import { FizgigTab } from './FizgigTab';
+import { aiToolkit, fizgigTrainer, useTrainerStatus } from '@/lib/trainerStatus';
 import { isUmbraRemoteClient } from '@/utils/hostOnly';
 import { TRAINER_DESCRIPTIONS } from '../../../../shared/fizgig';
 
 export function TrainingWorkspace({ isActive }: { isActive: boolean }) {
   const remote = isUmbraRemoteClient();
-  const [ai, setAI] = useState(false);
-  const [fizgig, setFizgig] = useState<FizgigStatus | null>(null);
-  const [selected, setSelected] = useState<'aitoolkit' | 'fizgig' | null>(null);
+  const period = isActive ? 5000 : 20000;
+  const toolkitSample = useTrainerStatus(aiToolkit, period);
+  const fizgigSample = useTrainerStatus(fizgigTrainer, remote ? 0 : period);
+  const ai = toolkitSample.value?.installed === true;
+  const local = remote ? null : fizgigSample.value;
+  const fizgig = local && fizgigSample.error ? { ...local, canStop: false } : local;
+  const [choice, setSelected] = useState<'aitoolkit' | 'fizgig' | null>(null);
+  const selected = choice === 'fizgig' && fizgig?.installed ? 'fizgig'
+    : ai ? 'aitoolkit' : fizgig?.installed ? 'fizgig' : null;
   const [visited, setVisited] = useState({ aitoolkit: false, fizgig: false });
-  const [error, setError] = useState('');
+  const error = [toolkitSample.error, remote ? '' : fizgigSample.error].filter(Boolean).join(' ');
   const [actionError, setActionError] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const busy = busyAction !== null;
-  const [loaded, setLoaded] = useState(false);
+  const loaded = toolkitSample.value && (remote || fizgigSample.value);
   const [frameUrl, setFrameUrl] = useState('');
+  useEffect(() => {
+    if (local?.healthy) setFrameUrl(local.url);
+    else if (!local?.running || local.owned === false || local.ownershipVerified === false) setFrameUrl('');
+  }, [local]);
   const refresh = useCallback(async () => {
-    try {
-      const aiResponse = await fetch('/api/data-forge/ai-toolkit/status');
-      if (!aiResponse.ok) throw new Error('Could not check installed trainers. Retry status.');
-      const a = await aiResponse.json();
-      let f: FizgigStatus | null = null;
-      if (!remote) {
-        const response = await fetch('/api/data-forge/fizgig/status');
-        if (!response.ok) throw new Error('Could not check Fizgig. Retry status.');
-        f = await response.json();
-      }
-      if (f?.healthy) setFrameUrl(f.url);
-      else if (f && !f.running) setFrameUrl('');
-      setAI(a.installed === true); setFizgig(f); setLoaded(true); setError('');
-      setSelected(current => current === 'aitoolkit' && a.installed || current === 'fizgig' && f?.installed ? current : a.installed ? 'aitoolkit' : f?.installed ? 'fizgig' : null);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    const tasks: Promise<unknown>[] = [aiToolkit.refresh()];
+    if (!remote) tasks.push(fizgigTrainer.refresh());
+    await Promise.allSettled(tasks);
   }, [remote]);
-  useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), isActive ? 5000 : 20000); return () => window.clearInterval(timer); }, [refresh, isActive]);
   useEffect(() => { if (selected) setVisited(current => ({ ...current, [selected]: true })); }, [selected]);
   async function action(path: string) {
     if (busy) return;
     setBusyAction(path); setActionError('');
-    try { const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); const result = await response.json(); if (!response.ok || result.success === false) throw new Error(result.error || 'Action failed.'); await refresh(); }
+    try {
+      const response = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const result = await response.json();
+      if (!response.ok || result.success === false) throw new Error(result.error || 'Action failed.');
+      if (path === '/api/tools/setup') await refresh();
+      else await fizgigTrainer.afterAction().catch(() => {}); // The feed displays status errors.
+    }
     catch (reason) { setActionError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setBusyAction(null); }
   }
@@ -51,7 +55,7 @@ export function TrainingWorkspace({ isActive }: { isActive: boolean }) {
       {!remote && <button className="ml-auto inline-flex h-8 items-center gap-2 rounded-md border border-white/10 px-3 text-xs text-zinc-400 hover:text-white disabled:opacity-40" disabled={busy} onClick={() => void action('/api/tools/setup')}><Wrench size={14} />Manage trainers<span className="hidden sm:inline"> in Setup</span></button>}
     </div>
     {(actionError || error) && <p role="alert" className="border-b border-amber-400/20 bg-amber-500/5 px-4 py-3 text-sm text-amber-200">{actionError || error}</p>}
-    {!selected && <div className="space-y-3 p-5 text-sm text-[var(--umbra-text-muted)]">
+    {!selected && !error && <div className="space-y-3 p-5 text-sm text-[var(--umbra-text-muted)]">
       <h2 className="text-base text-[var(--umbra-text)]">{loaded ? 'Install a training tool to get started' : 'Checking installed trainers…'}</h2>
       <p><strong>AI Toolkit:</strong> {TRAINER_DESCRIPTIONS.aitoolkit}</p><p><strong>Fizgig:</strong> {TRAINER_DESCRIPTIONS.fizgig}</p>
       <p>{remote ? 'Install and manage trainers from Umbra Setup on the host PC.' : 'Open Setup → Training or Advanced → Tools. Choose either trainer or install both.'}</p>

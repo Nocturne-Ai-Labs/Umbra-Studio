@@ -1,3 +1,4 @@
+import { torchIndexes } from './DependencyPolicy';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, toNamespacedPath } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -38,7 +39,7 @@ export function aiToolkitRequirementsVerified(tool: string): boolean {
 export function updateAIToolkitTorchStack(tool: string, python: string, gpu: string, log: (line: string) => void): { versions: Record<string, string>; backend: string } {
   const pins = aiToolkitTorchPins(tool, python);
   const nvidia = /nvidia/i.test(gpu);
-  const indexes = nvidia ? ['cu130', 'cu126'] : ['cpu'];
+  const indexes = torchIndexes('aitoolkit', nvidia);
   let selected = '';
   for (const backend of indexes) {
     try {

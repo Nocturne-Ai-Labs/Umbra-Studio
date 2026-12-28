@@ -1,0 +1,180 @@
+namespace rules
+
+// Authenticated Setup routes. Path checks are case-sensitive and exact,
+// except for the updates and log subtrees. The bearer token and log ID
+// remain with the host. Methods 1..3 are GET, HEAD and POST.
+priv fn boot_path(path: [u16], literal: str, prefix: bool = false) -> bool {
+    if path.len() < literal.len() || (!prefix && path.len() != literal.len()) { return false }
+    for i in 0..literal.len() {
+        if path[i].to_u32() != literal.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+@export("setupRoute")
+pub fn setup_route(path: [u16], method: u32) -> u32 {
+    if boot_path(path, "/api/updates/", true) { return 1 }
+    if boot_path(path, "/api/health") { return 2 }
+    if method == 1 {
+        if boot_path(path, "/api/logs") { return 3 }
+        if boot_path(path, "/api/logs/", true) { return 4 }
+        if boot_path(path, "/api/models") { return 5 }
+        if boot_path(path, "/api/onboarding") { return 6 }
+        if boot_path(path, "/api/dependencies") { return 9 }
+        if boot_path(path, "/api/status") { return 16 }
+    }
+    // Code 21 is an unsupported lifecycle verb. It remains a normal 404
+    // during an update, and cannot reach an action handler.
+    if boot_path(path, "/api/cancel") { return if method == 3 { 15 } else { 21 } }
+    if boot_path(path, "/api/launch") { return if method == 3 { 19 } else { 21 } }
+    if boot_path(path, "/api/close") { return if method == 3 { 20 } else { 21 } }
+    if method != 3 { return 0 }
+    if boot_path(path, "/api/onboarding") { return 7 }
+    if boot_path(path, "/api/onboarding/verify") { return 8 }
+    if boot_path(path, "/api/frameforge/install") { return 10 }
+    if boot_path(path, "/api/tools/action") { return 11 }
+    if boot_path(path, "/api/dependencies/action") { return 12 }
+    if boot_path(path, "/api/dependencies/repair") { return 13 }
+    if boot_path(path, "/api/dependencies/preflight") { return 14 }
+    if boot_path(path, "/api/language") { return 17 }
+    if boot_path(path, "/api/install") { return 18 }
+    0
+}
+
+// 1 blocks stale writes immediately. Codes 2..7 select an installer
+// ownership check and its route-specific diagnostic. Read-only requests
+// need no filesystem or process scan. Cancellation stays available.
+@export("setupGuard")
+pub fn setup_guard(route: u32, reading: u32, stale: u32) -> u32 {
+    if route == 1 || route == 15 || route == 21 { return 0 }
+    if route == 19 || route == 20 { return 7 }
+    if stale != 0 && reading == 0 { return 1 }
+    if route == 7 || route == 8 || route == 17 { return 2 }
+    if route == 10 { return 3 }
+    if route >= 11 && route <= 13 { return 4 }
+    if route == 14 { return 5 }
+    if route == 18 { return 6 }
+    0
+}
+
+// Steps advance only after the previous check/installer returned normally.
+// 1 Fizgig idle, 2 shutdown, 3 dependency idle, 4 Toolkit idle, 5 prepare.
+// 6..10 are shared repairs. 11..12 verify the saved profile selections.
+@export("setupPreparation")
+pub fn setup_preparation(operation: u32, previous: u32, target: u32) -> u32 {
+    if operation == 1 {
+        if previous < 4 { return previous + 1 }
+        return if previous == 4 { 0 } else { 99 }
+    }
+    if operation == 2 {
+        if previous == 0 { return if target == 2 { 1 } else { 5 } }
+        if previous == 5 { return if target == 1 { 3 } else { 4 } }
+        return if previous == 1 || previous == 3 || previous == 4 { 0 } else { 99 }
+    }
+    if operation == 3 {
+        if target == 0 { return 0 }
+        if previous == 0 { return 6 }
+        if previous >= 6 && previous < 10 { return previous + 1 }
+        return if previous == 10 { 0 } else { 99 }
+    }
+    if operation == 4 {
+        if previous == 0 { return 11 }
+        if previous == 11 { return 12 }
+        if previous == 12 { return 0 }
+    }
+    99
+}
+
+// Cancellation wins over a child error. Operation 1 routes managed tool
+// scripts: fresh Python migrations and Fizgig bypass interpreter constraints.
+// Operation 2 requires an approved plan and invalidates only stale Python proof.
+@export("setupScriptResult")
+pub fn setup_script_result(operation: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if operation == 0 {
+        if a != 0 { return 1 }
+        return if b == 0 { 2 } else { 0 }
+    }
+    if operation == 1 {
+        if a != 0 || b != 0 { return 1 }
+        return if c != 0 { 2 } else { 3 }
+    }
+    if operation == 2 {
+        if a != 0 && b == 0 { return 1 }
+        return if c != 0 && d == 0 { 2 } else { 0 }
+    }
+    99
+}
+
+// Fresh evidence is required before adopting any PID. A saved identity
+// is rechecked against the live process at every wait and signal in Bun.
+// Identifiers and command lines never cross the policy boundary.
+@export("workerObservation")
+pub fn worker_observation(operation: u32, a: u32, b: u32, c: u32, d: u32, e: u32, requested: f64, earliest: f64) -> u32 {
+    if operation == 0 {
+        // Timestamps are epoch milliseconds. Never truncate them to u32.
+        if a == 0 { return 0 }
+        return if b != 0 && requested >= earliest { 1 } else { 2 }
+    }
+    if operation == 1 {
+        // Server has an identity: require root attribution. No saved or
+        // current identity: only accept a process that has already exited.
+        if a != 0 { return if b != 0 { 1 } else { 0 } }
+        return if c != 0 { 0 } else { 1 }
+    }
+    if operation == 2 {
+        // Missing identity, live PID, saved identity, attributed, direct child.
+        if a != 0 { return if b == 0 { 0 } else { 2 } }
+        return if c != 0 || d != 0 || e != 0 { 1 } else { 3 }
+    }
+    99
+}
+
+// Determine entry disposition after host path confinement. The permission
+// bits are used only after streamed CRC verification and exclude special
+// flags. Keep a nonzero mode with 000 permissions distinct from no mode.
+@export("workerArchive")
+pub fn worker_archive(inside: u32, directory: u32, elapsed: f64, windows: u32, mode: u32) -> u32 {
+    if inside == 0 { return 0 }
+    let bits: u32 = if directory != 0 { 2 } else { 1 }
+    if elapsed >= 150.0 { bits += 4 }
+    if directory == 0 && windows == 0 && mode != 0 { bits += 8 + (mode % 512) * 16 }
+    bits
+}
+
+// The updater verifies the package before entering this sequence. No
+// replacement until two process checks, a settle interval and a final
+// independent closed-port observation have all succeeded.
+@export("workerAdvance")
+pub fn worker_advance(done: u32, health: u32, graceful: u32, identities: u32, closed: u32) -> u32 {
+    if health != 1 && health != 2 { return 10 }
+    if done == 0 { return 1 }
+    if done == 1 { return if health == 1 { 2 } else { 3 } }
+    if done == 2 && health == 1 {
+        if graceful == 0 && identities == 0 { return 11 }
+        return 4
+    }
+    if done == 3 && health == 2 { return 4 }
+    if done == 4 { return 5 }
+    if done == 5 { return 6 }
+    if done == 6 { return 7 }
+    if done == 7 { return if closed != 0 { 8 } else { 12 } }
+    99
+}
+
+test "Installer ownership, protected release and recovery sequence" {
+    assert setup_guard(10, 0, 1) == 1
+    assert setup_guard(15, 0, 1) == 0
+    assert setup_guard(19, 0, 1) == 7
+    assert setup_preparation(1, 1, 0) == 2
+    assert setup_preparation(2, 0, 2) == 1
+    assert setup_preparation(3, 0, 0) == 0
+    assert setup_script_result(0, 1, 0, 0, 0) == 1
+    assert worker_observation(0, 1, 1, 0, 0, 0, 4294967295.0, 4294967296.0) == 2
+    assert worker_observation(0, 1, 1, 0, 0, 0, 4294967296.0, 4294967296.0) == 1
+    assert worker_observation(2, 0, 0, 0, 0, 0, 0.0, 0.0) == 3
+    assert worker_archive(0, 0, 151.0, 0, 65535) == 0
+    assert worker_advance(0, 0, 0, 0, 0) == 10
+    assert worker_advance(2, 1, 0, 0, 1) == 11
+    assert worker_advance(7, 1, 1, 1, 0) == 12
+    assert worker_advance(7, 2, 1, 0, 1) == 8
+}

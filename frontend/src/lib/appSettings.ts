@@ -435,14 +435,19 @@ export function subscribeToAppSettings(onChange: (settings: AppSettings) => void
   };
 }
 
-export async function fetchAppSettingsFromBackend(): Promise<AppSettings | null> {
+export async function fetchAppSettingsFromBackend(
+  options: { updateCache?: boolean } = {},
+): Promise<AppSettings | null> {
   try {
     const response = await fetch('/api/settings', { cache: 'no-store' });
     if (!response.ok) return null;
     const data = await response.json();
-    const normalized = normalizeAppSettings(data?.settings || data);
-    appSettingsMemoryCache = normalized;
-    clearLegacyBrowserSettingsCache();
+    if (!data?.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) return null;
+    const normalized = normalizeAppSettings(data.settings);
+    if (options.updateCache !== false) {
+      appSettingsMemoryCache = normalized;
+      clearLegacyBrowserSettingsCache();
+    }
     return normalized;
   } catch {
     return null;

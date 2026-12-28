@@ -12,7 +12,7 @@ export class GalleryTransferJournal {
 
   async save(job: { id: string }) {
     const path = this.path(job.id);
-    const data = JSON.stringify(job);
+    const data = JSON.stringify({ ...job, version: 1 });
     const write = (this.writes.get(job.id) || Promise.resolve()).catch(() => undefined).then(async () => {
       await fs.mkdir(this.directory, { recursive: true });
       await fs.writeFile(`${path}.tmp`, data);

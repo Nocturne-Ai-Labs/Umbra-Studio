@@ -1,0 +1,83 @@
+namespace rules
+
+priv fn workflow_marker(a: u32, b: u32, c: u32) -> u32 {
+    if a != 91 { return 0 }
+    if b == 93 { return 2 }
+    if (b == 120 || b == 88 || b == 32) && c == 93 { return 3 }
+    0
+}
+
+// Bounded pages of two three-unit prefixes, offset to the second prefix,
+// and trimmed length. Do not copy long prompt bodies into the WASM heap.
+// First-pass presence governs admission even if a second checkbox removes
+// the remainder of the line. Non-queue callers strip just the first prefix.
+@export("workflowPrompt")
+pub fn workflow_prompt(mut rows: [u32], twice: u32) -> u32 {
+    if rows.len() % 8 != 0 { return 0 }
+    for i in 0..(rows.len() / 8) {
+        let at = i * 8
+        let first = workflow_marker(rows[at], rows[at + 1], rows[at + 2])
+        let start = if first == 0 { 0 } else { rows[at + 6] }
+        if start > rows[at + 7] || start < first { return 0 }
+        let second = if twice != 0 && first != 0 {
+            workflow_marker(rows[at + 3], rows[at + 4], rows[at + 5])
+        } else { 0 }
+        rows[at] = if start < rows[at + 7] { 1 } else { 0 }
+        rows[at + 1] = start + second
+    }
+    1
+}
+
+@export("workflowOrigin")
+pub fn workflow_origin(value: [u16]) -> u32 {
+    if boot_path(value, "umbra_ui") { 1 } else { 0 }
+}
+
+// 0 empty, 1 invalid ID, 2 single, 3..5 prompt/group/batch mode.
+// An explicit whitespace mode resets to "prompt" instead of inheriting.
+@export("workflowPrepare")
+pub fn workflow_prepare(batch: u32, present: u32, id: u32, explicit: u32,
+                         mode: u32, fallback: u32) -> u32 {
+    if present == 0 { return 0 }
+    if id == 0 { return 1 }
+    if batch == 0 { return 2 }
+    if explicit != 0 { return if mode != 0 { 4 } else { 3 } }
+    if fallback != 0 { 5 } else { 3 }
+}
+
+// Start: 1 list or 2 expand. Resume: 0 stop or 3 continue. Only the
+// aggregate validator may return no result on cancellation. Readiness
+// checks legitimately resolve to void.
+@export("workflowStep")
+pub fn workflow_step(stage: u32, canceled: u32, sentinel: u32, missing: u32,
+                      prompt: u32, token: u32) -> u32 {
+    if canceled != 0 || sentinel != 0 { return 0 }
+    if stage == 0 { return if prompt != 0 || token != 0 { 1 } else { 2 } }
+    if stage == 2 && missing != 0 { return 0 }
+    if stage == 1 || stage == 2 { return 3 }
+    0
+}
+
+// Empty, incompatible and duplicate (in that order) precede validation
+// or insertion. A batch always owns a history gate, even for UI inputs.
+@export("workflowCommit")
+pub fn workflow_commit(batch: u32, before: u32, count: u32, incompatible: u32,
+                        duplicates: u32, ui: u32) -> u32 {
+    if count == 0 { return 0 }
+    if incompatible != 0 { return 1 }
+    if duplicates != 0 { return 2 }
+    if before != 0 { return 3 }
+    if batch == 0 && ui != 0 { return 4 }
+    5
+}
+
+// A throw can happen after insertion. Only this gate's own work/history
+// joins the rollback set. Ungated failures must escape to the caller.
+@export("workflowInsert")
+pub fn workflow_insert(gated: u32, inserted: u32, threw: u32, own_work: u32,
+                        own_history: u32) -> u32 {
+    if threw == 0 { return if inserted != 0 { 1 } else { 0 } }
+    if gated == 0 { return 2 }
+    if own_work != 0 || own_history != 0 { return 3 }
+    4
+}

@@ -1,0 +1,336 @@
+namespace umbra
+
+// Rebuild the source card layout carried by PPUID receipts. A missing
+// field may inherit from a card, whereas explicit whitespace trims to "".
+@derive(std.Json)
+priv struct OutputCard {
+    id: str
+    slotId: str
+    label: str
+    kind: str
+    variantName: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct OutputMoss {
+    enabled: bool
+    purpose: str
+    label: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct OutputToken {
+    variantId: str
+    slotId: Option<str> = .None
+    slotLabel: Option<str> = .None
+    slotType: Option<str> = .None
+    variantName: Option<str> = .None
+    text: Option<str> = .None
+    moss: Option<OutputMoss> = .None
+    repeated: bool = false
+}
+
+@derive(std.Json)
+priv struct OutputSegment {
+    order: u64
+    slotId: str
+    slotLabel: str
+    slotType: str
+    variantId: str
+    variantName: str
+    text: str
+    @std.Json(omit_empty) moss: Option<OutputMoss> = .None
+    @std.Json(omit_empty) preserveRepeatedTerms: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct OutputLayout {
+    original: bool
+    cards: Vec<OutputCard>
+    tokens: Vec<OutputToken>
+    fallback: str
+}
+
+priv fn output_inherit(value: Option<str>, fallback: str) -> str {
+    if value is .Some(text) { return csv_trim(text.clone()) }
+    csv_trim(fallback.clone())
+}
+
+priv fn output_segments(req: OutputLayout) -> str {
+    let by_id: Map<str,u64> = Map.new()
+    for i in 0..req.cards.len() { by_id.insert(csv_trim(req.cards[i].id.clone()), i) }
+    let segments: Vec<OutputSegment> = []
+    for i in 0..req.tokens.len() {
+        let token = req.tokens[i]
+        let id = csv_trim(token.variantId.clone())
+        let source = by_id.get(id) ?? req.cards.len()
+        let text = ""
+        if req.original { text = token.text.clone() ?? "" }
+        else {
+            if token.text is .Some(value) { text = csv_trim(value.clone()) }
+            else if source < req.cards.len() { text = csv_trim(req.cards[source].text.clone()) }
+        }
+        let moss: Option<OutputMoss> = .None
+        let caption = false
+        if token.moss is .Some(value) {
+            let label = csv_trim(value.label.clone())
+            caption = !csv_trim(value.text.clone()).is_empty()
+            moss = .Some(OutputMoss {
+                enabled: value.enabled,
+                purpose: if value.purpose == "scene" || value.purpose == "meta" { value.purpose.clone() } else { "item" },
+                label: if label.is_empty() { "object" } else { move label },
+                text: value.text.clone()
+            })
+        }
+        if !req.original && text.is_empty() && !caption { continue }
+        let segment = OutputSegment {
+            order: i, variantId: move id, text: move text, moss: move moss,
+            slotId: "", slotLabel: "", slotType: "", variantName: "",
+            preserveRepeatedTerms: if req.original || token.repeated { .Some(true) } else { .None }
+        }
+        if source < req.cards.len() {
+            let card = req.cards[source]
+            segment.slotId = output_inherit(token.slotId, card.slotId)
+            segment.slotLabel = output_inherit(token.slotLabel, card.label)
+            segment.slotType = output_inherit(token.slotType, card.kind)
+            segment.variantName = output_inherit(token.variantName, card.variantName)
+        } else {
+            segment.slotId = output_inherit(token.slotId, "")
+            segment.slotLabel = output_inherit(token.slotLabel, "")
+            segment.slotType = output_inherit(token.slotType, "")
+            segment.variantName = output_inherit(token.variantName, "")
+        }
+        segments.push(move segment)
+    }
+    if segments.is_empty() {
+        let text = csv_trim(req.fallback.clone())
+        if !text.is_empty() {
+            segments.push(OutputSegment {
+                order: 0, slotId: "compiled-prompt", slotLabel: "Prompt", slotType: "prompt",
+                variantId: "", variantName: "", text: move text
+            })
+        }
+    }
+    std.json.encode(segments)
+}
+
+// Filesystem access and the platform basename operation stay on the host.
+// Direct paths win. A file with no usable name stays unresolved.
+@derive(std.Json)
+priv struct OutputLocation { direct: str, leaf: str, subfolder: str, kind: str }
+
+@derive(std.Json)
+priv struct OutputPublication {
+    root: str
+    owner: str
+    media: str
+    folder: bool
+    official: bool
+    saveLastFrame: bool
+    family: str
+    imageInpaint: bool
+    setId: str
+    fields: Vec<str>
+    files: Vec<OutputLocation>
+}
+
+@derive(std.Json)
+priv struct OutputRoute {
+    paths: Vec<str> = []
+    publish: bool
+    imageInpaint: bool
+    lastFrame: bool
+    tag: str
+    fields: Vec<str> = []
+    includePrompt: bool = false
+}
+
+priv fn output_path(file: OutputLocation, root: str) -> str {
+    let direct = csv_trim(file.direct.clone())
+    if !direct.is_empty() { return direct.replace("\\", "/") }
+    if file.leaf.is_empty() { return "" }
+    let kind = std.text.ascii_lower_str(csv_trim(file.kind.clone()))
+    let path = if kind == "temp" { "Tools/ComfyUI/temp" }
+        else if kind == "input" { "User/ComfyUI/input" }
+        else { root.clone() }
+    let folder = csv_trim(file.subfolder.clone()).replace("\\", "/")
+    let start = 0u64
+    let end = folder.len()
+    while start < end && folder.byte(start) == 47 { start += 1 }
+    while end > start && folder.byte(end - 1) == 47 { end -= 1 }
+    if start < end {
+        if !path.is_empty() { path.push("/") }
+        path.push(folder[start..end])
+    }
+    if !path.is_empty() { path.push("/") }
+    path.push(file.leaf)
+    move path
+}
+
+priv fn output_route(req: OutputPublication) -> str {
+    let video = req.owner == "umbra_ui" && req.media == "video"
+    let route = OutputRoute {
+        publish: video && req.folder && !req.official,
+        imageInpaint: req.family == "minimax_h3" && req.imageInpaint,
+        lastFrame: video && req.saveLastFrame,
+        tag: "set ${req.setId}"
+    }
+    // Preserve event property order regardless of input metadata order.
+    for name in ["workflow", "prompt", "umbra_api_workflow", "umbra_power_prompter"] {
+        for field in req.fields {
+            if field != name { continue }
+            if name == "umbra_power_prompter" { route.includePrompt = true }
+            else { route.fields.push(name.clone()) }
+            break
+        }
+    }
+    for file in req.files { route.paths.push(output_path(file, req.root)) }
+    std.json.encode(route)
+}
+
+// File registration preserves every occurrence in folder order. Tagging
+// keeps the first path position and the last resolved item's tags.
+@derive(std.Json)
+priv struct OutputFile { path: str, folder: str, tags: Vec<str>, setId: Option<f64> = .None }
+
+@derive(std.Json)
+priv struct OutputTagging {
+    ceiling: u64
+    setId: f64
+    tags: Vec<str>
+    files: Vec<OutputFile>
+}
+
+@derive(std.Json)
+priv struct OutputTagBatch { tags: Vec<str> = [], indices: Vec<u64> = [], common: bool = false }
+
+@derive(std.Json)
+priv struct OutputTagPlan {
+    eventSetTag: str
+    folders: Vec<Vec<u64>> = []
+    paths: Vec<u64> = []
+    batches: Vec<OutputTagBatch> = []
+}
+
+// The transport encodes each UTF-16 surrogate separately. The 48-unit
+// gallery cutoff can therefore retain a final high surrogate, as in JS.
+priv fn output_tag(raw: str) -> str {
+    let text = ""
+    let space = false
+    let count = 0u64
+    for c in raw.chars() {
+        if csv_space(c) { space = count > 0; continue }
+        if space {
+            text.push(" ")
+            count += 1
+            if count == 48 { break }
+            space = false
+        }
+        text.push_char(std.text.lower_char(c))
+        count += 1
+        if count == 48 { break }
+    }
+    move text
+}
+
+priv fn output_same_group(a: OutputTagBatch, b: OutputTagBatch) -> bool {
+    if a.common != b.common || a.indices.len() != b.indices.len() { return false }
+    for i in 0..a.indices.len() { if a.indices[i] != b.indices[i] { return false } }
+    true
+}
+
+priv fn output_tags(req: OutputTagging) -> str {
+    if req.ceiling == 0 { return failure("request", "Invalid output queue set count.") }
+    let event = snapshot_set(req.setId, req.ceiling)
+    let plan = OutputTagPlan { eventSetTag: "set $event" }
+    let folders: Map<str,u64> = Map.new()
+    let existing: Map<str,u64> = Map.new()
+    for i in 0..req.files.len() {
+        let file = req.files[i]
+        let group = folders.get(file.folder) ?? plan.folders.len()
+        if group == plan.folders.len() {
+            folders.insert(file.folder.clone(), group)
+            plan.folders.push([])
+        }
+        plan.folders[group].push(i)
+        let position = existing.get(file.path) ?? plan.paths.len()
+        if position == plan.paths.len() {
+            existing.insert(file.path.clone(), position)
+            plan.paths.push(i)
+        } else { plan.paths[position] = i }
+    }
+    // Event tags are normalized again when inherited. The second trim
+    // removes a trailing space left by truncation. Store them once, even
+    // for large batches, instead of expanding the path/tag product.
+    let inherited: Vec<str> = [plan.eventSetTag.clone()]
+    let common: Set<str> = Set.new()
+    common.insert(plan.eventSetTag.clone())
+    for raw in req.tags {
+        let tag = csv_trim(output_tag(raw))
+        if tag.is_empty() || common.contains(tag) { continue }
+        common.insert(tag.clone())
+        inherited.push(move tag)
+    }
+    let groups: Vec<OutputTagBatch> = []
+    let by_tag: Map<str,u64> = Map.new()
+    let first = true
+    for index in plan.paths {
+        let file = req.files[index]
+        let set = if file.setId is .Some(n) { snapshot_set(n, req.ceiling) } else { event }
+        let ordered: Vec<str> = ["set $set"]
+        if first {
+            for tag in inherited { ordered.push(tag.clone()) }
+            first = false
+        }
+        for raw in file.tags { ordered.push(output_tag(raw)) }
+        for tag in ordered {
+            if tag.is_empty() { continue }
+            let slot = by_tag.get(tag) ?? groups.len()
+            if slot == groups.len() {
+                by_tag.insert(tag.clone(), slot)
+                groups.push(OutputTagBatch { tags: [tag.clone()], common: common.contains(tag) })
+            }
+            if groups[slot].common { continue }
+            let size = groups[slot].indices.len()
+            if size == 0 || groups[slot].indices[size-1] != index { groups[slot].indices.push(index) }
+        }
+    }
+    // Coalesce adjacent additions with identical targets. Keep writes
+    // bounded and below the gallery API's 32-tag normalization limit.
+    for group in mut groups {
+        if group.indices.len() == plan.paths.len() {
+            group.common = true
+            group.indices = []
+        }
+        let count = plan.batches.len()
+        let paths = if group.common { plan.paths.len() } else { group.indices.len() }
+        if count > 0 && plan.batches[count-1].tags.len() < 16 &&
+            (plan.batches[count-1].tags.len()+1)*paths <= 2048 && output_same_group(plan.batches[count-1], group) {
+            plan.batches[count-1].tags.push(group.tags[0].clone())
+        } else { plan.batches.push(group.clone()) }
+    }
+    std.json.encode(plan)
+}
+
+@derive(std.Json)
+priv struct OutputAction { action: str }
+
+priv fn output_metadata_command(input: str) -> str {
+    let req = std.json.decode<OutputAction>(input) ?? { return failure("request", "Invalid output metadata.") }
+    if req.action == "segments" {
+        let layout = std.json.decode<OutputLayout>(input) ?? { return failure("request", "Invalid prompt layout.") }
+        return output_segments(layout)
+    }
+    if req.action == "route" {
+        let route = std.json.decode<OutputPublication>(input) ?? { return failure("request", "Invalid output locations.") }
+        return output_route(route)
+    }
+    if req.action == "tags" {
+        let tags = std.json.decode<OutputTagging>(input) ?? { return failure("request", "Invalid output tags.") }
+        return output_tags(tags)
+    }
+    failure("request", "Unknown output metadata action.")
+}
+

@@ -1,0 +1,240 @@
+namespace umbra
+
+// HTTP routes supply an operation, a URL parameter and a canonical JSON body.
+// No user-provided verb, table name or field ever selects a query. Plan before
+// BEGIN IMMEDIATE so validation and large array walks cannot hold the writer.
+priv fn editor_reject(message: str) -> EditorOperation {
+    EditorOperation { action: "", api: true, value: failure("request", message) }
+}
+
+priv fn editor_text(row: std.json.Cursor, key: str) -> str {
+    let field = row.field(key) ?? { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn editor_raw(row: std.json.Cursor, key: str) -> str {
+    let field = row.field(key) ?? { return "" }
+    std.text.from_utf8_slice(field.raw() ?? { return "" }) ?? ""
+}
+
+priv fn editor_id(token: str) -> bool {
+    if token.is_empty() || token.len() > 16 || token.byte(0) == 48 { return false }
+    for ch in token.chars() { if ch < 48 || ch > 57 { return false } }
+    (std.num.parse_u64(token) ?? 0) <= 9007199254740991
+}
+
+priv fn editor_strings(row: std.json.Cursor, key: str, clean: bool) -> Option<str> {
+    let array = row.field(key) ?? { return .None }
+    let paths: Vec<str> = []
+    loop {
+        let item = (array.next_elem() ?? { return .None }) ?? { break }
+        let text = item.as_str() ?? { return .None }
+        if clean {
+            let path = js_trim(text)
+            if !path.is_empty() { paths.push(move path) }
+        } else { paths.push(move text) }
+    }
+    .Some(std.json.encode(paths))
+}
+
+priv fn editor_meta_plan(row: std.json.Cursor) -> EditorOperation {
+    if editor_raw(row, "paths").starts_with("[") {
+        let paths = editor_strings(row, "paths", true) ?? { return editor_reject("Paths must be strings.") }
+        return EditorOperation { action: "image-tags-batch", api: true, value: move paths }
+    }
+    let invalid = "Provide paths (for GET) or updates (for SET)"
+    let updates = row.field("updates") ?? { return editor_reject(invalid) }
+    let count = 0u64
+    loop {
+        let _ = (updates.next_elem() ?? { return editor_reject(invalid) }) ?? { break }
+        count += 1
+    }
+    EditorOperation { action: "", api: true, value: "{\"value\":{\"success\":true,\"deprecated\":true,\"ignored\":$count}}" }
+}
+
+priv fn editor_tag_plan(row: std.json.Cursor) -> EditorOperation {
+    let path = editor_text(row, "imagePath")
+    if js_trim(path).is_empty() { return editor_reject("Missing imagePath") }
+    let ids = editor_raw(row, "tagIds")
+    let add = editor_raw(row, "addTagId")
+    let remove = editor_raw(row, "removeTagId")
+    let count = 0u64
+    if !ids.is_empty() { count += 1 }
+    if !add.is_empty() { count += 1 }
+    if !remove.is_empty() { count += 1 }
+    if count != 1 { return editor_reject("Provide exactly one tag operation.") }
+    if !ids.is_empty() {
+        let invalid = "tagIds must be an array of positive integer IDs."
+        let array = std.json.Cursor.new(ids)
+        loop {
+            let item = (array.next_elem() ?? { return editor_reject(invalid) }) ?? { break }
+            let raw = item.raw() ?? { return editor_reject(invalid) }
+            if !editor_id(std.text.from_utf8_slice(raw) ?? "") { return editor_reject(invalid) }
+        }
+        return EditorOperation { action: "set-tags", api: true, key: move path, value: move ids }
+    }
+    let tag = if add.is_empty() { remove } else { add }
+    if !editor_id(tag) { return editor_reject("Invalid tag ID") }
+    let verb = if add.is_empty() { "remove-tag" } else { "add-tag" }
+    EditorOperation { action: verb, api: true, key: move path, value: tag.clone() }
+}
+
+priv fn editor_preset_plan(op: EditorOperation, row: std.json.Cursor) -> EditorOperation {
+    let name = editor_text(row, "name")
+    let data = editor_raw(row, "adjustments")
+    if name.is_empty() || data.is_empty() || data == "null" || data == "false" || data == "0" || data == "\"\"" {
+        return editor_reject("Missing name or adjustments")
+    }
+    let category = editor_raw(row, "category")
+    if category.is_empty() {
+        category = if op.action == "update-preset" { "null" } else { "\"custom\"" }
+    } else if !category.starts_with("\"") && !(category == "null" && op.action == "update-preset") {
+        return editor_reject("Invalid preset category")
+    }
+    let title = std.json.encode(name)
+    let adjustments = std.json.encode(data)
+    let value = "{\"name\":$title,\"adjustments\":$adjustments,\"category\":$category}"
+    EditorOperation { action: op.action.clone(), key: op.key.clone(), api: true, value: move value }
+}
+
+priv fn editor_api_plan(op: EditorOperation, write: bool) -> EditorOperation needs { std.sys.Fs } {
+    let action = op.action
+    if !write {
+        if action == "config" && op.key.is_empty() { return editor_reject("Missing key") }
+        if action == "order" && op.key.is_empty() { return editor_reject("Missing folder parameter") }
+        if action == "image-tags" && op.key.is_empty() { return editor_reject("Missing path") }
+        if action == "config" || action == "order" || action == "image-tags" || action == "tags" || action == "presets" {
+            return op.clone()
+        }
+    }
+    if write {
+        if action == "delete-tag" {
+            if !editor_id(op.key) { return editor_reject("Invalid tag ID") }
+            return op.clone()
+        }
+        if action == "delete-preset" || action == "update-preset" {
+            if !editor_id(op.key) { return editor_reject("Invalid preset ID") }
+            if action == "delete-preset" { return op.clone() }
+        }
+        if action == "import-adjustment" {
+            // Only the host can supply this path after gallery authorization.
+            // Read regular files without following a replacement symlink.
+            let invalid = "Could not read the legacy Editor sidecar."
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(op.value, 67108864) ?? {
+                return EditorOperation { action: "", api: true, value: failure("io", invalid) }
+            }
+            let offset = if bytes.len() >= 3 && bytes.byte(0) == 239 && bytes.byte(1) == 187 && bytes.byte(2) == 191 { 3u64 } else { 0u64 }
+            let data = bytes.view_of()[offset..bytes.len()]
+            if !json_one_document(data) {
+                return EditorOperation { action: "", api: true, value: failure("damaged", "Invalid legacy Editor sidecar.") }
+            }
+            let text = std.text.from_utf8_slice(data) ?? { return editor_reject(invalid) }
+            return EditorOperation { action: action.clone(), key: op.key.clone(), api: true, value: move text }
+        }
+    }
+    if !op.value.starts_with("{") { return editor_reject("Expected a JSON object.") }
+    if !json_valid_unicode(op.value) { return editor_reject("Invalid Editor request.") }
+    let row = std.json.Cursor.new(op.value)
+    if !write {
+        if action == "image-tags-batch" { return editor_meta_plan(row) }
+        let path = editor_text(row, "path")
+        if action == "meta" {
+            if js_trim(path).is_empty() { return editor_reject("Missing path") }
+            return EditorOperation { action: "", api: true, value: r#"{"value":{"success":true,"deprecated":true,"ignored":["rating","colorLabel","hasEdits"]}}"# }
+        }
+        if action == "adjustment-state" {
+            if path.is_empty() { return editor_reject("Missing path") }
+            return EditorOperation { action: action.clone(), api: true, key: move path }
+        }
+    } else if action == "set-config" {
+        let key = editor_text(row, "key")
+        let value = editor_raw(row, "value")
+        if js_trim(key).is_empty() || value.is_empty() { return editor_reject("A string key and value are required.") }
+        return EditorOperation { action: action.clone(), api: true, key: move key, value: move value }
+    } else if action == "set-order" || action == "clear-order" {
+        let key = editor_text(row, "folder")
+        let order = ""
+        if action == "set-order" {
+            if key.is_empty() { return editor_reject("Invalid request body") }
+            order = editor_strings(row, "order", false) ?? { return editor_reject("Invalid request body") }
+        } else if key.is_empty() { return editor_reject("Missing folder parameter") }
+        return EditorOperation { action: action.clone(), api: true, key: move key, value: move order }
+    } else if action == "set-adjustment" || action == "reset-adjustment" {
+        let path = editor_text(row, "path")
+        let value = editor_raw(row, "sidecar")
+        if action == "set-adjustment" && (path.is_empty() || value.is_empty() || value == "null") {
+            return editor_reject("Missing path or sidecar")
+        }
+        if path.is_empty() { return editor_reject("Missing path") }
+        return EditorOperation { action: action.clone(), api: true, key: move path, value: move value }
+    } else if action == "upsert-preset" || action == "update-preset" {
+        return editor_preset_plan(op, row)
+    } else if action == "create-tag" {
+        let name = editor_text(row, "name")
+        if js_trim(name).is_empty() { return editor_reject("Missing tag name") }
+        if (try row.field("color")) is .Ok(field) {
+            let color = field.as_str() ?? { return editor_reject("Tag color must be a string.") }
+            return EditorOperation { action: action.clone(), api: true, key: move name, value: move color }
+        }
+        return EditorOperation { action: action.clone(), api: true, key: move name }
+    } else if action == "change-tags" { return editor_tag_plan(row) }
+    editor_reject("Invalid Editor request.")
+}
+
+// Use SQLite's JSON subtype only within a single expression. Stored JSON is
+// parsed before projecting it and is never concatenated into a reply unchecked.
+priv fn editor_api_read(db: u64, op: EditorOperation) -> str needs { Sql } fails { DbError } {
+    let action = op.action
+    if action == "config" {
+        let value = scalar(db, "SELECT json_object('value',json(value)) FROM editor_config WHERE key=?", op.key)?
+        if value.is_empty() { return failure("missing", "Not found") }
+        return "{\"value\":$value}"
+    }
+    if action == "presets" {
+        let row = "json_object('id',id,'name',name,'category',category,'adjustments',json(adjustments),'created_at',created_at,'updated_at',updated_at)"
+        let presets = scalar(db, "SELECT json_group_array($row ORDER BY name) FROM presets")?
+        return "{\"value\":{\"presets\":$presets}}"
+    }
+    let key = std.json.encode(op.key)
+    if action == "adjustment-state" {
+        let state = scalar(db, "SELECT coalesce((SELECT json_object('sidecar',json(sidecar_json)) FROM editor_adjustments WHERE path=?1),CASE WHEN EXISTS(SELECT 1 FROM editor_db_meta WHERE key='ignore-sidecar:'||?1) THEN json_object('sidecar',NULL) ELSE json_object('legacy',?1) END)", op.key)?
+        return "{\"value\":$state}"
+    }
+    if action == "image-tags-batch" {
+        // Preserve duplicates in input order and build a second, unique path
+        // index. A materialized CTE avoids repeated tag scans per duplicate.
+        let tags = "SELECT json_group_array(json_object('id',t.id,'name',t.name,'color',t.color) ORDER BY t.name) FROM editor_image_tags i JOIN editor_tags t ON t.id=i.tag_id WHERE i.image_path=d.path"
+        let paths = "WITH input AS MATERIALIZED (SELECT key,value AS path FROM json_each(?1)), tagged AS MATERIALIZED (SELECT d.path,($tags) AS tags FROM (SELECT DISTINCT path FROM input) d)"
+        let metas = "SELECT json_group_array(json_object('path',p.path,'has_edits',0,'tags',json(t.tags)) ORDER BY p.key) FROM input p JOIN tagged t ON t.path=p.path"
+        let value = scalar(db, "$paths SELECT json_object('metas',json(($metas)),'tagsByPath',json((SELECT json_group_object(path,json(tags)) FROM tagged)))", op.value)?
+        return "{\"value\":$value}"
+    }
+    let value = editor_read(db, op)?
+    if action == "order" { return "{\"value\":{\"folder\":$key,\"order\":$value}}" }
+    if action == "image-tags" { return "{\"value\":{\"meta\":{\"path\":$key,\"has_edits\":0},\"tags\":$value}}" }
+    if action == "tags" { return "{\"value\":{\"tags\":$value}}" }
+    fail DbError { code: 20 }
+}
+
+priv fn editor_success() -> str { r#"{"value":{"success":true}}"# }
+
+priv fn editor_api_write(db: u64, op: EditorOperation) -> str needs { Sql } fails { DbError } {
+    let action = op.action
+    let value = editor_write(db, op)?
+    if action == "create-tag" { return "{\"value\":{\"id\":$value}}" }
+    if action == "upsert-preset" {
+        let row = scalar(db, "SELECT json_set(?1,'$.success',json('true'))", value)?
+        return "{\"value\":$row}"
+    }
+    if action == "import-adjustment" {
+        let sidecar = scalar(db, "SELECT json_object('sidecar',json(json_extract(?1,'$')))", value)?
+        return "{\"value\":$sidecar}"
+    }
+    if action == "set-tags" || action == "add-tag" || action == "remove-tag" {
+        // Resolve tags in the same savepoint as the mutation. Another
+        // request cannot overwrite this path between the edit and its reply.
+        let tags = editor_read(db, EditorOperation { action: "image-tags", key: op.key.clone() })?
+        return "{\"value\":{\"success\":true,\"tags\":$tags}}"
+    }
+    editor_success()
+}

@@ -1,0 +1,138 @@
+namespace rules
+
+// All names are exact. Session tokens, PID values, local paths and model
+// credentials stay in the host. Setup selects only fixed handlers.
+@export("setupAppEntry")
+pub fn setup_app_entry(op: u32, value: [u16], a: u32, b: u32, c: u32) -> u32 {
+    if op == 0 {
+        if boot_path(value, "onboarding") { return 1 }
+        if boot_path(value, "managed") { return 2 }
+        if boot_path(value, "fizgig-idle") { return 3 }
+        if boot_path(value, "aitoolkit-idle") { return 4 }
+        if boot_path(value, "tools") { return 5 }
+        if boot_path(value, "media") { return 6 }
+        if boot_path(value, "dependencies") { return 7 }
+        return 0
+    }
+    if op == 1 {
+        if boot_path(value, "en") || boot_path(value, "ja") || boot_path(value, "zh-CN") ||
+                boot_path(value, "ko") || boot_path(value, "de") { return 1 }
+        return 0
+    }
+    if op == 2 {
+        if boot_path(value, "models") || boot_path(value, "tools") || boot_path(value, "updates") { return 1 }
+        return 0
+    }
+    if op == 3 { return if boot_path(value, "/") || boot_path(value, "/index.html") { 1 } else { 0 } }
+    if op == 4 { return if a == 0 && b != 0 && c != 0 { 1 } else { 0 } }
+    if op == 5 { return if a != 0 && b != 0 && c != 0 { 1 } else { 0 } }
+    // Port zero is only valid for the Setup listener, never the app.
+    if op == 6 { return if a != 0 && b <= 65535 && (b != 0 || c != 0) { 1 } else { 0 } }
+    0
+}
+
+// Revalidate after yielding. Preserve route-specific conflicts, including
+// the distinct diagnostic used after inspecting the selected tool.
+// A pending launch and a new installation must not both claim the app.
+@export("setupAppGate")
+pub fn setup_app_gate(route: u32, point: u32, stale: u32, busy: u32, changed: u32, launching: u32) -> u32 {
+    if point == 3 && (busy != 0 || stale != 0 || changed != 0 || launching != 0) { return 4 }
+    if stale != 0 { return 1 }
+    if changed != 0 { return 4 }
+    if busy == 0 && launching == 0 { return 0 }
+    if route == 18 { return 5 }
+    if route == 10 || route == 11 || route == 12 || route == 13 || route == 14 { return 3 }
+    2
+}
+
+// A foreign endpoint must never be queried for tool actions. A process can
+// observe its own maintenance record. Verification consumes fresh evidence.
+@export("setupAppTool")
+pub fn setup_app_tool(op: u32, a: u32, b: u32, c: u32) -> u32 {
+    if op == 0 { return if a == 1 { 1 } else if a == 2 { 2 } else { 0 } }
+    if op == 1 { return if a != 0 && b == 0 { 3 } else { 0 } }
+    if op == 2 {
+        if a == 0 { return 4 }
+        if b == 0 { return 5 }
+        return if c == 2 { 6 } else { 0 }
+    }
+    if op == 3 {
+        if a != 0 { return if b != 0 { 7 } else { 8 } }
+        return if c != 0 { 9 } else { 10 }
+    }
+    if op == 4 {
+        if a != 0 { return 1 }
+        return if b != 0 && c != 0 { 2 } else { 0 }
+    }
+    99
+}
+
+// Hundreds encode the terminal phase. Lower digits select a host-owned
+// status message. Only readiness and model jobs can be cancelled.
+@export("setupAppJob")
+pub fn setup_app_job(task: u32, success: u32, cancelled: u32) -> u32 {
+    if task < 1 || task > 7 { return 0 }
+    let cancel = if task == 1 || task == 7 { cancelled } else { 0 }
+    let phase = setup_transition(1, success, cancel, 0, 0)
+    if task == 4 && phase == 2 { return 210 }
+    if task == 5 { return if phase == 1 { 111 } else { 210 } }
+    if phase == 3 { return if task == 1 { 303 } else { 316 } }
+    let first: u32 = if task == 1 { 1 } else if task == 2 { 4 } else if task == 3 { 6 }
+        else if task == 4 { 9 } else if task == 6 { 12 } else { 14 }
+    phase * 100 + first + phase - 1
+}
+
+// Approval, resumability, evidence persistence and preflight are separate
+// decisions. A plan ID alone cannot authorize another feature's receipt.
+@export("setupAppRepair")
+pub fn setup_app_repair(op: u32, approved: u32, same_plan: u32, same_feature: u32, issues: u32) -> u32 {
+    if op == 0 {
+        if approved == 0 { return 0 }
+        return if same_plan != 0 && same_feature != 0 { 2 } else { 1 }
+    }
+    if same_plan == 0 || same_feature == 0 { return 0 }
+    return if issues == 0 { 3 } else { 4 }
+}
+
+// Stale Setup sessions may launch the updated Studio or close. A delayed
+// close only applies to the request that still owns that timer generation.
+@export("setupAppLaunch")
+pub fn setup_app_launch(stage: u32, destination: u32, busy: u32, pending: u32, current: u32) -> u32 {
+    if stage == 2 {
+        return if current != 0 && pending == 0 && busy == 0 { 7 } else { 0 }
+    }
+    if destination > 1 { return 1 }
+    if busy != 0 || current == 0 { return 2 }
+    if stage == 0 { return if pending != 0 { 4 } else { 3 } }
+    return if destination == 1 { 5 } else { 6 }
+}
+
+// Model admission still uses setupAdmission for token and pack validation.
+// Only explicit boolean check=true may skip installation preparation.
+@export("setupAppModel")
+pub fn setup_app_model(op: u32, kind: u32, checking: u32, valid: u32) -> u32 {
+    if valid == 0 { return 0 }
+    if op == 0 {
+        if kind == 4 { return 2 }
+        if kind == 5 { return 3 }
+        return 1
+    }
+    if op == 1 { return if checking != 0 { 1 } else { 2 } }
+    if op == 2 { return if kind == 2 { 1 } else { 0 } }
+    0
+}
+
+test "Setup application ownership and terminal states" {
+    assert setup_app_gate(11, 1, 0, 1, 0, 0) == 3
+    assert setup_app_gate(11, 3, 1, 0, 0, 0) == 4
+    assert setup_app_tool(0, 1, 0, 0) == 1
+    assert setup_app_tool(1, 1, 0, 0) == 3
+    assert setup_app_job(1, 0, 1) == 303
+    assert setup_app_job(7, 1, 1) == 114
+    assert setup_app_job(5, 0, 1) == 210
+    assert setup_app_repair(1, 1, 1, 0, 0) == 0
+    assert setup_app_launch(2, 0, 0, 1, 1) == 0
+    assert setup_app_launch(2, 0, 0, 0, 0) == 0
+    assert setup_app_launch(2, 0, 0, 0, 1) == 7
+    assert setup_app_model(0, 4, 1, 1) == 2
+}

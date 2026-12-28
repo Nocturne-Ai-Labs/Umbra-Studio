@@ -1,0 +1,148 @@
+namespace rules
+
+// Raw selections and scratch are equally sized. Never narrow a logical
+// prompt index to u32. Fast path for already ordered client selections.
+@export("removalIndices")
+pub fn removal_indices(mut values: [f64]) -> i32 {
+    if values.len() % 2 != 0 { return -1 }
+    let n = values.len() / 2
+    let count = 0u64
+    let ordered = true
+    for i in 0..n {
+        let value = values[i]
+        if !(value >= 0.0 && value <= MAX_SAFE) || value.floor() != value { continue }
+        if count != 0 && values[count - 1] > value { ordered = false }
+        values[count] = if value == 0.0 { 0.0 } else { value }
+        count += 1
+    }
+    let src = 0u64
+    let width = 1u64
+    while !ordered && width < count {
+        let dest = n - src
+        let start = 0u64
+        while start < count {
+            let middle = std.num.min(start + width, count)
+            let end = std.num.min(middle + width, count)
+            let left = start
+            let right = middle
+            for i in start..end {
+                if right == end || (left < middle && values[src + left] <= values[src + right]) {
+                    values[dest + i] = values[src + left]
+                    left += 1
+                } else {
+                    values[dest + i] = values[src + right]
+                    right += 1
+                }
+            }
+            start = end
+        }
+        src = dest
+        width *= 2
+    }
+    let kept = 0u64
+    for i in 0..count {
+        let value = values[src + i]
+        if kept == 0 || values[kept - 1] != value {
+            values[kept] = value
+            kept += 1
+        }
+    }
+    kept.to_i32()
+}
+
+// Acknowledged controller rows must still be the exact objects installed
+// by this removal. A worker can also have extra slots with no controller
+// row. Never remove an older marker or a replacement worker's marker.
+// Header: lost slots. Rows: original, applied identity, canceled, removed,
+// absent, prior marker, current marker. Actions: restore row 1, unmark 2.
+@export("removalRecovery")
+pub fn removal_recovery(mut words: [u32], offset: u32, worker: u32, owned: u32) -> u32 {
+    if words.len() < 1 || (words.len() - 1) % 7 != 0 { return 0 }
+    if offset == 0 { words[0] = 0 }
+    for i in 0..((words.len() - 1) / 7) {
+        let at = 1 + 7 * i
+        let applied = words[at + 1] != 0 && words[at + 2] != 0 && words[at + 3] != 0
+        let extra = words[at] == 0 && words[at + 4] != 0
+        let marked = words[at + 6] != 0
+        let current = if extra { worker == 1 && marked } else { applied && (worker == 0 || (worker == 1 && marked)) }
+        if !current { words[0] += 1 }
+        let action = 0u32
+        if owned != 0 && (extra || applied) {
+            if applied && words[at] != 0 { action = 1 }
+            if worker == 1 && marked && words[at + 5] == 0 { action += 2 }
+        }
+        words[at] = action
+    }
+    1
+}
+
+// Owner columns: absent 0, same 1, retired 2, new/replaced 3. A retry may
+// see a retired worker or a fully pruned group. It can never acknowledge a
+// different live owner. First application requires the exact selection.
+// Finally: clear epoch 1, flush deferred progress 2, restore gate 4.
+@export("removalLifecycle")
+pub fn removal_lifecycle(stage: u32, request: u32, history: u32, task: u32, work: u32,
+                         held: u32, valid: u32, gate: u32) -> u32 {
+    if stage == 1 || stage == 2 {
+        if request > stage || history > stage || task > stage || work > stage { return 0 }
+        return 1
+    }
+    if stage == 3 {
+        let action: u32 = if gate != 0 { 4 } else { 0 }
+        if held != 0 {
+            action += 1
+            if valid != 0 { action += 2 }
+        }
+        return action
+    }
+    0
+}
+
+// Merge each successful durable group, followed by the non-history batch.
+// Keep the exact receipt if a committed group detached, but withhold both
+// its worker refresh and retry eligibility. A later error only acknowledges
+// earlier successes. Flags: append 1, refresh 2, detach 4, fail 8, partial 16.
+@export("removalReceipt")
+pub fn removal_receipt(previous: u32, affected: u32, failed: u32, durable: u32,
+                       held: u32, valid: u32, queued: u32) -> u32 {
+    if failed != 0 { return if previous == 0 { 8 } else { 24 } }
+    if affected == 0 { return 0 }
+    if durable == 0 { return 3 }
+    if held == 0 || valid == 0 { return 5 }
+    if queued != 0 { 3 } else { 1 }
+}
+
+// Entry order is insertion order. Drop expired receipts first, then the
+// oldest live ones to reserve a new slot. Header returns the new deadline.
+@export("removalCache")
+pub fn removal_cache(mut rows: [f64], now: f64, incoming: u32) -> u32 {
+    if rows.len() == 0 || incoming > 1 { return 0 }
+    rows[0] = now + 2000.0
+    let count = incoming
+    for i in 1..rows.len() {
+        if rows[i] > now {
+            count += 1
+            rows[i] = 0.0
+        } else {
+            rows[i] = 1.0
+        }
+    }
+    for i in 1..rows.len() {
+        if count <= 128 { break }
+        if rows[i] == 0.0 {
+            rows[i] = 1.0
+            count -= 1
+        }
+    }
+    1
+}
+
+test "prompt removal protects surviving owners and deferred history" {
+    assert removal_lifecycle(1, 1, 1, 2, 0, 0, 0, 0) == 0
+    assert removal_lifecycle(2, 1, 1, 2, 0, 0, 0, 0) == 1
+    assert removal_lifecycle(2, 1, 3, 2, 0, 0, 0, 0) == 0
+    assert removal_receipt(0, 2, 0, 1, 1, 0, 1) == 5
+    assert removal_receipt(3, 0, 1, 1, 1, 1, 1) == 24
+    assert removal_lifecycle(3, 0, 0, 0, 0, 1, 1, 1) == 7
+    assert removal_lifecycle(3, 0, 0, 0, 0, 0, 1, 1) == 4
+}

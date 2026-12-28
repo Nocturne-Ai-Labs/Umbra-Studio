@@ -1,0 +1,133 @@
+namespace umbra
+
+// Only byte counts and names cross this boundary. Slots bind to original
+// byte arrays in the caller, including when two keys canonicalize identically.
+@derive(std.Json)
+priv struct CanvasUploadRequest {
+    action: str
+    workspace: bool = true
+    id: str = ""
+    projectId: str = ""
+    name: str = ""
+    revision: std.json.Value = .Null
+    documentBytes: u64 = 0
+    thumbnailBytes: u64 = 0
+    inputs: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+priv struct CanvasUploadGate { expected: u64 = 0, name: str = "" }
+
+@derive(std.Json)
+priv struct CanvasUploadRow { index: u64, key: str, stem: str, extension: str }
+
+priv fn canvas_uploads_command(input: str) -> str {
+    let invalid = failure("request", "Invalid Canvas upload request.")
+    let req = std.json.decode<CanvasUploadRequest>(input) ?? { return invalid }
+    if req.action == "prepare" {
+        let gate = CanvasUploadGate {}
+        if req.workspace {
+            if req.id.is_empty() || req.id != req.projectId {
+                return failure("request", "The Canvas project id does not match its save target.")
+            }
+            if req.thumbnailBytes > WORKSPACE_LIMIT {
+                return failure("large", "The Canvas project thumbnail exceeds the 16 MB limit.")
+            }
+            if req.documentBytes > WORKSPACE_LIMIT {
+                return failure("large", "The Canvas project document exceeds the 16 MB limit.")
+            }
+            if !req.revision.is_null() {
+                let bad = failure("request", "Invalid Canvas server revision.")
+                let number = req.revision.as_f64() ?? { return bad }
+                if number < 0.0 || number > 9007199254740991.0 || number != std.f64.floor(number) { return bad }
+                gate.expected = number.to_u64()
+            }
+        } else {
+            if !inpaint_id(req.id) { return failure("request", "Unsupported or invalid inpaint project document.") }
+            if req.documentBytes > INPAINT_LIMIT {
+                return failure("large", "The inpaint project document exceeds the 32 MB limit.")
+            }
+            let name = canvas_limit(trash_name(req.name), 240)
+            gate.name = if name.is_empty() { "Untitled Canvas" } else { move name }
+        }
+        return std.json.encode(gate)
+    }
+    if req.action != "files" { return invalid }
+    let rows: Vec<CanvasUploadRow> = []
+    for i in 0..req.inputs.len() {
+        let row = req.inputs[i]
+        let key = canvas_id(row, "key")
+        let size = canvas_bound(row, "size", 0.0, 0.0, 9007199254740991.0)
+        if key.is_empty() || size == 0.0 { continue }
+        if size > 268435456.0 { return failure("large", "Canvas asset $key exceeds the 256 MB limit.") }
+        // extname is platform specific. Whitelist its suffix, never an input path.
+        let extension = std.text.ascii_lower_str(canvas_literal(row, "extension"))
+        if !extension.starts_with(".") || extension[1..extension.len()].contains(".") || !workspace_image("a$extension") {
+            extension = ".png"
+        }
+        // Truncating a key can expose a trailing dash. The legacy filename
+        // canonicalizes the stem a second time while retaining the map key.
+        let stem = canvas_clean_id(key)
+        if !workspace_image("$stem-00000000000000000000$extension") { return failure("request", "Invalid Canvas asset path.") }
+        rows.push(CanvasUploadRow { index: i, key: move key, stem: move stem, extension: move extension })
+    }
+    std.json.encode(rows)
+}
+
+priv fn canvas_slot_value(row: std.json.Value, key: str) -> str {
+    let field = row.get_view(key) ?? { return "undefined" }
+    if field.is_null() { return "null" }
+    canvas_scalar(field)
+}
+
+@derive(std.Json)
+priv struct CanvasSavedProjection { links: Vec<CanvasSaveUpload> = [], layouts: Vec<std.json.Value> = [] }
+
+// Layout validation belongs to the shared Flux codec. Forward only its
+// actual inputs, including generation settings used by surviving jobs.
+priv fn canvas_saved_layout(row: std.json.Value, mut saved: CanvasSavedProjection) {
+    let regions = row.get("layoutRegions") ?? { return }
+    if regions.is_null() { return }
+    if regions is .List { items } && items.len() == 0 { return }
+    saved.layouts.push(move regions)
+}
+
+// Saved jobs which no longer render may still own a mask. Recover slots
+// from original arrays after validating the document. Keep duplicate order.
+priv fn canvas_stored_links(raw: std.json.Value) -> str {
+    let saved = CanvasSavedProjection {}
+    canvas_saved_layout(raw, mut saved)
+    if raw.get_view("generation") is .Some(generation) && generation.get_view("settings") is .Some(settings) {
+        canvas_saved_layout(settings, mut saved)
+    }
+    for group in ["entities", "pending", "staging"] {
+        let entities = group == "entities"
+        let collection = if entities { raw.get_view(group) } else { (raw.get_view("generation") ?? { continue }).get_view(group) }
+        let .Some(rows) = collection else { continue }
+        let .List { items } = rows else { continue }
+        for i in 0..items.len() {
+            let row = items.get(i)
+            if group == "pending" && i < 64 && !canvas_id(row, "jobId").is_empty() && row.get_view("settings") is .Some(settings) {
+                canvas_saved_layout(settings, mut saved)
+            }
+            let id = canvas_slot_value(row, if entities { "id" } else { "jobId" })
+            let key = if entities { "entity:$id" } else if group == "pending" { "pending:$id" }
+                else { "stage:$id:${canvas_slot_value(row, "itemId")}" }
+            let url = canvas_string(row, if entities { "imageUrl" } else { "acceptanceMaskUrl" })
+            saved.links.push(CanvasSaveUpload {
+                key: move key, name: if url.starts_with("umbra-canvas-asset:") { move url } else { "" }
+            })
+        }
+    }
+    std.json.encode(saved)
+}
+
+test "canvas uploads preserve slot order, extensions and exact revisions" {
+    let rows = std.json.decode<Vec<CanvasUploadRow>>(canvas_uploads_command(r#"{"action":"files","inputs":[{"key":" a b ","extension":".WebP","size":1},{"key":"空","size":1},{"key":"a-b","extension":"../foo.png","size":7}]}"#))?
+    assert rows.len() == 2 && rows[0].key == "a-b" && rows[0].extension == ".webp"
+    assert rows[1].index == 2 && rows[1].extension == ".png"
+    assert canvas_uploads_command(r#"{"action":"prepare","id":"a","projectId":"a","revision":"1"}"#) == failure("request", "Invalid Canvas server revision.")
+    let raw = std.json.decode<std.json.Value>(r#"{"generation":{"staging":[{"jobId":"x","itemId":"y","acceptanceMaskUrl":"umbra-canvas-asset:a.jpg"},{"jobId":"x","itemId":"y"}]}}"#)?
+    let links = std.json.decode<CanvasSavedProjection>(canvas_stored_links(raw))?.links
+    assert links.len() == 2 && links[0].key == "stage:x:y" && links[1].name.is_empty()
+}

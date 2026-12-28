@@ -1,0 +1,66 @@
+namespace rules
+
+// Diagnostic rows are best effort and must never block queue or process
+// work. Bound both the held bytes and the number of retained strings.
+// 0 rejects a new row, 1 appends, 2 starts the next disk write.
+@export("traceBatch")
+pub fn trace_batch(queued: f64, rows: u32, batch: f64, count: u32, bytes: f64) -> u32 {
+    if rows >= 16384 || !(bytes > 0.0 && queued + bytes <= 8388608.0) { return 0 }
+    if count == 0 || count >= 512 || batch + bytes > 262144.0 { return 2 }
+    1
+}
+
+@export("traceRoute")
+pub fn trace_route(status: f64, duration: f64) -> u32 {
+    if status < 500.0 && duration < 1000.0 { return 0 }
+    1
+}
+
+// Return the actual percentage to display. Suppress duplicates from
+// the same 10% bucket for four seconds, even across consecutive callbacks.
+@export("traceProgress")
+pub fn trace_progress(step: f64, maximum: f64, previous: f64, elapsed: f64) -> f64 {
+    if !(maximum > 0.0) { return -1.0 }
+    let percent = std.f64.floor(std.num.clamp(step / maximum * 100.0, 0.0, 100.0))
+    if std.f64.floor(percent / 10.0) * 10.0 == previous && elapsed < 4000.0 { return -1.0 }
+    percent
+}
+
+@export("traceWindow")
+pub fn trace_window(kind: u32, value: f64) -> u32 {
+    if kind == 0 { return if value >= 2500.0 { 1 } else { 0 } }
+    // Retain recent job and bridge signatures, never a session-long history.
+    if kind == 1 { return if value >= 4096.0 { 1 } else { 0 } }
+    if value >= 256.0 { 1 } else { 0 }
+}
+
+@export("traceEvent")
+pub fn trace_event(name: [u8], failed: u32, pause: u32) -> u32 {
+    if token(name, "queue_forward_request") { return 1 }
+    if token(name, "queue_result_from_bridge") { return if failed != 0 { 2 } else { 3 } }
+    if token(name, "job_idle_from_bridge") { return 4 }
+    if token(name, "queue_control_forwarded") { return 5 }
+    if token(name, "queue_control_result_from_bridge") {
+        if pause != 0 { return 6 }
+        return if failed != 0 { 7 } else { 8 }
+    }
+    0
+}
+
+@export("traceCount")
+pub fn trace_count(value: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(value) { return fallback }
+    if value <= 0.0 { return 0.0 }
+    std.f64.floor(value)
+}
+
+test "optional traces bound backlog, throttle repeated progress and keep failures" {
+    assert trace_batch(0.0, 0, 0.0, 0, 1.0) == 2
+    assert trace_batch(262143.0, 2, 262143.0, 2, 1.0) == 1
+    assert trace_batch(262144.0, 2, 262144.0, 2, 1.0) == 2
+    assert trace_batch(8388608.0, 2, 0.0, 0, 1.0) == 0
+    assert trace_progress(99.0, 100.0, 90.0, 3999.0) == -1.0
+    assert trace_progress(99.0, 100.0, 90.0, 4000.0) == 99.0
+    assert trace_route(500.0, 10.0) == 1
+    assert trace_route(404.0, 999.0) == 0
+}

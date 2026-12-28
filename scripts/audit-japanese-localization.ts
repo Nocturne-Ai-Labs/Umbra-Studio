@@ -1,3 +1,3 @@
 import { auditUiLocalization } from './audit-ui-localization';
 
-auditUiLocalization('ja', 75);
+await auditUiLocalization('ja', 75);

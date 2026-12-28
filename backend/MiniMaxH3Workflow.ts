@@ -1,7 +1,9 @@
-import { miniMaxH3TurboIssue, normalizeMiniMaxH3Turbo, type MiniMaxH3TurboControls } from '../shared/umbra-ui/minimaxH3Turbo';
+import { MINIMAX_H3_TURBO_PRESETS, type MiniMaxH3TurboControls } from '../shared/umbra-ui/minimaxH3Turbo';
+import type { MiniMaxH3Guide } from '../shared/umbra-ui/minimaxH3Guides';
+import { normalizeMiniMaxH3Guides, normalizeMiniMaxH3Turbo } from './native/VideoTimeline';
 import { readComfyInputChoices } from '../shared/umbra-ui/comfyInputChoices';
-import { miniMaxH3GuideIssue, normalizeMiniMaxH3Guides, type MiniMaxH3Guide } from '../shared/umbra-ui/minimaxH3Guides';
-import { miniMaxH3DirectorModelIssue } from '../shared/umbra-ui/minimaxH3Director';
+import { runBlood } from './native/BloodSession';
+import { graphOperation, matchH3Catalog } from './native/GraphControls';
 
 type PromptNode = { class_type: string; inputs: Record<string, unknown>; _meta?: Record<string, unknown> };
 type PromptGraph = Record<string, unknown>;
@@ -21,148 +23,101 @@ export interface MiniMaxH3AccelerationControls extends Partial<MiniMaxH3TurboCon
   shiftAudio?: number;
 }
 
-// Apply this both to submission graphs and readiness checks. Optional nodes must
-// be absent when disabled: ComfyUI validates even disconnected node classes.
-export function applyMiniMaxH3Acceleration(
+interface H3Plan {
+  applied: boolean;
+  edits: Array<{
+    op: 'delete' | 'merge' | 'optional' | 'guide';
+    id: string;
+    kind: string;
+    role: string;
+    inputs: Record<string, unknown>;
+  }>;
+  issue: string;
+}
+
+// Share preset data and persisted-control normalization with the UI. Only
+// H3 roles, frame counts and staged names are needed to plan the edits.
+export async function applyMiniMaxH3Acceleration(
   graph: PromptGraph,
   controls: MiniMaxH3AccelerationControls = {},
-): boolean {
-  const roles = new Map(Object.entries(graph).map(([id, raw]) => {
-    const node = raw as PromptNode;
-    return [String(node?._meta?.umbra_role || ''), { id, node }] as const;
-  }));
-  const source = roles.get('minimax_h3_model');
-  if (!source) return false;
-  if (controls.directorMode) {
-    const modelIssue = miniMaxH3DirectorModelIssue(controls.model ?? String(source.node.inputs.unet_name || ''), controls.directorMode);
-    if (modelIssue) throw new Error(modelIssue);
-  }
-  const shift = roles.get('minimax_h3_sigma_shift');
-  const guider = roles.get('minimax_h3_guider');
-  const scheduler = roles.get('minimax_h3_scheduler');
-  if (!shift || !guider || !scheduler) {
-    throw new Error('The MiniMax H3 pipeline is missing its sigma shift, guider, or scheduler. Restore the bundled workflow.');
-  }
-  let model: [string, number] = [source.id, 0];
-  const optional = (role: string, classType: string, enabled: boolean, inputs: Record<string, unknown>) => {
-    const existing = roles.get(role);
-    if (!enabled) {
-      if (existing) delete graph[existing.id];
-      return;
-    }
-    let id = existing?.id || role;
-    if (!existing) while (Object.hasOwn(graph, id)) id += '_';
-    graph[id] = {
-      class_type: classType,
-      inputs: { model, ...inputs },
-      _meta: { ...existing?.node._meta, umbra_role: role },
-    };
-    model = [id, 0];
-  };
-  const turbo = normalizeMiniMaxH3Turbo({ ...controls });
-  const turboIssue = miniMaxH3TurboIssue(
-    { ...turbo, model: controls.model ?? String(source.node.inputs.unet_name || '') },
-    roles.get('minimax_h3_conditioning')?.node.class_type === 'MiniMaxH3ReferenceToVideo' || controls.directorMode === 'REF2VA',
-  );
-  if (turboIssue) throw new Error(turboIssue);
-  optional('minimax_h3_turbo_lora', 'LoraLoaderModelOnly', turbo.turboPreset !== 'none', {
-    lora_name: turbo.turboLora, strength_model: turbo.turboStrength,
-  });
-  optional('minimax_h3_sage_attention', 'PathchSageAttentionKJ', controls.sageAttention === 'auto', {
-    sage_attention: 'auto', allow_compile: controls.allowCompile === true,
-  });
-  shift.node.inputs.model = model;
-  if (controls.shiftVideo !== undefined) shift.node.inputs.shift_video = controls.shiftVideo;
-  if (controls.shiftAudio !== undefined) shift.node.inputs.shift_audio = controls.shiftAudio;
-  model = [shift.id, 0];
-  const director = roles.get('minimax_h3_director');
-  if (director) {
-    director.node.inputs.fl2va_model = model;
-    director.node.inputs.ref2va_model = model;
-    model = [director.id, 5];
-  }
-  if (controls.easyCacheEnabled && (controls.easyCacheStartPercent ?? 0.15) >= (controls.easyCacheEndPercent ?? 0.95)) {
-    throw new Error('MiniMax H3 EasyCache Start must be less than End. Adjust the cache interval or disable EasyCache.');
-  }
-  optional('minimax_h3_easycache', 'EasyCache', controls.easyCacheEnabled === true, {
-    reuse_threshold: controls.easyCacheReuseThreshold ?? 0.2,
-    start_percent: controls.easyCacheStartPercent ?? 0.15,
-    end_percent: controls.easyCacheEndPercent ?? 0.95,
-    verbose: false,
-  });
-  guider.node.inputs.model = model;
-  scheduler.node.inputs.model = model;
-  applyMiniMaxH3Guides(graph, controls);
-  return true;
-}
-
-function applyMiniMaxH3Guides(graph: PromptGraph, controls: MiniMaxH3AccelerationControls): void {
+  director?: { requested: boolean; found: boolean },
+): Promise<boolean> {
   const entries = Object.entries(graph) as [string, PromptNode][];
-  const role = (name: string) => entries.find(([, node]) => node._meta?.umbra_role === name);
-  const conditioning = role('minimax_h3_conditioning');
-  const guider = role('minimax_h3_guider');
-  const guides = normalizeMiniMaxH3Guides(controls.guides);
-  if (!conditioning || !guider) {
-    if (guides.length) throw new Error('The MiniMax H3 pipeline is missing timed-guide conditioning. Restore the bundled workflow.');
-    return;
-  }
-  const frames = controls.guideFrameCount ?? Number(conditioning[1].inputs.length);
-  const issue = miniMaxH3GuideIssue(guides, frames, conditioning[1].class_type === 'MiniMaxH3ReferenceToVideo' || controls.directorMode === 'REF2VA');
-  if (issue) throw new Error(issue);
-  for (const [id, node] of entries) if (node._meta?.umbra_h3_timed_guide === true) delete graph[id];
-  let positive: [string, number] = [conditioning[0], 0];
-  const add = (base: string, class_type: string, inputs: Record<string, unknown>) => {
-    let id = base;
-    while (Object.hasOwn(graph, id)) id += '_';
-    graph[id] = { class_type, inputs, _meta: { umbra_h3_timed_guide: true } };
-    return id;
-  };
-  for (const [index, guide] of guides.entries()) {
-    if (!guide.sourceName) throw new Error(`Timed guide ${index + 1} must be staged in the managed ComfyUI input folder.`);
-    const vae = role(guide.kind === 'audio' ? 'minimax_h3_audio_vae' : 'minimax_h3_video_vae');
-    if (!vae) throw new Error(`The MiniMax H3 pipeline is missing the ${guide.kind} guide VAE.`);
-    const source = add(`minimax_h3_guide_source_${index}`, guide.kind === 'audio' ? 'LoadAudio' : 'LoadImage', {
-      [guide.kind]: guide.sourceName,
-    });
-    const anchor = add(`minimax_h3_guide_${index}`, 'MiniMaxH3AddGuide', {
-      positive, latent: [conditioning[0], 1], frame_idx: guide.frameIndex,
-      [guide.kind]: [source, 0], [guide.kind === 'audio' ? 'audio_vae' : 'vae']: [vae[0], 0],
-    });
-    positive = [anchor, 0];
-  }
-  guider[1].inputs.conditioning = positive;
-}
-
-export function assertMiniMaxH3TurboInstalled(
-  controls: MiniMaxH3AccelerationControls,
-  objectInfo: Record<string, unknown> | null,
-): void {
+  // Validation also checks non-H3 graphs. Keep those out of the native lane.
+  if (!director && !entries.some(([, node]) => graphOperation('h3', node?._meta?.umbra_role))) return false;
+  const nodes = entries.map(([id, node]) => {
+    const raw = node?._meta?.umbra_role;
+    const role = String(raw || '');
+    return {
+      id, role, exact: role === raw, timed: node?._meta?.umbra_h3_timed_guide === true,
+      reference: node?.class_type === 'MiniMaxH3ReferenceToVideo',
+      model: role === 'minimax_h3_model' ? String(node.inputs?.unet_name || '') : undefined,
+      frames: role === 'minimax_h3_conditioning' ? String(Number(node.inputs?.length)) : undefined,
+    };
+  });
   const turbo = normalizeMiniMaxH3Turbo({ ...controls });
-  if (turbo.turboPreset === 'none') return;
-  const node = objectInfo?.LoraLoaderModelOnly as { input?: { required?: { lora_name?: unknown } } } | undefined;
-  const descriptor = node?.input?.required?.lora_name;
-  const options = readComfyInputChoices(descriptor);
-  if (!options) throw new Error('MiniMax H3 Turbo LoRA availability could not be verified. Start or update the managed ComfyUI server and refresh its catalog.');
-  if (!options.some((name) => typeof name === 'string' && name.replace(/\\/g, '/') === turbo.turboLora)) {
-    throw new Error(`MiniMax H3 Turbo LoRA "${turbo.turboLora}" is not installed. Install the matching Turbo pack in Umbra Setup > Models, then select its exact relative path.`);
-  }
-}
-
-export function assertMiniMaxH3GuidesInstalled(
-  controls: MiniMaxH3AccelerationControls,
-  objectInfo: Record<string, unknown> | null,
-): void {
-  for (const [index, guide] of normalizeMiniMaxH3Guides(controls.guides).entries()) {
-    const node = objectInfo?.[guide.kind === 'audio' ? 'LoadAudio' : 'LoadImage'] as {
-      input?: { required?: Record<string, unknown> };
-    } | undefined;
-    const descriptor = node?.input?.required?.[guide.kind];
-    const options = Array.isArray(descriptor)
-      ? Array.isArray(descriptor[0]) ? descriptor[0] : descriptor[1]?.options
-      : null;
-    if (!Array.isArray(options)) throw new Error(`Timed guide ${index + 1} availability could not be verified. Refresh the managed ComfyUI catalog.`);
-    if (!options.some((name) => typeof name === 'string' && name.replace(/\\/g, '/') === guide.sourceName)) {
-      throw new Error(`Timed guide ${index + 1} is missing from the managed ComfyUI input folder. Choose its source again to restage it.`);
+  const preset = turbo.turboPreset === 'none' ? undefined : MINIMAX_H3_TURBO_PRESETS[turbo.turboPreset];
+  const plan = await runBlood<H3Plan>('h3-workflow', {
+    nodes, model: controls.model ?? undefined, directorMode: controls.directorMode || '',
+    enforceDirector: !!director, directorRequested: director?.requested, directorFound: director?.found,
+    frames: String(controls.guideFrameCount ?? ''),
+    guides: normalizeMiniMaxH3Guides(controls.guides).map(guide => ({
+      kind: guide.kind, name: guide.sourceName, selected: !!guide.sourcePath, frame: guide.frameIndex,
+    })),
+    preset: preset?.mode, expectedAdapter: preset?.lora, expectedModel: preset?.model,
+    adapter: turbo.turboLora, strength: turbo.turboStrength,
+    sage: controls.sageAttention === 'auto', compile: controls.allowCompile === true,
+    shiftVideo: controls.shiftVideo, shiftAudio: controls.shiftAudio,
+    cache: controls.easyCacheEnabled === true, threshold: controls.easyCacheReuseThreshold ?? 0.2,
+    start: controls.easyCacheStartPercent ?? 0.15, end: controls.easyCacheEndPercent ?? 0.95,
+  });
+  // Apply in order, including any earlier changes made before a validation
+  // error. Both validation and submission pass private graph copies.
+  for (const { op, id, kind, inputs, role } of plan.edits) {
+    const node = graph[id] as PromptNode;
+    if (op === 'delete') delete graph[id];
+    else if (op === 'merge') Object.assign(node.inputs, inputs);
+    else {
+      const _meta = op === 'optional' ? { ...node?._meta, umbra_role: role } : { umbra_h3_timed_guide: true };
+      graph[id] = { class_type: kind, inputs, _meta };
     }
   }
+  if (plan.issue) throw new Error(plan.issue);
+  return plan.applied;
+}
+
+// A catalog can contain many unrelated entries. Query the selected names
+// locally, retaining the difference between missing and unverifiable files.
+export async function assertMiniMaxH3Installed(
+  controls: MiniMaxH3AccelerationControls,
+  objectInfo: Record<string, unknown> | null,
+): Promise<void> {
+  const turbo = normalizeMiniMaxH3Turbo({ ...controls });
+  const guides = normalizeMiniMaxH3Guides(controls.guides);
+  if (turbo.turboPreset === 'none' && !guides.length) return;
+  const choices = new Map<string, Set<string> | null>();
+  function availability(kind: string, field: string, name: string) {
+    if (!choices.has(kind)) {
+      const node = objectInfo?.[kind] as { input?: { required?: Record<string, unknown> } } | undefined;
+      const input = node?.input?.required?.[field];
+      const values = field === 'lora_name' ? readComfyInputChoices(input)
+        : !Array.isArray(input) ? null : Array.isArray(input[0]) ? input[0] : input[1]?.options;
+      if (!Array.isArray(values)) choices.set(kind, null);
+      else {
+        const wanted = new Set(field === 'lora_name' ? [name]
+          : guides.filter(guide => guide.kind === field).map(guide => guide.sourceName));
+        choices.set(kind, matchH3Catalog(values, wanted));
+      }
+    }
+    const names = choices.get(kind);
+    return !names ? 'unknown' : names.has(name) ? 'installed' : 'missing';
+  }
+  const plan = await runBlood<H3Plan>('h3-workflow', {
+    catalog: true, preset: turbo.turboPreset === 'none' ? '' : turbo.turboPreset, adapter: turbo.turboLora,
+    availability: turbo.turboPreset === 'none' ? '' : availability('LoraLoaderModelOnly', 'lora_name', turbo.turboLora),
+    guides: guides.map(({ kind, sourceName: name }) => ({
+      kind, name, availability: availability(kind === 'audio' ? 'LoadAudio' : 'LoadImage', kind, name),
+    })),
+  });
+  if (plan.issue) throw new Error(plan.issue);
 }

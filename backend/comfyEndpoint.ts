@@ -1,4 +1,4 @@
-import { formatUrlHost } from './remoteNetworkAddress';
+import { formatUrlHost } from './native/RemoteAccessRules';
 
 export interface ComfyEndpoint {
   protocol: 'http:' | 'https:';

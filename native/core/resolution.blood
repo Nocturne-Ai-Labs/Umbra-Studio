@@ -1,0 +1,64 @@
+namespace umbra
+
+// Only numeric controls cross the process boundary. Disabled targets have
+// weight zero, so the returned slots still refer to the original targets.
+@derive(std.Json)
+priv struct ResolutionRequest {
+    prompts: u64
+    batch: i32
+    mode: i32
+    weights: Vec<i32>
+}
+
+@derive(std.Json)
+priv struct ResolutionPlan {
+    stride: i32
+    batch: i32
+    slots: Vec<i32>
+    cycle: Vec<i32>
+}
+
+priv fn resolution_plan(req: ResolutionRequest) -> Option<ResolutionPlan> {
+    if req.prompts > 4294967295 || req.mode < 0 || req.mode > 2 ||
+        req.batch < 1 || req.batch > 64 || req.weights.len() > 1024 { return .None }
+    let slots: Vec<i32> = []
+    let weights: Vec<i32> = []
+    let total: i32 = 0
+    for i in 0..req.weights.len() {
+        let w = req.weights[i]
+        if w < 0 || w > 100 { return .None }
+        if req.mode == 0 || w == 0 || slots.len() == 5 { continue }
+        slots.push(i.to_i32())
+        weights.push(w)
+        total += w
+    }
+    if slots.len() < 2 || req.prompts == 0 {
+        return .Some(ResolutionPlan { stride: 1, batch: req.batch, slots: [], cycle: [] })
+    }
+    let stride = if req.mode == 2 { req.batch } else { 1 }
+    let batch = if req.mode == 2 { 1 } else { req.batch }
+
+    // Smooth weighted round robin. Scores sum to zero after every step.
+    // Before subtracting total, the winning score is strictly positive,
+    // so no score ever falls to -total. At step total all scores are
+    // multiples of total, hence all zero. Return at most one period (500
+    // entries), even when a batch expands to millions of images.
+    let length = std.num.min(req.prompts * stride.to_u64(), total.to_u64())
+    let scores = Vec.filled<i32>(slots.len(), 0)
+    let cycle = Vec.with_capacity<i32>(length)
+    for pos in 0..length {
+        let best: u64 = 0
+        for i in 0..weights.len() {
+            scores[i] += weights[i]
+            if scores[i] > scores[best] { best = i }
+        }
+        scores[best] -= total
+        cycle.push(best.to_i32())
+    }
+    .Some(ResolutionPlan { stride, batch, slots: move slots, cycle: move cycle })
+}
+
+priv fn resolution_command(req: ResolutionRequest) -> str {
+    let .Some(plan) = resolution_plan(req) else { return failure("request", "Invalid resolution planner controls.") }
+    std.json.encode(plan)
+}

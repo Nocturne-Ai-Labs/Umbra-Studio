@@ -1,0 +1,170 @@
+namespace rules
+
+// Only the WHATWG-normalized pathname enters this rule. Never send the
+// query string, credentials, token, snapshot or request body across the ABI.
+@export("modelIntakePath")
+pub fn model_intake_path(path: [u8], origin: u32, unsafe: u32) -> u32 {
+    if origin == 0 || unsafe != 0 || path.len() < 22 { return 0 }
+    if !token(path[0..21], "/api/download/models/") { return 0 }
+    let end = path.len()
+    if path[end-1] == 47 { end -= 1 }
+    if end <= 21 { return 0 }
+    for i in 21u64..end {
+        if path[i] < 48 || path[i] > 57 { return 0 }
+    }
+    1
+}
+
+// Intake stages: validate request, authorize optional folder, commit a
+// validated ordinal, map errors, status lookup and admission body budget.
+@export("modelIntakeStage")
+pub fn model_intake_stage(stage: u32, a: u32, b: u32, c: u32) -> u32 {
+    if stage == 0 {
+        if a == 0 { return 1 }
+        if b == 0 { return 2 }
+        return if c == 0 { 3 } else { 0 }
+    }
+    if stage == 1 { return if a != 0 && b == 0 { 1 } else { 0 } }
+    if stage == 2 {
+        if a == 0 || (b != 0 && c == 0) { return 0 }
+        return if b == 0 { 1 } else { 2 }
+    }
+    if stage == 3 {
+        if a != 0 { return 413 }
+        if b != 0 { return 409 }
+        return 500
+    }
+    if stage == 4 { return if a != 0 { 200 } else { 404 } }
+    if stage == 5 { return 1048576 }
+    0
+}
+
+// Search, detail and image metadata use different clocks, error prefix
+// limits and fallback policies. Only search can advance to a looser query.
+@export("modelCatalogPage")
+pub fn model_catalog_page(stage: u32, kind: u32, status: u32, fallback: u32, remaining: u32) -> u32 {
+    if stage == 0 {
+        if kind == 2 { return 5000 }
+        if kind == 3 { return 30000 }
+        return 45000
+    }
+    if stage == 1 { return if kind == 0 { 320 } else { 240 } }
+    if stage == 2 {
+        if kind == 0 && fallback != 0 && remaining != 0 { return 0 }
+        return if status == 0 { 500 } else { status }
+    }
+    if stage == 3 { return 200 }
+    if stage == 4 { return 750 }
+    0
+}
+
+// Negative results are final and distinguish search fallback from a hard
+// failure. Transport errors use -1 so an HTTP status of zero stays distinct.
+@export("modelCatalogRetry")
+pub fn model_catalog_retry(attempt: u32, status: i32, delay: f64, after: f64) -> f64 {
+    if status == 400 { return -2.0 }
+    if attempt != 0 || after > 5000.0 { return -1.0 }
+    if status != -1 && status != 429 && status < 500 { return -1.0 }
+    let base = if std.f64.is_finite(delay) && delay > 0.0 { delay } else { 0.0 }
+    if std.f64.is_finite(after) && after > base { after } else { base }
+}
+
+// Decide before writing a chunk. A zero byte read does not reset the
+// network watchdog. Unknown or encoded lengths have total == 0.
+@export("modelTransferStep")
+pub fn model_transfer_step(done: u32, size: f64, read: f64, total: f64) -> i32 {
+    if done != 0 {
+        let result = download_stream(read,total,0.0,1)
+        if result == 2 { return -1 }
+        if result == 3 { return -2 }
+        return 2
+    }
+    if size == 0.0 { return 0 }
+    if !(size > 0.0) || read+size > 9007199254740991.0 || (total > 0.0 && read+size > total) { return -1 }
+    1
+}
+
+@export("modelTransferWrite")
+pub fn model_transfer_write(offset: f64, count: f64, length: f64) -> f64 {
+    let next = offset + count
+    if !(count > 0.0 && next > offset && next <= length) || count.floor() != count { return -1.0 }
+    next
+}
+
+// 1 retries as an exclusive copy. 2 reserves a new name. Never turn a
+// journal error after creation into a collision or retry a cancelled job.
+@export("modelTransferRetry")
+pub fn model_transfer_retry(copy: u32, fallback: u32, collision: u32, owned: u32, aborted: u32) -> u32 {
+    if aborted != 0 || owned != 0 { return 0 }
+    if collision != 0 { return 2 }
+    if copy == 0 && fallback != 0 { return 1 }
+    0
+}
+
+// Never let stale async work publish, remove or persist over a replacement
+// generation. A completed replay must also verify the current file.
+@export("modelTransferJob")
+pub fn model_transfer_job(stage: u32, current: u32, a: u32, b: u32, c: u32) -> i32 {
+    if current == 0 { return -1 }
+    if stage == 0 {
+        if a == 0 { return 0 }
+        return if b != 0 { 2 } else { 1 }
+    }
+    if stage == 1 {
+        if a == 0 { return -2 }
+        if b != 0 { return -3 }
+        return 1
+    }
+    if stage == 2 {
+        let committed = if a > 0 { 1u32 } else { 0u32 }
+        let durable = if a == 2 { 1u32 } else { 0u32 }
+        return transfer_publish(committed,durable,b,c).to_i32()
+    }
+    if stage == 3 {
+        if a != 0 && b == 0 { return -4 }
+        return if a != 0 { 1 } else { 2 }
+    }
+    // Journal phases: downloading 1, ready 2, copying 3, published 4.
+    // A collision can only rename an uncommitted ready file. Once the
+    // exclusive copy exists its target must remain pinned for recovery.
+    if stage == 4 {
+        if b == 1 && a == 1 { return if c != 0 { 2 } else { -5 } }
+        if b == 2 && a == 2 { return 3 }
+        if b == 3 && a == 2 { return 2 }
+        if b == 4 && (a == 2 || a == 3) { return if c != 0 { 4 } else { -6 } }
+    }
+    -7
+}
+
+test "publication requires a synced partial and retains an owned copy" {
+    assert model_transfer_job(4,1,1,1,0) == -5
+    assert model_transfer_job(4,1,1,1,1) == 2
+    assert model_transfer_job(4,1,1,4,1) == -7
+    assert model_transfer_job(4,1,2,3,1) == 2
+    assert model_transfer_job(4,1,2,2,1) == 3
+    assert model_transfer_job(4,1,3,3,1) == -7
+    assert model_transfer_job(4,1,3,4,0) == -6
+    assert model_transfer_job(4,1,3,4,1) == 4
+    assert model_transfer_job(4,1,2,4,1) == 4
+    assert model_transfer_job(4,0,2,4,1) == -1
+    assert model_transfer_job(4,1,4,4,1) == -7
+}
+
+test "catalog retries are bounded and fallback needs another query" {
+    assert model_catalog_retry(0,429,750.0,5001.0) == -1.0
+    assert model_catalog_retry(0,429,750.0,4200.0) == 4200.0
+    assert model_catalog_retry(1,429,750.0,4200.0) == -1.0
+    assert model_catalog_retry(1,400,750.0,6200.0) == -2.0
+    assert model_catalog_page(2,0,400,1,1) == 0 && model_catalog_page(2,0,400,1,0) == 400
+    assert model_catalog_page(2,1,400,1,1) == 400
+}
+
+test "transfer rejects overrun and stale publication retries" {
+    assert model_transfer_step(0,8.0,5.0,12.0) == -1
+    assert model_transfer_step(1,0.0,0.0,0.0) == -2
+    assert model_transfer_step(0,8.0,5.0,0.0) == 1
+    assert model_transfer_write(3.0,2.0,4.0) == -1.0
+    assert model_transfer_job(2,1,1,0,0) == 2 && model_transfer_job(2,0,2,0,0) == -1
+    assert model_transfer_retry(1,0,1,0,0) == 2
+    assert model_transfer_retry(1,0,1,1,0) == 0 && model_transfer_retry(0,1,0,0,1) == 0
+}

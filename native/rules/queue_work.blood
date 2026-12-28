@@ -1,0 +1,105 @@
+namespace rules
+
+// Schedule a prompt turn. The low byte is the next effect, the high
+// byte the continuation after that effect. Respect the second runnable
+// barrier after priority work, even when a pause begins during the drain.
+// Preserve runner_stage's row verdicts, including skip versus end.
+@export("workTurn")
+pub fn work_turn(stage: u32, pp: u32, index: u32, canceled: u32, aborted: u32,
+                 stale: u32, stopped: u32, removed: u32, interrupt: u32, outside: u32) -> u32 {
+    if canceled != 0 || aborted != 0 || stale != 0 || stage > 4 { return 1 }
+    if stage == 2 { return 7 + 3 * 256 }
+    if stopped != 0 { return 2 }
+    if stage == 0 { return 7 + 256 }
+    if stage == 1 || stage == 3 {
+        let command = pipeline_command(1,pp,index,0,0,0,0,0,0,0,0,0,0)
+        if stage == 1 && (command == 2 || command == 3) { return 8 + 2 * 256 }
+        if command == 1 { return 9 + 4 * 256 }
+        if command == 2 { return 10 + 4 * 256 }
+    }
+    runner_stage(1,canceled,aborted,stopped,removed,interrupt,outside,stale,0,0,0,0,0,0)
+}
+
+// 1 eligible, 2 context, 3 validation, 4 recovery, 5 compiled graph,
+// 6 object info, 7 resolved LoRAs, 8 Forge runtime, 9 final verification.
+// Every continuation re-observes the live row and owner. Changes before
+// submitting must never finish validation against a successor's inputs.
+@export("workBuild")
+pub fn work_build(stage: u32, canceled: u32, aborted: u32, stopped: u32,
+                  removed: u32, interrupt: u32, outside: u32, stale: u32,
+                  changed: u32, official: u32, policy: u32, video: u32,
+                  provenance: u32, forge: u32, held: u32) -> u32 {
+    let phase: u32 = if stage == 4 { 3 } else if stage >= 5 { 4 } else { 2 }
+    let route = runner_stage(phase,canceled,aborted,stopped,removed,interrupt,outside,
+                            stale,changed,official,policy,video,provenance,forge)
+    if route >= 1 && route <= 6 { return route }
+    if stage == 1 || stage == 4 { return route }
+    if stage == 2 { return 15 }
+    if stage == 3 { return 16 }
+    if stage == 5 {
+        // Clear a prior readiness hold only after compiling an owned graph.
+        let clear: u32 = if held != 0 { 32 } else { 0 }
+        return clear + if route == 0 { 0 } else { 17 }
+    }
+    if stage == 6 {
+        if route == 12 { return 18 }
+        if route == 13 || route == 14 { return 19 }
+    }
+    if stage == 7 {
+        if route == 12 { return 20 }
+        if route == 13 { return 0 }
+        if route == 14 { return 21 }
+    }
+    if stage == 8 && route == 14 { return 22 }
+    if stage == 9 { return 0 }
+    11
+}
+
+// Loader and input masks describe the SAME 32 graph nodes. An unrelated
+// MOSS input must not cause an ordinary CLIP loader to retain segments.
+// The first two bits select where the original prompt comes from and
+// whether to attach its original segment copies. Layout flags distinguish
+// metadata provenance from a pinned execution target.
+@export("workMetadata")
+pub fn work_metadata(loaders: u32, moss: u32, original: u32, resolutions: u32,
+                     restore: u32, source: u32, provenance: u32, target: u32) -> u32 {
+    let bits = 0u32
+    if (loaders & moss) != 0 { bits += 1 }
+    if original != 0 { bits += 2 }
+    if resolutions != 0 { bits += 4 }
+    if restore != 0 { bits += 8 }
+    if source != 0 { bits += 16 }
+    if provenance != 0 { bits += 32 }
+    if target != 0 { bits += 64 }
+    bits
+}
+
+// Confirm the exact receipt before callbacks publish, including after a
+// synchronous socket send. A failed or interrupted dependent clip emits
+// progress and its diagnostic first, then stops the sequence.
+// 0 stale, 1 running, 2 interruption pending drain, 3 completed,
+// 4 failed, 5 interruption confirmed, +8 log, +16 terminal clip failure.
+@export("workReport")
+pub fn work_report(stage: u32, stale: u32, canceled: u32, same: u32,
+                   interrupted: u32, status: u32, extended: u32) -> u32 {
+    if stale != 0 || canceled != 0 || same == 0 { return 0 }
+    if stage == 1 { return if interrupted != 0 { 2 } else { 1 } }
+    if stage == 2 { return 1 }
+    if stage != 3 { return 0 }
+    if status == COMPLETE { return 3 }
+    let extra: u32 = if extended != 0 { 24 } else { 8 }
+    if status == FAILED { return 4 + extra }
+    if status == INTERRUPTED { return 5 + extra }
+    0
+}
+
+test "queue work gates, independent masks and receipt ownership" {
+    assert work_turn(1,1,0,0,0,0,0,0,0,0) == 1033
+    assert work_turn(1,1,1,0,0,0,0,0,0,0) == 520
+    assert work_turn(3,0,1,0,0,0,0,0,0,1) == 6
+    assert work_build(6,0,0,0,0,0,0,0,1,0,0,1,0,0,0) == 5
+    assert work_build(7,0,0,0,0,0,0,0,0,0,0,1,0,1,0) == 21
+    assert work_metadata(1,2,1,0,0,0,0,1) == 66
+    assert work_report(3,0,0,1,0,FAILED,1) == 28
+    assert work_report(1,0,0,0,0,0,0) == 0
+}

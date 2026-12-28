@@ -1,0 +1,436 @@
+namespace umbra
+
+// Only descriptors cross this boundary. Media bytes and permission checks
+// stay with the host. The binary mask worker has its own bounded protocol.
+priv fn image_get(row: std.json.Value, key: str, fallback: f64 = 0.0) -> f64 {
+    let .Some(value) = row.get_view(key) else { return fallback }
+    value.as_f64() ?? fallback
+}
+
+priv fn image_number(row: std.json.Value, key: str, low: f64, high: f64, fallback: f64) -> f64 {
+    let .Some(value) = row.get_view(key) else { return fallback }
+    if value.is_null() || value.as_str() == .Some("") { return fallback }
+    // Invalid values use the original fallback even if outside the bounds.
+    if value.as_f64() is .Some(n) { return std.num.clamp(n, low, high) }
+    let n = canvas_num(value, std.f64.from_bits(0x7ff8000000000000))
+    if std.f64.is_finite(n) { std.num.clamp(n, low, high) } else { fallback }
+}
+
+priv fn image_key(row: std.json.Value, key: str) -> str {
+    std.text.lower(trash_name(canvas_literal(row, key)))
+}
+
+priv fn image_target(target: str) -> bool {
+    target == "maleGenitals" || target == "femaleGenitals"
+}
+
+priv fn image_targets(row: std.json.Value, key: str, defaults: bool = false) -> Vec<str> {
+    let result: Vec<str> = []
+    if row.get_view(key) is .Some(values) && values is .List { items } {
+        for i in 0..items.len() {
+            let value = items.get(i).as_str() ?? { continue }
+            if image_target(value) && !result.contains(value) { result.push(value.clone()) }
+        }
+    } else if defaults {
+        result.push("maleGenitals")
+        result.push("femaleGenitals")
+    }
+    move result
+}
+
+priv fn image_still(ext: str) -> bool {
+    ext == ".avif" || ext == ".bmp" || ext == ".jpeg" || ext == ".jpg" || ext == ".png"
+        || ext == ".tif" || ext == ".tiff" || ext == ".webp"
+}
+
+priv fn image_video(ext: str) -> bool {
+    ext == ".avi" || ext == ".m4v" || ext == ".mkv" || ext == ".mov"
+        || ext == ".mp4" || ext == ".webm" || ext == ".wmv"
+}
+
+priv fn image_asset(row: std.json.Value) -> str {
+    let ext = canvas_literal(row, "extension")
+    let name = canvas_literal(row, "name")
+    let size = image_get(row, "size")
+    if size <= 0.0 { return failure("request", "Choose a watermark image to save.") }
+    if size > 67108864.0 { return failure("request", "The watermark image exceeds the 64 MB limit.") }
+    if !image_still(ext) { return failure("request", "Unsupported watermark image: $name") }
+    let raw = canvas_literal(row, "stem")
+    let stem = ""
+    let invalid = false
+    for c in raw.chars() {
+        let alnum = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        let valid = alnum || c == 45 || c == 46 || c == 95 || c == 32
+        if !alnum && stem.is_empty() { continue }
+        if !valid {
+            if !invalid { stem.push("_") }
+        } else { stem.push_char(c) }
+        invalid = !valid
+    }
+    let end = stem.len()
+    while end > 0 {
+        let c = stem.byte(end - 1)
+        if c != 45 && c != 46 && c != 95 && c != 32 { break }
+        end -= 1
+    }
+    // The legacy fallback includes the extension even before the timestamp.
+    if end == 0 { return std.json.encode("watermark$ext") }
+    std.json.encode(stem[0..std.num.min(120, end)])
+}
+
+@derive(std.Json, Copy)
+priv struct ImageRect { x: f64, y: f64, width: f64, height: f64 }
+
+priv fn image_coordinate(row: std.json.Value, key: str) -> Option<f64> {
+    let .Some(value) = row.get_view(key) else { return .None }
+    let n = canvas_num(value, std.f64.from_bits(0x7ff8000000000000))
+    if !std.f64.is_finite(n) { return .None }
+    .Some(n)
+}
+
+priv fn image_manual(row: std.json.Value, mut regions: Vec<ImageRect>) {
+    let x = image_coordinate(row, "x") ?? { return }
+    let y = image_coordinate(row, "y") ?? { return }
+    let width = image_coordinate(row, "width") ?? { return }
+    let height = image_coordinate(row, "height") ?? { return }
+    if width > 0.0 && height > 0.0 { regions.push(ImageRect { x, y, width, height }) }
+}
+
+@derive(std.Json)
+priv struct ImageForm {
+    mode: str, autoDetect: bool, targets: Vec<str>, regions: Vec<ImageRect>
+    format: str, outputExtension: str, resizeEnabled: bool
+}
+
+priv fn image_form(row: std.json.Value) -> str {
+    let kind = canvas_literal(row, "kind")
+    let censor = kind == "censor"
+    let gif = kind == "gif"
+    if !censor && !gif && kind != "watermark" { return failure("request", "Invalid media tool.") }
+    let overlay = censor && image_key(row, "mode") == "overlay"
+    let source = canvas_literal(row, "source")
+    let ext = canvas_literal(row, "extension")
+    let asset = canvas_literal(row, "asset")
+    let asset_ext = canvas_literal(row, "assetExtension")
+    if !canvas_bool(row, "hasSource") {
+        if censor { return failure("request", "Choose an image to censor.") }
+        if gif { return failure("request", "Choose a video to convert.") }
+        return failure("request", "Choose an image or video to watermark.")
+    }
+    if !gif && !canvas_bool(row, "hasAsset") {
+        if overlay { return failure("request", "Choose a censor overlay image.") }
+        if !censor { return failure("request", "Choose a watermark image.") }
+    }
+    if image_get(row, "size") > 4294967296.0 {
+        let media = if censor { "image" } else if gif { "video" } else { "media" }
+        return failure("request", "The source $media exceeds the 4 GB processing limit.")
+    }
+    if image_get(row, "assetSize") > 67108864.0 {
+        if censor { return failure("request", "The censor overlay exceeds the 64 MB limit.") }
+        return failure("request", "The watermark image exceeds the 64 MB limit.")
+    }
+    let video = image_video(ext)
+    if !image_still(ext) && (!video || censor) || gif && !video {
+        let tool = if gif { "GIF" } else { kind.clone() }
+        return failure("request", "Unsupported $tool source: $source")
+    }
+    if overlay && !image_still(asset_ext) { return failure("request", "The censor overlay must be a supported image.") }
+    if !gif && !censor && !image_still(asset_ext) { return failure("request", "Unsupported watermark image: $asset") }
+    let format = image_key(row, "imageFormat")
+    if format == "jpg" { format = "jpeg" }
+    if format != "jpeg" && format != "webp" { format = "png" }
+    let out = if gif { ".gif" } else if video { ".mp4" } else if format == "jpeg" { ".jpg" } else { ".$format" }
+    let plan = ImageForm {
+        mode: if overlay { "overlay" } else { "mosaic" }, autoDetect: false, targets: [], regions: [],
+        format: move format, outputExtension: move out, resizeEnabled: image_key(row, "resizeEnabled") == "true"
+    }
+    if !censor { return std.json.encode(plan) }
+    let mode = image_key(row, "regionMode")
+    plan.autoDetect = if row.get_view("autoDetect").is_none() { mode == "detect" || mode == "combined" }
+        else { image_key(row, "autoDetect") == "true" }
+    for part in canvas_literal(row, "targets").split(",") {
+        let target = trash_name(part)
+        if image_target(target) { plan.targets.push(move target) }
+    }
+    let raw = trash_name(canvas_literal(row, "manualRegions"))
+    if !raw.is_empty() {
+        // Validate the complete list (including skipped entries and trailing
+        // input), but materialize at most one of its first 256 rows at a time.
+        let invalid = failure("request", "Manual censor regions are invalid.")
+        let items = std.json.Cursor.new(raw)
+        let whole = items.raw() ?? { return invalid }
+        if whole.len() != raw.len() { return invalid }
+        if (items.kind() ?? { return invalid }) != .Array {
+            return failure("request", "Manual censor regions must be a list.")
+        }
+        for _ in 0..256 {
+            let item = (items.next_elem() ?? { return invalid }) ?? { break }
+            let bytes = item.raw() ?? { return invalid }
+            let entry = std.json.decode_bytes<std.json.Value>(bytes) ?? { return invalid }
+            image_manual(entry, mut plan.regions)
+        }
+    } else if mode != "detect" { image_manual(row, mut plan.regions) }
+    std.json.encode(plan)
+}
+
+@derive(std.Json)
+priv struct DetectorPlan {
+    labels: Vec<str>, specialist: bool, threshold: f64, padding: f64
+    reviewThreshold: Option<f64>
+}
+
+@derive(std.Json)
+priv struct ImageDetection {
+    index: u64, target: str, reviewOnly: bool, score: f64
+    x: f64, y: f64, width: f64, height: f64
+    maskKind: str, maskScore: f64
+}
+
+@derive(std.Json)
+priv struct DetectorReply { warnings: Vec<str>, detections: Vec<ImageDetection> }
+
+priv fn image_detector(row: std.json.Value, results: bool) -> str {
+    let targets = image_targets(row, "targets")
+    if targets.is_empty() { return failure("request", "Select at least one body part to censor.") }
+    let threshold = image_number(row, "threshold", 0.05, 0.95, 0.5)
+    let specialist = targets.contains("maleGenitals")
+    let plan = DetectorPlan {
+        labels: [], specialist, threshold, padding: image_number(row, "padding", 0.0, 0.5, 0.0),
+        reviewThreshold: .None
+    }
+    if specialist { plan.labels.push("penis") }
+    if targets.contains("femaleGenitals") { plan.labels.push("pussy") }
+    if row.get_view("reviewThreshold").is_some() {
+        plan.reviewThreshold = .Some(image_number(row, "reviewThreshold", 0.05, threshold, std.num.min(0.15, threshold)))
+    }
+    if !results { return std.json.encode(plan) }
+    let reply = DetectorReply { warnings: [], detections: [] }
+    if row.get_view("warnings") is .Some(values) && values is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(warning) { reply.warnings.push(warning.clone()) }
+        }
+    }
+    if row.get_view("detections") is .Some(rows) && rows is .List { items } {
+        for i in 0..items.len() {
+            let r = items.get(i)
+            let label = canvas_string(r, "label")
+            if !plan.labels.contains(label) { continue }
+            let review = plan.reviewThreshold.is_some() && canvas_bool(r, "reviewOnly")
+            let score = image_get(r, "score", -1.0)
+            if score < (if review { plan.reviewThreshold ?? threshold } else { threshold }) { continue }
+            let kind = canvas_literal(r, "maskKind")
+            if kind != "contour" && kind != "box-fallback" {
+                return failure("request", "Censor segmentation did not return a region mask status.")
+            }
+            if kind == "contour" && !canvas_bool(r, "hasMask") {
+                return failure("request", "Censor segmentation returned an empty mask.")
+            }
+            let x = image_number(r, "x", 0.0, 1.0, 0.0)
+            let y = image_number(r, "y", 0.0, 1.0, 0.0)
+            reply.detections.push(ImageDetection {
+                index: i, target: if label == "penis" { "maleGenitals" } else { "femaleGenitals" },
+                reviewOnly: review, score: std.num.min(1.0, score), x, y,
+                width: std.num.min(1.0 - x, image_number(r, "width", 0.001, 1.0, 0.01)),
+                height: std.num.min(1.0 - y, image_number(r, "height", 0.001, 1.0, 0.01)),
+                maskKind: move kind, maskScore: image_number(r, "maskScore", 0.0, 1.0, 0.0)
+            })
+        }
+    }
+    std.json.encode(reply)
+}
+
+@derive(std.Json)
+priv struct ImageSettings {
+    autoDetect: bool, targets: Vec<str>, cutoff: f64, reviewThreshold: f64, padding: f64
+    mosaicSize: f64, mode: str, overlayPath: str
+    resizeEnabled: bool, longEdge: f64, format: str, quality: f64
+}
+
+priv fn image_format(row: std.json.Value) -> str {
+    let format = canvas_literal(row, "format")
+    if format == "jpeg" || format == "webp" { return move format }
+    "png"
+}
+
+priv fn image_settings(row: std.json.Value) -> ImageSettings {
+    let cutoff = image_number(row, "cutoff", 0.05, 0.95, 0.5)
+    ImageSettings {
+        autoDetect: canvas_bool(row, "autoDetect", true), targets: image_targets(row, "targets", true),
+        cutoff, reviewThreshold: std.num.min(cutoff, image_number(row, "reviewThreshold", 0.05, 0.95, 0.15)),
+        padding: image_number(row, "padding", 0.0, 0.5, 0.0),
+        mosaicSize: canvas_round(image_number(row, "mosaicSize", 2.0, 160.0, 24.0)),
+        mode: if canvas_literal(row, "mode") == "overlay" { "overlay" } else { "mosaic" },
+        overlayPath: canvas_limit(canvas_literal(row, "overlayPath"), 4096),
+        resizeEnabled: canvas_bool(row, "resizeEnabled"),
+        longEdge: canvas_round(image_number(row, "longEdge", 128.0, 16384.0, 1024.0)),
+        format: image_format(row), quality: canvas_round(image_number(row, "quality", 1.0, 100.0, 90.0))
+    }
+}
+
+@derive(std.Json)
+priv struct ImageReview {
+    floor: f64, needsDetection: bool, canApprove: bool, canExport: bool, attention: Vec<str>
+}
+
+priv fn image_review(row: std.json.Value) -> str {
+    let settings = image_settings(row)
+    let approved = canvas_literal(row, "status") == "approved"
+    let failed = canvas_bool(row, "failed")
+    let cutoff = image_get(row, "detectedCutoff", -1.0)
+    let current = image_get(row, "detectedCensorCutoff", -1.0)
+    let targets = image_targets(row, "detectedTargets")
+    // Approved projects saved before the two-threshold format retain
+    // their censor cutoff until the next edit.
+    let floor = if approved && row.get_view("detectedCensorCutoff").is_none() {
+        settings.cutoff
+    } else { settings.reviewThreshold }
+    let missing = for target in settings.targets {
+        if !targets.contains(target) { break true }
+    } else { false }
+    let needs = settings.autoDetect && (cutoff < 0.0 || floor < cutoff
+        || settings.cutoff < (if current < 0.0 { cutoff } else { current })
+        || image_get(row, "detectedPadding", -1.0) != settings.padding || missing)
+    let ready = canvas_bool(row, "preview") && !needs && !failed
+        && image_get(row, "renderedEditRevision", -1.0) == image_get(row, "editRevision")
+    let state = ImageReview {
+        floor: settings.reviewThreshold, needsDetection: needs, canApprove: ready,
+        canExport: ready && approved, attention: []
+    }
+    if approved { return std.json.encode(state) }
+    if failed { state.attention.push("Detection or preview failed") }
+    else if settings.autoDetect && needs { state.attention.push("Review scan needed") }
+    else if settings.autoDetect {
+        let active = false
+        let weak = 0u64
+        if row.get_view("regions") is .Some(rows) && rows is .List { items } {
+            for i in 0..items.len() {
+                let r = items.get(i)
+                if !canvas_bool(r, "enabled") || !settings.targets.contains(canvas_literal(r, "target")) { continue }
+                active = true
+                let score = image_get(r, "score")
+                if score >= settings.reviewThreshold && (canvas_bool(r, "reviewOnly") || score < settings.cutoff) {
+                    weak += 1
+                }
+            }
+        }
+        if weak == 1 { state.attention.push("1 uncertain region") }
+        else if weak > 1 { state.attention.push("$weak uncertain regions") }
+        if !active { state.attention.push("No regions detected") }
+        if canvas_bool(row, "warnings") { state.attention.push("Detector warning") }
+    }
+    std.json.encode(state)
+}
+
+@derive(std.Json)
+priv struct ImageFrame {
+    originalWidth: f64, originalHeight: f64, outputWidth: f64, outputHeight: f64
+    resizeEnabled: bool, quality: f64, format: str, block: f64
+    watermarkWidth: f64, x: f64, y: f64, opacity: f64
+}
+
+priv fn image_frame(row: std.json.Value) -> str {
+    let orientation = image_get(row, "orientation")
+    let swap = orientation == 5.0 || orientation == 6.0 || orientation == 7.0 || orientation == 8.0
+    let width = image_get(row, if swap { "height" } else { "width" })
+    let height = image_get(row, if swap { "width" } else { "height" })
+    let kind = canvas_literal(row, "kind")
+    if kind == "import" && (width <= 0.0 || height <= 0.0 || width > 16384.0 || height > 16384.0
+        || width * height > 67108864.0 || image_get(row, "pages") > 1.0) {
+        return failure("request", "Use a still image up to 16,384 pixels per side and 64 megapixels.")
+    }
+    width = std.num.max(1.0, width)
+    height = std.num.max(1.0, height)
+    let resize = canvas_bool(row, "resizeEnabled")
+    let edge = canvas_round(image_number(row, "longEdge", 64.0, 16384.0, 1024.0))
+    let ratio = if resize { edge / std.num.max(width, height) } else { 1.0 }
+    let w = std.num.max(1.0, canvas_round(width * ratio))
+    if kind == "video" || kind == "gif" {
+        let value = image_get(row, "outputWidth", if kind == "gif" { 720.0 } else { 1920.0 })
+        if value == 0.0 && kind == "video" { value = 1920.0 }
+        let max = if kind == "gif" { 3840.0 } else { 7680.0 }
+        w = canvas_round(std.num.clamp(value, 64.0, max) / 2.0) * 2.0
+    }
+    std.json.encode(ImageFrame {
+        originalWidth: width, originalHeight: height, outputWidth: w,
+        outputHeight: std.num.max(1.0, canvas_round(height * ratio)),
+        resizeEnabled: resize, quality: canvas_round(image_number(row, "quality", 1.0, 100.0, 90.0)),
+        format: image_format(row), block: canvas_round(image_number(row, "mosaicSize", 2.0, 160.0, 24.0)),
+        x: image_number(row, "x", 0.0, 1.0, 1.0), y: image_number(row, "y", 0.0, 1.0, 1.0),
+        watermarkWidth: std.num.max(1.0, canvas_round(w * image_number(row, "scale", 0.02, 1.0, 0.2))),
+        opacity: image_number(row, "opacity", 0.01, 1.0, 0.7)
+    })
+}
+
+@derive(std.Json, Copy)
+priv struct ImageBox {
+    left: f64, top: f64, width: f64, height: f64, overlaps: bool
+}
+
+priv fn image_regions(row: std.json.Value) -> str {
+    let regions: Vec<ImageRect> = []
+    let boxes: Vec<ImageBox> = []
+    let normalize = canvas_bool(row, "normalize")
+    let overlap = canvas_bool(row, "overlap")
+    let w = image_get(row, "width")
+    let h = image_get(row, "height")
+    if !normalize && (w < 1.0 || h < 1.0 || w != std.f64.floor(w) || h != std.f64.floor(h)) {
+        return failure("request", "Invalid pixel region.")
+    }
+    if row.get_view("regions") is .Some(rows) && rows is .List { items } {
+        for i in 0..items.len() {
+            let r = items.get(i)
+            if normalize {
+                let minimum = if canvas_bool(r, "masked") { 2.220446049250313e-16 } else { 0.01 }
+                let width = image_number(r, "width", minimum, 1.0, 0.35)
+                let height = image_number(r, "height", minimum, 1.0, 0.18)
+                regions.push(ImageRect {
+                    x: image_number(r, "x", 0.0, 1.0 - width, 0.325),
+                    y: image_number(r, "y", 0.0, 1.0 - height, 0.68), width, height
+                })
+                continue
+            }
+            let left = std.num.clamp(canvas_round(image_get(r, "x") * w), 0.0, w - 1.0)
+            let top = std.num.clamp(canvas_round(image_get(r, "y") * h), 0.0, h - 1.0)
+            let width = std.num.clamp(canvas_round(image_get(r, "width") * w), 1.0, w - left)
+            let height = std.num.clamp(canvas_round(image_get(r, "height") * h), 1.0, h - top)
+            let overlaps = false
+            if overlap {
+                overlaps = for other in boxes {
+                    if left < other.left + other.width && other.left < left + width
+                        && top < other.top + other.height && other.top < top + height { break true }
+                } else { false }
+            }
+            boxes.push(ImageBox { left, top, width, height, overlaps })
+        }
+    }
+    if normalize { return std.json.encode(regions) }
+    std.json.encode(boxes)
+}
+
+test "image tools gate low confidence review rows and legacy approvals" {
+    let row = std.json.decode<std.json.Value>(r#"{"status":"approved","detectedCutoff":0.5,"targets":[],"detectedPadding":0,"preview":true,"editRevision":2,"renderedEditRevision":2}"#) ?? { assert false; return }
+    let state = std.json.decode<ImageReview>(image_review(row)) ?? { assert false; return }
+    assert state.canApprove && state.canExport && !state.needsDetection
+}
+
+test "image tools normalize manual region geometry without inventing missing axes" {
+    let row = std.json.decode<std.json.Value>(r#"{"x":null,"y":"0x1","width":"0.3","height":0.1}"#) ?? { assert false; return }
+    let regions: Vec<ImageRect> = []
+    image_manual(row, mut regions)
+    image_manual(.Null, mut regions)
+    assert regions.len() == 1 && regions[0].x == 0.0 && regions[0].y == 1.0
+}
+
+priv fn image_tools_command(input: str) -> str {
+    let invalid = failure("request", "Invalid image tool request.")
+    let row = std.json.decode<std.json.Value>(input) ?? { return invalid }
+    let action = canvas_literal(row, "action")
+    if action == "form" { return image_form(row) }
+    if action == "asset" { return image_asset(row) }
+    if action == "detector" || action == "detections" { return image_detector(row, action == "detections") }
+    if action == "frame" { return image_frame(row) }
+    if action == "regions" { return image_regions(row) }
+    if action == "settings" { return std.json.encode(image_settings(row)) }
+    if action == "review" { return image_review(row) }
+    invalid
+}

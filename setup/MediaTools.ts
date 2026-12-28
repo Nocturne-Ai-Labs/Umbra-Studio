@@ -1,9 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { writePinnedDownload } from './PinnedDownload';
+import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { managedMediaBin, resolveMediaExecutable, type MediaTool } from '../backend/MediaExecutables';
+import { selectMediaArchiveEntries, verifyMediaArchiveDetails } from './MediaArchivePolicy';
 import mediaManifest from '../defaults/MediaTools/manifest.json';
 
 // A retained monthly upstream build; checksums bind downloads independently of the URL.
@@ -68,8 +70,6 @@ export async function downloadMediaArchive(url: string, target: string, expected
   if (![headersMs, idleMs].every(value => Number.isFinite(value) && value > 0)) throw new Error('Invalid media download timeout.');
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let cancelReader: (() => Promise<void>) | undefined;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
   const armTimeout = (milliseconds: number, detail: string) => {
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(new Error(detail)), milliseconds);
@@ -79,38 +79,16 @@ export async function downloadMediaArchive(url: string, target: string, expected
     const response = await request(url, { signal: controller.signal });
     clearTimeout(timer);
     if (!response.ok || !response.body) throw new Error(`Media tool download failed (${response.status}). Retry Install / repair.`);
-    const reader = response.body.getReader();
-    cancelReader = () => reader.cancel();
-    handle = await open(target, 'wx');
-    const hash = createHash('sha256');
-    let bytes = 0;
     let lastProgress = 0;
-    // Bound each network wait, allowing slow downloads to keep making progress.
-    armTimeout(idleMs, 'Media tool download stalled. Retry Install / repair.');
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      if (!chunk.value.byteLength) continue;
-      clearTimeout(timer);
-      bytes += chunk.value.byteLength;
-      if (bytes > expected.bytes) throw new Error('Media tool download exceeded its declared size.');
-      hash.update(chunk.value);
-      let offset = 0;
-      while (offset < chunk.value.byteLength) {
-        const written = (await handle.write(chunk.value, offset, chunk.value.byteLength - offset)).bytesWritten;
-        if (!written) throw new Error('Media tool download could not be written to disk.');
-        offset += written;
-      }
+    await writePinnedDownload(response.body, target, expected, 'Media tool', bytes => {
       if (Date.now() - lastProgress > 1500) { log(`Downloading media tools: ${Math.round(bytes / 1024 / 1024)} / ${Math.round(expected.bytes / 1024 / 1024)} MiB`); lastProgress = Date.now(); }
-      armTimeout(idleMs, 'Media tool download stalled. Retry Install / repair.');
-    }
-    clearTimeout(timer);
-    if (bytes !== expected.bytes || hash.digest('hex') !== expected.sha256) throw new Error('Media tool checksum verification failed. Nothing was installed.');
+    }, {
+      start: () => armTimeout(idleMs, 'Media tool download stalled. Retry Install / repair.'),
+      stop: () => clearTimeout(timer),
+    });
   } finally {
     clearTimeout(timer);
     controller.abort();
-    await cancelReader?.().catch(() => {});
-    await handle?.close();
   }
 }
 
@@ -122,8 +100,7 @@ function runTar(args: string[]): string {
 
 export function extractAndVerifyMediaArchive(archive: string, stage: string): string {
   const { root, selected } = selectMediaArchiveEntries(runTar(['-tf', archive]), process.platform);
-  const details = runTar(['-tvf', archive, ...selected]).split(/\r?\n/).filter(Boolean);
-  if (details.length !== selected.length || details.some((line) => !line.startsWith('-'))) throw new Error('Media tool archive entries must be regular files.');
+  verifyMediaArchiveDetails(runTar(['-tvf', archive, ...selected]), selected.length);
   runTar(['-xf', archive, '-C', stage, ...selected]);
   const extracted = join(stage, root);
   const bin = join(extracted, 'bin');
@@ -137,25 +114,7 @@ export function extractAndVerifyMediaArchive(archive: string, stage: string): st
   return extracted;
 }
 
-export function selectMediaArchiveEntries(listing: string, platform: NodeJS.Platform) {
-  const entries = listing.split(/\r?\n/).filter(Boolean);
-  if (!entries.length || entries.length > 10000) throw new Error('Media tool archive has an invalid entry count.');
-  const seen = new Set<string>();
-  for (const path of entries) {
-    if (path.includes('\\') || path.startsWith('/') || path.includes(':') || path.split('/').some((part) => part === '..' || part === '.')
-      || seen.has(path.toLowerCase())) throw new Error('Media tool archive contains an unsafe or duplicate path.');
-    seen.add(path.toLowerCase());
-  }
-  const roots = new Set(entries.map((path) => path.split('/')[0]));
-  if (roots.size !== 1) throw new Error('Media tool archive must have one root.');
-  const root = [...roots][0];
-  const suffix = platform === 'win32' ? '.exe' : '';
-  const binaries = ['ffmpeg', 'ffprobe'].map((tool) => `${root}/bin/${tool}${suffix}`);
-  if (binaries.some((path) => !entries.includes(path))) throw new Error('Media tool archive is missing FFmpeg or ffprobe.');
-  const licenses = entries.filter((path) => /\/(?:LICENSE|COPYING)(?:[^/]*)$/i.test(path));
-  if (!licenses.length) throw new Error('Media tool archive has no license notice.');
-  return { root, selected: [...binaries, ...licenses] };
-}
+export { selectMediaArchiveEntries };
 
 export async function installMediaTools(runtimeRoot: string, log: (line: string) => void) {
   const item = mediaToolsPackage();

@@ -1,0 +1,151 @@
+namespace rules
+
+// A feature pin describes the observed commit of an independent checkout,
+// not whatever HEAD happens to name later in this or a parent repository.
+// Top level and HEAD return the same evidence codes used by managedNodeState.
+@export("managedRevision")
+pub fn managed_revision(stage: u32, clean: u32, selected: u32, matched: u32) -> u32 {
+    if stage == 0 {
+        if clean == 0 { return 0 }
+        return if selected != 0 && matched != 0 { 2 } else { 1 }
+    }
+    if stage == 1 {
+        if clean == 0 || selected == 0 { return 0 }
+        return if matched != 0 { 1 } else { 2 }
+    }
+    if stage == 2 {
+        // No minimum commit, bad checkout, exact match, ancestry needed.
+        if selected == 0 { return 1 }
+        if clean == 0 { return 0 }
+        return if matched != 0 { 1 } else { 2 }
+    }
+    if stage == 3 {
+        // Only a successful probe for the selected immutable commit counts.
+        return if clean != 0 && selected != 0 && matched != 0 { 1 } else { 0 }
+    }
+    0
+}
+
+// 0 unavailable, 1 accepted, 2..8 continuation states. Grammar is three
+// decimal components with an optional ASCII suffix for custom nodes only.
+// Scan in fixed-size chunks so metadata length never sizes the WASM heap.
+@export("managedMetadata")
+pub fn managed_metadata(kind: u32, value: [u8], state: u32, last: u32) -> u32 {
+    if kind == 2 {
+        if value.len() != 40 || last == 0 { return 0 }
+        for i in 0..value.len() {
+            let b = value[i]
+            if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return 0 }
+        }
+        return 1
+    }
+    if kind > 1 || state < 2 || state > 8 { return 0 }
+    let cursor = state
+    for i in 0..value.len() {
+        let b = value[i]
+        if b >= 48 && b <= 57 {
+            if cursor == 2 || cursor == 4 || cursor == 6 { cursor += 1 }
+        } else if b == 46 && (cursor == 3 || cursor == 5) {
+            cursor += 1
+        } else if kind == 1 && cursor >= 7 && ((b >= 65 && b <= 90) ||
+            (b >= 97 && b <= 122) || b == 46 || b == 43 || b == 45) {
+            cursor = 8
+        } else { return 0 }
+    }
+    if last == 0 { return cursor }
+    if cursor >= 7 { 1 } else { 0 }
+}
+
+priv fn requirements_flag(line: [u8], flag: str) -> bool {
+    let n = flag.len()
+    if line.len() < n { return false }
+    for i in 0..n {
+        if line[i] != flag.byte(i) { return false }
+    }
+    line.len() == n || line[n] == 32 || line[n] == 61
+}
+
+// The host removes continuations and trailing comments and normalizes
+// whitespace only in the short directive prefix presented here. Keep the
+// original path, declaration and fingerprint bytes outside the classifier.
+// 0 skip, 1 package, 2 hold, 3..6 nested requirements or constraints.
+@export("managedRequirements")
+pub fn managed_requirements(line: [u8], special: u32) -> u32 {
+    requirement_kind(line, special)
+}
+
+priv fn requirement_kind(line: [u8], special: u32) -> u32 {
+    if line.len() == 0 || line[0] == 35 { return 0 }
+    if special != 0 || line[0] != 45 { return 1 }
+    if line.len() > 2 {
+        if line[1] == 114 { return 3 }
+        if line[1] == 99 { return 4 }
+    }
+    if line.len() > 14 && requirements_flag(line, "--requirement") { return 5 }
+    if line.len() > 13 && requirements_flag(line, "--constraint") { return 6 }
+    if requirements_flag(line, "--index-url") || requirements_flag(line, "--extra-index-url")
+        || requirements_flag(line, "--find-links") || requirements_flag(line, "--trusted-host")
+        || requirements_flag(line, "--only-binary") || requirements_flag(line, "--no-binary")
+        || requirements_flag(line, "--prefer-binary") || requirements_flag(line, "--no-index")
+        || requirements_flag(line, "--require-hashes") || requirements_flag(line, "--pre") { return 0 }
+    2
+}
+
+// The bounded traversal and receipt policy are shared by synchronous
+// installation and asynchronous observation. No paths are passed to Blood.
+@export("managedInspection")
+pub fn managed_inspection(stage: u32, a: f64, b: f64, c: f64, d: f64) -> u32 {
+    if stage == 0 {
+        if a != 0.0 { return 1 }
+        if b == 0.0 { return 2 }
+        if c >= 64.0 || d > 1048576.0 { return 3 }
+        return 0
+    }
+    if stage == 1 { return if a > 1048576.0 || b > 10000.0 { 3 } else { 0 } }
+    if stage == 2 {
+        // Remote or environment-dependent input, local file URL, plain path.
+        if a != 0.0 { return 1 }
+        if b != 0.0 && c == 0.0 { return if d != 0.0 { 2 } else { 3 } }
+        return 0
+    }
+    if stage == 3 {
+        // Schema 3 ordinary receipts bind the inspected platform and full
+        // input fingerprint. Other receipts bind the exact installed text.
+        if a == 1.0 && (b == 0.0 || c == 0.0) { return 0 }
+        return if d != 0.0 { 1 } else { 0 }
+    }
+    if stage == 4 {
+        // Metadata sources: core module then TOML, or custom node TOML,
+        // package metadata then inline Python. Never probe past a match.
+        if b != 0.0 { return 0 }
+        if a == 0.0 { return if c != 0.0 { 3 } else { 1 } }
+        if a == 1.0 { return 2 }
+        if a == 3.0 { return 4 }
+        if a == 4.0 { return 5 }
+        return 0
+    }
+    if stage == 5 {
+        // Optional patch, missing primary patch, reviewed alternatives,
+        // ordinary patch. Only the reviewed suite can select alternatives.
+        if a == 0.0 { return 0 }
+        if b == 0.0 { return 1 }
+        return if c != 0.0 { 2 } else { 3 }
+    }
+    if stage == 6 {
+        if a == 0.0 { return 2 }
+        return if b != 0.0 { 0 } else { 1 }
+    }
+    99
+}
+
+test "Managed inspection enforces checkout attribution, local bounds and receipts" {
+    assert managed_revision(0, 1, 0, 1) == 1
+    assert managed_revision(2, 0, 1, 1) == 0
+    assert managed_revision(2, 1, 1, 0) == 2
+    assert managed_metadata(0, std.bytes.of_str("1.2.3").view_of(), 2, 1) == 1
+    assert managed_metadata(1, std.bytes.of_str("1.2.3+local").view_of(), 2, 1) == 1
+    assert managed_requirements(std.bytes.of_str("--constraint=child").view_of(), 0) == 6
+    assert managed_requirements(std.bytes.of_str("--prelude").view_of(), 0) == 2
+    assert managed_inspection(0, 0.0, 1.0, 64.0, 1.0) == 3
+    assert managed_inspection(3, 1.0, 1.0, 0.0, 1.0) == 0
+}

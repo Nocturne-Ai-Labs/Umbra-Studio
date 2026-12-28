@@ -1,0 +1,48 @@
+namespace rules
+
+// Preserve JS Number coercion at the boundary. Blank optional values and
+// non-finite overrides mean no override. Infinity in a limit still saturates.
+@export("forgeNumber")
+pub fn forge_number(value: f64, fallback: f64, optional: u32, blank: u32) -> f64 {
+    if optional != 0 {
+        if blank != 0 || !std.f64.is_finite(value) { return fallback }
+        return value
+    }
+    if value == 0.0 || std.f64.is_nan(value) { return fallback }
+    if std.f64.is_finite(value) { return value }
+    if value > 0.0 { MAX_SAFE } else { -MAX_SAFE }
+}
+
+// Only exact lowercase names opt into phrase parsing. Inspect/forbid inputs
+// are always literal tag names, even when passed as a natural-language ref.
+@export("forgeKind")
+pub fn forge_kind(value: [u16], names: u32) -> u32 {
+    if names != 0 { return 3 }
+    let mode = if value.len() == 4 { 1u32 } else if value.len() == 7 { 2u32 } else { return 0 }
+    let label = if mode == 1 { "auto" } else { "natural" }
+    for i in 0..value.len() { if value[i].to_u32() != label.byte(i).to_u32() { return 0 } }
+    mode
+}
+
+// Explicit classifier, missing count and category overflow flags. A
+// negative category from the remote source is authoritative, not overflow.
+@export("forgeEntry")
+pub fn forge_entry(mask: u32, explicit: u32, count: f64, category: f64, remote: u32) -> u32 {
+    let bits = 0u32
+    if (mask & explicit) != 0 { bits += 1 }
+    if count < 0.0 { bits += 2 }
+    if category < 0.0 && remote == 0 { bits += 4 }
+    bits
+}
+
+// 0 return/propagate, 1 retry a replaced file, 2 release a lost catalog
+// worker and retry, 3 release it and propagate. Retry once at most.
+@export("forgeRetry")
+pub fn forge_retry(status: i32, changed: u32, attempt: u32) -> u32 {
+    if status == -1 && changed != 0 && attempt == 0 { return 1 }
+    if status == 409 || status == 500 || (status == 0 && changed != 0) {
+        return if attempt == 0 { 2 } else { 3 }
+    }
+    0
+}
+

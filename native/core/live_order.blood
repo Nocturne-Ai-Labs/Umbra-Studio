@@ -1,0 +1,148 @@
+namespace umbra
+
+// Request ids and compact status columns are sufficient for the sort.
+// Prompts, generation controls, filesystem paths and history stay on the host.
+@derive(std.Json)
+priv struct LiveGroup {
+    id: str
+    active: i64
+    held: bool
+    indices: Vec<u64>
+    states: Vec<u64>
+    order: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct LiveOrder {
+    version: u64
+    order: Vec<str>
+    requests: Vec<str>
+    created: Vec<f64>
+    queued: Vec<str>
+    groups: Vec<LiveGroup>
+}
+
+@derive(std.Json)
+priv struct LivePermutation { group: u64, sources: Vec<u64>, history: Vec<u64> }
+
+@derive(std.Json)
+priv struct LivePlan {
+    version: u64
+    requests: Vec<u64> = []
+    queued: Vec<u64> = []
+    changes: Vec<LivePermutation> = []
+}
+
+@derive(Copy)
+priv struct LiveRank { row: u64, rank: u64, age: f64 }
+
+priv fn live_order_rows(ids: Vec<str>, created: Vec<f64>, ranks: Map<str, u64>) -> Vec<u64> {
+    let rows: Vec<LiveRank> = []
+    for i in 0..ids.len() {
+        let rank = ranks.get(ids[i]) ?? 9007199254740991
+        let age = if created.is_empty() || rank != 9007199254740991 { 0.0 } else { created[i] }
+        rows.push(LiveRank { row: i, rank: rank, age: age })
+    }
+    rows.sort_by { a, b =>
+        if a.rank != b.rank { a.rank.cmp(b.rank) }
+        else if a.age < b.age { .Less }
+        else if a.age > b.age { .Greater }
+        else { a.row.cmp(b.row) }
+    }
+    let result: Vec<u64> = []
+    for item in rows { result.push(item.row) }
+    move result
+}
+
+// States are pending (0), running/submitting (1), or any other state (2).
+// Preserve every nonmovable slot, including pending slots in the locked prefix.
+priv fn live_group_plan(group: LiveGroup, number: u64, mut plan: LivePlan) -> bool {
+    if group.held { return true }
+    if group.indices.len() != group.states.len() { return false }
+    let locked: i64 = -1
+    let rows: Vec<u64> = []
+    let available: Vec<u8> = []
+    let ordered = true
+    let dense = true
+    for i in 0..group.indices.len() {
+        let index = group.indices[i]
+        if group.states[i] > 2 { return false }
+        if index != i { dense = false }
+        if i > 0 && index < group.indices[i - 1] { ordered = false }
+        rows.push(i)
+        available.push(0)
+        if group.states[i] == 1 || (index.to_i64() == group.active && group.states[i] != 0) {
+            locked = std.num.max(locked, index.to_i64())
+        }
+    }
+    // Live controller rows usually have consecutive logical indices.
+    // Only imported or partially compacted queues need a lookup table.
+    if !ordered { rows.sort_by { a, b => group.indices[a].cmp(group.indices[b]) } }
+    let pending: Map<u64, u64> = Map.new()
+    let slots: Vec<u64> = []
+    for slot in 0..rows.len() {
+        let row = rows[slot]
+        if !dense && slot > 0 && group.indices[rows[slot - 1]] == group.indices[row] { return false }
+        if group.states[row] == 0 && group.indices[row].to_i64() > locked {
+            available[row] = 1
+            if !dense { pending.insert(group.indices[row], row) }
+            slots.push(slot)
+        }
+    }
+    if slots.len() < 2 { return true }
+    let target: Vec<u64> = []
+    for index in group.order {
+        let row = if dense { index } else { pending.get(index) ?? rows.len() }
+        if row >= rows.len() || available[row] == 0 { continue }
+        available[row] = 0
+        target.push(row)
+    }
+    for slot in slots {
+        if available[rows[slot]] != 0 { target.push(rows[slot]) }
+    }
+    let changed = false
+    for i in 0..slots.len() {
+        if rows[slots[i]] != target[i] { changed = true }
+        rows[slots[i]] = target[i]
+    }
+    if changed {
+        let history: Vec<u64> = []
+        for row in rows { history.push(group.indices[row]) }
+        plan.changes.push(LivePermutation { group: number, sources: move rows, history: move history })
+    }
+    true
+}
+
+priv fn live_order_command(input: str) -> str {
+    let req = std.json.decode<LiveOrder>(input) ?? { return failure("request", "Invalid queue order.") }
+    if req.requests.len() != req.created.len() { return failure("request", "Invalid queue ages.") }
+    let plan = LivePlan { version: req.version }
+    let groups: Set<str> = Set.new()
+    for i in 0..req.groups.len() {
+        let id = req.groups[i].id
+        if groups.contains(id) {
+            return failure("request", "A queue group appears more than once in the reorder request. Refresh Queue Manager and try again.")
+        }
+        groups.insert(id.clone())
+        if !live_group_plan(req.groups[i], i, mut plan) { return failure("request", "Invalid live prompt slots.") }
+    }
+    if !req.order.is_empty() {
+        let ranks: Map<str, u64> = Map.new()
+        for i in 0..req.order.len() {
+            let id = req.order[i]
+            if !ranks.contains(id) { ranks.insert(id.clone(), i) }
+        }
+        plan.requests = live_order_rows(req.requests, req.created, ranks)
+        plan.queued = live_order_rows(req.queued, [], ranks)
+    }
+    std.json.encode(plan)
+}
+
+test "live queue moves pending prompts around locked slots" {
+    let plan = LivePlan { version: 7 }
+    let group = LiveGroup { id: "a", active: 1, held: false, indices: [0,1,2,3,4], states: [0,1,0,2,0], order: [4,4,0,1] }
+    assert live_group_plan(group, 0, mut plan)
+    assert plan.changes.len() == 1
+    assert plan.changes[0].sources[0] == 0 && plan.changes[0].sources[2] == 4
+    assert plan.changes[0].history[3] == 3 && plan.changes[0].history[4] == 2
+}

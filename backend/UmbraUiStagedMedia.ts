@@ -1,48 +1,53 @@
-import { stat } from 'node:fs/promises';
-import { basename, extname, isAbsolute, join } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { basename, isAbsolute, join } from 'node:path';
 import { resolveAllowedGalleryPath } from './GalleryPathAccess';
 import { copyMediaIntoComfyInput } from './UmbraUiMediaUploadService';
+import { generationRules } from './native/GenerationRules';
+import {
+  StageRoute, stageKindRequired, stageKinds, stageKind, sourceKind, stagedKind, StagingError,
+} from './native/ComfyStaging';
 
-export class UmbraUiStagedMediaError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
-}
+export async function stageComfyMedia(
+  route: StageRoute, body: Record<string, unknown>,
+  inputRoot: string, galleryRoots: string[], rootDir: string, signal: AbortSignal,
+) {
+  const policy = generationRules().comfyStageRequest;
+  const ensure = route === StageRoute.Ensure;
+  const image = route === StageRoute.Image;
+  const rawKind = image ? '' : String(body?.kind || '').trim();
+  const requested = ensure ? rawKind : rawKind.toLowerCase();
+  const kind = stageKind(requested);
+  const filename = ensure && typeof body?.filename === 'string' ? body.filename.trim() : '';
+  const check = policy(route, 1, kind, filename ? stagedKind(filename) : 0, +!!filename);
+  if (check === 4) throw new StagingError(stageKindRequired, 400);
+  if (check === 400) throw new StagingError('Invalid staged ' + requested + ' name.', 400);
 
-export async function ensureUmbraUiStagedMedia(options: {
-  sourcePath: string;
-  filename: string;
-  kind: 'image' | 'video' | 'audio';
-  inputRoot: string;
-  galleryRoots: string[];
-  rootDir: string;
-  allowedExtensions: ReadonlySet<string>;
-}): Promise<{ filename: string; destPath: string; copied: boolean }> {
-  const filename = options.filename.trim();
-  if (filename) {
-    if (filename.length > 255 || basename(filename) !== filename
-      || /[<>:"/\\|?*\x00-\x1f]/.test(filename)
-      || !options.allowedExtensions.has(extname(filename).toLowerCase())) {
-      throw new UmbraUiStagedMediaError(`Invalid staged ${options.kind} name.`, 400);
-    }
-    const inputPath = await resolveAllowedGalleryPath(join(options.inputRoot, filename), [options.inputRoot]);
-    const inputStat = inputPath ? await stat(inputPath).catch(() => null) : null;
-    if (inputStat?.isFile()) return { filename, destPath: inputPath!, copied: false };
+  // Keep the narrower input-root check separate from Gallery authorization.
+  const staged = check === 1 ? await resolveAllowedGalleryPath(join(inputRoot, filename), [inputRoot]) : null;
+  const reusable = staged ? await lstat(staged, { bigint: true }).catch(() => null) : null;
+  const source = typeof body?.sourcePath === 'string' ? body.sourcePath : '';
+  const trimmed = source.trim();
+  switch (policy(route, 2, kind, 0, +!!reusable?.isFile() | (+!!trimmed << 1))) {
+    case 1: return { filename, destPath: staged!, kind: stageKinds[kind], copied: false, expected: reusable! };
+    case 400: throw new StagingError('sourcePath required', 400);
+    case 409: throw new StagingError('The staged ' + requested + ' is unavailable. Choose or upload it again.', 409);
   }
 
-  const requestedSource = options.sourcePath.trim();
-  if (!requestedSource) {
-    throw new UmbraUiStagedMediaError(`The staged ${options.kind} is unavailable. Choose or upload it again.`, 409);
+  // The original image-only endpoint accepts leading spaces in a filename.
+  const path = image ? source : trimmed;
+  const resolved = await resolveAllowedGalleryPath(isAbsolute(path) ? path : join(rootDir, path), galleryRoots);
+  const info = resolved ? await lstat(resolved, { bigint: true }).catch(() => null) : null;
+  const decision = policy(route, 3, kind, resolved ? sourceKind(resolved) : 0, +!!resolved | (+!!info?.isFile() << 1));
+  switch (decision) {
+    case 403: throw new StagingError('Source ' + (image ? 'image' : 'media') + ' is outside available Gallery folders', 403);
+    case 409: throw new StagingError('The staged ' + requested + ' is unavailable and its source cannot be restored from Gallery. Choose or upload it again.', 409);
+    case 404: throw new StagingError(ensure ? 'The source ' + requested + ' is unavailable. Choose it again.'
+      : image ? 'Source file not found' : 'Source media file not found', 404);
+    case 400: throw new StagingError(image ? 'Select an image file'
+      : 'Unsupported ' + (requested || 'media') + ' file: ' + basename(resolved!), 400);
   }
-  const sourcePath = await resolveAllowedGalleryPath(
-    isAbsolute(requestedSource) ? requestedSource : join(options.rootDir, requestedSource),
-    options.galleryRoots,
-  );
-  if (!sourcePath) {
-    throw new UmbraUiStagedMediaError(`The staged ${options.kind} is unavailable and its source cannot be restored from Gallery. Choose or upload it again.`, 409);
-  }
-  const sourceStat = await stat(sourcePath).catch(() => null);
-  if (!sourceStat?.isFile() || !options.allowedExtensions.has(extname(sourcePath).toLowerCase())) {
-    throw new UmbraUiStagedMediaError(`The source ${options.kind} is unavailable. Choose it again.`, 404);
-  }
-  const copied = await copyMediaIntoComfyInput(sourcePath, options.inputRoot);
-  return { ...copied, copied: true };
+  if (!resolved || !info || !stageKinds[decision]) throw new Error('Invalid media staging decision.');
+  signal.throwIfAborted();
+  const copied = await copyMediaIntoComfyInput(resolved, inputRoot, info, signal);
+  return { ...copied, kind: stageKinds[decision], copied: true };
 }

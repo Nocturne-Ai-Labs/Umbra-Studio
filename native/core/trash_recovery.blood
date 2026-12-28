@@ -1,0 +1,223 @@
+namespace umbra
+
+// The host supplies only paths authorized for this workspace. "entry" is
+// the canonical parent plus the final name (never dereference a leaf link).
+// Never reconstruct a filesystem path from a virtual name in this planner.
+@derive(std.Json)
+priv struct RecoveryOption {
+    relativePath: str
+    physical: str
+    entry: str
+}
+
+@derive(std.Json)
+priv struct RecoveryInput {
+    path: str
+    source: str
+    options: Vec<RecoveryOption> = []
+    target: str = ""
+    stamp: str = ""
+    bytes: str = ""
+    kind: str = ""
+    success: bool = false
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct RecoveryRequest {
+    worker: bool = false
+    action: str
+    directory: str
+    items: Vec<RecoveryInput> = []
+    originals: Vec<RecoveryOption> = []
+}
+
+@derive(std.Json)
+priv struct RecoverySelection {
+    option: u64 = 0
+    leaf: str = ""
+    stamp: str = ""
+    kind: str = ""
+    bytes: str = ""
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct RecoveryResult { error: str = "", retain: bool = false }
+
+priv fn recovery_source(item: RecoveryInput, directory: str) -> bool {
+    if !item.path.starts_with("User/Trash/") || !file_task_target(item.source, std.path.host_flavor()) { return false }
+    let suffix = item.path["User/Trash/".len()..item.path.len()].clone()
+    for part in suffix.split("/") { if !trash_leaf(part) { return false } }
+    transfer_batch_key(item.source) == "${transfer_batch_key(directory)}${transfer_key(suffix)}/"
+}
+
+priv fn recovery_outside(path: str, directory: str) -> bool {
+    if !file_task_target(path, std.path.host_flavor()) { return false }
+    let target = transfer_batch_key(path)
+    let trash = transfer_batch_key(directory)
+    !target.starts_with(trash) && !trash.starts_with(target)
+}
+
+priv fn recovery_option(option: RecoveryOption, directory: str) -> bool {
+    !option.relativePath.is_empty() && option.relativePath != "User/Trash"
+        && !option.relativePath.starts_with("User/Trash/")
+        && recovery_outside(option.physical, directory) && recovery_outside(option.entry, directory)
+}
+
+priv fn recovery_select(mut names: TransferNames, mut reservations: RestorePlan, item: RecoveryInput, directory: str)
+    -> RecoverySelection needs { std.sys.Fs } {
+    let invalid = RecoverySelection { error: "Invalid restore target path" }
+    if !recovery_source(item, directory) || !file_task_safe(item.source) {
+        return RecoverySelection { error: "Invalid trash path" }
+    }
+    let choice = 0u64
+    while choice < item.options.len() {
+        let option = item.options[choice]
+        if recovery_option(option, directory) && file_task_safe(option.entry) { break }
+        choice += 1
+    }
+    if choice == item.options.len() { return invalid }
+    let source = match try std.sys.Fs.lstat(item.source) {
+        .Ok(info) => move info,
+        .Err(error) => return RecoverySelection { error: if error.kind is .NotFound {
+            "Trash item does not exist"
+        } else { error.kind.message() } },
+    }
+    let kind = transfer_batch_stamp(source).kind
+    if kind.is_empty() { return RecoverySelection { error: "Unsupported Trash item" } }
+    let target = item.options[choice].entry
+    let parent = std.path.parent_in(std.path.host_flavor(), target) ?? { return invalid }
+    let name = std.path.file_name_in(std.path.host_flavor(), target) ?? { return invalid }
+    match try restore_reserve(mut names, mut reservations, parent, name) {
+        .Ok(leaf) => RecoverySelection {
+            option: choice, leaf: move leaf, stamp: recycle_stamp(source), bytes: "${source.len}", kind: move kind
+        },
+        .Err(error) => RecoverySelection { error: error.kind.message() },
+    }
+}
+
+// Reserve names in request order, independently of the order in which the
+// asynchronous permission checks finished. Reject overlapping moves before
+// any parent directory can be created, including in the workerless path.
+priv fn recovery_plan(req: RecoveryRequest) -> str needs { std.sys.Fs } {
+    let names = TransferNames { used: Set.new(), next: Map.new() }
+    let reservations = RestorePlan {}
+    let rows = Vec.new<RecoverySelection>()
+    let sources = Vec.new<TransferBatchKey>()
+    let targets = Vec.new<TransferBatchKey>()
+    let rejected = Set.new<u64>()
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        let row = recovery_select(mut names, mut reservations, item, req.directory)
+        if row.error.is_empty() {
+            let option = item.options[row.option]
+            let parent = std.path.parent_in(std.path.host_flavor(), option.entry) ?? ""
+            let target = std.path.join_in(std.path.host_flavor(), parent, row.leaf)
+            sources.push(TransferBatchKey { index: i, path: transfer_batch_key(item.source) })
+            targets.push(TransferBatchKey { index: i, path: transfer_batch_key(target) })
+        }
+        rows.push(move row)
+    }
+    if sources.len() > 1 {
+        transfer_batch_overlaps(mut sources, mut rejected, true)
+        transfer_batch_overlaps(mut targets, mut rejected, true)
+    }
+    for i in 0..rows.len() {
+        if rejected.contains(i) { rows[i].error = "Overlapping restore paths. Restore these items separately." }
+    }
+    std.json.encode(rows)
+}
+
+priv fn recovery_check(item: RecoveryInput, directory: str, settle: bool) -> RecoveryResult needs { std.sys.Fs } {
+    let invalid = RecoveryResult { error: "Invalid restore target path" }
+    let stale = RecoveryResult { error: "Trash item changed during restore. Refresh before retrying." }
+    let uncertain = RecoveryResult { error: "Restore was not confirmed. Refresh Trash before retrying." }
+    if !item.error.is_empty() { return RecoveryResult { error: item.error.clone() } }
+    if !recovery_source(item, directory) || item.stamp.is_empty() || !file_task_safe(item.source) { return stale }
+    if !recovery_outside(item.target, directory) || !file_task_safe(item.target) { return invalid }
+    if !settle {
+        let info = std.sys.Fs.lstat(item.source) ?? { return stale }
+        if recycle_stamp(info) != item.stamp { return stale }
+        return RecoveryResult { error: transfer_batch_invalid_target(item.target) }
+    }
+    if !item.success { return uncertain }
+    // A valid receipt alone is insufficient when an interrupted worker left
+    // the source intact or never published its target.
+    let published = std.sys.Fs.lstat(item.target) ?? { return uncertain }
+    if transfer_batch_stamp(published).kind != item.kind
+        || (item.kind == "file" && "${published.len}" != item.bytes) { return uncertain }
+    match try std.sys.Fs.lstat(item.source) {
+        .Err(error) => if error.kind is .NotFound { RecoveryResult {} } else { uncertain },
+        .Ok(info) => {
+            // Creating a hard link can change ctime even if unlink failed.
+            // Compare the entry identity, independent of mutable timestamps.
+            let tag = if info.kind == .Dir { "d" } else if info.kind == .File { "f" } else { "l" }
+            if item.stamp.starts_with("$tag/${info.dev}/${info.inode_hi}/${info.inode}/") { return uncertain }
+            // A new owner appeared after publication. Report the completed
+            // restore while preserving the manifest for reconciliation.
+            RecoveryResult { retain: true }
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct RecoveryDispatch {
+    errors: Vec<str> = []
+    ready: Vec<u64> = []
+    moves: Vec<TransferBatchItem> = []
+    restoreExact: bool = false
+}
+
+// Only verified candidates can contribute a worker receipt or influence
+// exact-directory transfer mode. Local moves use the same ordered indices.
+priv fn recovery_dispatch(req: RecoveryRequest) -> str needs { std.sys.Fs } {
+    let plan = RecoveryDispatch {}
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        let row = recovery_check(item, req.directory, false)
+        plan.errors.push(row.error.clone())
+        if !row.error.is_empty() { continue }
+        plan.ready.push(i)
+        if req.worker {
+            if item.kind != "file" { plan.restoreExact = true }
+            plan.moves.push(TransferBatchItem {
+                sourcePath: item.path.clone(), sourceFullPath: item.source.clone(),
+                sourceStamp: item.stamp.clone(), targetFullPath: item.target.clone()
+            })
+        }
+    }
+    std.json.encode(plan)
+}
+
+priv fn trash_recovery_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<RecoveryRequest>(input) ?? { return failure("request", "Invalid Trash recovery request.") }
+    if !file_task_target(req.directory, std.path.host_flavor()) { return failure("request", "Invalid Trash directory.") }
+    // Avoid probing a nonexistent recovery tree for every ordinary restore.
+    // This first pass grants no permissions. Selection checks paths again.
+    if req.action == "fallback" {
+        let indices = Vec.new<u64>()
+        for i in 0..req.originals.len() {
+            if !recovery_option(req.originals[i], req.directory) { indices.push(i) }
+        }
+        return std.json.encode(indices)
+    }
+    if req.action == "dispatch" { return recovery_dispatch(req) }
+    if req.action == "plan" { return recovery_plan(req) }
+    if req.action != "verify" && req.action != "settle" { return failure("request", "Unknown Trash recovery action.") }
+    let rows = Vec.new<RecoveryResult>()
+    for item in req.items { rows.push(recovery_check(item, req.directory, req.action == "settle")) }
+    std.json.encode(rows)
+}
+
+test "Trash recovery distinguishes aliases and path component boundaries" {
+    let root = if std.os.windows() { "D:/User/Trash" } else { "/User/Trash" }
+    let item = RecoveryInput { source: "$root/album/a", path: "User/Trash/album/a" }
+    assert recovery_source(item, root)
+    item.path = "User/Trash/album/b"
+    assert !recovery_source(item, root)
+    item.path = "User/Trash/album/../a"
+    assert !recovery_source(item, root)
+    assert !recovery_outside("$root/album", root)
+    assert recovery_outside("${root}2/album", root)
+}

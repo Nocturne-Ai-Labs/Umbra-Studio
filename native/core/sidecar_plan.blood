@@ -1,0 +1,165 @@
+namespace umbra
+
+// Pure joins over authorized observations. Return ordinals into the host's
+// inventory, never paths derived from untrusted snapshot fields.
+@derive(std.Json)
+priv struct SidecarVersion { name: str, hashes: Vec<str> }
+
+@derive(std.Json)
+priv struct SidecarSnapshot {
+    name: str
+    primary: Vec<str>
+    versions: Vec<SidecarVersion>
+    byHash: bool
+    verified: str
+}
+
+@derive(std.Json)
+priv struct SidecarModel { disk: str, metadata: std.json.Value }
+
+@derive(std.Json)
+priv struct SidecarInput {
+    operation: str
+    owners: Vec<str> = []
+    snapshots: Vec<SidecarSnapshot> = []
+    models: Vec<SidecarModel> = []
+}
+
+@derive(std.Json)
+priv struct SidecarMatch { snapshot: Option<u64>, hashes: Vec<str> }
+
+priv fn sidecar_unique(owners: Vec<str>) -> Vec<u64> {
+    // An unreadable duplicate still reserves the owner's name.
+    let seen = Set.new<str>()
+    let duplicates = Set.new<str>()
+    for owner in owners {
+        if seen.contains(owner) { duplicates.insert(owner.clone()) }
+        else { seen.insert(owner.clone()) }
+    }
+    let eligible: Vec<u64> = []
+    for i in 0..owners.len() {
+        if !owners[i].is_empty() && !duplicates.contains(owners[i]) { eligible.push(i) }
+    }
+    move eligible
+}
+
+priv fn sidecar_hash(raw: str) -> str {
+    let value = std.text.ascii_lower_str(std.text.trim(raw))
+    if value.len() < 8 || value.len() > 128 { return "" }
+    for c in value.chars() {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 122) { return "" }
+    }
+    move value
+}
+
+priv fn sidecar_hashes(values: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let result: Vec<str> = []
+    for raw in values {
+        let value = sidecar_hash(raw)
+        if value.is_empty() || seen.contains(value) { continue }
+        seen.insert(value.clone())
+        result.push(move value)
+    }
+    move result
+}
+
+priv fn sidecar_model_hashes(model: SidecarModel) -> Vec<str> {
+    // The training base (ss_sd_model_hash) is not the model's identity.
+    let values: Vec<str> = [model.disk.clone()]
+    for key in ["pysssss.sha256", "easyuse.sha256", "sha256", "sshs_model_hash", "modelspec.hash_sha256", "model_hash"] {
+        values.push(model_label(model.metadata, key))
+    }
+    sidecar_hashes(values)
+}
+
+priv fn sidecar_candidates(row: SidecarSnapshot) -> Vec<str> {
+    let named: Vec<str> = []
+    let found = false
+    let verified = sidecar_hash(row.verified)
+    let listed = false
+    for file in row.versions {
+        if file.name == row.name {
+            if found { return [] }
+            found = true
+            named = sidecar_hashes(file.hashes)
+        }
+        if row.byHash && !verified.is_empty() && !listed {
+            for hash in file.hashes {
+                if sidecar_hash(hash) == verified { listed = true; break }
+            }
+        }
+    }
+    // A recovery by hash can point at a later version file while the
+    // primary record describes the first file.
+    if row.byHash {
+        if listed { return [move verified] }
+        return []
+    }
+    let primary = sidecar_hashes(row.primary)
+    if primary.is_empty() { return move named }
+    if named.is_empty() { return move primary }
+    let allowed = Set.new<str>()
+    for hash in named { allowed.insert(hash.clone()) }
+    let intersection: Vec<str> = []
+    for hash in primary {
+        if allowed.contains(hash) { intersection.push(hash.clone()) }
+    }
+    move intersection
+}
+
+@derive(Copy)
+priv struct SidecarBucket { count: u64, sum: u64 }
+
+// Each hash needs just the remaining count and sum of ordinals: at count
+// one the sum is its sole candidate. Consuming a snapshot updates all of
+// its aliases without repeatedly scanning large ambiguous buckets.
+priv fn sidecar_match(req: SidecarInput) -> Vec<SidecarMatch> {
+    let index = Map.new<str, SidecarBucket>()
+    let aliases: Vec<Vec<str>> = []
+    for i in 0..req.snapshots.len() {
+        let hashes = sidecar_candidates(req.snapshots[i])
+        for hash in hashes {
+            let entry = index.get(hash) ?? SidecarBucket { count: 0, sum: 0 }
+            index.insert(hash.clone(), SidecarBucket { count: entry.count + 1, sum: entry.sum + i })
+        }
+        aliases.push(move hashes)
+    }
+    let matches: Vec<SidecarMatch> = []
+    for model in req.models {
+        let hashes = sidecar_model_hashes(model)
+        let choice: Option<u64> = .None
+        for hash in hashes {
+            let entry = index.get(hash) ?? { continue }
+            if entry.count == 0 { continue }
+            if entry.count != 1 || (choice ?? entry.sum) != entry.sum {
+                choice = .None
+                break
+            }
+            choice = .Some(entry.sum)
+        }
+        if choice is .Some(ordinal) {
+            for hash in aliases[ordinal] {
+                let entry = index.get(hash) ?? { continue }
+                index.insert(hash.clone(), SidecarBucket { count: entry.count - 1, sum: entry.sum - ordinal })
+            }
+        }
+        matches.push(SidecarMatch { snapshot: choice, hashes: move hashes })
+    }
+    move matches
+}
+
+priv fn sidecar_plan_command(input: str) -> str {
+    let req = std.json.decode<SidecarInput>(input) ?? { return failure("request", "Invalid model sidecar request.") }
+    if req.operation == "owners" { return std.json.encode(sidecar_unique(req.owners)) }
+    if req.operation == "match" { return std.json.encode(sidecar_match(req)) }
+    failure("request", "Unknown model sidecar operation.")
+}
+
+test "model sidecars reject duplicate owners and malformed identifiers" {
+    let unique = sidecar_unique(["one", "two", "one", ""])
+    assert unique.len() == 1 && unique[0] == 1
+    assert sidecar_hash(" Abc12345 ") == "abc12345"
+    assert sidecar_hash("abc1234") == ""
+    assert sidecar_hash("abc_12345") == ""
+}

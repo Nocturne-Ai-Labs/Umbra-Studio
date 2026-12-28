@@ -1,0 +1,108 @@
+namespace umbra
+
+// Read PNG text by offset. A large IDAT costs a header read and no pixel
+// allocation. Keep both budgets because compressed text can expand sharply.
+priv const META_BYTES: u64 = 16777216
+
+priv fn metadata_keyword(key: str) -> bool {
+    key == "prompt" || key == "workflow" || key == "umbra_api_workflow"
+        || key == "umbra_power_prompter" || key == "umbra_inpaint" || key == "umbra_metadata"
+        || key == "parameters" || key == "cozyui" || key == "source_file"
+        || key == "positive_prompt" || key == "negative_prompt"
+}
+
+priv fn metadata_latin1(bytes: [u8]) -> str {
+    let text = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let _ = text.push_scalar(bytes[i].to_u32())
+    }
+    text.to_str() ?? ""
+}
+
+priv fn metadata_nul(bytes: [u8], start: u64) -> u64 {
+    let pos = start
+    while pos < bytes.len() && bytes[pos] != 0 { pos += 1 }
+    pos
+}
+
+priv fn png_payload(bytes: [u8], international: bool, key: str, mut remaining: u64, mut chunks: Map<str, str>) -> str {
+    if bytes.len() > remaining { return "PNG metadata exceeds the decoded read limit" }
+    remaining -= bytes.len()
+    let text = ""
+    if international {
+        let raw = std.text.from_utf8_slice(bytes) ?? { return "Invalid PNG metadata UTF-8" }
+        text = std.text.strip_prefix(raw, "\u{feff}") ?? move raw
+    } else if metadata_keyword(key) { text = metadata_latin1(bytes) }
+    if metadata_keyword(key) && !text.is_empty() { chunks.insert(key.clone(), move text) }
+    ""
+}
+
+priv fn png_text(kind: u32, bytes: [u8], mut remaining: u64, mut chunks: Map<str, str>) -> str {
+    let separator = metadata_nul(bytes, 0)
+    if separator < 1 || separator > 79 || separator >= bytes.len() { return "Invalid PNG metadata keyword" }
+    let key = metadata_latin1(bytes[0..separator])
+    let start = separator + 1
+    let international = kind == 0x69545874
+    let compressed = kind == 0x7a545874
+    if compressed {
+        if start >= bytes.len() || bytes[start] != 0 { return "Unsupported PNG metadata compression method" }
+        start += 1
+    } else if international {
+        if start + 2 > bytes.len() || bytes[start] > 1 || (bytes[start] == 1 && bytes[start + 1] != 0) {
+            return "Invalid PNG metadata compression header"
+        }
+        compressed = bytes[start] == 1
+        start += 2
+        for _ in 0..2 {
+            start = metadata_nul(bytes, start)
+            if start >= bytes.len() { return "PNG metadata header is truncated" }
+            start += 1
+        }
+    }
+    let encoded = bytes[start..bytes.len()]
+    if compressed {
+        let options = std.compress.deflate.Options { max_out: remaining }
+        let decoded = std.compress.deflate.inflate_zlib(encoded, options) ?? { return "Invalid or oversized PNG metadata compression stream" }
+        return png_payload(decoded, international, key, mut remaining, mut chunks)
+    }
+    png_payload(encoded, international, key, mut remaining, mut chunks)
+}
+
+priv fn png_scan(path: str, required: bool, mut chunks: Map<str, str>) -> str needs { std.sys.Fs } {
+    let io = "Unable to read PNG metadata"
+    let truncated = "PNG metadata is truncated"
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? { return io }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd) ?? { return io }
+    if stat.kind != .File { return io }
+    let header = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, 0, 8, mut header) ?? { return io }) != 8 { return truncated }
+    if std.bytes.load_u64_be(header, 0) != 0x89504e470d0a1a0a {
+        if required { return "Invalid PNG signature" }
+        return ""
+    }
+    let offset: u64 = 8
+    let wire = META_BYTES
+    let remaining = META_BYTES
+    for _ in 0..100000 {
+        if offset + 12 > stat.len { return truncated }
+        header.clear()
+        if (std.sys.Fs.read_at(fd, offset, 8, mut header) ?? { return io }) != 8 { return truncated }
+        let length = std.bytes.load_u32_be(header, 0).to_u64()
+        let kind = std.bytes.load_u32_be(header, 4)
+        offset += 8
+        if offset + length + 4 > stat.len { return truncated }
+        if kind == 0x49454e44 { return "" }
+        if kind == 0x74455874 || kind == 0x69545874 || kind == 0x7a545874 {
+            if length > wire { return "PNG metadata exceeds the read limit" }
+            wire -= length
+            let data = std.bytes.Bytes.new()
+            if (std.sys.Fs.read_at(fd, offset, length, mut data) ?? { return io }) != length { return truncated }
+            let issue = png_text(kind, data, mut remaining, mut chunks)
+            if !issue.is_empty() { return move issue }
+        }
+        offset += length + 4
+    }
+    "PNG is missing its IEND chunk or exceeds the chunk limit"
+}
+

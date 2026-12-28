@@ -1,0 +1,320 @@
+namespace umbra
+
+// Explicit declarations precede inferred loaders. The worker receives
+// input names, ordering facts and option handles. The host retains defaults,
+// option text, labels supplied by users and all graph values.
+@derive(std.Json)
+priv struct ResourceSpec {
+    input: str
+    kind: str
+    id: str = ""
+    labeled: bool = false
+    rank: Option<f64> = .None
+    options: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct ResourceNode { id: str, className: str, ports: Vec<str>, specs: Vec<ResourceSpec> }
+
+@derive(std.Json)
+priv struct ResourceItem {
+    node: u64
+    id: str = ""
+    group: u64 = 0
+    input: str = ""
+    kind: str
+    label: str = ""
+    spec: Option<u64> = .None
+    options: Vec<u64> = []
+}
+
+priv fn resource_kind(raw: str) -> str {
+    // The host applies ECMAScript casing. These aliases collapse only
+    // runs of whitespace and hyphens, not the underscores between them.
+    let key = ""
+    let separator = false
+    for c in raw.chars() {
+        if csv_space(c) || c == 45 {
+            if !separator { key.push("_") }
+            separator = true
+        } else {
+            if c != 95 && (c < 97 || c > 122) { return "" }
+            key.push_char(c)
+            separator = false
+        }
+        if key.len() > 16 { return "" }
+    }
+    if key == "ckpt" || key == "checkpoints" || key == "checkpoint" { return "checkpoint" }
+    if key == "diffuser" || key == "diffusers" { return "diffusers" }
+    if key == "diffusion_models" || key == "model_only" || key == "diffusion_model" { return "diffusion_model" }
+    if key == "unets" || key == "unet" { return "unet" }
+    if key == "vaes" || key == "vae" { return "vae" }
+    if key == "clip" || key == "text_encoders" || key == "encoder" || key == "text_encoder" { return "text_encoder" }
+    if key == "vision_encoder" || key == "clipvision" || key == "clip_vision" { return "clip_vision" }
+    if key == "control_net" || key == "controlnet" { return "controlnet" }
+    if key == "upscale" || key == "upscale_model" { return "upscale_model" }
+    if key == "model" { return "model" }
+    if key == "gguf" { return "gguf" }
+    ""
+}
+
+priv fn resource_builtin(i: u64, name: str) -> Vec<ResourceItem> {
+    if name == "CheckpointLoaderSimple" || name == "unCLIPCheckpointLoader" {
+        return [ResourceItem { node: i, input: "ckpt_name", kind: "checkpoint", label: "Checkpoint" }]
+    }
+    if name == "DiffusersLoader" {
+        return [ResourceItem { node: i, input: "model_path", kind: "diffusers", label: "Diffusers Model" }]
+    }
+    if name == "UNETLoader" || name == "DiffusionModelLoader" {
+        return [ResourceItem { node: i, input: "unet_name", kind: "diffusion_model", label: "Diffusion Model" }]
+    }
+    if name == "VAELoader" {
+        return [ResourceItem { node: i, input: "vae_name", kind: "vae", label: "VAE" }]
+    }
+    if name == "CLIPLoader" {
+        return [ResourceItem { node: i, input: "clip_name", kind: "text_encoder", label: "Text Encoder" }]
+    }
+    if name == "CLIPVisionLoader" {
+        return [ResourceItem { node: i, input: "clip_name", kind: "clip_vision", label: "Vision Encoder" }]
+    }
+    if name == "ControlNetLoader" || name == "DiffControlNetLoader" {
+        return [ResourceItem { node: i, input: "control_net_name", kind: "controlnet", label: "ControlNet" }]
+    }
+    if name == "UpscaleModelLoader" {
+        return [ResourceItem { node: i, input: "model_name", kind: "upscale_model", label: "Upscale Model" }]
+    }
+    let inputs: Vec<ResourceItem> = []
+    let count: u64 = 0
+    if name == "DualCLIPLoader" { count = 2 }
+    if name == "TripleCLIPLoader" { count = 3 }
+    if name == "QuadrupleCLIPLoader" { count = 4 }
+    for j in 0..count {
+        let n = j + 1
+        inputs.push(ResourceItem { node: i, input: "clip_name$n", kind: "text_encoder", label: "Text Encoder $n" })
+    }
+    move inputs
+}
+
+// Only ASCII can survive the selector alphabet. Kelvin sign and
+// capital dotted I are the two non-ASCII lower-case mappings which
+// produce ASCII. The latter also produces a combining dot.
+priv fn resource_slug(value: str) -> str {
+    let slug = ""
+    let pending = 0u64
+    let invalid = false
+    for ch in value.chars() {
+        let c = if ch == 8490 { std.text.Char(107) } else if ch == 304 { std.text.Char(105) }
+            else if ch >= 65 && ch <= 90 { std.text.Char(ch + 32) } else { ch }
+        let accepted = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 46 || c == 95
+        if !accepted {
+            // Collapse each disallowed run while preserving *literal*
+            // hyphens. A pending tail never causes a backwards scan.
+            if (!invalid || c == 45) && !slug.is_empty() && pending < 160 { pending += 1 }
+            invalid = c != 45
+            continue
+        }
+        while pending > 0 && slug.len() < 160 {
+            slug.push("-")
+            pending -= 1
+        }
+        if slug.len() >= 160 { break }
+        slug.push_char(c)
+        if slug.len() >= 160 { break }
+        invalid = ch == 304
+        if invalid { pending = 1 }
+    }
+    move slug
+}
+
+// Keep the established replacement order. A substitution can expose
+// the next alias, for example unet_name_name becomes Diffusion Model.
+priv fn resource_alias(mut value: str, key: str, replacement: str) {
+    let result = ""
+    let start = 0u64
+    let i = 0u64
+    while i + key.len() <= value.len() {
+        let matched = for j in 0..key.len() {
+            let c = value.byte(i + j)
+            if (if c >= 65 && c <= 90 { c + 32 } else { c }) != key.byte(j) { break false }
+        } else { true }
+        if !matched { i += 1; continue }
+        result.push(value[start..i])
+        result.push(replacement)
+        i += key.len()
+        start = i
+    }
+    if start != 0 {
+        result.push(value[start..value.len()])
+        value = move result
+    }
+}
+
+priv fn resource_title(input: str) -> str {
+    let value = input.clone()
+    if value.contains("_") {
+        resource_alias(mut value, "clip_name", "Text Encoder ")
+        resource_alias(mut value, "ckpt_name", "Checkpoint")
+        resource_alias(mut value, "unet_name", "Diffusion Model")
+        resource_alias(mut value, "vae_name", "VAE")
+        resource_alias(mut value, "control_net_name", "ControlNet")
+        resource_alias(mut value, "model_name", "Model")
+    }
+    let title = ""
+    let gap = false
+    let word = false
+    let units = 0u64
+    for c in value.chars() {
+        if c == 45 || c == 95 || csv_space(c) {
+            gap = !title.is_empty()
+            word = false
+            continue
+        }
+        if gap {
+            title.push(" ")
+            units += 1
+            gap = false
+        }
+        // JS word boundaries are ASCII, including when immediately
+        // adjacent to a non-ASCII letter. The host slices at an exact
+        // UTF-16 boundary, which can split the final scalar.
+        let lower = c >= 97 && c <= 122
+        title.push_char(if lower && !word { std.text.Char(c - 32) } else { c })
+        word = lower || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+        units += if c > 65535 { 2 } else { 1 }
+        if units >= 120 { break }
+    }
+    move title
+}
+
+// Shapes arrive in ECMAScript property order. Suffixes use this
+// original selection ordinal, never the later display position.
+priv struct ResourceSelection {
+    ids: Set<str> = Set.new()
+    ranks: Vec<f64> = []
+    items: Vec<ResourceItem> = []
+    ordered: bool = true
+}
+
+// Both dots are literal delimiters. They prevent any leading or trailing
+// hyphens of a node ID from being trimmed as if they bounded a whole ID.
+// Cache the bounded middle segment, even when many ports share a huge key.
+priv fn resource_fallback(mut stem: str, node: str, kind: str, input: str) -> str {
+    if stem.is_empty() { stem = resource_slug(".${node}.") }
+    let result = kind.clone()
+    result.push(stem[0..std.num.min(stem.len(), 160 - result.len())])
+    if result.len() < 160 {
+        let suffix = resource_slug(".${input}")
+        result.push(suffix[1..std.num.min(suffix.len(), 161 - result.len())])
+    }
+    move result
+}
+
+priv fn resource_append(mut selection: ResourceSelection, mut stem: str,
+    node: ResourceNode, move item: ResourceItem) {
+    let ordinal = selection.items.len()
+    let rank = ordinal.to_f64()
+    if item.spec is .Some(index) {
+        let declared = node.specs[index]
+        item.id = resource_slug(declared.id)
+        // Only inferred ports need a name on the return wire. A selected
+        // declaration already identifies its input by index in the host.
+        if item.id.is_empty() { item.id = resource_fallback(mut stem, node.id, item.kind, declared.input) }
+        if !declared.labeled { item.label = resource_title(declared.input) }
+        if declared.rank is .Some(position) { rank = std.f64.floor(position) }
+        let used: Set<u64> = Set.new()
+        for key in declared.options {
+            if key == 0 || used.contains(key) { continue }
+            used.insert(key)
+            item.options.push(key)
+            if item.options.len() == 500 { break }
+        }
+    } else { item.id = resource_fallback(mut stem, node.id, item.kind, item.input) }
+    if selection.ids.contains(item.id) { item.id.push("-${ordinal + 1}") }
+    selection.ids.insert(item.id.clone())
+    if ordinal != 0 && rank < selection.ranks[ordinal - 1] { selection.ordered = false }
+    selection.ranks.push(rank)
+    item.group = ordinal
+    selection.items.push(move item)
+}
+
+priv fn workflow_resource_items(nodes: Vec<ResourceNode>) -> Vec<ResourceItem> {
+    let selection = ResourceSelection {}
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let stem = ""
+        // Object.entries already makes node identities unique. Never
+        // conflate nested IDs and names that happen to contain colons.
+        let seen: Set<str> = Set.new()
+        for j in 0..node.specs.len() {
+            let spec = node.specs[j]
+            if spec.input.is_empty() || seen.contains(spec.input) { continue }
+            let kind = resource_kind(spec.kind)
+            if kind.is_empty() { continue }
+            seen.insert(spec.input.clone())
+            resource_append(mut selection, mut stem, node, ResourceItem {
+                node: i, kind: move kind, spec: .Some(j)
+            })
+        }
+        for inferred in resource_builtin(i, node.className) {
+            if seen.contains(inferred.input) { continue }
+            for port in node.ports {
+                if port != inferred.input { continue }
+                resource_append(mut selection, mut stem, node, inferred.clone())
+                break
+            }
+        }
+    }
+    // Keep the common already-ordered path linear. Equal-ranked nodes
+    // retain graph order until the host applies its numeric ICU collation.
+    let ranks = move selection.ranks
+    let items = move selection.items
+    if !selection.ordered {
+        items.sort_by { a, b =>
+            if ranks[a.group] < ranks[b.group] { .Less }
+            else if ranks[a.group] > ranks[b.group] { .Greater }
+            else { a.group.cmp(b.group) }
+        }
+    }
+    let group = 0u64
+    let last = 0.0
+    for i in 0..items.len() {
+        let rank = ranks[items[i].group]
+        if rank != last { group = i }
+        items[i].group = group
+        last = rank
+    }
+    move items
+}
+
+test "custom and inferred workflow ports" {
+    assert resource_kind("control_net") == "controlnet"
+    assert resource_kind("unknown").is_empty()
+    assert resource_builtin(3, "QuadrupleCLIPLoader").len() == 4
+}
+
+test "workflow resource labels and linear identifier trimming" {
+    assert resource_slug(" -----A--!? --B----") == "a-----b"
+    assert resource_slug("K.İx") == "k.i-x"
+    assert resource_slug("🧭- * --").is_empty()
+    assert resource_title("clip_NaMe2-vae_NAME") == "Text Encoder 2 VAE"
+    assert resource_title("unet_name_name") == "Diffusion Model"
+    assert resource_title("Äccent--2nd_test") == "ÄCcent 2nd Test"
+    assert resource_kind("diffusion--- models") == "diffusion_model"
+    assert resource_kind("diffusion_-models").is_empty()
+}
+
+test "workflow selectors are distinct across nested names before ranking" {
+    let rows = workflow_resource_items([
+        ResourceNode { id: "root", className: "Novel", ports: [], specs: [
+            ResourceSpec { input: "child:name", kind: "model", id: "id", rank: .Some(1.2), options: [0,2,1,2] }
+        ] },
+        ResourceNode { id: "root:child", className: "", ports: [], specs: [
+            ResourceSpec { input: "name", kind: "unet", id: "id", rank: .Some(-0.5) },
+            ResourceSpec { input: "name", kind: "checkpoint" },
+            ResourceSpec { input: "file", kind: "vae", rank: .Some(1.8) }
+        ] }
+    ])
+    assert rows.len() == 3 && rows[0].id == "id-2" && rows[1].id == "id"
+    assert rows[1].options.len() == 2 && rows[1].options[0] == 2 && rows[1].options[1] == 1
+    assert rows[0].group == 0 && rows[1].group == 1 && rows[2].group == 1
+}

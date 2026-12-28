@@ -217,7 +217,7 @@ import {
   cleanupQueueSnapshotWorker,
 } from '@/components/power-prompter/queue/queueSnapshotWorker';
 import type { QueueSnapshotWorkerPending } from '@/components/power-prompter/queue/queueSnapshotWorker';
-import { expandPowerPrompterQueueForResolutionSplit } from '@/components/power-prompter/queue/queueResolutionSplit';
+import { planPowerPrompterQueue } from '@/components/power-prompter/queue/queueResolutionSplit';
 import {
   buildActiveQueuePosition,
   buildQueueManagerStyleOptions,
@@ -10064,7 +10064,7 @@ export const PowerPrompter = ({ overlayMode = false, isActive = true, queueManag
         loras: [],
       });
     });
-    const resolutionQueue = expandPowerPrompterQueueForResolutionSplit({
+    const resolutionQueue = await planPowerPrompterQueue({
       prompts: built.prompts,
       promptEntries: built.promptEntries,
       promptSetIds: built.promptSetIds,
@@ -11985,7 +11985,7 @@ export const PowerPrompter = ({ overlayMode = false, isActive = true, queueManag
           loras: [],
         });
       });
-      const resolutionQueue = expandPowerPrompterQueueForResolutionSplit({
+      const resolutionQueue = await planPowerPrompterQueue({
         prompts,
         promptEntries,
         promptSetIds,
@@ -11994,6 +11994,7 @@ export const PowerPrompter = ({ overlayMode = false, isActive = true, queueManag
         promptSeedGroupIds,
         generationByPrompt,
       });
+      assertQueueSourceUnchanged();
       prompts = resolutionQueue.prompts;
       promptEntries = resolutionQueue.promptEntries;
       promptSetIds = resolutionQueue.promptSetIds;

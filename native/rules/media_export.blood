@@ -1,0 +1,54 @@
+namespace rules
+
+// Watermarks also accept WMV. GIF and FLV are probe-only for these routes.
+@export("mediaExportFormat")
+pub fn media_export_format(extension: [u16], watermark: u32) -> u32 {
+    if dataset_equals(extension, ".wmv") { return watermark }
+    if dataset_equals(extension, ".flv") || dataset_equals(extension, ".gif") { return 0 }
+    media_probe_field(extension, 0)
+}
+
+// 1 copy a concat list, 2 transcode that list, 3 watermark, 4 palette GIF.
+// Only fixed argument templates cross the ABI. The host splits these before
+// binding paths and numbers, so substituted characters can never add options.
+@export("mediaExportArgs")
+pub fn media_export_args(mode: u32, mut out: [u8]) -> u32 {
+    let at = terminal_part(mut out, 0, "-hide_banner -loglevel error -y ")
+    if mode == 1 || mode == 2 {
+        at = terminal_part(mut out, at, "-f concat -safe 0 -i @source ")
+        if mode == 1 { at = terminal_part(mut out, at, "-map 0 -c copy ") }
+        else { at = terminal_part(mut out, at, "-map 0:v:0 ") }
+    } else if mode == 3 {
+        at = terminal_part(mut out, at, "-i @source -i @mark -filter_complex [0:v]scale=w=@width:h=-2:flags=lanczos[scaled];")
+        at = terminal_part(mut out, at, "[1:v][scaled]scale2ref=w=min(@logo\\,ih*main_w/main_h):h=min(ih\\,@logo*main_h/main_w):flags=lanczos[watermark_scaled][video_base];")
+        at = terminal_part(mut out, at, "[watermark_scaled]setsar=1,format=rgba,colorchannelmixer=aa=@opacity[watermark];")
+        at = terminal_part(mut out, at, "[video_base][watermark]overlay=x=(main_w-overlay_w)*@x:y=(main_h-overlay_h)*@y:format=auto:eof_action=repeat:repeatlast=1[video] -map [video] ")
+    } else if mode == 4 {
+        at = terminal_part(mut out, at, "-i @source -filter_complex scale=@width:-2:flags=lanczos,split[gif_source][palette_source];")
+        at = terminal_part(mut out, at, "[palette_source]palettegen=stats_mode=diff[palette];[gif_source][palette]paletteuse=dither=sierra2_4a:diff_mode=rectangle -loop 0 ")
+    } else { return 0 }
+    if mode == 2 || mode == 3 {
+        at = terminal_part(mut out, at, "-map 0:a? -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k ")
+    }
+    if mode != 4 { at = terminal_part(mut out, at, "-movflags +faststart ") }
+    at = terminal_part(mut out, at, "@output")
+    if at > out.len() { 0 } else { at.to_u32() }
+}
+
+// Cancellation overrides even a successful close. Never launch a second
+// encoder for a failed spawn or a pipe error.
+@export("mediaExportExit")
+pub fn media_export_exit(mode: u32, aborted: u32, failed: u32, success: u32) -> i32 {
+    if aborted != 0 { return -2 }
+    if failed != 0 { return -1 }
+    if success != 0 { return 0 }
+    if mode == 1 { 2 } else { -1 }
+}
+
+test "A failed copy has one fallback unless aborted or the process failed" {
+    assert media_export_exit(1,0,0,0) == 2
+    assert media_export_exit(2,0,0,0) == -1
+    assert media_export_exit(1,1,0,1) == -2
+    assert media_export_exit(1,0,1,0) == -1
+    assert media_export_exit(4,0,0,1) == 0
+}

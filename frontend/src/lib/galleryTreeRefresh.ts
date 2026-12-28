@@ -29,17 +29,26 @@ export class GalleryTreeRefreshQueue {
     for (const path of paths) {
       const key = keyOf(path);
       const entry = this.entries.get(key);
-      this.entries.set(key, { due: entry?.due ?? 0, dirty: true, checked: entry?.checked ?? 0, retryAt: 0 });
+      if (entry) entry.dirty = true;
+      else this.entries.set(key, { due: 0, dirty: true, checked: 0, retryAt: 0 });
     }
   }
 
-  hasDirty(paths: string[]): boolean {
-    return paths.some(path => this.entries.get(keyOf(path))?.dirty);
+  hasDirty(paths: string[], now = Date.now()): boolean {
+    return paths.some(path => {
+      const entry = this.entries.get(keyOf(path));
+      return entry?.dirty && entry.retryAt <= now && entry.due !== Infinity;
+    });
   }
 
-  next(paths: string[], now: number, dirtyOnly = false): string | undefined {
+  retain(paths: string[]) {
     const visible = new Set(paths.map(keyOf));
     for (const key of this.entries.keys()) if (!visible.has(key)) this.entries.delete(key);
+  }
+
+  // Prioritize the oldest eligible branch. A newly dirtied branch cannot
+  // jump ahead of an overdue sibling or cancel its own retry deadline.
+  next(paths: string[], now: number): string | undefined {
     let selected: string | undefined;
     let earliest = Infinity;
     let selectedDirty = false;
@@ -47,7 +56,7 @@ export class GalleryTreeRefreshQueue {
       const entry = this.entries.get(keyOf(path));
       const due = Math.max(entry?.retryAt ?? 0, entry?.dirty ? entry.checked : entry?.due ?? 0);
       const dirty = entry?.dirty ?? false;
-      if ((!dirtyOnly || dirty) && due <= now && ((dirty && !selectedDirty) || (dirty === selectedDirty && due < earliest))) {
+      if (entry?.due !== Infinity && due <= now && (due < earliest || (due === earliest && dirty && !selectedDirty))) {
         selected = path;
         earliest = due;
         selectedDirty = dirty;
@@ -70,38 +79,33 @@ interface TreeRefreshWork {
 }
 
 export class GalleryTreeRefreshScheduler {
-  private foreground = new GalleryTreeRefreshQueue();
-  private background = new GalleryTreeRefreshQueue();
+  private queue = new GalleryTreeRefreshQueue();
   private preferBackground = false;
 
   invalidate(paths: string[]) {
-    this.foreground.invalidate(paths);
-    this.background.invalidate(paths);
+    this.queue.invalidate(paths);
   }
 
-  hasDirty(paths: string[], backgroundPaths: string[]): boolean {
-    return this.foreground.hasDirty(paths) || this.background.hasDirty(backgroundPaths);
+  hasDirty(paths: string[], backgroundPaths: string[], now = Date.now()): boolean {
+    return this.queue.hasDirty(paths, now) || this.queue.hasDirty(backgroundPaths, now);
   }
 
   next(paths: string[], backgroundPaths: string[], now: number): TreeRefreshWork | undefined {
     const foregroundKeys = new Set(paths.map(keyOf));
     const backgroundOnly = backgroundPaths.filter(path => !foregroundKeys.has(keyOf(path)));
-    // One request at a time, alternating when both lanes have due work.
-    for (const dirtyOnly of [true, false]) {
-      for (const background of [this.preferBackground, !this.preferBackground]) {
-        const queue = background ? this.background : this.foreground;
-        const path = queue.next(background ? backgroundOnly : paths, now, dirtyOnly);
-        if (path) {
-          this.preferBackground = !background;
-          return { path, background };
-        }
+    this.queue.retain([...paths, ...backgroundOnly]);
+    // A single retry deadline follows a folder between visible and saved lists.
+    for (const background of [this.preferBackground, !this.preferBackground]) {
+      const path = this.queue.next(background ? backgroundOnly : paths, now);
+      if (path) {
+        this.preferBackground = !background;
+        return { path, background };
       }
     }
   }
 
   complete(work: TreeRefreshWork, now: number, succeeded: boolean, refreshMs = BRANCH_REFRESH_MS) {
-    const queue = work.background ? this.background : this.foreground;
-    queue.complete(work.path, now, succeeded, work.background ? BACKGROUND_REFRESH_MS : refreshMs);
+    this.queue.complete(work.path, now, succeeded, work.background ? BACKGROUND_REFRESH_MS : refreshMs);
   }
 }
 

@@ -30,9 +30,19 @@ export function claimToolMaintenance(root: string, tool: string) {
   }
   const id = randomUUID();
   writeFileSync(path, JSON.stringify({ id, ownerPid: process.pid, startedAt: Date.now() }), { flag: 'wx' });
-  return () => {
-    try { if (JSON.parse(readFileSync(path, 'utf8')).id === id) unlinkSync(path); } catch { /* Never remove another owner's marker. */ }
+  // A later operation can hold a different lease under this very PID.
+  // Keep the identifier private while allowing the updater to revalidate
+  // the exact claim across asynchronous download and request writes.
+  const owns = () => {
+    try {
+      const record = JSON.parse(readFileSync(path, 'utf8'));
+      return record.id === id && record.ownerPid === process.pid;
+    } catch { return false; }
   };
+  const release = () => {
+    try { if (owns()) unlinkSync(path); } catch { /* A missing marker is already released. */ }
+  };
+  return Object.assign(release, { owns });
 }
 
 export function trackToolMaintenanceChild(root: string, tool: string, childPid: number) {

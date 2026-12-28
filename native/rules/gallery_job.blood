@@ -1,0 +1,97 @@
+namespace rules
+
+// Polls keep a record at the exact lifetime boundary, while its scheduled
+// cleanup may evict it there. A delayed callback must own the same lease.
+// -1 expires this key, 0 leaves it alone, positive delays rearm its timer.
+@export("galleryJobRetention")
+pub fn gallery_job_retention(timer: u32, owner: u32, running: u32, finished: f64, now: f64, ttl: f64) -> f64 {
+    if owner == 0 || running != 0 || finished == 0.0 || !std.f64.is_finite(finished) || !(ttl > 0.0) { return 0.0 }
+    let age = now-finished
+    if age > ttl || (timer != 0 && age == ttl) { return -1.0 }
+    if timer == 0 { return 0.0 }
+    // Wall time may move backwards. Never pass an overflowing timeout to
+    // the host (on some platforms that turns into a busy 1ms loop).
+    std.num.min(ttl, std.num.max(1.0, ttl-age))
+}
+
+@export("galleryJobPercent")
+pub fn gallery_job_percent(completed: f64, total: f64) -> f64 {
+    if !(total > 0.0) { return 0.0 }
+    let value = completed / total * 100.0
+    if value >= 100.0 { return 100.0 }
+    let base = std.f64.floor(value)
+    if value-base >= 0.5 { base + 1.0 } else { base }
+}
+
+// Worker snapshots are asynchronous. A replacement controller, a final
+// phase or even a newer same-phase observation supersedes the whole patch.
+// The terminal settlement, including accepted cancellations, is independent.
+@export("galleryProgressGate")
+pub fn gallery_progress_gate(closed: u32, owner: u32, running: u32, mutable_phase: u32,
+                             same_phase: u32, same_units: u32, same_stamp: u32) -> u32 {
+    if closed != 0 || owner == 0 || running == 0 || mutable_phase == 0 { return 0 }
+    if same_phase == 0 || same_units == 0 || same_stamp == 0 { return 0 }
+    1
+}
+
+test "gallery job retention checks lease identity, clock jumps and exact boundary" {
+    assert gallery_job_retention(1,0,0,10.0,100.0,20.0) == 0.0
+    assert gallery_job_retention(1,1,1,10.0,100.0,20.0) == 0.0
+    assert gallery_job_retention(1,1,0,10.0,5.0,20.0) == 20.0
+    assert gallery_job_retention(1,1,0,10.0,19.0,20.0) == 11.0
+    assert gallery_job_retention(0,1,0,10.0,30.0,20.0) == 0.0
+    assert gallery_job_retention(1,1,0,10.0,30.0,20.0) == -1.0
+    assert gallery_job_retention(0,1,0,10.0,31.0,20.0) == -1.0
+    assert gallery_job_percent(1.0,8.0) == 13.0
+    assert gallery_job_percent(9.0,8.0) == 100.0
+    assert gallery_job_percent(1.0,0.0) == 0.0
+    assert gallery_progress_gate(0,1,1,1,1,1,1) == 1
+    assert gallery_progress_gate(0,1,1,1,1,1,0) == 0
+    assert gallery_progress_gate(0,0,1,1,1,1,1) == 0
+}
+
+priv fn model_unit_count(n: f64) -> bool {
+    n >= 0.0 && n <= MAX_SAFE && std.f64.floor(n) == n
+}
+
+// A recursive transfer may do many units per selected item. Prefer the
+// fixed plan observed during progress, then the receipt for silent jobs.
+@export("modelTransferUnits")
+pub fn model_transfer_units(announced: f64, reported: f64, items: u32) -> f64 {
+    if announced > 0.0 && model_unit_count(announced) { return announced }
+    if reported > 0.0 && model_unit_count(reported) { return reported }
+    std.num.max(1.0, items.to_f64())
+}
+
+// Count requested paths only. Companions affect the overall settlement
+// but never increase the number of selected paths reported as failed.
+@export("modelTransferFailures")
+pub fn model_transfer_failures(running: u32, requested: u32, successful: u32) -> u32 {
+    if running != 0 || successful >= requested { return 0 }
+    requested - successful
+}
+
+// A worker announces a fixed transfer plan and reports cumulative units.
+// Reject obsolete progress without publishing its path or changing the total.
+@export("modelTransferProgress")
+pub fn model_transfer_progress(active: u32, total: f64, completed: f64, next_total: f64, next: f64) -> f64 {
+    if active == 0 || !model_unit_count(next_total) || !model_unit_count(next) { return -1.0 }
+    if next_total <= 0.0 || (total > 0.0 && total != next_total) || next < completed { return -1.0 }
+    std.num.min(next_total, next)
+}
+
+test "model transfer progress preserves the active worker plan" {
+    assert model_transfer_progress(1,0.0,0.0,7.0,0.0) == 0.0
+    assert model_transfer_progress(1,7.0,2.0,7.0,9.0) == 7.0
+    assert model_transfer_progress(0,7.0,2.0,7.0,3.0) == -1.0
+    assert model_transfer_progress(1,7.0,2.0,7.0,1.0) == -1.0
+    assert model_transfer_progress(1,7.0,2.0,8.0,4.0) == -1.0
+    assert model_transfer_progress(1,0.0,0.0,1.5,0.0) == -1.0
+    assert model_transfer_progress(1,7.0,2.0,7.0,2.5) == -1.0
+    assert model_transfer_units(7.0,99.0,2) == 7.0
+    assert model_transfer_units(0.0,9.0,2) == 9.0
+    assert model_transfer_units(0.0,-1.0,2) == 2.0
+    assert model_transfer_failures(1,2,0) == 0
+    assert model_transfer_failures(0,2,1) == 1
+    assert model_transfer_failures(0,2,3) == 0
+}

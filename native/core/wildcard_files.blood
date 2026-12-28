@@ -1,0 +1,195 @@
+namespace umbra
+
+// Text and optional .umbra.json travel together. Relative names come from
+// normalized API paths or an actual listing, never an arbitrary directory.
+@derive(std.Json)
+priv struct WildcardSeed { source: str, destination: str, migrate: bool, metadata: str }
+@derive(std.Json)
+priv struct WildcardFiles {
+    action: str
+    directory: str
+    bundled: str = ""
+    path: str = ""
+    file: str = ""
+    expected: str = ""
+    content: str = ""
+    metadata: str = ""
+    files: Vec<str> = []
+    @std.Json(raw) body: str = ""
+}
+@derive(std.Json)
+priv struct WildcardData { content: str, metadata: str, revision: str }
+
+priv fn wildcard_relative(value: str) -> bool {
+    if value.is_empty() || value.contains("\\") || value.contains(":") || value.contains("\0") { return false }
+    let segments = value.split("/")
+    if segments.len() > 9 { return false }
+    for part in segments {
+        if part.is_empty() || part == "." || part == ".." || part.ends_with(".") || part.ends_with(" ") { return false }
+    }
+    true
+}
+
+priv fn wildcard_inventory(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    if !std.sys.Fs.exists(root)? || !portable_directory_safe(root) { return move files }
+    let folders: Vec<str> = [""]
+    let pos = 0u64
+    while pos < folders.len() {
+        let prefix = folders[pos].clone()
+        pos += 1
+        let directory = std.path.join(root, prefix)
+        for entry in std.sys.Fs.list(directory)? {
+            let relative = std.path.join(prefix, entry.name)
+            if !wildcard_relative(relative) { continue }
+            if entry.kind == .Dir && relative.split("/").len() <= 8 {
+                folders.push(move relative)
+            } else if entry.kind == .File && std.text.ascii_lower_str(entry.name).ends_with(".txt") {
+                files.push(move relative)
+            }
+        }
+    }
+    move files
+}
+
+priv fn wildcard_install(directory: str, bundled: str, seeds: Vec<WildcardSeed>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid wildcard installation path.")
+    let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+    for job in seeds {
+        if !wildcard_relative(job.source) || !wildcard_relative(job.destination) || !wildcard_relative(job.metadata)
+            || !std.text.ascii_lower_str(job.source).ends_with(".txt") { return invalid }
+        if job.migrate && (job.source.contains("/") || !job.destination.contains("/")) { return invalid }
+        let source = if job.migrate { directory } else { bundled }
+        if source.is_empty() { return invalid }
+        let original = std.path.join(source, job.source)
+        let text = std.path.join(directory, "${job.destination}.txt")
+        let from_meta = std.path.join(source, "${job.metadata}.umbra.json")
+        let meta = std.path.join(directory, "${job.destination}.umbra.json")
+        if !portable_directory_safe(std.path.parent(original) ?? { return invalid })
+            || !portable_directory_safe(std.path.parent(from_meta) ?? { return invalid })
+            || !portable_directory(std.path.parent(text) ?? { return invalid })? { return invalid }
+        if (try std.sys.Fs.lstat(text)) is .Ok(_) { continue }
+        if (try std.sys.Fs.lstat(meta)) is .Ok(_) { continue }
+        if !portable_leaf(from_meta) { continue }
+        if !std.sys.Fs.exists(original)? || !portable_leaf(original) { continue }
+        let had_meta = std.sys.Fs.exists(from_meta)?
+        // Exclusive publication. Never replace an existing user sidecar.
+        let _written = std.sys.Fs.copy_file_with(original, text, options)?
+        if had_meta {
+            let _sidecar = std.sys.Fs.copy_file_with(from_meta, meta, options) ?? {
+                std.sys.Fs.remove(text) ?? ()
+                return failure("io", "Could not install wildcard metadata.")
+            }
+        }
+        if job.migrate {
+            // Never unlink a concurrently edited source on the strength of
+            // an earlier inventory. Leave both copies available for recovery.
+            if had_meta != std.sys.Fs.exists(from_meta)? ||
+                !wildcard_same(original, text)? || (had_meta && !wildcard_same(from_meta, meta)?) {
+                return failure("conflict", "Wildcard changed during migration. Both copies were retained.")
+            }
+            std.sys.Fs.remove(original)?
+            if had_meta { std.sys.Fs.remove(from_meta)? }
+        }
+    }
+    std.json.encode(wildcard_entries(directory)?)
+}
+
+priv fn wildcard_same(left: str, right: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = std.sys.Fs.read_regular_bounded_nofollow(left, 67108864)?
+    let b = std.sys.Fs.read_regular_bounded_nofollow(right, 67108864)?
+    std.enc.hex_32(std.hash.blake3(a)) == std.enc.hex_32(std.hash.blake3(b))
+}
+
+priv fn wildcard_files_run(req: WildcardFiles) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid wildcard file path.")
+    if req.directory.is_empty() || req.directory.contains("\0") || req.bundled.contains("\0") { return invalid }
+    if req.action == "prepare" && !std.sys.Fs.exists(req.directory)? &&
+        (req.bundled.is_empty() || !std.sys.Fs.exists(req.bundled)?) { return "[]" }
+    if !portable_directory(req.directory)? { return invalid }
+    let guard = std.path.join(req.directory, "wildcard-files")
+    if !portable_leaf(std.path.join(req.directory, ".wildcard-files.lock")) { return invalid }
+    let lock = std.sys.Fs.lock_path_within(guard, std.time.seconds(4)) ?? {
+        return failure("busy", "Wildcard files are busy. Please retry.")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if req.action == "prepare" { return wildcard_prepare(req.directory, req.bundled)? }
+    if req.action == "page" { return wildcard_page(req.directory, req.files)? }
+    if req.action == "put" {
+        if !json_valid_unicode(req.body) { return failure("request", "Invalid wildcard Unicode.") }
+        return wildcard_replace(req.directory, req.body, wildcard_entries(req.directory)?)?
+    }
+    if req.action == "erase" || req.action == "erase-name" {
+        return wildcard_erase(req, wildcard_entries(req.directory)?)?
+    }
+    wildcard_access(req)?
+}
+
+priv fn wildcard_access(req: WildcardFiles) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid wildcard file path.")
+    if !wildcard_relative(req.path) { return invalid }
+    let path = std.path.join(req.directory, req.path)
+    let parent = std.path.parent(path) ?? { return invalid }
+    let text = "${path}.txt"
+    let meta = "${path}.umbra.json"
+    if !portable_directory_safe(parent) { return invalid }
+    if !req.file.is_empty() {
+        if !wildcard_relative(req.file) || !std.text.ascii_lower_str(req.file).ends_with(".txt") { return invalid }
+        text = std.path.join(req.directory, req.file)
+        if !portable_directory_safe(std.path.parent(text) ?? { return invalid }) { return invalid }
+        let stem = text[0..text.len() - 4]
+        let sibling = "${stem}.umbra.json"
+        if std.sys.Fs.exists(sibling)? { meta = move sibling }
+    }
+    if !portable_leaf(text) || !portable_leaf(meta) { return invalid }
+    let had_text = std.sys.Fs.exists(text)?
+    let had_meta = std.sys.Fs.exists(meta)?
+    if !had_text && req.action == "read" { return "null" }
+    let before = if had_text { std.sys.Fs.read_regular_bounded_nofollow(text, 67108864)? } else { std.bytes.Bytes.new() }
+    let prior = if had_meta { std.sys.Fs.read_regular_bounded_nofollow(meta, 67108864)? } else { std.bytes.Bytes.new() }
+    let digest = if had_text { std.enc.hex_32(std.hash.blake3(before)) } else { "" }
+    let side = if had_meta { std.enc.hex_32(std.hash.blake3(prior)) } else { "" }
+    let revision = if !had_text && !had_meta { "" } else { "${digest}/${side}" }
+    let damaged = failure("damaged", "Cannot decode wildcard files. The originals were preserved.")
+    if req.action == "read" {
+        let content = before.to_str() ?? { return damaged }
+        let metadata = prior.to_str() ?? { return damaged }
+        return std.json.encode(WildcardData { content: move content, metadata: move metadata, revision: move revision })
+    }
+    if req.expected != revision {
+        return failure("conflict", "Wildcard files changed. Refresh the list and retry.")
+    }
+    if req.action == "delete" {
+        if had_text { std.sys.Fs.remove(text)? }
+        if had_meta {
+            std.sys.Fs.remove(meta) ?? {
+                if had_text { std.sys.Fs.write_durable(text, before, .Stable)? }
+                return failure("io", "Could not remove wildcard metadata.")
+            }
+        }
+        return "true"
+    }
+    if req.action != "save" || req.content.is_empty() || !portable_directory(parent)? { return invalid }
+    if !req.metadata.is_empty() && !json_one_document(req.metadata) { return failure("request", "Invalid wildcard metadata.") }
+    if had_meta && !json_one_document(prior) { return damaged }
+    std.sys.Fs.write_durable(text, req.content, .Stable)?
+    let success = if !req.metadata.is_empty() {
+        (try std.sys.Fs.write_durable(meta, req.metadata, .Stable)) is .Ok(_)
+    } else {
+        !std.sys.Fs.exists(meta)? || (try std.sys.Fs.remove(meta)) is .Ok(_)
+    }
+    if !success {
+        if had_text { std.sys.Fs.write_durable(text, before, .Stable)? } else { std.sys.Fs.remove(text)? }
+        return failure("io", "Could not save wildcard metadata.")
+    }
+    "true"
+}
+
+priv fn wildcard_files_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<WildcardFiles>(input) ?? { return failure("request", "Invalid wildcard request.") }
+    if std.os.windows() {
+        req.directory = req.directory.replace("\\", "/")
+        req.bundled = req.bundled.replace("\\", "/")
+    }
+    wildcard_files_run(req) ?? failure("io", "Could not access wildcard files.")
+}

@@ -1,0 +1,284 @@
+namespace rules
+
+// The URL parser and isIP on the host validate syntax. This module sees
+// only the hostname, never a full URL, query, API key or network handle.
+priv fn dataset_suffix(text: [u16], suffix: str) -> bool {
+    text.len() >= suffix.len() && update_matches(text,text.len() - suffix.len(),suffix)
+}
+
+priv fn dataset_equals(text: [u16], name: str) -> bool {
+    text.len() == name.len() && update_matches(text,0,name)
+}
+
+priv fn dataset_domain(host: [u16], name: str) -> bool {
+    dataset_suffix(host,name) && (host.len() == name.len() || host[host.len()-name.len()-1] == 46)
+}
+
+priv fn dataset_local_v4(a: u32, b: u32) -> bool {
+    a == 0 || a == 10 || a == 127 || (a == 100 && b >= 64 && b <= 127)
+        || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168) || (a == 198 && (b == 18 || b == 19)) || a >= 224
+}
+
+priv fn dataset_ip4(host: [u16]) -> bool {
+    let a: u32 = 0
+    let b: u32 = 0
+    let i = 0u64
+    while i < host.len() && host[i] != 46 {
+        if host[i] < 48 || host[i] > 57 || a > 255 { return true }
+        a = a * 10 + (host[i] - 48).to_u32()
+        i += 1
+    }
+    i += 1
+    while i < host.len() && host[i] != 46 {
+        if host[i] < 48 || host[i] > 57 || b > 255 { return true }
+        b = b * 10 + (host[i] - 48).to_u32()
+        i += 1
+    }
+    i >= host.len() || a > 255 || b > 255 || dataset_local_v4(a,b)
+}
+
+// The host canonicalizes valid IPv6 (including dotted tails) to hex groups.
+// Expand a compressed run by moving only the nonzero-width suffix.
+priv fn dataset_ip6(host: [u16]) -> bool {
+    let group: [u32; 8] = [0,0,0,0,0,0,0,0]
+    let i = 0u64
+    let used = 0u64
+    let skip = 9u64
+    while i < host.len() {
+        if host[i] == 58 {
+            if skip != 9 || i + 1 >= host.len() || host[i+1] != 58 { return true }
+            skip = used
+            i += 2
+            continue
+        }
+        let value = 0u32
+        let start = i
+        while i < host.len() && host[i] != 58 {
+            if i - start >= 4 { return true }
+            let c = update_fold(host[i]).to_u32()
+            if c >= 48 && c <= 57 { value = value * 16 + (c - 48) }
+            else if c >= 97 && c <= 102 { value = value * 16 + (c - 87) }
+            else { return true }
+            i += 1
+        }
+        if used >= 8 { return true }
+        group[used] = value
+        used += 1
+        if i < host.len() && (i+1 == host.len() || host[i+1] != 58) { i += 1 }
+    }
+    if skip < 9 {
+        if used >= 8 { return true }
+        let j = used
+        while j > skip {
+            j -= 1
+            group[j + (8-used)] = group[j]
+            group[j] = 0
+        }
+    } else if used != 8 { return true }
+    let first = group[0]
+    if (first & 65024) == 64512 || (first & 65472) == 65152 || (first & 65280) == 65280 { return true }
+    for k in 0..5 { if group[k] != 0 { return false } }
+    // This covers ::, ::1, IPv4-compatible and IPv4-mapped addresses.
+    (group[5] == 65535 || group[5] == 0) && dataset_local_v4(group[6] >> 8,group[6] & 255)
+}
+
+@export("importHost")
+pub fn dataset_host(host: [u16], family: u32, local: u32, invalid: u32) -> u32 {
+    if invalid != 0 { return 1 }
+    if host.is_empty() || (family != 0 && family != 4 && family != 6) { return 2 }
+    if local != 0 { return 0 }
+    let private = if family == 4 { dataset_ip4(host) }
+        else if family == 6 { dataset_ip6(host) }
+        else {
+            let n = host.len()
+            let name = if host[n-1] == 46 { host[0..n-1] } else { host }
+            dataset_domain(name,"localhost") || dataset_suffix(name,".local")
+        }
+    if private { 2 } else { 0 }
+}
+
+// Transport, import, multipart and original-media response modes.
+// Negative values are failures. Positive values identify codecs/redirects.
+@export("importHttp")
+pub fn dataset_http(value: [u16], mode: u32, status: u32, hop: u32) -> i32 {
+    if mode == 0 {
+        if status < 200 || status > 599 { return -1 }
+        if status == 204 || status == 205 || status == 304 { return 0 }
+        if dataset_equals(value,"gzip") { return 2 }
+        if dataset_equals(value,"deflate") { return 3 }
+        if dataset_equals(value,"br") { return 4 }
+        return 1
+    }
+    if mode == 2 { return if update_matches(value,0,"multipart/form-data;") { 0 } else { -2 } }
+    if status >= 300 && status < 400 { return if hop < 4 { 1 } else { -3 } }
+    if mode == 3 {
+        if status == 401 || status == 403 || status == 404 || status == 410 { return -4 }
+        if status != 200 { return -1 }
+        return 0
+    }
+    if status < 200 || status >= 300 { return -1 }
+    if !value.is_empty() && !update_matches(value,0,"image/") && !dataset_equals(value,"application/octet-stream") { return -2 }
+    0
+}
+
+// 0 wire/decoded chunk, 1 unencoded EOF, 2 encoded EOF, 3 base64 units,
+// 4 caller-budgeted multipart bytes. Reject before allocating large buffers.
+@export("importBytes")
+pub fn dataset_bytes(mode: u32, read: f64, declared: f64, limit: f64) -> u32 {
+    let max = if mode == 3 { 357913946.0 } else if mode == 4 { limit } else { std.num.min(limit,268435456.0) }
+    if read > max || !(max >= 0.0) { return 1 }
+    if mode == 1 || mode == 2 {
+        if read == 0.0 { return 2 }
+        if mode == 1 && declared != 0.0 && !std.f64.is_nan(declared) && read != declared { return 3 }
+    }
+    0
+}
+
+@export("importFormat")
+pub fn dataset_format(value: [u16], dimensions: u32, av1: u32) -> i32 {
+    if value.is_empty() || dimensions == 0 { return 0 }
+    if dataset_equals(value,"jpeg") { return 1 }
+    if dataset_equals(value,"png") { return 2 }
+    if dataset_equals(value,"webp") { return 3 }
+    if dataset_equals(value,"gif") { return 4 }
+    if dataset_equals(value,"bmp") { return 5 }
+    if dataset_equals(value,"heif") { return if av1 != 0 { 6 } else { -2 } }
+    -1
+}
+
+// Only the data URL header crosses the WASM boundary. The payload remains
+// in the host's optimized base64 decoder, never copied to linear memory.
+@export("importData")
+pub fn dataset_data(header: [u16], first: u32, last: u32) -> u32 {
+    if first != 0 && !update_matches(header,0,"data:image/") { return 0 }
+    if last != 0 && !dataset_suffix(header,";base64") { return 0 }
+    let start = if first != 0 { 11u64 } else { 0u64 }
+    let end = if last != 0 { header.len()-7 } else { header.len() }
+    if start >= end { return 0 }
+    for i in start..end {
+        if header[i] == 59 || header[i] == 44 { return 0 }
+    }
+    1
+}
+
+// Sources 0 Danbooru, 1 Gelbooru, 2 e621, 3 Rule34. Return the one-based
+// page or zero-based offset, and classify source-specific API failures.
+@export("booruProvider")
+pub fn dataset_provider(source: u32, status: u32, failed: u32, page: f64) -> f64 {
+    if status == 65535 { return if source == 1 || source == 3 { page - 1.0 } else { page } }
+    if source == 1 && status == 401 { return 2.0 }
+    if status < 200 || status >= 300 { return 1.0 }
+    if source == 1 && failed == 1 { return 3.0 }
+    if source == 3 && failed == 2 { return 4.0 }
+    if source == 3 && failed == 3 { return 5.0 }
+    0.0
+}
+
+// Raw upstream counts include posts whose media cannot be retrieved.
+@export("booruPage")
+pub fn dataset_page(flat: f64, post: f64, posts: f64, empty: u32, limit: f64) -> i32 {
+    let list = if flat >= 0.0 { 1 } else if post >= 0.0 { 2 } else if posts >= 0.0 { 3 }
+        else if empty != 0 { 4 } else { return 0 }
+    let count = if list == 1 { flat } else if list == 2 { post } else if list == 3 { posts } else { 0.0 }
+    list + (if count >= limit { 8 } else { 0 })
+}
+
+// Select fields in the host's raw post column order. A falsy score of zero
+// in an e621 score object must not fall through to the containing object.
+// Results are indices, never pointers to media URLs or tag strings.
+@export("booruPost")
+pub fn dataset_post(mut row: [u32], source: u32) -> u32 {
+    if row.len() != 27 || source > 3 { return 0 }
+    let dan = source == 0
+    let nested = source == 2
+    let rule = source == 3
+    let preview = if dan { 0u32 } else if nested { 5u32 } else { 3u32 }
+    let sample = preview + 1
+    let file = if nested { 7u32 } else { 2u32 }
+    let first = if row[preview.to_u64()] != 0 { preview } else if row[sample.to_u64()] != 0 { sample } else { file }
+    let full = if row[file.to_u64()] != 0 { file } else if row[sample.to_u64()] != 0 { sample } else { first }
+    let digest = if nested { 10u32 }
+        else if dan || (source == 1 && row[8] != 0) || (rule && row[9] == 0) { 8u32 } else { 9u32 }
+    let width = if dan && row[11] != 0 { 11u32 } else if nested && row[13] != 0 { 13u32 }
+        else if row[12] != 0 { 12u32 } else { 25u32 }
+    let height = if dan && row[14] != 0 { 14u32 } else if nested && row[16] != 0 { 16u32 }
+        else if row[15] != 0 { 15u32 } else { 25u32 }
+    row[0] = first
+    row[1] = full
+    row[2] = digest
+    row[3] = width
+    row[4] = height
+    row[5] = if nested && row[18] != 0 { 18 } else if row[17] != 0 { 17 } else { 25 }
+    row[6] = if rule && row[19] == 0 { 20 } else { 19 }
+    row[7] = if dan { 21 } else if nested { 22 } else { 26 }
+    row[8] = if dan { 23 } else { 24 }
+    row[9] = if nested { 1 } else { 0 }
+    1
+}
+
+// Overwrite consumed UTF-16 with alternating token boundaries. A final
+// start without an end means this chunk ends inside a token.
+@export("booruTags")
+pub fn dataset_tags(mut units: [u16], inside: u32) -> u32 {
+    if units.len() > 65535 { return 0 }
+    let active = inside != 0
+    let n = 0u64
+    for i in 0..units.len() {
+        if migration_trim(units[i]) == active {
+            units[n] = i.to_u16()
+            active = !active
+            n += 1
+        }
+    }
+    n.to_u32()
+}
+
+@export("booruExtension")
+pub fn dataset_extension(path: [u16]) -> u32 {
+    let i = path.len()
+    while i > 0 && path.len()-i <= 5 {
+        i -= 1
+        let c = update_fold(path[i])
+        let count = path.len()-i-1
+        if c == 46 && count >= 2 { return count.to_u32() }
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 122) { return 0 }
+    }
+    0
+}
+
+// Mode 0 identifies allowed hosts and Gelbooru's referer policy. Mode 1
+// validates a single filename, mode 2 a checksum, mode 3 an original MIME.
+@export("booruMedia")
+pub fn dataset_media(value: [u16], mode: u32) -> u32 {
+    if mode == 0 {
+        if dataset_domain(value,"gelbooru.com") { return 2 }
+        if dataset_domain(value,"donmai.us") || dataset_domain(value,"rule34.xxx")
+            || dataset_domain(value,"e621.net") { return 1 }
+        return 0
+    }
+    if mode == 1 {
+        for c in value { if c == 0 || c == 47 || c == 58 || c == 92 { return 0 } }
+        if dataset_suffix(value,".mp4") || dataset_suffix(value,".webm") { return 2 }
+        if dataset_suffix(value,".jpg") || dataset_suffix(value,".jpeg") || dataset_suffix(value,".png")
+            || dataset_suffix(value,".webp") || dataset_suffix(value,".gif") || dataset_suffix(value,".bmp")
+            || dataset_suffix(value,".avif") { return 1 }
+        return 0
+    }
+    if mode == 2 {
+        if value.len() != 32 { return 0 }
+        for item in value {
+            let c = update_fold(item)
+            if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return 0 }
+        }
+        return 1
+    }
+    if mode == 3 {
+        for i in 0..value.len() {
+            if update_matches(value,i,"text/") || update_matches(value,i,"json") || update_matches(value,i,"html") { return 0 }
+        }
+        return 1
+    }
+    0
+}
+

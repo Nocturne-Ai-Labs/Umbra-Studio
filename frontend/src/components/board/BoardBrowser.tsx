@@ -15,7 +15,7 @@ import { logDiagnostic } from '@/lib/diagnostics';
 
 type Tab = 'search' | 'corpus' | 'wildcards' | 'generator' | 'downloads' | 'datasets' | 'aitoolkit' | 'merge';
 
-export function BoardBrowser() {
+export function BoardBrowser({ isActive: workspaceActive }: { isActive: boolean }) {
   const [activeTab, setActiveTab] = useState<Tab>(() => {
     try {
       const requestedTab = window.sessionStorage.getItem('umbra:data-forge-tab');
@@ -148,7 +148,7 @@ export function BoardBrowser() {
               pointerEvents: activeTab === 'aitoolkit' ? 'auto' : 'none',
             }}
           >
-            <TrainingWorkspace isActive={activeTab === 'aitoolkit'} />
+            <TrainingWorkspace isActive={workspaceActive && activeTab === 'aitoolkit'} />
           </div>
         )}
       </div>

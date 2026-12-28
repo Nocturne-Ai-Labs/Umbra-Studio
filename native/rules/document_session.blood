@@ -1,0 +1,125 @@
+namespace rules
+
+// A malformed document may have only a byte count. Keep that fallback
+// distinct from successfully normalized cards, including blank cards.
+@export("documentOverwrite")
+pub fn document_overwrite(cards: f64, content: f64, bytes: f64, next_cards: f64, next_content: f64, next_bytes: f64) -> u32 {
+    if cards < 10.0 && content < 8.0 && bytes < 10000.0 { return 0 }
+    if next_cards > 8.0 { return 0 }
+    let smaller = next_bytes < 25000.0 && (next_bytes <= 4096.0 || next_bytes <= std.f64.floor(bytes * 0.25))
+    if cards <= 0.0 { return if smaller { 1 } else { 0 } }
+    if next_cards > 1.0 && next_cards > std.f64.floor(cards * 0.25) { return 0 }
+    if smaller || (next_content <= 5.0 && (next_content <= 1.0 || next_content <= std.f64.floor(content * 0.25))) { return 1 }
+    0
+}
+
+test "A corrupt card is protected by size" {
+    assert document_overwrite(0.0,0.0,10000.0,8.0,0.0,4096.0) == 1
+    assert document_overwrite(0.0,0.0,10000.0,8.0,0.0,4097.0) == 0
+    assert document_overwrite(16.0,8.0,9000.0,4.0,2.0,5000.0) == 1
+    assert document_overwrite(16.0,8.0,9000.0,5.0,1.0,1000.0) == 0
+}
+
+priv fn document_integer(n: f64) -> bool {
+    std.f64.is_finite(n) && n >= -9007199254740991.0 && n <= 9007199254740991.0 && std.f64.floor(n) == n
+}
+
+// 1 file, 2 revision, 3 reuse, 4 switch, 5 editor revision, 6 storage.
+// 0 conflict, 1 owned, 2 detached editor without a claimed session.
+@export("documentSessionOwner")
+pub fn document_session_owner(stage: u32, same: u32, open: u32, dirty: u32,
+                              revision: f64, expected: f64, detached: u32) -> u32 {
+    if stage == 1 || stage == 6 { return same }
+    let active = open != 0 && same != 0
+    if stage == 3 { return if active { 1 } else { 0 } }
+    if stage == 4 { return if dirty != 0 && same == 0 { 0 } else { 1 } }
+    if stage == 5 && !active { return if detached != 0 { 2 } else { 0 } }
+    if stage != 2 && stage != 5 { return 0 }
+    if document_integer(expected) && expected == revision { 1 } else { 0 }
+}
+
+// 1 reuse draft, 2 compare canonical data, 3 restore a saved document,
+// 4 restore a dirty document, 5 restore a persisted selection, 0 stop.
+@export("documentSessionRecovery")
+pub fn document_session_recovery(stage: u32, dirty: u32, file: u32, present: u32,
+                                 same: u32, draft: u32, saved: u32) -> u32 {
+    if stage == 4 { return if file != 0 && present != 0 { 5 } else { 0 } }
+    if dirty == 0 || file == 0 { return 0 }
+    if stage == 1 { return if present != 0 && same != 0 { 1 } else { 0 } }
+    if stage == 2 { return if saved != 0 { 2 } else { 0 } }
+    if stage == 3 && present != 0 && same != 0 {
+        if saved != 0 { return 3 }
+        if draft != 0 { return 4 }
+    }
+    0
+}
+
+// Opening must never attach a pre-edit document to a post-edit token.
+// A successful repair changes the token itself. Read that result once
+// more and demand a stable identity on the second read.
+@export("documentSessionOpen")
+pub fn document_session_open(stage: u32, active: u32, dirty: u32,
+                             present: u32, same: u32, healed: u32) -> u32 {
+    if stage == 1 { return if active != 0 && dirty != 0 { 1 } else { 2 } }
+    if present == 0 { return 0 }
+    if stage == 2 { return if active != 0 && same != 0 { 1 } else { 2 } }
+    if stage == 3 {
+        if same != 0 { return 3 }
+        if healed != 0 { return 4 }
+    }
+    0
+}
+
+// 1 draft, 2 save, 3 stale dirty, 4 stale clean, 5 no base,
+// 6 invalid intent, 7 detached, 8 new card, 9 duplicate.
+@export("documentSessionWrite")
+pub fn document_session_write(intent: [u8], stage: u32, save: u32, force: u32,
+                              dirty: u32, present: u32, same: u32, active: u32) -> u32 {
+    let create = token(intent, "create-card")
+    if stage == 2 {
+        if create && present != 0 { return 9 }
+        if active == 0 { return if create { 8 } else { 7 } }
+        return 2
+    }
+    if stage == 3 {
+        if create && active == 0 { return if present != 0 { 9 } else { 8 } }
+        if active != 0 && force != 0 { return 2 }
+        if same == 0 || present == 0 { return if dirty != 0 { 3 } else { 4 } }
+        return 2
+    }
+    if stage != 1 { return 6 }
+    if same == 0 && (save == 0 || force == 0) { return if dirty != 0 { 3 } else { 4 } }
+    if save == 0 { return if present == 0 { 5 } else { 1 } }
+    if !(create || token(intent, "editor-save") || token(intent, "editor-autosave")
+        || token(intent, "sidebar-card-operation") || token(intent, "session-save")
+        || token(intent, "session-autosave")) { return 6 }
+    if force == 0 && present == 0 { return 4 }
+    2
+}
+
+// Inputs: revision, last saved time, update time, now. Outputs stay
+// exact across the full IEEE safe integer range, including values >2^32.
+// 1 edit, 2 save/open/recovered save, 3 clear, 4 restore draft, 5 preview.
+@export("documentSessionClock")
+pub fn document_session_clock(mut values: [f64], stage: u32) -> u32 {
+    if values.len() != 4 || stage == 0 || stage > 5 { return 0 }
+    if stage == 4 { return 2 }
+    let now = values[3]
+    if stage != 5 {
+        let next = values[0] + 1.0
+        values[0] = if next > now { next } else { now }
+        if !document_integer(values[0]) { return 0 }
+    }
+    if stage == 3 { values[1] = 0.0 }
+    if stage == 2 || stage == 5 { values[1] = now }
+    values[2] = now
+    if stage == 1 { 2 } else { 1 }
+}
+
+test "document recovery cannot cross revisions or follow a stale repaired file" {
+    assert document_session_owner(5, 0, 1, 0, 5.0, 5.0, 0) == 0
+    assert document_session_owner(5, 0, 1, 0, 5.0, 5.0, 1) == 2
+    assert document_session_recovery(3, 1, 1, 1, 0, 1, 0) == 0
+    assert document_session_open(3, 0, 0, 1, 0, 0) == 0
+    assert document_session_open(3, 0, 0, 1, 0, 1) == 4
+}

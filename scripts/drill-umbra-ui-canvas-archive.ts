@@ -49,7 +49,7 @@ async function main(): Promise<void> {
   }
 
   zip.file(manifest.assets[0].path, Uint8Array.of(0, 1, 2, 3));
-  const corrupted = new Blob([await zip.generateAsync({ type: 'uint8array' })], { type: 'application/zip' });
+  const corrupted = new Blob([await zip.generateAsync({ type: 'arraybuffer' })], { type: 'application/zip' });
   let corruptionRejected = false;
   try {
     await importUmbraCanvasWorkspaceArchive(corrupted);

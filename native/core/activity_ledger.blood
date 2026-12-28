@@ -1,0 +1,240 @@
+namespace umbra
+
+// A publisher owns one ledger. Disk restores return the original folder paths
+// for host canonicalization once. The host supplies browser-compatible Unicode
+// case folding on Windows. Receipt IDs never travel back through JavaScript.
+priv struct ActivityReceipt { id: str, at: f64 }
+priv struct ActivityLedger {
+    loaded: bool = false
+    keyed: bool = false
+    path: str = ""
+    epoch: str = ""
+    folders: Vec<MediaActivityFolder> = []
+    index: Map<str, u64> = Map.new()
+    seen: Vec<ActivityReceipt> = []
+}
+
+@derive(std.Json, Copy)
+priv struct ActivityRange { end: u64, at: f64 }
+
+@derive(std.Json)
+priv struct ActivityCommand {
+    ranges: Vec<ActivityRange> = []
+    op: str
+    state: str
+    epoch: str
+    now: f64
+    started: f64
+    keys: Vec<str> = []
+    files: Vec<str> = []
+    paths: Vec<str> = []
+    directories: Vec<str> = []
+    windows: bool = false
+}
+
+priv fn activity_recent(now: f64, stamp: f64) -> bool {
+    stamp <= now && now - stamp < 2000.0
+}
+
+priv fn activity_restore(mut ledger: ActivityLedger, req: ActivityCommand) needs { std.sys.Fs } {
+    ledger.loaded = true
+    ledger.path = req.state.clone()
+    ledger.epoch = req.epoch.clone()
+    if req.state.is_empty() { return }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(req.state, 67108864) ?? { return }
+    let doc = std.json.decode<std.json.Value>(raw.to_str() ?? { return }) ?? { return }
+    let .Some(version) = doc.get_view("version") else { return }
+    if version.as_f64() != .Some(1.0) { return }
+    let .Some(epoch) = doc.get_view("epoch") else { return }
+    let .Some(rows) = doc.get_view("folders") else { return }
+    let .List { items: folders } = rows else { return }
+    ledger.epoch = epoch.as_str() ?? { return }
+    for i in 0..folders.len() {
+        let row = folders.get(i)
+        let path = (row.get_view("path") ?? { continue }).as_str() ?? { continue }
+        let count = (row.get_view("count") ?? { continue }).as_f64() ?? { continue }
+        let stamp = (row.get_view("updatedAt") ?? { continue }).as_f64() ?? { continue }
+        if count < 1.0 || count > 9007199254740991.0 || count != std.f64.floor(count) || !std.f64.is_finite(stamp) { continue }
+        ledger.folders.push(MediaActivityFolder { path: move path, key: "", count: count.to_u64(), updatedAt: stamp })
+    }
+    let .Some(list) = doc.get_view("seen") else { return }
+    let .List { items } = list else { return }
+    let start = if items.len() > 20000 { items.len() - 20000 } else { 0u64 }
+    let ids: Map<str, u64> = Map.new()
+    for i in start..items.len() {
+        let item = items.get(i)
+        let stamp = req.started
+        let id = ""
+        if item is .List { items: parts } {
+            if parts.len() < 2 { continue }
+            id = parts.get(0).as_str() ?? { continue }
+            stamp = parts.get(1).as_f64() ?? { continue }
+        } else { id = item.as_str() ?? { continue } }
+        if id.len() != 64 || !archive_digits(id, true) || !activity_recent(req.now, stamp) { continue }
+        if (try ids.get(id)) is .Ok(at) {
+            ledger.seen[at].at = stamp
+        } else {
+            ids.insert(id.clone(), ledger.seen.len())
+            ledger.seen.push(ActivityReceipt { id: move id, at: stamp })
+        }
+    }
+}
+
+priv fn activity_add(mut ledger: ActivityLedger, key: str, path: str, count: u64, stamp: f64, restoring: bool) {
+    if (try ledger.index.get(key)) is .Ok(i) {
+        ledger.folders[i].count = std.num.min(9007199254740991u64, ledger.folders[i].count + count)
+        if !restoring || stamp >= ledger.folders[i].updatedAt {
+            ledger.folders[i].updatedAt = stamp
+            ledger.folders[i].path = path.clone()
+        }
+    } else {
+        ledger.index.insert(key.clone(), ledger.folders.len())
+        ledger.folders.push(MediaActivityFolder { key: key.clone(), path: path.clone(), count: count, updatedAt: stamp })
+    }
+}
+
+// Keep the version-one disk format. A host clock adjustment or an unsorted
+// legacy cache can invalidate a receipt anywhere, even in the middle.
+priv fn activity_publish(mut ledger: ActivityLedger, req: ActivityCommand, start: u64, end: u64, now: f64) -> bool {
+    let live: Vec<ActivityReceipt> = []
+    let ids: Set<str> = Set.new()
+    for receipt in ledger.seen {
+        if activity_recent(now, receipt.at) {
+            ids.insert(receipt.id.clone())
+            live.push(receipt.clone())
+        }
+    }
+    let before = live.len()
+    for i in start..end {
+        let id = std.enc.hex_32(std.crypto.sha256(req.files[i]))
+        if !ids.insert(id.clone()) { continue }
+        live.push(ActivityReceipt { id: move id, at: now })
+        activity_add(mut ledger, req.directories[i], req.paths[i], 1, now, false)
+    }
+    let changed = live.len() > before
+    if live.len() > 20000 {
+        let kept: Vec<ActivityReceipt> = []
+        for i in (live.len() - 20000)..live.len() { kept.push(live[i].clone()) }
+        ledger.seen = move kept
+    } else { ledger.seen = move live }
+    changed
+}
+
+priv fn activity_persist(ledger: ActivityLedger) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ledger.path.is_empty() { return "{}" }
+    let invalid = failure("io", "Invalid activity cache location.")
+    let parent = std.path.parent_in(std.path.host_flavor(), ledger.path) ?? { return invalid }
+    if !portable_directory(parent)? || !portable_leaf(ledger.path) { return invalid }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":1,\"epoch\":")
+    out.push_str(std.json.encode(ledger.epoch))
+    out.push_str(",\"folders\":[")
+    for i in 0..ledger.folders.len() {
+        if i > 0 { out.push_str(",") }
+        let row = ledger.folders[i]
+        let path = std.json.encode(row.path)
+        let count = row.count
+        let stamp = std.json.encode(row.updatedAt)
+        out.push_str("{\"path\":$path,\"count\":$count,\"updatedAt\":$stamp}")
+    }
+    out.push_str("],\"seen\":[")
+    for i in 0..ledger.seen.len() {
+        if i > 0 { out.push_str(",") }
+        let id = ledger.seen[i].id
+        let stamp = std.json.encode(ledger.seen[i].at)
+        out.push_str("[\"$id\",$stamp]")
+    }
+    out.push_str("]}")
+    if out.len() > 67108864 { return failure("large", "Activity cache exceeds 64 MiB.") }
+    std.sys.Fs.write_durable(ledger.path, out.to_str() ?? { return invalid }, .Stable)?
+    "{}"
+}
+
+priv fn activity_command(input: str, mut ledger: ActivityLedger) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Invalid activity operation.")
+    let req = std.json.decode<ActivityCommand>(input) ?? { return invalid }
+    if req.op != "view" && req.op != "publish" && req.op != "drop" && req.op != "flush" { return invalid }
+    if req.files.len() != req.directories.len() || (req.files.len() > 0 && (req.op != "publish" || req.files.len() != req.paths.len())) { return invalid }
+    if !req.ranges.is_empty() {
+        let cursor = 0u64
+        for part in req.ranges {
+            if part.end <= cursor || part.end > req.files.len() { return invalid }
+            cursor = part.end
+        }
+        if cursor != req.files.len() || req.ranges[0].at != req.now { return invalid }
+    }
+    if !ledger.loaded {
+        if !req.state.is_empty() {
+            let parent = std.path.parent_in(std.path.host_flavor(), req.state) ?? { return invalid }
+            if !std.path.OsPath.from_str(req.state).is_absolute() || req.state.contains("\0")
+                || !portable_directory_safe(parent) || !portable_leaf(req.state) { return invalid }
+        }
+        activity_restore(mut ledger, req)
+    }
+    if req.state != ledger.path { return invalid }
+    if !ledger.keyed {
+        if req.keys.len() != ledger.folders.len() {
+            let paths: Vec<str> = []
+            for row in ledger.folders { paths.push(row.path.clone()) }
+            let encoded = std.json.encode(paths)
+            return "{\"resolve\":$encoded}"
+        }
+        let restored = std.mem.take(mut ledger.folders)
+        for i in 0..restored.len() {
+            let row = restored[i]
+            activity_add(mut ledger, req.keys[i], row.path, row.count, row.updatedAt, true)
+        }
+        ledger.keyed = true
+    }
+    if req.op == "view" {
+        let epoch = std.json.encode(ledger.epoch)
+        let rows = std.json.encode(ledger.folders)
+        return "{\"epoch\":$epoch,\"rows\":$rows}"
+    }
+    if req.op == "drop" {
+        let indices = media_activity_removed(req.paths, ledger.folders, req.windows)
+        if indices.is_empty() { return "{}" }
+        let remaining: Vec<MediaActivityFolder> = []
+        let index: Map<str, u64> = Map.new()
+        let at = 0u64
+        for i in 0..ledger.folders.len() {
+            if at < indices.len() && indices[at] == i {
+                at += 1
+                continue
+            }
+            index.insert(ledger.folders[i].key.clone(), remaining.len())
+            remaining.push(ledger.folders[i].clone())
+        }
+        ledger.folders = move remaining
+        ledger.index = move index
+    }
+    // Preserve per-publication timestamps and receipt expiry across a burst,
+    // including a clock rollback. Commit once before the next reader.
+    let changed = false
+    if req.ranges.is_empty() {
+        changed = activity_publish(mut ledger, req, 0, req.files.len(), req.now)
+    } else {
+        let cursor = 0u64
+        for part in req.ranges {
+            if activity_publish(mut ledger, req, cursor, part.end, part.at) { changed = true }
+            cursor = part.end
+        }
+    }
+    if req.op == "publish" && !changed { return "{}" }
+    activity_persist(ledger) ?? failure("io", "Could not save generated media notifications.")
+}
+
+priv fn serve_media_activity() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let ledger = ActivityLedger {}
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let reply = activity_command(line, mut ledger)
+        write_session_reply(reply)?
+    }
+}
+
+test "notification receipts expire at the boundary and reject future stamps" {
+    assert !activity_recent(2000.0, 0.0)
+    assert activity_recent(1999.0, 0.0)
+    assert !activity_recent(1999.0, 2000.0)
+}

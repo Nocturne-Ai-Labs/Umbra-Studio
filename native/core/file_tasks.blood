@@ -1,0 +1,278 @@
+namespace umbra
+
+// Only the authorized, absolute paths supplied by FsWorker are accepted.
+// Never rebuild a target from its client-facing path or a trash manifest.
+@derive(std.Json)
+priv struct FileTasks {
+    action: str
+    paths: Vec<str>
+    force: bool = false
+    stamp: str = ""
+    stamps: Vec<str> = []
+    platform: str = ""
+    attempt: u64 = 0
+    confirmations: u64 = 0
+    expected: TransferBatchStamp = TransferBatchStamp {}
+    folded: bool = false
+    replace: bool = false
+}
+
+priv fn file_task_target(path: str, flavor: std.path.PathFlavor) -> bool {
+    if path.is_empty() || path.contains("\0") || !std.path.is_abs_in(flavor, path)
+        || std.path.is_root_in(flavor, path) { return false }
+    let raw = if flavor == .Windows { path.replace("\\", "/") } else { path.clone() }
+    if raw.ends_with("/") || raw.ends_with("/.") || raw.ends_with("/..")
+        || raw.contains("/./") || raw.contains("/../") { return false }
+    if flavor == .Windows {
+        // Avoid device paths, alternate streams and Win32's trailing-dot
+        // normalization, including spellings which collapse to a drive root.
+        if raw.starts_with("//?/") || raw.starts_with("//./") { return false }
+        let start: u64 = if raw.len() > 2 && raw.byte(1) == 58 { 2 } else { 0 }
+        let tail = raw[start..raw.len()]
+        if tail.contains(":") || tail.contains("./") || tail.contains(" /")
+            || tail.ends_with(".") || tail.ends_with(" ") { return false }
+    }
+    true
+}
+
+priv fn file_task_safe(path: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if !file_task_target(path, flavor) { return false }
+    let parent = std.path.parent_in(flavor, path) ?? { return false }
+    portable_directory_safe(parent)
+}
+
+priv fn file_task_retryable(kind: std.sys.IoKind) -> bool {
+    // Access denied is permanent. Do not hold the mutation queue for the
+    // transient I/O retry budget when the user lacks permission.
+    if kind is .NotEmpty || kind is .TimedOut || kind is .WouldBlock { return true }
+    if kind is .Other { code } {
+        let name = std.os.Errno { code: code }.name()
+        return name == "EBUSY" || name == "EPERM" || name == "EIO" || name == "EMFILE"
+            || name == "ENFILE" || name == "EBADF" || name == "ESTALE" || name == "EAGAIN"
+    }
+    false
+}
+
+priv struct FileRemoval { index: u64, original: std.sys.Stat }
+
+// The SDK walks directories without following child links. Dispatch a
+// top-level link as a leaf too, including a dangling link in the trash.
+priv fn file_task_remove(path: str, info: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if info.kind == .Dir { std.sys.Fs.remove_tree(path)? }
+    else { std.sys.Fs.remove(path)? }
+}
+
+priv fn file_task_delete(req: FileTasks) -> str needs { std.sys.Fs, std.sys.Clock } {
+    // Limit the amount of work which can outlive a disconnected owner.
+    if req.paths.len() > 8 { return failure("request", "Delete batch exceeds eight paths.") }
+    if !req.stamps.is_empty() && req.stamps.len() != req.paths.len() {
+        return failure("request", "Mismatched delete identities")
+    }
+    let errors = Vec.new<str>()
+    let pending = Vec.new<FileRemoval>()
+    for i in 0..req.paths.len() {
+        let path = req.paths[i]
+        if !file_task_safe(path) {
+            errors.push("Refusing to delete an unsafe path")
+            continue
+        }
+        match try std.sys.Fs.lstat(path) {
+            .Ok(info) => {
+                // The plan may predate a long wait in the host mutation queue.
+                if !req.stamps.is_empty() && req.stamps[i] != recycle_stamp(info) {
+                    errors.push("Path changed before deletion. Refresh before retrying.")
+                    continue
+                }
+                errors.push("")
+                pending.push(FileRemoval { index: i, original: move info })
+            },
+            .Err(error) => {
+                if error.kind is .NotFound { errors.push("Path does not exist") }
+                else { errors.push(error.kind.message()) }
+            },
+        }
+    }
+
+    // Share the retry budget across all blocked entries. Retrying an
+    // individual item must never remove a replacement created in the meantime.
+    let delay: i64 = 350
+    for attempt in 0..5 {
+        if pending.is_empty() { break }
+        if attempt > 0 {
+            std.sys.Clock.sleep(std.time.millis(delay))
+            delay = std.num.min(delay * 2, 2500)
+        }
+        let retry = Vec.new<FileRemoval>()
+        for item in pending {
+            let i = item.index
+            let path = req.paths[i]
+            let old = item.original
+            if !file_task_safe(path) {
+                errors[i] = "Path changed during deletion"
+                continue
+            }
+            match try std.sys.Fs.lstat(path) {
+                .Ok(info) => {
+                    if info.kind != old.kind || info.dev != old.dev || info.inode != old.inode || info.inode_hi != old.inode_hi {
+                        errors[i] = "Path changed during deletion"
+                        continue
+                    }
+                },
+                .Err(error) => {
+                    if !req.force || !(error.kind is .NotFound) { errors[i] = error.kind.message() }
+                    continue
+                },
+            }
+            if (try file_task_remove(path, old)) is .Err(error) {
+                // A child can disappear mid-walk. Only acknowledge a forced
+                // deletion as complete when the root itself is gone.
+                let missing = error.kind is .NotFound && req.force
+                if missing {
+                    if (try std.sys.Fs.lstat(path)) is .Err(probe) && probe.kind is .NotFound { continue }
+                }
+                if attempt < 4 && (missing || file_task_retryable(error.kind)) { retry.push(item.clone()) }
+                else { errors[i] = error.kind.message() }
+            }
+        }
+        pending = move retry
+    }
+    std.json.encode(errors)
+}
+
+// The host only has a fixed set of OS adapters. Decide which may run
+// here so a queued operation cannot recycle a replacement on a retry.
+priv fn file_task_recycle(req: FileTasks, info: std.sys.Stat) -> str {
+    if info.kind != .File && info.kind != .Dir { return failure("forbidden", "Cannot recycle a link or special file.") }
+    if req.stamp.is_empty() {
+        if req.platform.is_empty() && req.attempt == 0 { return "true" }
+        return failure("request", "Missing recycle identity")
+    }
+    if recycle_stamp(info) != req.stamp { return failure("stale", "Path changed before deletion. Refresh before retrying.") }
+    if req.platform == "win32" {
+        return if req.attempt == 0 { "1" } else { failure("io", "Windows Recycle Bin operation failed") }
+    }
+    if req.platform == "darwin" {
+        return if req.attempt == 0 { "2" } else { failure("io", "macOS Trash operation failed") }
+    }
+    if req.attempt >= 5 { return failure("io", "No supported Linux trash command found (gio/trash-put/gvfs-trash/kioclient)") }
+    std.json.encode(req.attempt + 3)
+}
+
+// A cloud move needs three identical regular-file observations. The
+// continuation is a value, so cancellation needs no native session cleanup.
+// Never retain a file handle or sleep on the database or mutation pipe.
+@derive(std.Json)
+priv struct WorkerObservation {
+    attempt: u64
+    confirmations: u64
+    expected: TransferBatchStamp
+}
+
+priv fn worker_observe(path: str) -> TransferBatchStamp needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? { return TransferBatchStamp {} }
+    if info.kind != .File { return TransferBatchStamp {} }
+    transfer_batch_stamp(info)
+}
+
+priv fn worker_confirmation(previous: WorkerObservation, current: TransferBatchStamp) -> WorkerObservation {
+    let same = current.kind == "file" && current == previous.expected
+    WorkerObservation {
+        attempt: previous.attempt + 1,
+        confirmations: if same { previous.confirmations + 1 } else { 0 },
+        expected: current.clone()
+    }
+}
+
+priv fn worker_stability(req: FileTasks, path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if req.attempt >= 40 || req.confirmations > 1 || (req.confirmations == 1 && req.attempt < 2) {
+        return failure("request", "Invalid cloud transfer observation.")
+    }
+    let previous = if req.attempt == 0 {
+        WorkerObservation { attempt: 1, confirmations: 0, expected: worker_observe(path) }
+    } else {
+        WorkerObservation { attempt: req.attempt, confirmations: req.confirmations, expected: req.expected.clone() }
+    }
+    std.sys.Clock.sleep(std.time.millis(300))
+    if !file_task_safe(path) { return failure("forbidden", "Unsafe filesystem path.") }
+    let next = worker_confirmation(previous, worker_observe(path))
+    if next.confirmations == 2 { return "true" }
+    if next.attempt >= 40 {
+        return failure("io", "Destination did not stabilize during transfer; original retained")
+    }
+    std.json.encode(next)
+}
+
+priv fn file_tasks_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock, PreferenceGuard } {
+    let req = std.json.decode<FileTasks>(input) ?? { return failure("request", "Invalid file task.") }
+    if req.action == "rename" { return worker_rename(req) }
+    if req.action == "delete" { return file_task_delete(req) }
+    if req.paths.len() != 1 { return failure("request", "Expected one filesystem path.") }
+    // mkdir accepts trailing separators. Do not normalize away traversal
+    // segments or relax the leaf checks on either removal operation.
+    let path = if req.action == "mkdir" { std.path.trim_dir_in(std.path.host_flavor(), req.paths[0]) }
+        else { req.paths[0].clone() }
+    if !file_task_safe(path) { return failure("forbidden", "Unsafe filesystem path.") }
+    if req.action == "parent" { return worker_parent(path) }
+    if req.action == "stability" { return worker_stability(req, path) }
+    if req.action == "mkdir" {
+        if !(portable_directory(path) ?? false) { return failure("io", "Unable to create folder.") }
+        return "true"
+    }
+    if req.action == "system-trash" {
+        let info = std.sys.Fs.lstat(path) ?? { return failure("missing", "Path does not exist") }
+        return file_task_recycle(req, info)
+    }
+    failure("request", "Unknown file task.")
+}
+
+test "file task guard rejects roots, device aliases and traversal on both hosts" {
+    for path in ["/", "//", "/a/..", "/a/./b", "/a/../b", "/a/.", "x", "/a\0b"] {
+        assert !file_task_target(path, .Posix)
+    }
+    for path in ["C:\\", "C:", "C:\\..", "C:\\. ", "C:/a/../../b", "\\\\server\\share",
+        "\\\\?\\C:\\temp", "C:\\folder\\leaf:stream"] {
+        assert !file_task_target(path, .Windows)
+    }
+    assert file_task_target("/tmp/雪/.hidden", .Posix)
+    assert file_task_target("C:\\folder\\.hidden", .Windows)
+    assert file_task_target("\\\\server\\share\\folder", .Windows)
+}
+
+test "removing a folder with child links preserves their target" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data/tree")?
+        std.sys.write_text("data/retain", "leaf")?
+        std.sys.Fs.symlink("../retain", "data/tree/link")?
+        std.sys.Fs.symlink("..", "data/tree/cycle")?
+        let info = std.sys.Fs.lstat("data/tree")?
+        file_task_remove("data/tree", info)?
+        assert !std.sys.Fs.exists("data/tree")?
+        assert std.sys.Fs.exists("data/retain")?
+    }
+}
+
+test "deletion reports denied access immediately and retries transient failures" {
+    assert !file_task_retryable(std.sys.io_of(std.os.EACCES, "protected").kind)
+    assert !file_task_retryable(.Denied)
+    assert file_task_retryable(std.sys.io_of(std.os.EBUSY, "busy").kind)
+    assert file_task_retryable(.NotEmpty)
+}
+
+test "cloud moves reset on missing or replaced observations without rounding identities" {
+    let file = TransferBatchStamp { kind: "file", inode: "9007199254740992", high: "1", bytes: "99" }
+    let before = WorkerObservation { attempt: 38, confirmations: 0, expected: file.clone() }
+    let one = worker_confirmation(before, file)
+    assert one.attempt == 39 && one.confirmations == 1
+    let last = worker_confirmation(one, file)
+    assert last.attempt == 40 && last.confirmations == 2
+    let replacement = file.clone()
+    replacement.inode = "9007199254740993"
+    assert worker_confirmation(one, replacement).confirmations == 0
+    replacement = file.clone()
+    replacement.high = "2"
+    assert worker_confirmation(one, replacement).confirmations == 0
+    let missing = worker_confirmation(one, TransferBatchStamp {})
+    assert missing.confirmations == 0
+    assert worker_confirmation(missing, TransferBatchStamp {}).confirmations == 0
+}

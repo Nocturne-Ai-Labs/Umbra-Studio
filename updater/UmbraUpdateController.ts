@@ -1,3 +1,7 @@
+import {
+  updateAdmission, updateProgressDue, persistedUpdateAction, checkWorkerCompletion,
+  relaunchConfirmed, updateInterval, UpdateInterval,
+} from '../launcher/UpdatePolicy';
 import { claimToolMaintenance, readToolMaintenance, trackToolMaintenanceChild } from '../shared/toolMaintenanceLock';
 import { writeUpdateJsonAtomic as writeJsonAtomic } from '../shared/updateStateFile';
 import {
@@ -9,7 +13,9 @@ import {
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { AppUpdateService, compareUmbraVersions, readUmbraAppVersion } from '../backend/AppUpdateService';
+import { AppUpdateService, readUmbraAppVersion } from '../backend/AppUpdateService';
+import { PanelRoute, updatePanelRoute } from '../backend/native/ReleasePolicy';
+import { installedSnapshot, panelActivity, prepareControllerInstall } from './UpdatePreparation';
 import {
   createIdleUmbraUpdateState,
   isUmbraUpdateStateActive,
@@ -110,7 +116,7 @@ function isAuthorized(request: Request, url: URL, session: UpdaterSession): bool
     || request.headers.get('x-umbra-updater-token')
     || request.headers.get('x-umbra-setup-token')
     || '';
-  return supplied === session.token;
+  return !!supplied && supplied === session.token;
 }
 
 function updaterStatePath(session: UpdaterSession): string {
@@ -148,6 +154,7 @@ async function runWorker(
   session: UpdaterSession,
   release: UmbraReleaseBuild,
   archivePath: string,
+  verify: () => void,
 ) {
   const requestPath = join(session.workspaceRoot, 'update-request.json');
   const request: UmbraUpdateWorkerRequest = {
@@ -181,6 +188,9 @@ async function runWorker(
     }
   };
   const bunName = process.platform === 'win32' ? 'bun.exe' : 'bun';
+  // The request write yielded. Recheck the exact installation and both
+  // maintenance leases before the worker can receive any authority.
+  verify();
   const worker = spawn(join(session.workspaceRoot, bunName), [
     join(session.workspaceRoot, 'UmbraUpdateWorker.js'),
     '--request',
@@ -206,11 +216,7 @@ async function runWorker(
   catch { appendWorkerOutput('Update worker started, but its session record could not be refreshed.\n'); }
   const code = await completion;
   const state = readState(service, session);
-  if (state.phase === 'failed') throw new Error(state.error || 'The external update worker failed.');
-  if (code !== 0) {
-    throw new Error(`The external update worker exited with code ${code}.`);
-  }
-  if (state.phase !== 'complete') throw new Error('The external update worker exited before confirming installation. Review the update log and retry.');
+  checkWorkerCompletion(code, state.phase, state.error);
 }
 
 async function initializeUpdate(service: AppUpdateService, session: UpdaterSession, release: UmbraReleaseBuild) {
@@ -231,7 +237,8 @@ async function initializeUpdate(service: AppUpdateService, session: UpdaterSessi
   });
 }
 
-async function runUpdate(service: AppUpdateService, session: UpdaterSession, release: UmbraReleaseBuild, initialState: UmbraUpdateState) {
+async function runUpdate(service: AppUpdateService, session: UpdaterSession, release: UmbraReleaseBuild,
+  initialState: UmbraUpdateState, verify: () => void) {
   let state = initialState;
   try {
     // Retries retain earlier logs/recovery copies and never reuse a completed ZIP.
@@ -243,7 +250,7 @@ async function runUpdate(service: AppUpdateService, session: UpdaterSession, rel
       downloadRoot,
       async (processedBytes, totalBytes) => {
         const now = Date.now();
-        if (now - lastProgressAt < 150 && processedBytes < totalBytes) return;
+        if (!updateProgressDue(now - lastProgressAt, processedBytes, totalBytes)) return;
         lastProgressAt = now;
         state = await writeState(service, session, {
           ...state,
@@ -253,6 +260,7 @@ async function runUpdate(service: AppUpdateService, session: UpdaterSession, rel
         });
       },
     );
+    verify();
     await writeState(service, session, {
       ...state,
       phase: 'stopping',
@@ -260,7 +268,7 @@ async function runUpdate(service: AppUpdateService, session: UpdaterSession, rel
       totalBytes: downloaded.totalBytes,
       currentItem: 'Closing Umbra Studio and managed tools',
     });
-    await runWorker(service, session, release, downloaded.archivePath);
+    await runWorker(service, session, release, downloaded.archivePath, verify);
   } catch (error) {
     await writeState(service, session, {
       phase: 'failed',
@@ -275,6 +283,7 @@ async function runUpdate(service: AppUpdateService, session: UpdaterSession, rel
 export type UmbraUpdateControllerOptions = {
   isSetupBusy?: () => boolean;
   needsReopen?: () => boolean;
+  pollReopen?: (full: boolean) => Promise<boolean>;
   onClose: () => void | Promise<void>;
 };
 
@@ -294,9 +303,51 @@ export async function createUmbraUpdateController(sessionFile: string, options: 
     throw new Error('Another Updater operation is active for this installation.');
   }
   const releaseLease = acquireUmbraUpdaterLease(session.runtimeRoot, session.workspaceRoot);
+  try {
+    return await startUpdateController(session, sessionPath, options, releaseLease);
+  } catch (error) {
+    // A failed initialization can leave this still-live Setup PID recorded
+    // as an active session even after releasing the installation lease.
+    if (session.updaterPid === process.pid) {
+      session.updaterPid = 0;
+      await writeJsonAtomic(sessionPath, session).catch(() => undefined);
+    }
+    releaseLease();
+    throw error;
+  }
+}
+
+async function startUpdateController(session: UpdaterSession, sessionPath: string, options: UmbraUpdateControllerOptions,
+  releaseLease: () => void) {
   session.updaterPid = process.pid;
   await writeJsonAtomic(sessionPath, session);
   markUmbraUpdaterProcessHeartbeat(session.workspaceRoot, 'updater');
+  let currentVersion = readUmbraAppVersion(session.runtimeRoot, session.sourceRoot);
+  const startupVersion = currentVersion;
+  let installed = installedSnapshot(currentVersion, currentVersion, startupVersion);
+  let service = new AppUpdateService(session.runtimeRoot, currentVersion);
+  const observeVersion = () => readUmbraAppVersion(session.runtimeRoot, session.sourceRoot);
+  const refreshInstalledVersion = () => {
+    const now = observeVersion();
+    installed = installedSnapshot(now, currentVersion, startupVersion);
+    if (installed.replace) {
+      currentVersion = now;
+      service = new AppUpdateService(session.runtimeRoot, currentVersion);
+    }
+  };
+  const persistedState = service.readState();
+  const active = isUmbraUpdateStateActive(persistedState);
+  const initial = persistedUpdateAction(persistedState.phase === 'complete', active,
+    active && hasActiveUmbraUpdaterProcess(session.runtimeRoot, session.workspaceRoot),
+    Date.parse(persistedState.completedAt || ''), Date.parse(session.createdAt || ''));
+  if (initial === 'clear') {
+    await writeState(service, session, createIdleUmbraUpdateState(currentVersion));
+    console.log('[UmbraSetupUpdates] Cleared the completed state from an earlier updater session.');
+  } else if (initial === 'recover') {
+    await writeState(service, session, recoverInterruptedUmbraUpdateState(persistedState, currentVersion));
+    console.warn('[UmbraSetupUpdates] Recovered abandoned ' + persistedState.phase + ' state from a previous updater session.');
+  }
+  // Do not strand an interval or lease when initial state recovery fails.
   const heartbeat = setInterval(() => {
     try {
       markUmbraUpdaterProcessHeartbeat(session.workspaceRoot, 'updater');
@@ -305,148 +356,116 @@ export async function createUmbraUpdateController(sessionFile: string, options: 
     }
   }, 2_500);
   heartbeat.unref();
-  let currentVersion = readUmbraAppVersion(session.runtimeRoot, session.sourceRoot);
-  const startupVersion = currentVersion;
-  let installedVersionVerified = currentVersion !== '0.0.0';
-  let service = new AppUpdateService(session.runtimeRoot, currentVersion);
-  const refreshInstalledVersion = () => {
-    const installed = readUmbraAppVersion(session.runtimeRoot, session.sourceRoot);
-    installedVersionVerified = installed !== '0.0.0';
-    if (!installedVersionVerified) return;
-    if (installed !== currentVersion) {
-      currentVersion = installed;
-      service = new AppUpdateService(session.runtimeRoot, currentVersion);
-    }
-  };
-  let persistedState = service.readState();
-  const sessionStartedAt = Date.parse(session.createdAt || '');
-  const updateCompletedAt = Date.parse(persistedState.completedAt || '');
-  if (
-    persistedState.phase === 'complete'
-    && Number.isFinite(sessionStartedAt)
-    && Number.isFinite(updateCompletedAt)
-    && updateCompletedAt <= sessionStartedAt
-  ) {
-    persistedState = await writeState(service, session, createIdleUmbraUpdateState(currentVersion));
-    console.log('[UmbraSetupUpdates] Cleared the completed state from an earlier updater session.');
-  }
-  if (
-    isUmbraUpdateStateActive(persistedState)
-    && !hasActiveUmbraUpdaterProcess(session.runtimeRoot, session.workspaceRoot)
-  ) {
-    await writeState(service, session, recoverInterruptedUmbraUpdateState(persistedState, currentVersion));
-    console.warn(`[UmbraSetupUpdates] Recovered abandoned ${persistedState.phase} state from a previous updater session.`);
-  }
   let activeUpdate: Promise<void> | null = null;
   let activeRelaunch: Promise<void> | null = null;
   let admittingOperation = false;
+  let closed = false;
   let relaunchState: { phase: 'idle' | 'starting' | 'ready' | 'failed'; error: string } = {
     phase: 'idle',
     error: '',
   };
 
-  const isBusy = () => Boolean(activeUpdate || activeRelaunch || admittingOperation);
+  const activity = () => panelActivity(!!activeUpdate, !!activeRelaunch, admittingOperation);
+  const isBusy = () => activity().busy;
   const setupBusy = () => options.isSetupBusy?.() === true;
+  const changed = () => options.needsReopen?.() === true;
+  const reopen = () => installed.reopen || changed();
   const needsReopen = () => {
-    if (!activeUpdate) refreshInstalledVersion();
-    return !installedVersionVerified || currentVersion !== startupVersion || options.needsReopen?.() === true;
+    if (closed) return true;
+    if (activity().refresh) refreshInstalledVersion();
+    return reopen();
+  };
+  const pollChanged = (full = false) => options.pollReopen?.(full) ?? Promise.resolve(changed());
+  const pollReopen = async (full = false) => {
+    const sourceChanged = await pollChanged(full);
+    if (closed) return true;
+    if (activity().refresh) refreshInstalledVersion();
+    return installed.reopen || sourceChanged;
   };
   return {
     isBusy,
     needsReopen,
+    pollReopen,
     async fetch(request: Request): Promise<Response | null> {
       const url = new URL(request.url);
-      if (!url.pathname.startsWith('/api/updates/')) return null;
-      url.pathname = '/api/' + url.pathname.slice('/api/updates/'.length);
-      if (!isAuthorized(request, url, session)) return json({ success: false, error: 'Unauthorized updater session.' }, 403);
-      // The updater and its HTML survive application replacement. Never authorize another install against the startup version.
-      if (!activeUpdate && !admittingOperation) refreshInstalledVersion();
-      if (url.pathname === '/api/health') {
+      const { route, refresh, includePrerelease } = updatePanelRoute(url, request.method, isAuthorized(request, url, session));
+      if (route === PanelRoute.Other) return null;
+      if (route === PanelRoute.Denied) return json({ success: false, error: 'Unauthorized updater session.' }, 403);
+      // Never hold admission or a service reference across a source scan.
+      let panelChanged = route === PanelRoute.State && await pollChanged();
+      // A delayed state poll must never recover progress after lease release.
+      if (closed) return json({ success: false, error: 'Updater session closed.' }, 409);
+      if (activity().refresh) refreshInstalledVersion();
+      const installedVersionVerified = installed.verified;
+      if (route === PanelRoute.Health) {
         return json({ success: true, port: session.port, currentVersion, installedVersionVerified });
       }
-      if (url.pathname === '/api/releases' && request.method === 'GET') {
+      if (route === PanelRoute.Releases) {
         try {
-          const summary = await service.listReleases({
-            refresh: url.searchParams.get('refresh') === 'true',
-            includePrerelease: url.searchParams.get('channel') === 'prerelease',
-          });
+          const summary = await service.listReleases({ refresh, includePrerelease });
           return json({ success: true, ...summary, installedVersionVerified });
         } catch (error) {
           return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 502);
         }
       }
-      if (url.pathname === '/api/state' && request.method === 'GET') {
+      if (route === PanelRoute.State) {
         const persisted = readState(service, session);
-        const state = !activeUpdate && !admittingOperation
-          && isUmbraUpdateStateActive(persisted)
-          && !hasActiveUmbraUpdaterProcess(session.runtimeRoot, session.workspaceRoot)
-          ? await writeState(service, session, recoverInterruptedUmbraUpdateState(persisted, currentVersion))
-          : persisted;
-        return json({ success: true, currentVersion, installedVersionVerified, state: { ...state, currentVersion }, busy: isBusy(), needsReopen: needsReopen() });
+        const active = isUmbraUpdateStateActive(persisted);
+        let state = persisted;
+        if (persistedUpdateAction(false, active, !!activeUpdate || admittingOperation ||
+          (active && hasActiveUmbraUpdaterProcess(session.runtimeRoot, session.workspaceRoot)), 0, 0) === 'recover') {
+          // Serialize recovery writes with start and close admissions. Otherwise
+          // a poll could overwrite the next attempt's initial progress record.
+          admittingOperation = true;
+          try { state = await writeState(service, session, recoverInterruptedUmbraUpdateState(persisted, currentVersion)); }
+          finally { admittingOperation = false; }
+          panelChanged = changed();
+        }
+        return json({ success: true, currentVersion, installedVersionVerified, state: { ...state, currentVersion }, busy: isBusy(), needsReopen: installed.reopen || panelChanged });
       }
-      if (url.pathname === '/api/update' && request.method === 'POST') {
-        if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup before installing another Umbra Studio update.' }, 409);
-        if (isBusy() || setupBusy()) return json({ success: false, error: 'Finish the current Setup or update operation first.' }, 409);
+      if (route === PanelRoute.Update) {
+        const blocked = updateAdmission('update', { reopen: reopen(), busy: isBusy(), setup: setupBusy() });
+        if (blocked) return json({ success: false, error: blocked.error }, blocked.status);
         admittingOperation = true;
+        const owner = service;
+        const tools = ['comfyui', 'aitoolkit'] as const;
         try {
-          const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-          const tag = String(body.tag || '').trim();
-          const summary = await service.listReleases({
-            refresh: true,
-            includePrerelease: body.includePrerelease === true,
+          return await prepareControllerInstall(request, currentVersion, {
+            json, installed: observeVersion, changed,
+            releases: async include => (await owner.listReleases({ refresh: true, includePrerelease: include })).releases,
+            occupied: () => setupBusy() || tools.some(tool => !!readToolMaintenance(session.runtimeRoot, tool)),
+            claim: tool => claimToolMaintenance(session.runtimeRoot, tool),
+            publish: release => initializeUpdate(owner, session, release),
+            fail: error => writeState(owner, session, {
+              phase: 'failed', completedAt: new Date().toISOString(), currentItem: '', error,
+            }),
+            start: (release, state, verify) => runUpdate(owner, session, release, state, verify),
+            active: task => { activeUpdate = task; },
+            report: error => console.error('[UmbraSetupUpdates] Update failed:', error),
           });
-          const release = summary.releases.find((entry) => (
-            entry.tag === tag || entry.version === tag.replace(/^v/i, '')
-          ));
-          if (!release) return json({ success: false, error: 'The selected release is unavailable for this platform.' }, 404);
-          refreshInstalledVersion();
-          if (!installedVersionVerified) return json({ success: false, error: 'The installed app version is unavailable. Restore or review its build metadata before installing another release; no reinstall or downgrade was authorized.' }, 409);
-          if (compareUmbraVersions(release.version, currentVersion) <= 0) {
-            return json({ success: false, error: 'Select a release newer than the installed version.' }, 400);
-          }
-          // Recheck after fetching releases and hold both root-local tool locks
-          // across download/replacement so another Setup process cannot race the update.
-          if (setupBusy() || ['comfyui', 'aitoolkit'].some(tool => readToolMaintenance(session.runtimeRoot, tool))) {
-            return json({ success: false, error: 'Finish tool maintenance before installing an update.' }, 409);
-          }
-          if (needsReopen()) return json({ success: false, error: 'Close and reopen Setup before installing another Umbra Studio update.' }, 409);
-          const releaseComfy = claimToolMaintenance(session.runtimeRoot, 'comfyui');
-          let releaseToolkit: (() => void) | null = null;
-          try { releaseToolkit = claimToolMaintenance(session.runtimeRoot, 'aitoolkit'); } catch (error) { releaseComfy(); throw error; }
-          // Publish the new attempt before acknowledging it, so polling never
-          // mistakes the preceding failed/complete state for this attempt.
-          let initialState: UmbraUpdateState;
-          try { initialState = await initializeUpdate(service, session, release); }
-          catch (error) { releaseToolkit(); releaseComfy(); throw error; }
-          activeUpdate = runUpdate(service, session, release, initialState)
-            .catch((error) => console.error('[UmbraSetupUpdates] Update failed:', error))
-            .finally(() => {
-              releaseToolkit!(); releaseComfy();
-              activeUpdate = null;
-            });
-          return json({ success: true, accepted: true, targetVersion: release.version }, 202);
         } catch (error) {
           return json({ success: false, error: error instanceof Error ? error.message : String(error) }, 500);
         } finally { admittingOperation = false; }
       }
-      if (url.pathname === '/api/relaunch' && request.method === 'POST') {
-        if (activeUpdate || admittingOperation || setupBusy()) return json({ success: false, error: 'Wait for Setup and updates to finish before launching Umbra Studio.' }, 409);
-        if (activeRelaunch) return json({ success: false, error: 'Umbra Studio is already starting.' }, 409);
-        const state = readState(service, session);
-        if (state.phase !== 'complete') {
-          return json({ success: false, error: 'Install an update successfully before launching Umbra Studio.' }, 409);
-        }
+      if (route === PanelRoute.Relaunch) {
+        const blocked = updateAdmission('relaunch', {
+          busy: !!activeUpdate || admittingOperation, launch: !!activeRelaunch, setup: setupBusy(),
+          valid: !isBusy() && readState(service, session).phase === 'complete',
+        });
+        if (blocked) return json({ success: false, error: blocked.error }, blocked.status);
         relaunchState = { phase: 'starting', error: '' };
         admittingOperation = true;
         try {
           await writeJsonAtomic(join(session.workspaceRoot, 'relaunch-state.json'), relaunchState);
           const launched = await startExternalRelaunch(session, sessionPath);
           activeRelaunch = (async () => {
-            const timeout = setTimeout(() => launched.child.kill(), 150_000);
+            const timeout = setTimeout(() => {
+              if (launched.child.exitCode === null && launched.child.signalCode === null) launched.child.kill();
+            }, updateInterval(UpdateInterval.Relaunch));
             try {
               const code = await launched.completion;
               relaunchState = readRelaunchState(session);
-              if (code !== 0 || relaunchState.phase !== 'ready') {
+              if (!relaunchConfirmed(code, relaunchState.phase)) {
                 relaunchState = { phase: 'failed', error: relaunchState.error || 'Umbra Studio did not report ready. Review User/Logs/updater-relaunch.log and retry launching.' };
               }
             } finally { clearTimeout(timeout); }
@@ -460,11 +479,12 @@ export async function createUmbraUpdateController(sessionFile: string, options: 
         } finally { admittingOperation = false; }
         return json({ success: true, accepted: true, origin: localUmbraOrigin(session) }, 202);
       }
-      if (url.pathname === '/api/relaunch-state' && request.method === 'GET') {
+      if (route === PanelRoute.RelaunchState) {
         return json({ success: true, ...relaunchState, origin: localUmbraOrigin(session) });
       }
-      if (url.pathname === '/api/close' && request.method === 'POST') {
-        if (isBusy() || setupBusy()) return json({ success: false, error: 'Wait for the current operation or model setup to finish before closing Setup.' }, 409);
+      if (route === PanelRoute.Close) {
+        const blocked = updateAdmission('close', { busy: isBusy(), setup: setupBusy() });
+        if (blocked) return json({ success: false, error: blocked.error }, blocked.status);
         admittingOperation = true;
         setTimeout(() => { admittingOperation = false; void options.onClose(); }, 250);
         return json({ success: true });
@@ -472,7 +492,11 @@ export async function createUmbraUpdateController(sessionFile: string, options: 
       return new Response('Not found', { status: 404 });
     },
     close() {
-      if (isBusy() || setupBusy()) throw new Error('Wait for Setup and updates to finish before closing.');
+      if (closed) return;
+      if (updateAdmission('close', { busy: isBusy(), setup: setupBusy() })) {
+        throw new Error('Wait for Setup and updates to finish before closing.');
+      }
+      closed = true;
       clearInterval(heartbeat);
       releaseLease();
       requestUmbraUpdaterWorkspaceCleanup(session.workspaceRoot);

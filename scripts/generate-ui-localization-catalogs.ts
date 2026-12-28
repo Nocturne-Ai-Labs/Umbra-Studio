@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectSourceUiLocalizationPhrases, isTechnicalUiLiteral } from './ui-localization-phrases';
-import { hasLegacyUiTranslation, translateLegacyUiText } from '../frontend/src/i18n/legacyUiLocalization';
+import { hasLegacyUiTranslation, loadLegacyUiCatalog, translateLegacyUiText } from '../frontend/src/i18n/legacyUiLocalization';
 import {
   RECENT_UI_TEXT,
   type RecentUiLanguage,
@@ -780,6 +780,7 @@ function renderCatalog(entriesByLanguage: Record<RecentUiLanguage, Map<string, s
   fs.writeFileSync(OUTPUT_FILE, content);
 }
 
+await Promise.all((Object.keys(LANGUAGE_CONFIG) as RecentUiLanguage[]).map(loadLegacyUiCatalog));
 const phrases = collectSourceUiLocalizationPhrases();
 for (const phrase of [
   'Umbra Setup could not be launched.',

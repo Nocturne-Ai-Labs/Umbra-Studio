@@ -1,0 +1,40 @@
+namespace umbra
+
+// Both the web server and the separate gallery / file workers use these
+// tables. Prepare them once here, so opening a reader never takes a write lock.
+priv fn migrate_library(db: u64) needs { Sql } fails { DbError } {
+    let id = "library-v1"
+    if installed(db, id)? { return }
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    if !installed(db, id)? {
+        execute(db, "CREATE TABLE IF NOT EXISTS files(uid TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,folder_path TEXT NOT NULL,file_name TEXT NOT NULL,file_type TEXT NOT NULL,file_size INTEGER NOT NULL,created_ms REAL NOT NULL,modified_ms REAL NOT NULL,file_sig TEXT NOT NULL,metadata_json TEXT,metadata_format TEXT,metadata_updated_ms REAL,metadata_source_revision TEXT,first_seen_ms REAL NOT NULL,last_seen_ms REAL NOT NULL)")?
+        if scalar(db, "SELECT 1 FROM pragma_table_info('files') WHERE name='metadata_source_revision'")? != "1" {
+            execute(db, "ALTER TABLE files ADD COLUMN metadata_source_revision TEXT")?
+        }
+        execute(db, "CREATE INDEX IF NOT EXISTS idx_files_folder_path ON files(folder_path,file_name)")?
+        execute(db, "CREATE INDEX IF NOT EXISTS idx_files_sig ON files(folder_path,file_sig)")?
+        execute(db, "CREATE TABLE IF NOT EXISTS folder_order(folder_path TEXT NOT NULL,uid TEXT NOT NULL,order_index INTEGER NOT NULL,updated_ms REAL NOT NULL,PRIMARY KEY(folder_path,uid))")?
+        execute(db, "CREATE INDEX IF NOT EXISTS idx_folder_order_position ON folder_order(folder_path,order_index)")?
+        execute(db, "CREATE TABLE IF NOT EXISTS tags(tag TEXT PRIMARY KEY,created_ms REAL NOT NULL,updated_ms REAL NOT NULL)")?
+        execute(db, "CREATE TABLE IF NOT EXISTS file_tags(uid TEXT NOT NULL,tag TEXT NOT NULL,created_ms REAL NOT NULL,PRIMARY KEY(uid,tag))")?
+        execute(db, "CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag)")?
+        execute(db, "CREATE TABLE IF NOT EXISTS folder_metadata_revisions(folder_path TEXT PRIMARY KEY,revision INTEGER NOT NULL)")?
+        execute(db, "CREATE TABLE IF NOT EXISTS model_manager_state(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_ms INTEGER NOT NULL)")?
+        execute(db, "CREATE TABLE IF NOT EXISTS model_manager_clipboard(model_id INTEGER PRIMARY KEY,captured_at INTEGER NOT NULL,model_json TEXT NOT NULL)")?
+        execute(db, "CREATE TABLE IF NOT EXISTS model_manager_media_cache(media_url TEXT PRIMARY KEY,local_path TEXT NOT NULL,mime_type TEXT,size_bytes INTEGER NOT NULL,fetched_at INTEGER NOT NULL)")?
+        execute(db, "CREATE INDEX IF NOT EXISTS idx_model_manager_clipboard_captured ON model_manager_clipboard(captured_at DESC)")?
+        // IF NOT EXISTS alone also succeeds for incomplete tables. Compile
+        // the column lists before publishing a successful migration marker.
+        execute(db, "SELECT uid,path,folder_path,file_name,file_type,file_size,created_ms,modified_ms,file_sig,metadata_json,metadata_format,metadata_updated_ms,metadata_source_revision,first_seen_ms,last_seen_ms FROM files LIMIT 0")?
+        execute(db, "SELECT folder_path,uid,order_index,updated_ms FROM folder_order LIMIT 0")?
+        execute(db, "SELECT tag,created_ms,updated_ms FROM tags LIMIT 0")?
+        execute(db, "SELECT uid,tag,created_ms FROM file_tags LIMIT 0")?
+        execute(db, "SELECT folder_path,revision FROM folder_metadata_revisions LIMIT 0")?
+        execute(db, "SELECT key,value,updated_ms FROM model_manager_state LIMIT 0")?
+        execute(db, "SELECT model_id,captured_at,model_json FROM model_manager_clipboard LIMIT 0")?
+        execute(db, "SELECT media_url,local_path,mime_type,size_bytes,fetched_at FROM model_manager_media_cache LIMIT 0")?
+        mark_installed(db, id)?
+    }
+    execute(db, "COMMIT")?
+}

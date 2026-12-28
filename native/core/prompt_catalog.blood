@@ -1,0 +1,377 @@
+namespace umbra
+
+// Power Prompter has different semantics from the Data Forge prefix search.
+// The server supplies Unicode lowercase spellings and locale order in bounded batches.
+@derive(std.Json)
+priv struct PromptRow {
+    tag: str
+    fallback: str = ""
+    extra: str = ""
+    display: str = ""
+    aliases: str = ""
+    category: f64
+    posts: f64 = 0.0
+    known: bool = false
+    source: u64
+    mask: u64 = 0
+    explicit: bool = false
+    character: bool = false
+    rich: bool = false
+    classified: str = ""
+}
+
+// One entry per source ID. Distinct IDs may share the same filename.
+// Upload only the new entries of a catalog batch, in insertion order.
+@derive(std.Json)
+priv struct PromptSource { id: str, name: str }
+
+@derive(std.Json)
+priv struct PromptQuery {
+    action: str
+    version: str
+    size: u64 = 0
+    offset: u64 = 0
+    rows: Vec<PromptRow> = []
+    positions: Vec<u64> = []
+    order: str = ""
+    sources: Vec<PromptSource> = []
+    csvs: Vec<str> = []
+    category: f64 = -1.0
+    mask: u64 = 0
+    explicit: bool = true
+    card: str = ""
+    query: str = ""
+    start: u64 = 0
+    limit: u64 = 100
+    classifiers: u64 = 0
+}
+
+priv struct PromptCatalog {
+    version: str = ""
+    rows: Vec<PromptRow> = []
+    sources: Vec<PromptSource> = []
+    localeSeen: Vec<bool> = []
+    characters: Vec<u64> = []
+    tags: Vec<u64> = []
+    orders: Vec<Vec<u64>> = [[], [], [], [], []]
+}
+
+@derive(std.Json)
+priv struct PromptPage { results: Vec<u64> = [], total: u64 = 0, hasMore: bool = false }
+
+// Keep case folding on the host for exact Unicode behavior. Match
+// ECMAScript whitespace, strip at most one quote from each edge before
+// trimming, and turn runs of spaces or underscores into one space.
+priv fn prompt_search_key(value: str) -> str {
+    if value.is_empty() { return "" }
+    let start = if value.byte(0) == 34 || value.byte(0) == 39 { 1u64 } else { 0u64 }
+    let last = value.byte(value.len() - 1)
+    let end = if last == 34 || last == 39 { value.len() - 1 } else { value.len() }
+    let out = ""
+    let pos = start
+    while pos < end {
+        let b = value.byte(pos)
+        let next = pos + 1
+        let space = b == 95 || b == 32 || (b >= 9 && b <= 13)
+        if b >= 128 {
+            let ch = std.text.decode_char(value, pos)
+            next = pos + ch.len
+            space = csv_space(ch.c)
+        }
+        if space {
+            if pos > start {
+                if !out.is_empty() { out.push(" ") }
+                out.push(value[start..pos])
+            }
+            start = next
+        }
+        pos = next
+    }
+    if end > start {
+        if out.is_empty() { return value[start..end].clone() }
+        out.push(" ")
+        out.push(value[start..end])
+    }
+    move out
+}
+
+// Classifier counts use the lowercased, trimmed spelling, while quick
+// suggestions use the search key. Empty keys retain the original spelling.
+priv fn prompt_prepare(mut row: PromptRow) {
+    let key = prompt_search_key(row.tag)
+    let prefix = if row.character { "character:" } else { "tag:" }
+    row.fallback = if key.is_empty() { "${prefix}${row.tag}" } else { "" }
+    row.classified = ""
+    if row.mask != 0 {
+        let raw = csv_trim(row.tag.clone())
+        if !raw.is_empty() && raw.byte(raw.len() - 1) != 58 { row.classified = "${prefix}${raw}" }
+    }
+    row.tag = move key
+    row.rich = !csv_trim(row.extra.clone()).is_empty()
+    row.extra = prompt_search_key(row.extra)
+    row.display = prompt_search_key(row.display)
+    row.aliases = prompt_search_key(row.aliases)
+}
+
+priv fn prompt_text_matches(text: str, tokens: Vec<str>) -> bool {
+    if text.is_empty() { return false }
+    for token in tokens { if !text.contains(token) { return false } }
+    true
+}
+
+priv fn prompt_matches(row: PromptRow, req: PromptQuery, enabled: Set<u64>, tokens: Vec<str>) -> bool {
+    if !enabled.contains(row.source) || (!req.explicit && row.explicit) { return false }
+    if req.category >= 0.0 && row.category != req.category { return false }
+    if req.mask != 0 && (row.mask & req.mask) == 0 { return false }
+    if req.card == "character" {
+        if !row.character && row.category != 4.0 { return false }
+    } else if req.card == "style" {
+        if row.character || (row.category != 1.0 && row.category != 3.0 && row.category != 5.0) { return false }
+    } else if req.card == "general" && (row.character || row.category == 4.0) { return false }
+    req.query.is_empty() || prompt_text_matches(row.tag, tokens) || prompt_text_matches(row.extra, tokens)
+        || prompt_text_matches(row.display, tokens) || prompt_text_matches(row.aliases, tokens)
+}
+
+priv fn prompt_counts(catalog: PromptCatalog, req: PromptQuery, enabled: Set<u64>) -> str {
+    if req.classifiers > 52 { return failure("request", "Too many tag classifiers.") }
+    let counts: Vec<u64> = []
+    for _i in 0..req.classifiers { counts.push(0) }
+    let previous = Map.new<str, u64>()
+    for row in catalog.rows {
+        if row.mask == 0 || row.classified.is_empty() || (!req.explicit && row.explicit) || !enabled.contains(row.source) { continue }
+        let old = previous.get(row.classified) ?? 0
+        let merged = old | row.mask
+        if merged == old { continue }
+        previous.insert(row.classified.clone(), merged)
+        let bit = 1u64
+        for i in 0..req.classifiers {
+            if (row.mask & bit) != 0 && (old & bit) == 0 { counts[i] += 1 }
+            bit *= 2
+        }
+    }
+    std.json.encode(counts)
+}
+
+// Quick suggestions inspect character-category entries first, suppress
+// duplicate spellings, and prefer rows with a description. Their total
+// counts only the unique hits consumed before the requested page is full.
+priv fn prompt_fast(catalog: PromptCatalog, req: PromptQuery, enabled: Set<u64>, tokens: Vec<str>) -> str {
+    let result = PromptPage {}
+    let positions = Map.new<str, u64>()
+    for phase in 0..2 {
+        let length = if phase == 0 { catalog.characters.len() } else { catalog.tags.len() }
+        for i in 0..length {
+            let index = if phase == 0 { catalog.characters[i] } else { catalog.tags[i] }
+            let row = catalog.rows[index]
+            if !prompt_matches(row, req, enabled, tokens) { continue }
+            let key = if row.tag.is_empty() { row.fallback } else { row.tag }
+            if (try positions.get(key)) is .Ok(pos) {
+                if pos < req.start || !row.rich { continue }
+                let old = catalog.rows[result.results[pos - req.start]]
+                if !old.rich || (row.character && !old.character) { result.results[pos - req.start] = index }
+            } else {
+                positions.insert(key.clone(), result.total)
+                if result.total >= req.start { result.results.push(index) }
+                result.total += 1
+                if result.results.len() >= req.limit { return std.json.encode(result) }
+            }
+        }
+    }
+    std.json.encode(result)
+}
+
+priv fn prompt_page(catalog: PromptCatalog, req: PromptQuery, enabled: Set<u64>, tokens: Vec<str>, order: Vec<u64>) -> str {
+    let page = PromptPage {}
+    for i in 0..catalog.rows.len() {
+        let index = if order.is_empty() { i } else { order[i] }
+        if !prompt_matches(catalog.rows[index], req, enabled, tokens) { continue }
+        if page.total >= req.start && page.results.len() < req.limit { page.results.push(index) }
+        page.total += 1
+    }
+    page.hasMore = page.total > req.start + req.limit
+    std.json.encode(page)
+}
+
+// The host owns platform collation. Receive one ascending sequence of
+// indices with a low bit marking the first name in each base-name group.
+// Descending name order reverses groups, preserving accent, source, type
+// and original position tie breaks within each group.
+priv fn prompt_locale(mut catalog: PromptCatalog, req: PromptQuery) -> str {
+    let stale = failure("conflict", "Incomplete Power Prompter locale order.")
+    if req.offset == 0 {
+        for i in 1..5 { catalog.orders[i].clear() }
+        catalog.localeSeen = []
+        for _i in 0..req.size { catalog.localeSeen.push(false) }
+    }
+    if req.positions.is_empty() || req.positions.len() > 8192 || req.offset != catalog.orders[1].len()
+        || req.positions.len() + req.offset > req.size || catalog.localeSeen.len() != req.size { return stale }
+    for value in req.positions {
+        let pos = value / 2
+        if pos >= req.size || catalog.localeSeen[pos] || (catalog.orders[1].is_empty() && value % 2 == 0) { return stale }
+        catalog.localeSeen[pos] = true
+        catalog.orders[1].push(value)
+    }
+    if catalog.orders[1].len() == req.size {
+        let stop = req.size
+        while stop > 0 {
+            let first = stop - 1
+            while first > 0 && catalog.orders[1][first] % 2 == 0 { first -= 1 }
+            for i in first..stop {
+                let pos = catalog.orders[1][i] / 2
+                catalog.orders[2].push(pos)
+                catalog.orders[1][i] = pos
+            }
+            stop = first
+        }
+        catalog.localeSeen = []
+    }
+    std.json.encode(catalog.orders[1].len())
+}
+
+// Sort only integer ranks. The final rank tie-breaker preserves the complete
+// platform ordering, including equal names and identical source records.
+priv fn prompt_post_order(catalog: PromptCatalog, descending: bool) -> Vec<u64> {
+    let ranks: Vec<u64> = []
+    for i in 0..catalog.orders[1].len() { ranks.push(i) }
+    ranks.sort_by { a, b =>
+        let left = catalog.rows[catalog.orders[1][a]]
+        let right = catalog.rows[catalog.orders[1][b]]
+        if left.known != right.known {
+            if left.known { .Less } else { .Greater }
+        } else if !left.known || left.posts == right.posts { a.cmp(b) }
+        else if (left.posts > right.posts) == descending { .Less }
+        else { .Greater }
+    }
+    for rank in mut ranks { rank = catalog.orders[1][rank] }
+    ranks
+}
+
+priv fn prompt_sources(sources: Vec<PromptSource>, csvs: Vec<str>) -> Set<u64> {
+    let selected = Set.new<str>()
+    for raw in csvs {
+        let value = csv_trim(raw.clone())
+        if value.is_empty() { continue }
+        // Qualifiers also select all files named by the suffix, including
+        // other types. Only a nonempty prefix before the first colon counts.
+        for i in 0..value.len() {
+            if value.byte(i) != 58 { continue }
+            if i > 0 { selected.insert(csv_trim(value[i+1..value.len()].clone())) }
+            break
+        }
+        selected.insert(move value)
+    }
+    let enabled = Set.new<u64>()
+    for i in 0..sources.len() {
+        if selected.contains(sources[i].id) || selected.contains(sources[i].name) { enabled.insert(i) }
+    }
+    enabled
+}
+
+priv fn prompt_catalog_request(mut catalog: PromptCatalog, input: str) -> str {
+    let req = std.json.decode<PromptQuery>(input) ?? { return failure("request", "Invalid catalog request.") }
+    let stale = failure("conflict", "The Power Prompter search index needs to be refreshed.")
+    if req.version.is_empty() { return failure("request", "Missing catalog version.") }
+    if req.action == "reset" {
+        catalog = PromptCatalog { version: req.version.clone() }
+        return "0"
+    }
+    if catalog.version != req.version { return stale }
+    if req.action == "append" {
+        if req.offset != catalog.rows.len() || req.rows.len() > 1024 || req.sources.len() > req.rows.len() { return stale }
+        // Reject a detached dictionary before publishing any part of this batch.
+        let count = catalog.sources.len() + req.sources.len()
+        for row in req.rows { if row.source >= count { return stale } }
+        for source in move req.sources { catalog.sources.push(move source) }
+        for row in move req.rows {
+            prompt_prepare(mut row)
+            if row.category == 4.0 { catalog.characters.push(catalog.rows.len()) }
+            else { catalog.tags.push(catalog.rows.len()) }
+            catalog.rows.push(move row)
+        }
+        return std.json.encode(catalog.rows.len())
+    }
+    if req.size != catalog.rows.len() { return stale }
+    if req.action == "locale" { return prompt_locale(mut catalog, req) }
+    let slot = if req.order == "browse" { 0u64 } else if req.order == "name-asc" { 1u64 }
+        else if req.order == "name-desc" { 2u64 } else if req.order == "posts-asc" { 3u64 } else { 4u64 }
+    if req.action == "order" {
+        if slot != 0 { return failure("request", "Invalid browse order.") }
+        if req.offset == 0 { catalog.orders[slot].clear() }
+        if req.offset != catalog.orders[slot].len() || req.positions.len() + req.offset > req.size { return stale }
+        for pos in req.positions {
+            if pos >= req.size { return stale }
+            catalog.orders[slot].push(pos)
+        }
+        return std.json.encode(catalog.orders[slot].len())
+    }
+    let enabled = prompt_sources(catalog.sources, req.csvs)
+    if req.action == "counts" { return prompt_counts(catalog, req, enabled) }
+    if req.action != "search" || req.limit == 0 || req.limit > 200 || req.start > 9007199254740991 {
+        return failure("request", "Invalid catalog query.")
+    }
+    if req.category != 0.0 && req.category != 1.0 && req.category != 3.0 && req.category != 4.0 && req.category != 5.0 {
+        req.category = -1.0
+    }
+    if req.card == "location" || req.card == "expression" || req.card == "action" { req.card = "general" }
+    else if req.card != "style" && req.card != "character" { req.card = "" }
+    let tokens = req.query.split(" ")
+    if req.order == "fast" { return prompt_fast(catalog, req, enabled, tokens) }
+    if req.order.is_empty() || req.size == 0 { return prompt_page(catalog, req, enabled, tokens, []) }
+    if slot == 4 && req.order != "posts-desc" { return failure("request", "Invalid catalog order.") }
+    if slot >= 3 && catalog.orders[slot].is_empty() {
+        if catalog.orders[1].len() != req.size { return stale }
+        let ordered = prompt_post_order(catalog, slot == 4)
+        catalog.orders[slot] = move ordered
+    }
+    if catalog.orders[slot].len() != req.size { return stale }
+    prompt_page(catalog, req, enabled, tokens, catalog.orders[slot])
+}
+
+priv fn serve_prompt_catalog() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let catalog = PromptCatalog {}
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(prompt_catalog_request(mut catalog, line))?
+    }
+}
+
+test "catalog accepts only complete distinct locale groups for ranked searches" {
+    let catalog = PromptCatalog {}
+    let bad = PromptQuery { version: "v", action: "locale", size: 4, positions: [1, 2, 3, 5] }
+    let page = PromptQuery { version: "v", action: "locale", size: 4, positions: [3, 0] }
+    let tail = PromptQuery { version: "v", action: "locale", size: 4, offset: 2, positions: [6, 5] }
+    assert prompt_locale(mut catalog, bad) != "4"
+    assert prompt_locale(mut catalog, page) == "2"
+    assert prompt_locale(mut catalog, tail) == "4"
+    assert catalog.orders[1][0] == 1 && catalog.orders[1][1] == 0 && catalog.orders[1][2] == 3 && catalog.orders[1][3] == 2
+    assert catalog.orders[2][0] == 2 && catalog.orders[2][1] == 1 && catalog.orders[2][2] == 0 && catalog.orders[2][3] == 3
+    assert prompt_locale(mut catalog, tail) != "4"
+    assert prompt_locale(mut catalog, page) == "2"
+    assert catalog.orders[2].is_empty()
+}
+
+test "qualified source selectors expand the first suffix and keep duplicate filenames" {
+    let sources: Vec<PromptSource> = [PromptSource { id: "tag:x:y", name: "x:y" }, PromptSource { id: "other", name: "x:y" },
+        PromptSource { id: "y", name: "" }]
+    let selected = prompt_sources(sources, ["  tag: x:y ", "  ", ":y"])
+    assert selected.contains(0) && selected.contains(1) && !selected.contains(2)
+    assert prompt_sources(sources, ["x:"]).contains(2)
+    let catalog = PromptCatalog { version: "v" }
+    let broken = r#"{"action":"append","version":"v","sources":[{"id":"one","name":"one"}],"rows":[{"tag":"tag","category":0,"source":1,"mask":0,"explicit":false,"character":false,"rich":false}]}"#
+    assert prompt_catalog_request(mut catalog, broken) == failure("conflict", "The Power Prompter search index needs to be refreshed.")
+    assert catalog.sources.is_empty() && catalog.rows.is_empty()
+}
+
+test "prompt rows keep raw classifier keys separate from normalized search keys" {
+    assert prompt_search_key("a_ _b__") == "a b"
+    assert prompt_search_key(" 'blue' ") == "'blue'"
+    assert prompt_search_key("'") == ""
+    assert prompt_search_key("\"'") == ""
+    assert prompt_search_key("'雪_、　red'") == "雪 、 red"
+    let row = PromptRow { tag: " _sea_blue ", source: 0, mask: 1, extra: "_", character: false, explicit: false, category: 0.0 }
+    prompt_prepare(mut row)
+    assert row.tag == "sea blue" && row.classified == "tag:_sea_blue" && row.rich && row.extra.is_empty()
+    let other = PromptRow { tag: "''", source: 0, mask: 0, extra: " ", character: true, explicit: false, category: 4.0 }
+    prompt_prepare(mut other)
+    assert other.tag.is_empty() && other.fallback == "character:''" && !other.rich && other.classified.is_empty()
+}

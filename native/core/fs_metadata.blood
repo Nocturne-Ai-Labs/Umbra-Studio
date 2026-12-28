@@ -1,0 +1,124 @@
+namespace umbra
+
+// Editor tags accept both repeated fields and pipe-separated groups.
+// Gallery order paths are individual strings and may contain a literal pipe.
+@derive(std.Json)
+priv struct MetadataFolders {
+    action: str
+    groups: Vec<str> = []
+    legacy: str = ""
+    output: str = ""
+    selected: Vec<str> = []
+    accepted: Vec<str> = []
+}
+
+priv fn metadata_output_path(value: str, legacy: str, output: str) -> str {
+    let path = trash_name(value).replace("\\", "/")
+    if !legacy.is_empty() && (path == legacy || path.starts_with("$legacy/")) {
+        let alias = output.clone()
+        alias.push(path[legacy.len()..path.len()])
+        return move alias
+    }
+    move path
+}
+
+priv fn metadata_folders(req: MetadataFolders) -> str {
+    let seen = Set.new<str>()
+    let folders = Vec.new<str>()
+    for group in req.groups {
+        for segment in group.split("|") {
+            let path = metadata_output_path(segment, req.legacy, req.output)
+            // Resolve distinct spellings separately. An unauthorized path must
+            // not suppress an authorized case variant on a case-sensitive host.
+            if path.is_empty() || seen.contains(path) { continue }
+            seen.insert(path.clone())
+            folders.push(move path)
+        }
+    }
+    std.json.encode(folders)
+}
+
+priv fn metadata_selection(req: MetadataFolders) -> str {
+    // Keys use the UI's Unicode folding, even on a case-sensitive host.
+    // The host only supplies a nonempty key for an authorized candidate.
+    let seen = Set.new<str>()
+    for key in req.selected { seen.insert(key.clone()) }
+    let take = Vec.new<u64>()
+    for i in 0..req.accepted.len() {
+        if req.selected.len() + take.len() >= 240 { break }
+        let key = req.accepted[i]
+        if key.is_empty() || seen.contains(key) { continue }
+        seen.insert(key.clone())
+        take.push(i)
+    }
+    std.json.encode(take)
+}
+
+priv fn fs_metadata_command(input: str) -> str {
+    let req = std.json.decode<MetadataFolders>(input) ?? { return failure("request", "Invalid folder request.") }
+    if req.action == "folders" { return metadata_folders(req) }
+    if req.action == "select" { return metadata_selection(req) }
+    failure("request", "Unknown folder request.")
+}
+
+@derive(std.Json)
+priv struct MetadataOrder {
+    folder: str
+    paths: Vec<str>
+    fallback: Vec<str>
+    legacy: str
+    output: str
+}
+
+@derive(std.Json)
+priv struct MetadataPaths { folder: str, paths: Vec<str> }
+
+@derive(std.Json)
+priv struct MetadataIds { folder: str, ids: Vec<str> }
+
+// Resolve only records currently in this folder. A single matched path
+// preempts the entire UID fallback. The gallery planner verifies data_version
+// after BEGIN IMMEDIATE and rebuilds this lookup too when the snapshot changes.
+priv fn metadata_order_plan(db: u64, data: str) -> str needs { Sql } fails { DbError } {
+    let req = std.json.decode<MetadataOrder>(data) ?? { fail DbError { code: 20 } }
+    let paths = Vec.new<str>()
+    let seen = Set.new<str>()
+    if !req.folder.is_empty() {
+        for raw in req.paths {
+            let path = metadata_output_path(raw, req.legacy, req.output)
+            let end = path.len()
+            while end > 0 && path.byte(end - 1) == 47 { end -= 1 }
+            let key = trash_name(path[0..end])
+            if key.is_empty() || seen.contains(key) { continue }
+            seen.insert(key.clone())
+            paths.push(move key)
+        }
+    }
+    let ids = Vec.new<str>()
+    if !paths.is_empty() {
+        let selection = MetadataPaths { folder: req.folder.clone(), paths: move paths }
+        let found = scalar(db, r#"SELECT json_group_array(f.uid ORDER BY i.key)
+            FROM json_each(?1,'$.paths') i CROSS JOIN files f ON f.path=i.value
+            WHERE +f.folder_path=(SELECT json_extract(?1,'$.folder'))"#, std.json.encode(selection))?
+        ids = std.json.decode<Vec<str>>(found) ?? { fail DbError { code: 11 } }
+    }
+    if ids.is_empty() {
+        for value in req.fallback {
+            let id = trash_name(value)
+            if !id.is_empty() { ids.push(move id) }
+        }
+    }
+    if ids.is_empty() { return "null" }
+    // The existing indexed merge keeps the first occurrence of each ID.
+    // Only the size is part of the HTTP acknowledgment.
+    let order = MetadataIds { folder: req.folder.clone(), ids: move ids }
+    gallery_order_plan(db, std.json.encode(order))?
+    scalar(db, "SELECT count(*) FROM gallery_positions")?
+}
+
+test "FS metadata preserves output aliases and accepted order" {
+    assert metadata_output_path(" User\\Outputs\\雪 ", "User/Outputs", "A") == "A/雪"
+    assert metadata_output_path("User/Outputs2/a", "User/Outputs", "A") == "User/Outputs2/a"
+    let req = MetadataFolders { action: "select", selected: ["a"], accepted: ["a", "", "b", "b", "c"] }
+    assert metadata_selection(req) == "[2,4]"
+}

@@ -1,0 +1,135 @@
+namespace rules
+
+// Admission runs inline between the asynchronous operations. Stages are
+// compiled (1), durable marker (2), policy wait (3), target failure (4),
+// resumed (5), validated (6), monitor bound (7), queue (8), identity (9).
+// Monitor (10) and claim (11) consume post-policy identity facts.
+// 1..6 match queue_dispatch. Marker retries never recompile a submitting
+// row. An official hold must refresh the capture before reusing the target.
+priv const ADMIT_POLICY: u32 = 32
+priv const ADMIT_BIND: u32 = 64
+priv const ADMIT_RESET: u32 = 128
+
+@export("runnerAdmission")
+pub fn runner_admission(stage: u32, canceled: u32, aborted: u32, stopped: u32, removed: u32,
+        interrupt: u32, outside: u32, stale: u32, changed: u32, blocked: u32, paused: u32,
+        durable: u32, invalid: u32, official: u32, replace: u32, session: u32, pinned: u32,
+        running: i32, pending: i32, same: u32, verified: u32) -> u32 {
+    if stage == 10 {
+        let flags = 12u32
+        if official != 0 {
+            flags += ADMIT_BIND
+            if replace != 0 { flags += ADMIT_RESET }
+        }
+        return flags
+    }
+    if stage == 5 {
+        if canceled != 0 || aborted != 0 || stale != 0 { return 1 }
+        return if stopped != 0 { 2 } else { 11 }
+    }
+    let gate: u32 = if stage == 1 { 2 } else if stage == 4 { 1 } else { 3 }
+    let intent = queue_dispatch(gate,canceled,aborted,stopped,removed,interrupt,outside,
+                                stale,changed,blocked,paused,durable,invalid)
+    // Always let the eligibility wait settle immediately after the write.
+    // Retry against the latest revision after that wait, not halfway through.
+    if intent != 0 && !(stage == 2 && intent == 6) { return intent }
+    // Binding a monitor can synchronously cancel or replace its worker.
+    // Recheck intent and the durable revision before inspection, claim
+    // or direct submission. These steps do not wait on another callback.
+    if stage == 11 {
+        let result = pipeline_command(6,0,0,0,0,0,0,0,0,0,0,same,verified)
+        return if result == 13 { 18 } else { 17 }
+    }
+    if stage == 7 {
+        let route = pipeline_command(4,0,0,0,0,0,0,session,pinned,0,0,0,0)
+        if route == 9 { return 13 }
+        return if route == 10 { 14 } else { 19 }
+    }
+    if stage == 1 { return 7 }
+    if stage == 2 { return 8 }
+    if stage == 3 { return ADMIT_POLICY + if official != 0 { 9 } else { 20 } }
+    if stage == 4 { return 10 }
+    if stage == 6 { return ADMIT_POLICY + 12 }
+    if stage == 8 {
+        let result = pipeline_command(5,0,0,0,0,0,0,0,0,running,pending,0,0)
+        return ADMIT_POLICY + if result == 11 { 16 } else { 15 }
+    }
+    if stage == 9 { return ADMIT_POLICY + 21 }
+    1
+}
+
+// Recheck ownership after every await. The receipt is recorded even when a
+// late cancellation requires retracting it. History is consumed once and
+// never again after an output write, including an interrupted frame save.
+priv const ROW_ACCEPT: u32 = 32
+priv const ROW_MISSING: u32 = 64
+priv const ROW_RECORD: u32 = 128
+priv const ROW_CLIP: u32 = 256
+priv const ROW_SEEN: u32 = 512
+
+@export("runnerSettlement")
+pub fn runner_settlement(stage: u32, known: u32, duplicate: u32, canceled: u32, aborted: u32,
+        stop_all: u32, interrupted: u32, extended: u32, available: u32, preview: u32, failed: u32,
+        stale: u32, sent: u32, success: u32, outputs: u32, required: u32) -> u32 {
+    let checkpoint: u32 = if stage == 9 || stage == 10 { 7 } else { stage }
+    let route = pipeline_settle(checkpoint,0,0,known,duplicate,canceled,aborted,stop_all,
+                                interrupted,extended,available,preview,failed,stale)
+    if stage == 2 {
+        if route == 0 || route == 3 { return route }
+        return ROW_RECORD + route
+    }
+    if route == 7 { return 7 }
+    if stage == 9 {
+        let receipt = queue_receipt(3,0,0,known,duplicate,canceled,aborted,stop_all,interrupted,sent)
+        if receipt < 6 { return 7 }
+        let row: u32 = if receipt == 6 || receipt == 7 { 17 } else { 11 }
+        return if receipt == 6 || receipt == 8 { ROW_ACCEPT + row } else { row }
+    }
+    if stage == 10 {
+        let outcome = job_pipeline(duplicate,interrupted,success,outputs,required)
+        if outcome == 0 { return ROW_SEEN + 18 }
+        if outcome == 1 { return ROW_SEEN + 10 }
+        if outcome == 2 { return ROW_SEEN + 19 }
+        if outcome == 3 { return ROW_SEEN + 20 }
+        if outcome == 4 { return ROW_SEEN + ROW_MISSING + 21 }
+        return ROW_SEEN + ROW_MISSING + 22
+    }
+    if stage == 6 && (route == 14 || route == 15) { return ROW_CLIP + route }
+    route
+}
+
+// Extend runner_finish's ordered effects with the wire contract. Layout
+// 1 = stop, 2 = drain, 3 = exception. Slots 8..11 select controller reason,
+// controller detail, idle reason, log name. Cancellation is omitted for a
+// normal drain. Interrupted and canceled errors share the cancellation event.
+@export("runnerTerminal")
+pub fn runner_terminal(mut words: [u32], stage: u32, stale: u32, stop: u32, canceled: u32,
+        aborted: u32, interrupt: u32, marker: u32, reason: u32) -> u32 {
+    if words.len() != 14 { return 0 }
+    let core: [u32; 7] = [words[0],words[1],words[2],words[3],words[4],0,0]
+    let result = runner_finish(mut core,stage,stale,stop,canceled,aborted,interrupt,marker,reason)
+    if result < 2 { return result }
+    for i in 0..7 { words[i] = core[i] }
+    words[12] = if result == 3 { 1 } else { 0 }
+    words[13] = if result == 2 || result == 6 { 1 } else { 0 }
+    if result == 2 {
+        words[7] = 1
+        words[8] = 1
+        words[9] = 1
+        words[10] = 1
+        words[11] = 1
+    } else if result == 3 || result == 4 {
+        words[7] = 2
+        words[8] = if result == 3 { 2 } else { 3 }
+        words[9] = if result == 3 { 0 } else { 2 }
+        words[10] = words[8]
+        words[11] = words[8]
+    } else {
+        words[7] = 3
+        words[8] = if result == 5 { 4 } else { 5 }
+        words[9] = 3
+        words[10] = words[8]
+        words[11] = words[8]
+    }
+    result
+}

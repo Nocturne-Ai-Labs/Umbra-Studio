@@ -1,0 +1,133 @@
+namespace rules
+
+// Tokenize one UTF-16 window in place. The leading 13 bits of each event
+// give its offset, the remaining 3 its kind (quote, escaped quote, comma,
+// record, CRLF). Lookahead is borrowed from the next window. Return the
+// number of events followed by two flags: consumed lookahead and quoted.
+@export("characterCsv")
+pub fn character_csv(mut text: [u16], quoted: u32, following: u32) -> u32 {
+    if text.len() > 8192 { return 4294967295 }
+    let inside = quoted != 0
+    let i = 0u64
+    let count = 0u64
+    while i < text.len() {
+        let c = text[i]
+        let event = 0u16
+        if c == 34 || (!inside && c == 13) {
+            let next = if i + 1 < text.len() { text[i + 1].to_u32() } else { following }
+            if c == 13 { event = if next == 10 { 5 } else { 4 } }
+            else if inside && next == 34 { event = 2 }
+            else {
+                event = 1
+                inside = !inside
+            }
+        } else if !inside {
+            if c == 44 { event = 3 }
+            else if c == 10 { event = 4 }
+        }
+        if event != 0 {
+            text[count] = (i * 8).to_u16() + event
+            count += 1
+            if event == 2 || event == 5 { i += 1 }
+        }
+        i += 1
+    }
+    count.to_u32() * 4 + (if i > text.len() { 2 } else { 0 }) + (if inside { 1 } else { 0 })
+}
+
+// Control modes: current rate, request interval, stop/pause transitions,
+// interruptible sleep slice, and the next legal request start time.
+@export("characterControl")
+pub fn character_control(mode: u32, value: f64, prior: f64, paused: u32, stopped: u32, announced: u32) -> f64 {
+    if mode <= 1 {
+        let rate = if std.f64.is_finite(value) { std.num.clamp(value, 10.0, 100.0) } else { prior }
+        if mode == 0 { return rate }
+        return 1000.0 / (3.0 * rate / 100.0)
+    }
+    if mode == 2 {
+        if stopped != 0 { return 1.0 }
+        if paused != 0 { return if announced == 0 { 2.0 } else { 3.0 } }
+        return if announced != 0 { 4.0 } else { 0.0 }
+    }
+    if mode == 3 { return std.num.clamp(value - prior, 0.0, 250.0) }
+    if value > prior { value } else { prior }
+}
+
+// Initial worker count, then stop (0), publish pending rows (1), or claim
+// the next index (2). Never start new work after cancellation. Completions
+// from in-flight workers still reach disk unless publication itself failed.
+@export("characterSchedule")
+pub fn character_schedule(start: u32, size: u32, next: u32, ready: u32, saved: u32, failed: u32, writable: u32) -> u32 {
+    if start != 0 {
+        if size == 0 { return 0 }
+        if start > size { return size }
+        return start
+    }
+    if writable != 0 && ready > saved { return 1 }
+    if failed != 0 || next >= size { return 0 }
+    2
+}
+
+// Probe a complete local sample before checking cached results (including
+// successful empty queries). Consider the fallback only after the merge.
+// Mode 2 labels a completed character for publication and resume.
+@export("characterSample")
+pub fn character_sample(mode: u32, posts: f64, target: f64, present: u32) -> u32 {
+    if mode == 0 {
+        if posts >= target { return 1 }
+        return if present != 0 { 2 } else { 3 }
+    }
+    if mode == 1 {
+        if posts > 0.0 { return 1 }
+        return if present != 0 { 2 } else { 0 }
+    }
+    if present != 0 { return 0 }
+    if target > 0.0 { return 1 }
+    if posts > 0.0 { 2 } else { 3 }
+}
+
+// CliPlan has at most five categories. Keep an active mask in the low
+// half and the current iterator position in the high half. A resumed
+// empty category exits without consuming a turn from any other category.
+@export("characterCategory")
+pub fn character_category(size: u32, state: u32, done: u32) -> u32 {
+    if size == 0 || size > 16 { return 0 }
+    let limit = (1u32 << size) - 1
+    if state == 0 { return limit }
+    let mask = state & limit
+    let current = state >> 16
+    if current >= size { return 0 }
+    if done != 0 { mask &= ~(1u32 << current) }
+    if mask == 0 { return 0 }
+    for offset in 1u32..(size + 1) {
+        let slot = (current + offset) % size
+        if mask & (1u32 << slot) != 0 { return mask | (slot << 16) }
+    }
+    0
+}
+
+test "Character stream scheduling and durable publication" {
+    assert character_category(3, 0, 0) == 7
+    assert character_category(3, 7, 1) == 65542
+    assert character_category(3, 65542, 0) == 131078
+    assert character_category(3, 131078, 1) == 65538
+    assert character_category(3, 65538, 1) == 0
+    assert character_schedule(8, 3, 0, 0, 0, 0, 0) == 3
+    assert character_schedule(0, 3, 2, 1, 0, 1, 1) == 1
+    assert character_schedule(0, 3, 2, 1, 0, 1, 0) == 0
+    assert character_schedule(0, 3, 2, 1, 1, 0, 1) == 2
+    assert character_control(3, 400.0, 5.0, 0, 0, 0) == 250.0
+    assert character_control(2, 0.0, 0.0, 1, 1, 0) == 1.0
+    assert character_sample(0, 5.0, 3.0, 0) == 1
+    assert character_sample(1, 0.0, 0.0, 1) == 2
+    assert character_sample(2, 0.0, 0.0, 0) == 3
+}
+
+test "CSV consumes escaped quotes and CRLF across windows" {
+    let quoted: [u16; 3] = [34,97,34]
+    assert character_csv(mut quoted, 0, 34) == 11
+    assert quoted[0] == 1 && quoted[1] == 18
+    let tail: [u16; 4] = [44,34,44,13]
+    assert character_csv(mut tail, 1, 10) == 14
+    assert tail[0] == 9 && tail[1] == 19 && tail[2] == 29
+}

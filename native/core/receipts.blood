@@ -1,0 +1,335 @@
+namespace umbra
+
+// The two portable indexes share a filename but live in different folders.
+// Keep the file format independent of Studio's database and send only the
+// requested entry or the latest image pointer back to the host.
+@derive(std.Json)
+priv struct ReceiptRequest {
+    directory: str
+    action: str
+    now: f64
+    requestId: str = ""
+    outputs: Vec<str> = []
+    preview: std.json.Value = .Null
+    after: f64 = 0.0
+    promptZero: bool = false
+    outputOwner: str = ""
+    outputMode: str = ""
+    value: str = ""
+}
+
+@derive(std.Json)
+priv struct ReceiptPreview {
+    requestId: str
+    promptIndex: u64
+    promptId: str
+    ppuid: str
+    path: str
+    revision: str
+    privacyClass: str
+    savedAt: i64
+}
+
+priv const RECEIPT_AGE: f64 = 604800000.0
+priv const RECEIPT_BYTES: u64 = 67108864
+
+priv fn receipt_id(id: str) -> bool {
+    if id.len() < 8 || id.len() > 128 { return false }
+    for c in id.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn receipt_image(path: str, completion: bool) -> bool {
+    let dot = std.text.rfind(path, ".") ?? { return false }
+    if completion && (dot == 0 || path.byte(dot - 1) == 47) { return false }
+    let ext = std.text.ascii_lower_str(path[dot + 1..path.len()].clone())
+    if ext != "avif" && ext != "bmp" && ext != "gif" && ext != "jpeg" && ext != "jpg"
+        && ext != "png" && ext != "tif" && ext != "tiff" && ext != "webp" { return false }
+    let lower = std.text.ascii_lower_str(path)
+    if lower.starts_with("https:") || lower.starts_with("http:") || lower.starts_with("data:") || lower.starts_with("blob:") { return false }
+    let units: u64 = 0
+    for c in path.chars() {
+        if c == 0 { return false }
+        units += if c > 65535 { 2 } else { 1 }
+    }
+    completion || units <= 32768
+}
+
+priv fn receipt_path(path: str) -> str {
+    let clean = std.text.replace(std.text.trim(path), "\\", "/")
+    if receipt_image(clean, true) { move clean } else { "" }
+}
+
+priv fn receipt_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "canceled" || status == "interrupted"
+}
+
+priv fn receipt_preview(input: std.json.Value) -> Option<ReceiptPreview> {
+    let item = std.json.decode<ReceiptPreview>(std.json.encode(input)) ?? { return .None }
+    if !receipt_id(item.requestId) || !receipt_image(item.path, false) || item.promptId.is_empty() || item.ppuid.is_empty()
+        || item.promptIndex > 9007199254740991 || item.savedAt < -9007199254740991 || item.savedAt > 9007199254740991
+        || (item.privacyClass != "normal" && item.privacyClass != "nsfw") { return .None }
+    .Some(move item)
+}
+
+@derive(std.Json)
+priv struct OutputReceipt { requestId: str, outputs: Vec<str>, updatedAt: f64 }
+
+@derive(std.Json)
+priv struct CompletionReceipt {
+    requestId: str
+    promptIndex: u64 = 0
+    status: str
+    outputPath: str
+    createdAt: f64
+    updatedAt: f64
+}
+
+priv fn receipt_time(row: std.json.Value, key: str) -> Option<f64> {
+    let .Some(field) = row.get_view(key) else { return .None }
+    let n = field.as_f64() ?? (std.num.parse_f64(std.text.trim(field.as_str() ?? "")) ?? { return .None })
+    if !std.f64.is_finite(n) { return .None }
+    .Some(n)
+}
+
+priv fn receipt_completion(row: std.json.Value) -> Option<CompletionReceipt> {
+    let id = std.text.trim((row.get("requestId") ?? { return .None }).as_str() ?? "")
+    let status = std.text.trim((row.get("status") ?? { return .None }).as_str() ?? "")
+    if !receipt_id(id) || receipt_time(row, "promptIndex") != .Some(0.0) || (status != "saved" && !receipt_terminal(status)) { return .None }
+    let path = row.get("outputPath") ?? std.json.Value.Null
+    .Some(CompletionReceipt {
+        requestId: move id, promptIndex: 0, status: move status, outputPath: receipt_path(path.as_str() ?? ""),
+        createdAt: receipt_time(row, "createdAt") ?? { return .None }, updatedAt: receipt_time(row, "updatedAt") ?? { return .None }
+    })
+}
+
+priv fn receipt_outputs(row: std.json.Value) -> Option<OutputReceipt> {
+    let .Some(key) = row.get_view("requestId") else { return .None }
+    let id = key.as_str() ?? { return .None }
+    if !receipt_id(id) { return .None }
+    let .Some(time) = row.get_view("updatedAt") else { return .None }
+    let stamp = time.as_f64() ?? { return .None }
+    if !std.f64.is_finite(stamp) { return .None }
+    let .Some(out) = row.get_view("outputs") else { return .None }
+    let .List { items } = out else { return .None }
+    if items.len() > 500 { return .None }
+    let paths = Vec.new<str>()
+    for i in 0..items.len() {
+        let path = items.get(i).as_str() ?? { return .None }
+        if !receipt_image(path, false) { return .None }
+        paths.push(move path)
+    }
+    .Some(OutputReceipt { requestId: move id, outputs: move paths, updatedAt: stamp })
+}
+
+// Compact only when necessary. Keep insertion order on disk. The oldest
+// completion loses a timestamp tie, whereas the earliest output wins one.
+@derive(Copy)
+priv struct ReceiptRank { index: u64, stamp: f64 }
+
+priv fn receipt_kept(stamps: Vec<f64>, now: f64, completion: bool) -> Vec<u64> {
+    let ordered = Vec.new<ReceiptRank>()
+    for i in 0..stamps.len() {
+        let stamp = stamps[i]
+        if now - stamp > RECEIPT_AGE || (completion && stamp > now) { continue }
+        ordered.push(ReceiptRank { index: i, stamp })
+    }
+    if ordered.len() > 500 {
+        ordered.sort_by { a, b =>
+            if a.stamp > b.stamp { .Less } else if a.stamp < b.stamp { .Greater }
+            else if completion { b.index.cmp(a.index) } else { a.index.cmp(b.index) }
+        }
+        while ordered.len() > 500 { let _ = ordered.pop() ?? { break } }
+        ordered.sort_by { a, b => a.index.cmp(b.index) }
+    }
+    let keep = Vec.new<u64>()
+    for row in ordered { keep.push(row.index) }
+    move keep
+}
+
+priv fn receipt_commit(path: str, rows: Vec<str>, preview: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items = std.text.join(rows, ",")
+    let header = if preview.is_empty() { "" } else { "\"latestPreview\":$preview," }
+    let file = "{\"version\":1,$header\"receipts\":[$items]}"
+    if file.len() > RECEIPT_BYTES { return failure("large", "Receipt index exceeds 64 MiB.") }
+    std.sys.Fs.write_durable(path, file, .Stable)?
+    if preview.is_empty() { "true" } else { preview.clone() }
+}
+
+priv fn receipt_output_index(req: ReceiptRequest, doc: std.json.Value, path: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let latest: Option<ReceiptPreview> = .None
+    if doc.get_view("latestPreview") is .Some(pointer) { latest = receipt_preview(pointer) }
+    if req.action == "preview" { return std.json.encode(latest) }
+    let rows = Vec.new<OutputReceipt>()
+    let positions = Map.new<str, u64>()
+    if doc.get_view("receipts") is .Some(list) {
+        if list is .List { items } {
+            let start = if items.len() > 500 { items.len() - 500 } else { 0 }
+            for i in start..items.len() {
+                // Polling one request does not need to revalidate every other output path.
+                if req.action == "outputs" {
+                    let .Some(key) = items.get(i).get_view("requestId") else { continue }
+                    if (key.as_str() ?? "") != req.requestId { continue }
+                }
+                let .Some(entry) = receipt_outputs(items.get(i)) else { continue }
+                if (try positions.get(entry.requestId)) is .Ok(index) { rows[index] = move entry }
+                else {
+                    positions.insert(entry.requestId.clone(), rows.len())
+                    rows.push(move entry)
+                }
+            }
+        }
+    }
+    let index = positions.get(req.requestId) ?? rows.len()
+    if req.action == "outputs" {
+        if index == rows.len() || req.now - rows[index].updatedAt > RECEIPT_AGE { return "null" }
+        if req.after >= rows[index].updatedAt { rows[index].outputs = [] }
+        return std.json.encode(rows[index])
+    }
+    if !receipt_id(req.requestId) { return std.json.encode(latest) }
+    let candidate = receipt_preview(req.preview)
+    let found = false
+    let valid = false
+    let seen = Set.new<str>()
+    let paths = Vec.new<str>()
+    let stamp = 1.0
+    if index < rows.len() {
+        stamp = rows[index].updatedAt + 1.0
+        for output in rows[index].outputs {
+            if !seen.contains(output) { seen.insert(output.clone()); paths.push(output.clone()) }
+        }
+    }
+    for output in req.outputs {
+        if !receipt_image(output, false) { continue }
+        valid = true
+        if candidate is .Some(pointer) {
+            if pointer.requestId == req.requestId && pointer.path == output { found = true }
+        }
+        if paths.len() < 500 && !seen.contains(output) { seen.insert(output.clone()); paths.push(output.clone()) }
+    }
+    if !valid { return std.json.encode(latest) }
+    if found {
+        let replace = true
+        if latest is .Some(previous) {
+            if candidate is .Some(next) { replace = next.savedAt >= previous.savedAt }
+        }
+        if replace { latest = move candidate }
+    }
+    let updated = OutputReceipt { requestId: req.requestId.clone(), outputs: move paths, updatedAt: std.num.max(stamp, req.now) }
+    if index < rows.len() { rows[index] = move updated } else { rows.push(move updated) }
+    let stamps = Vec.new<f64>()
+    for row in rows { stamps.push(row.updatedAt) }
+    let lines = Vec.new<str>()
+    for i in receipt_kept(stamps, req.now, false) { lines.push(std.json.encode(rows[i])) }
+    receipt_commit(path, lines, std.json.encode(latest))?
+}
+
+priv fn receipt_completion_index(req: ReceiptRequest, doc: std.json.Value, path: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = std.text.trim(req.requestId)
+    let entries = Vec.new<CompletionReceipt>()
+    let positions = Map.new<str, u64>()
+    if doc.get_view("receipts") is .Some(list) {
+        if list is .List { items } {
+            for i in 0..items.len() {
+                let .Some(entry) = receipt_completion(items.get(i)) else { continue }
+                if (try positions.get(entry.requestId)) is .Ok(index) { entries[index] = move entry }
+                else {
+                    positions.insert(entry.requestId.clone(), entries.len())
+                    entries.push(move entry)
+                }
+            }
+        }
+    }
+    let stamps = Vec.new<f64>()
+    for row in entries { stamps.push(row.createdAt) }
+    let rows = Vec.new<CompletionReceipt>()
+    let index = 500u64
+    for i in receipt_kept(stamps, req.now, true) {
+        if entries[i].requestId == id { index = rows.len() }
+        rows.push(entries[i].clone())
+    }
+    if req.action == "completion" {
+        if index >= rows.len() { return "null" }
+        if rows[index].status != "completed" { rows[index].outputPath = "" }
+        return std.json.encode(rows[index])
+    }
+    let exists = index < rows.len()
+    let created = if exists && rows[index].createdAt != 0.0 { rows[index].createdAt } else { req.now }
+    let status = std.text.trim(req.value)
+    let output = ""
+    if req.action == "saved" {
+        output = receipt_path(req.value)
+        if output.is_empty() { return "false" }
+        if exists {
+            if rows[index].status != "saved" && rows[index].status != "completed" { return "false" }
+            if !rows[index].outputPath.is_empty() { return "true" }
+        }
+        status = if exists { rows[index].status.clone() } else { "saved" }
+    } else if status == "completed" && exists { output = rows[index].outputPath.clone() }
+    let updated = CompletionReceipt {
+        requestId: move id, promptIndex: 0, status: move status, outputPath: move output,
+        createdAt: created, updatedAt: req.now
+    }
+    if exists { rows[index] = move updated } else { rows.push(move updated) }
+    let times = Vec.new<f64>()
+    for row in rows { times.push(row.createdAt) }
+    let lines = Vec.new<str>()
+    for i in receipt_kept(times, req.now, true) { lines.push(std.json.encode(rows[i])) }
+    receipt_commit(path, lines, "")?
+}
+
+priv fn receipt_access(req: ReceiptRequest, completion: bool, write: bool) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(req.directory)? {
+        if !write { return "null" }
+        std.sys.Fs.make_dir_all(req.directory)?
+    }
+    let path = std.path.join(req.directory, "receipts.json")
+    if !write && !std.sys.Fs.exists(path)? { return "null" }
+    let guard = portable_lock(path)? ?? { return if write { failure("busy", "The image receipt index is busy. Please retry.") } else { "null" } }
+    defer std.sys.Fs.Lock.release(move guard)
+    let doc = std.json.Value.Null
+    if std.sys.Fs.exists(path)? {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, RECEIPT_BYTES)?
+        doc = std.json.decode_bytes<std.json.Value>(bytes) ?? std.json.Value.Null
+        let valid = false
+        if doc.get_view("receipts") is .Some(list) {
+            if list is .List { items } { valid = true }
+        }
+        if completion {
+            let v = doc.get("version") ?? std.json.Value.Null
+            valid = valid && v.as_f64() == .Some(1.0)
+        }
+        if !valid {
+            if write { return failure("damaged", "Invalid image receipt index. The original was preserved.") }
+            return "null"
+        }
+    }
+    if completion { return receipt_completion_index(req, doc, path)? }
+    receipt_output_index(req, doc, path)?
+}
+
+priv fn receipts_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<ReceiptRequest>(input) ?? { return failure("request", "Invalid image receipt payload.") }
+    let completion = req.action == "saved" || req.action == "terminal" || req.action == "completion"
+    let write = req.action == "saved" || req.action == "terminal" || req.action == "record"
+    if completion {
+        if !receipt_id(std.text.trim(req.requestId)) { return if write { "false" } else { "null" } }
+        if write && (!req.promptZero || std.text.trim(req.outputOwner) != "umbra_ui" || std.text.trim(req.outputMode) != "img2img") { return "false" }
+        if req.action == "terminal" && !receipt_terminal(std.text.trim(req.value)) { return "false" }
+        if req.action == "saved" && receipt_path(req.value).is_empty() { return "false" }
+    } else if req.action == "outputs" {
+        if !receipt_id(req.requestId) { return "null" }
+    } else if req.action != "preview" && req.action != "record" {
+        return failure("request", "Unknown image receipt action.")
+    }
+    // An unreadable optional receipt must never authorize replacement or
+    // prevent startup. Report storage errors to the caller on writes.
+    receipt_access(req, completion, write) ?? { return if write { failure("io", "Could not access the image receipt index.") } else { "null" } }
+}

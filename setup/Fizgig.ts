@@ -1,31 +1,60 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { ensureFizgigPython, ensureSetupGit, ownedPath } from './ComfyPythonRuntime';
 import { FIZGIG_REPOSITORY, FIZGIG_REVISION, fizgigPort } from '../shared/fizgig';
 import { inspectLoopbackListeners } from '../shared/loopbackListener';
 import { prepareFizgigNativeUpdates, restoreFizgigUpdateAdapters } from './FizgigManagedUpdates';
+import { checkFizgigIdle, fizgigDiscovery, fizgigEnvironment, fizgigUpdate, Update } from './FizgigPolicy';
 
-export function fizgigPaths(root: string) {
+function fizgigPaths(root: string) {
   const path = ownedPath(root, 'Tools', 'Fizgig');
   let environment = 'venv';
   const marker = ownedPath(root, 'Tools', 'Fizgig', '.umbra-environment.json');
   if (existsSync(marker)) {
-    const saved = JSON.parse(readFileSync(marker, 'utf8'));
-    if (!/^venv(?:-umbra-[a-f0-9-]+)?$/.test(saved.environment)) throw new Error('Invalid Fizgig environment record.');
-    environment = saved.environment;
+    environment = fizgigEnvironment(JSON.parse(readFileSync(marker, 'utf8'))?.environment);
   }
   return { path, marker, python: ownedPath(root, 'Tools', 'Fizgig', environment, ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python'])) };
 }
 
 const verifyScript = "import sys; sys.path.insert(0,'src'); import torch, transformers, accelerate, safetensors, PIL, psutil; import fizgig.web.server; print('UMBRA_FIZGIG_OK')";
-export function inspectFizgig(root: string, verify = true) {
+const FIZGIG_DEPENDENCY_CHECK = "import importlib.util; assert all(importlib.util.find_spec(x) for x in ['torch','transformers','accelerate','safetensors','PIL','psutil']); print('UMBRA_FIZGIG_OK')";
+function discoverFizgig(root: string, verify: boolean) {
   const paths = fizgigPaths(root);
-  const installed = ['fizgig.py', 'requirements.txt', 'src/fizgig/web/server.py', 'src/fizgig/web/static/index.html'].every(file => existsSync(ownedPath(root, 'Tools', 'Fizgig', file)));
-  const result = installed && existsSync(paths.python) && verify ? spawnSync(paths.python, ['-c', "import importlib.util; assert all(importlib.util.find_spec(x) for x in ['torch','transformers','accelerate','safetensors','PIL','psutil']); print('UMBRA_FIZGIG_OK')"], { cwd: paths.path, encoding: 'utf8', windowsHide: true, timeout: 3000 }) : null;
-  const ready = !!result && result.status === 0 && result.stdout.includes('UMBRA_FIZGIG_OK');
-  return { ...paths, installed, ready, error: ready ? '' : installed ? 'Fizgig dependencies need verification or repair in Umbra Setup.' : 'Install Fizgig in Umbra Setup.' };
+  const files = ['fizgig.py', 'requirements.txt', 'src/fizgig/web/server.py', 'src/fizgig/web/static/index.html'];
+  let sources = 0;
+  for (const [i, file] of files.entries()) {
+    if (!existsSync(ownedPath(root, 'Tools', 'Fizgig', file))) break;
+    sources |= 1 << i;
+  }
+  const python = sources === 15 && existsSync(paths.python);
+  const plan = (result?: boolean) => fizgigDiscovery(sources, python, verify, result);
+  const state = plan();
+  const finish = (result?: boolean) => {
+    const installed = state !== 0;
+    const ready = result !== undefined && plan(result) === 3;
+    return { ...paths, installed, ready, error: ready ? '' : installed ? 'Fizgig dependencies need verification or repair in Umbra Setup.' : 'Install Fizgig in Umbra Setup.' };
+  };
+  const options = { cwd: paths.path, encoding: 'utf8' as const, windowsHide: true, timeout: 3000, shell: false };
+  return { python: paths.python, args: ['-c', FIZGIG_DEPENDENCY_CHECK], options, probe: state === 2, finish };
+}
+
+export function inspectFizgig(root: string, verify = true) {
+  const check = discoverFizgig(root, verify);
+  if (!check.probe) return check.finish();
+  const result = spawnSync(check.python, check.args, check.options);
+  return check.finish(result.status === 0 && result.stdout.includes('UMBRA_FIZGIG_OK'));
+}
+
+// Live status must never synchronously wait for Python on the server thread.
+export async function inspectFizgigLive(root: string) {
+  const check = discoverFizgig(root, true);
+  if (!check.probe) return check.finish();
+  const verified = await new Promise<boolean>(resolve => {
+    execFile(check.python, check.args, check.options, (error, stdout) => resolve(!error && stdout.includes('UMBRA_FIZGIG_OK')));
+  });
+  return check.finish(verified);
 }
 
 export async function assertFizgigStopped(root: string) {
@@ -33,15 +62,14 @@ export async function assertFizgigStopped(root: string) {
   // No Fizgig here means a separate trainer elsewhere is not ours to inspect or stop.
   if (!existsSync(path)) return;
   const listener = await inspectLoopbackListeners(fizgigPort());
-  if (listener.some(item => item.state !== 'closed')) throw new Error('Close Fizgig and its training workers before maintenance. Its port is occupied or could not be verified.');
+  checkFizgigIdle(listener.some(item => item.state !== 'closed'));
   const target = path.replaceAll('\\', '/').toLowerCase() + '/';
   const encoded = Buffer.from(target).toString('base64');
   const result = process.platform === 'win32'
     ? spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; $target=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')); $active=@(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and ([string]$_.CommandLine).Replace('\\','/').ToLowerInvariant().Contains($target) }).Count -gt 0; if($active){'active'}else{'stopped'}`], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
     : spawnSync('ps', ['-eo', 'args='], { encoding: 'utf8', timeout: 10000 });
-  if (result.status !== 0) throw new Error('Could not verify that Fizgig training has stopped. No files were changed.');
-  const active = process.platform === 'win32' ? result.stdout.trim() !== 'stopped' : result.stdout.split('\n').some(line => line.replaceAll('\\', '/').toLowerCase().includes(target));
-  if (active) throw new Error('Fizgig or a training worker is still running. Finish training and close it before maintenance.');
+  const active = result.status === 0 && (process.platform === 'win32' ? result.stdout.trim() !== 'stopped' : result.stdout.split('\n').some(line => line.replaceAll('\\', '/').toLowerCase().includes(target)));
+  checkFizgigIdle(false, { ok: result.status === 0, active });
 }
 
 export async function installFizgig(root: string, log: (line: string) => void) {
@@ -68,10 +96,20 @@ export async function installFizgig(root: string, log: (line: string) => void) {
     const dirty = git(['diff', '--name-only', 'HEAD']);
     // A new --no-checkout clone has no index; checkout is safe only for that fresh path.
     const hasSource = existsSync(join(path, 'fizgig.py'));
-    if (hasSource && (dirty.status !== 0 || dirty.stdout.trim() || git(['diff', '--cached', '--name-only']).stdout.trim())) throw new Error('Fizgig has local source changes. Preserve and review them before updating.');
+    const clean = dirty.status === 0 && !dirty.stdout.trim();
+    const staged = hasSource && clean ? git(['diff', '--cached', '--name-only']) : null;
+    const identified = previous.status === 0 && !!previous.stdout.trim();
+    const indexClean = staged?.status === 0 && !staged.stdout.trim();
+    if (!fizgigUpdate(Update.Worktree, +hasSource | +identified << 1 | +clean << 2 | +indexClean << 3)) {
+      throw new Error('Fizgig has local source changes. Preserve and review them before updating.');
+    }
     run('git', ['fetch', 'origin', FIZGIG_REVISION]);
-    if (hasSource && previous.stdout.trim() !== FIZGIG_REVISION && git(['merge-base', '--is-ancestor', previous.stdout.trim(), FIZGIG_REVISION]).status !== 0) throw new Error('Installed Fizgig is newer or divergent. Umbra will not downgrade it.');
-    if (hasSource && previous.stdout.trim() === FIZGIG_REVISION && inspectFizgig(root).ready) { log('Fizgig is already installed at the reviewed revision.'); return; }
+    const current = hasSource && previous.stdout.trim() === FIZGIG_REVISION;
+    const ancestor = hasSource && !current && git(['merge-base', '--is-ancestor', previous.stdout.trim(), FIZGIG_REVISION]).status === 0;
+    const verified = current && inspectFizgig(root).ready;
+    const step = fizgigUpdate(Update.Revision, +hasSource | +current << 1 | +ancestor << 2 | +verified << 3);
+    if (!step) throw new Error('Installed Fizgig is newer or divergent. Umbra will not downgrade it.');
+    if (step === 2) { log('Fizgig is already installed at the reviewed revision.'); return; }
     run('git', ['checkout', '--detach', FIZGIG_REVISION]);
     try {
       const environment = `venv-umbra-${randomUUID()}`;

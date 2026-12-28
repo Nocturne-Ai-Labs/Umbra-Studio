@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
+import { migrationRules } from '../launcher/MigrationPolicy';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -13,7 +16,6 @@ import {
   createPendingFirstRunState,
   normalizeFirstRunState,
   normalizeUmbraAppLanguage,
-  type UmbraAppLanguage,
   type UmbraFirstRunState,
   type UmbraMigrationRequest,
   type UmbraMigrationSummary,
@@ -37,7 +39,7 @@ function readPackageVersion(rootPath: string): string {
   return 'Unknown';
 }
 
-function isUmbraPortableRoot(rootPath: string): boolean {
+function hasUmbraLauncher(rootPath: string): boolean {
   const markers = [
     join(rootPath, 'UmbraStudio.bat'),
     // Older portable releases used this launcher; retain detection so their
@@ -48,8 +50,41 @@ function isUmbraPortableRoot(rootPath: string): boolean {
     join(rootPath, 'resources', 'app', 'UmbraServer.ts'),
     join(rootPath, 'UmbraServer.ts'),
   ];
-  return markers.some((marker) => existsSync(marker))
-    && (existsSync(join(rootPath, 'User')) || existsSync(join(rootPath, 'Tools')));
+  return markers.some((marker) => existsSync(marker));
+}
+
+const enum Admission { Acquire, Complete, Release, Restore }
+type Claim = { launched: boolean };
+type MigrationStart = {
+  source: unknown;
+  language: unknown;
+  serverPid: number;
+  restartOwner: 'launcher' | 'worker';
+  blocked: () => boolean;
+  launch: (requestPath: string) => {
+    once(event: 'spawn', listener: () => void): unknown;
+    once(event: 'error', listener: (error: Error) => void): unknown;
+    unref(): void;
+  };
+};
+
+export class OnboardingConflict extends Error {
+  constructor(stopping: boolean) {
+    super(stopping ? 'First-time setup is no longer available.' : 'First-time setup or migration is already in progress.');
+  }
+}
+
+function sourceCheck(stage: number, evidence: number) {
+  const result = migrationRules().migrationSource(stage, evidence);
+  if (result === 0) return;
+  throw new Error([
+    '',
+    'Choose an existing Umbra Studio folder.',
+    'Choose a previous Umbra Studio build, not the build currently running.',
+    'The current Umbra Studio folder cannot be inside the previous build.',
+    'Only a previous version folder may be migrated from inside the current Umbra Studio root.',
+    'The selected folder does not look like an Umbra Studio portable build.',
+  ][result]);
 }
 
 export class FirstRunService {
@@ -120,33 +155,108 @@ export class FirstRunService {
     });
   }
 
-  inspectMigrationSource(sourceValue: unknown): UmbraMigrationSummary {
-    const sourceRoot = resolve(String(sourceValue || '').trim());
-    if (!String(sourceValue || '').trim() || !existsSync(sourceRoot) || !statSync(sourceRoot).isDirectory()) {
-      throw new Error('Choose an existing Umbra Studio folder.');
+  // One service owns both mutating onboarding routes. A prior process's
+  // persisted "migrating" phase is recovery evidence, never a live claim.
+  private owner?: Claim;
+  get onboardingBusy(): boolean { return this.owner !== undefined; }
+
+  private admission(event: Admission, claim?: Claim, blocked = false, sameFile = false) {
+    const flags = +this.onboardingBusy | (+blocked << 1) | (+(!!claim && claim === this.owner) << 2)
+      | (+!!claim?.launched << 3) | (+sameFile << 4);
+    return migrationRules().migrationAdmission(event, flags);
+  }
+
+  private acquire(blocked: () => boolean) {
+    const decision = this.admission(Admission.Acquire, undefined, blocked());
+    if (decision !== 1) throw new OnboardingConflict(decision === 3);
+    const claim: Claim = { launched: false };
+    this.owner = claim;
+    return claim;
+  }
+
+  private release(claim: Claim) {
+    if (this.admission(Admission.Release, claim) === 1) this.owner = undefined;
+  }
+
+  async finishOnboarding(language: unknown, save: () => Promise<unknown>, blocked: () => boolean) {
+    const claim = this.acquire(blocked);
+    try {
+      await save();
+      const decision = this.admission(Admission.Complete, claim, blocked());
+      if (decision !== 1) throw new OnboardingConflict(decision === 3);
+      return this.completeFreshStart(language);
+    } finally {
+      this.release(claim);
     }
+  }
+
+  // The worker validates and rechecks its own physical roots and receipts.
+  // This stamp is solely for compensating an unsuccessful process launch.
+  protected stagedRevision(request: UmbraMigrationRequest): string | undefined {
+    try {
+      const info = lstatSync(this.statePath, { bigint: true });
+      if (!info.isFile() || !info.ino) return;
+      const state = JSON.parse(readFileSync(this.statePath, 'utf8')) as UmbraFirstRunState;
+      if (state.phase !== 'migrating' || state.migration?.startedAt !== request.createdAt
+        || state.migration.sourceRoot !== request.sourceRoot) return;
+      return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+    } catch { return; }
+  }
+
+  async startMigration(options: MigrationStart): Promise<void> {
+    const claim = this.acquire(options.blocked);
+    try {
+      const request = this.prepareMigrationRequest(options.source, options.language, options.serverPid, options.restartOwner);
+      const previous = this.readState();
+      this.publishMigration(request);
+      const revision = this.stagedRevision(request);
+      try {
+        const worker = options.launch(request.requestPath);
+        await new Promise<void>((resolve, reject) => {
+          // spawn() itself may succeed while the OS rejects the launch.
+          // The first event settles this promise, including late errors.
+          worker.once('error', reject);
+          worker.once('spawn', resolve);
+        });
+        claim.launched = true;
+        try { worker.unref(); }
+        catch (error) { console.warn('[Migration] Worker started but could not detach:', error); }
+      } catch (error) {
+        const same = !!revision && revision === this.stagedRevision(request);
+        if (this.admission(Admission.Restore, claim, false, same) === 1) this.writeState(previous);
+        throw error;
+      }
+    } finally {
+      // Once acknowledged, even a subsequent response failure cannot
+      // reopen the delayed-shutdown window for a second worker.
+      this.release(claim);
+    }
+  }
+
+  inspectMigrationSource(sourceValue: unknown): UmbraMigrationSummary {
+    const input = String(sourceValue || '').trim();
+    const sourceRoot = resolve(input);
+    const directory = !!input && existsSync(sourceRoot) && statSync(sourceRoot).isDirectory();
+    sourceCheck(0, +!!input | (+directory << 1));
+
     const physicalSource = resolveMigrationPath(sourceRoot);
     const physicalRuntime = resolveMigrationPath(this.runtimeRoot);
-    if (isSameMigrationPath(physicalSource, physicalRuntime)) {
-      throw new Error('Choose a previous Umbra Studio build, not the build currently running.');
-    }
-    if (isMigrationPathInside(physicalSource, physicalRuntime)) {
-      throw new Error('The current Umbra Studio folder cannot be inside the previous build.');
-    }
-    if (isMigrationPathInside(physicalRuntime, physicalSource)) {
-      const [topLevelName = ''] = relative(physicalRuntime, physicalSource).split(/[\\/]/).filter(Boolean);
-      if (!/^v/i.test(topLevelName) || !isUmbraReleaseVersion(topLevelName.slice(1))) {
-        throw new Error('Only a previous version folder may be migrated from inside the current Umbra Studio root.');
-      }
-    }
-    if (!isUmbraPortableRoot(sourceRoot)) {
-      throw new Error('The selected folder does not look like an Umbra Studio portable build.');
-    }
+    const same = isSameMigrationPath(physicalSource, physicalRuntime);
+    const contains = isMigrationPathInside(physicalSource, physicalRuntime);
+    const nested = isMigrationPathInside(physicalRuntime, physicalSource);
+    const [top = ''] = nested ? relative(physicalRuntime, physicalSource).split(/[\\/]/).filter(Boolean) : [];
+    const versioned = /^v/i.test(top) && isUmbraReleaseVersion(top.slice(1));
+    sourceCheck(1, +same | (+contains << 1) | (+nested << 2) | (+versioned << 3));
+
+    const marker = hasUmbraLauncher(sourceRoot);
+    const hasUser = marker && existsSync(join(sourceRoot, 'User'));
+    const hasTools = marker && existsSync(join(sourceRoot, 'Tools'));
+    sourceCheck(2, +marker | (+hasUser << 1) | (+hasTools << 2));
     return {
       sourceRoot,
       version: readPackageVersion(sourceRoot),
-      hasUser: existsSync(join(sourceRoot, 'User')),
-      hasTools: existsSync(join(sourceRoot, 'Tools')),
+      hasUser,
+      hasTools,
       hasComfyUI: existsSync(join(sourceRoot, 'Tools', 'ComfyUI')),
       hasAIToolkit: existsSync(join(sourceRoot, 'Tools', 'AI-Toolkit')),
     };
@@ -158,10 +268,21 @@ export class FirstRunService {
     serverPid: number,
     restartOwner: 'launcher' | 'worker' = 'worker',
   ): UmbraMigrationRequest {
+    const request = this.prepareMigrationRequest(sourceValue, languageValue, serverPid, restartOwner);
+    this.publishMigration(request);
+    return request;
+  }
+
+  protected prepareMigrationRequest(
+    sourceValue: unknown,
+    languageValue: unknown,
+    serverPid: number,
+    restartOwner: 'launcher' | 'worker',
+  ): UmbraMigrationRequest {
     const source = this.inspectMigrationSource(sourceValue);
     const language = normalizeUmbraAppLanguage(languageValue);
     mkdirSync(this.migrationRoot, { recursive: true });
-    const requestPath = join(this.migrationRoot, `migration-${Date.now()}-${process.pid}.json`);
+    const requestPath = join(this.migrationRoot, `migration-${Date.now()}-${process.pid}-${randomUUID()}.json`);
     const request: UmbraMigrationRequest = {
       schemaVersion: 1,
       sourceRoot: source.sourceRoot,
@@ -173,15 +294,19 @@ export class FirstRunService {
       createdAt: new Date().toISOString(),
       requestPath,
     };
-    writeFileSync(requestPath, `${JSON.stringify(request, null, 2)}\n`, 'utf8');
+    writeFileSync(requestPath, `${JSON.stringify(request, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+    return request;
+  }
+
+  private publishMigration(request: UmbraMigrationRequest) {
     this.writeState({
       schemaVersion: 1,
       phase: 'migrating',
-      language,
+      language: request.language,
       completedAt: null,
       migration: {
         mode: 'move',
-        sourceRoot: source.sourceRoot,
+        sourceRoot: request.sourceRoot,
         startedAt: request.createdAt,
         completedAt: null,
         movedUser: false,
@@ -195,6 +320,5 @@ export class FirstRunService {
         error: '',
       },
     });
-    return request;
   }
 }

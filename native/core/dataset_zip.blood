@@ -1,0 +1,141 @@
+namespace umbra
+
+// Studio owns the concept lock and the open staging descriptor. Snapshot
+// the output before scanning; only the same previous file may be replaced.
+// An empty output slot uses the cross-platform no-replace primitive, even
+// on removable volumes where an exclusive hard link cannot be created.
+@derive(std.Json)
+priv struct DatasetZipSource { path: str, directory: bool }
+
+@derive(std.Json)
+priv struct DatasetZipRequest {
+    root: str
+    target: str
+    staging: str = ""
+    revision: str = ""
+    device: str = ""
+    inode: str = ""
+    modified: str = ""
+    bytes: u64 = 0
+    sources: Vec<DatasetZipSource> = []
+    expected: Vec<str> = []
+}
+
+priv fn dataset_zip_directory(path: str) -> Option<str> needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? { return .None }
+    if info.kind != .Dir { return .None }
+    .Some("${info.dev}:${info.inode}:${info.inode_hi}")
+}
+
+priv fn dataset_zip_revision(req: DatasetZipRequest, parent: str, previous: str) -> Option<str> needs { std.sys.Fs, FsInfo } {
+    let root = dataset_zip_directory(req.root) ?? { return .None }
+    let folder = dataset_zip_directory(parent) ?? { return .None }
+    // Include birth/change stamps for file systems which reuse file IDs.
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    if !previous.is_empty() {
+        if FsInfo.info(req.target, mut fields) != 1 { return .None }
+        // Win32 attributes include creation time but not the NT change
+        // timestamp. Also detect in-place edits with restored mtime.
+        let current = std.sys.Fs.lstat(req.target) ?? { return .None }
+        fields[2] = current.changed.ns
+    }
+    .Some("$root|$folder|$previous|${fields[1]}:${fields[2]}")
+}
+
+priv fn dataset_zip_staging(target: str, staging: str) -> bool {
+    let prefix = ".$target."
+    if !staging.starts_with(prefix) || !staging.ends_with(".partial") || staging.len() != prefix.len() + 18 { return false }
+    archive_digits(staging[prefix.len()..prefix.len() + 10], true)
+}
+
+// Use the same identity format for the initial manifest and final check.
+// Ignore directory timestamps since excluded temporary entries may change.
+priv fn dataset_zip_stamp(info: std.sys.Stat) -> str {
+    let id = transfer_batch_stamp(info)
+    if info.kind == .Dir { return "${id.device}:${id.inode}:${id.high}" }
+    "${id.device}:${id.inode}:${id.high}:${id.bytes}:${id.modified}:${info.changed.ns}"
+}
+
+priv fn dataset_zip_sources(req: DatasetZipRequest) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Invalid dataset archive manifest.")
+    if !req.staging.is_empty() || req.sources.len() > 512 || req.expected.len() != req.sources.len() { return invalid }
+    let flavor = std.path.host_flavor()
+    let checked = Set.new<str>()
+    let prefix = transfer_batch_key(req.root)
+    for i in 0..req.sources.len() {
+        let source = req.sources[i]
+        let path = source.path
+        let parent = std.path.parent_in(flavor, path) ?? { return invalid }
+        let leaf = std.path.file_name_in(flavor, path) ?? { return invalid }
+        if !file_task_target(path, flavor) || !transfer_batch_key(path).starts_with(prefix) { return invalid }
+        let changed = failure("conflict", "Source changed while packing: $leaf")
+        if !checked.contains(parent) {
+            if !portable_directory_safe(parent) { return changed }
+            checked.insert(parent.clone())
+        }
+        let info = std.sys.Fs.lstat(path) ?? { return changed }
+        if (source.directory && info.kind != .Dir) || (!source.directory && info.kind != .File) { return changed }
+        if dataset_zip_stamp(info) != req.expected[i] { return changed }
+    }
+    "true"
+}
+
+priv fn dataset_zip_command(input: str) -> str needs { std.sys.Fs, FsInfo, PreferenceGuard } {
+    let invalid = failure("request", "Invalid dataset archive path.")
+    let req = std.json.decode<DatasetZipRequest>(input) ?? { return invalid }
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, req.target) ?? { return invalid }
+    let name = std.path.file_name_in(flavor, req.target) ?? { return invalid }
+    if !file_task_safe(req.target) || !file_task_safe(req.root) { return invalid }
+    let changed = failure("conflict", "Dataset archive or folder changed while packing. Refresh before retrying.")
+    let previous = preference_identity(req.target) ?? { return changed }
+    let revision = dataset_zip_revision(req, parent, previous) ?? { return changed }
+    if req.staging.is_empty() && req.sources.is_empty() {
+        if !req.expected.is_empty() { return invalid }
+        if req.revision.is_empty() { return std.json.encode(revision) }
+        if req.revision != revision { return changed }
+        return "true"
+    }
+    if req.revision != revision { return changed }
+    if !req.sources.is_empty() { return dataset_zip_sources(req) }
+
+    let directory = std.path.parent_in(flavor, req.staging) ?? { return invalid }
+    let leaf = std.path.file_name_in(flavor, req.staging) ?? { return invalid }
+    if directory != parent || !dataset_zip_staging(name, leaf) || req.bytes < 22 || req.bytes > 4294967295 { return invalid }
+    let guard = 0u64
+    if !previous.is_empty() {
+        guard = PreferenceGuard.acquire(req.target)
+        if guard == 0 { return failure("busy", "Dataset archive is in use.") }
+        if guard == 0xffffffffffffffffu64 { return changed }
+    }
+    defer { if guard != 0 { PreferenceGuard.release(guard) } }
+    let staged = PreferenceGuard.acquire(req.staging)
+    if staged == 0 { return failure("busy", "Dataset archive is in use.") }
+    if staged == 0xffffffffffffffffu64 { return changed }
+    defer PreferenceGuard.release(staged)
+    let partial = std.sys.Fs.lstat(req.staging) ?? { return changed }
+    let actual = transfer_batch_stamp(partial)
+    if partial.kind != .File || actual.device != req.device || actual.inode != req.inode
+        || partial.len != req.bytes || actual.modified != req.modified { return changed }
+    if previous.is_empty() {
+        if PreferenceGuard.create(req.staging, req.target) != 1 {
+            if !(transfer_batch_invalid_target(req.target)).is_empty() { return changed }
+            return failure("io", "Could not publish dataset archive.")
+        }
+    } else {
+        let now = preference_identity(req.target) ?? { return changed }
+        if now != previous || (dataset_zip_revision(req, parent, now) ?? { return changed }) != revision { return changed }
+        std.sys.Fs.rename(req.staging, req.target) ?? { return failure("io", "Could not replace dataset archive.") }
+    }
+    let uncertain = failure("conflict", "Archive publication could not be confirmed. Check the saved file before retrying.")
+    let saved = std.sys.Fs.lstat(req.target) ?? { return uncertain }
+    if !dataset_same_file(partial, saved) { return uncertain }
+    "true"
+}
+
+test "dataset ZIP only publishes its own staging leaf" {
+    assert dataset_zip_staging("Set.zip", ".Set.zip.0123cdef45.partial")
+    assert !dataset_zip_staging("Set.zip", ".Other.zip.0123cdef45.partial")
+    assert !dataset_zip_staging("Set.zip", ".Set.zip.0123cdef4Z.partial")
+    assert !dataset_zip_staging("Set.zip", ".Set.zip.0123cdef456.partial")
+}

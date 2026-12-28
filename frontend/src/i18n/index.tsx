@@ -7,6 +7,7 @@ import React, {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useState,
 } from 'react';
 import { useStore } from '@/store/useStore';
 import {
@@ -15,7 +16,7 @@ import {
   saveAppSettings,
   type AppLanguage,
 } from '@/lib/appSettings';
-import { mountLegacyUiLocalization } from './legacyUiLocalization';
+import { loadLegacyUiCatalog, mountLegacyUiLocalization } from './legacyUiLocalization';
 import { DYNAMIC_UI_TRANSLATIONS } from './dynamicUiTranslations';
 
 const ENGLISH_TRANSLATIONS = {
@@ -658,7 +659,19 @@ const I18nContext = createContext<I18nContextValue>({
 });
 
 export function I18nProvider({ children }: { children: React.ReactNode }) {
-  const language = useStore((state) => normalizeLanguage(state.appSettings['ui.language']));
+  const requested = useStore((state) => normalizeLanguage(state.appSettings['ui.language']));
+  const [language, setLanguage] = useState<AppLanguage>('en');
+  useLayoutEffect(() => {
+    // Keep both translation paths on the last complete locale while the
+    // next one loads. A late response must never undo a newer selection.
+    let active = true;
+    void loadLegacyUiCatalog(requested).then(() => {
+      if (active) setLanguage(requested);
+    }, () => {
+      if (active) useStore.getState().showToast('Language could not load. Save your work and reload Studio to retry.', 'error');
+    });
+    return () => { active = false; };
+  }, [requested]);
   useEffect(() => {
     // Standalone workspaces do not mount StudioShell, which normally loads
     // saved settings. Use the same backend source for their initial language.

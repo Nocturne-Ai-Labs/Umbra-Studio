@@ -1,0 +1,444 @@
+namespace umbra
+
+// The host sends the graph in ECMAScript enumeration order. Literal prompt,
+// model and file values are irrelevant to validation and never enter the plan.
+@derive(std.Json)
+priv struct PipelinePort {
+    name: str
+    link: str = ""
+    exact: str = ""
+    slot: i64 = -1
+}
+
+@derive(std.Json)
+priv struct PipelineNode {
+    id: str
+    kind: str
+    available: bool = false
+    role: str = ""
+    roles: Vec<str> = []
+    inputs: Vec<PipelinePort> = []
+    fullDenoise: bool = false
+    moss: bool = false
+}
+
+@derive(std.Json)
+priv struct PipelineCheck {
+    feature: str
+    adapter: str = ""
+    modelDefault: bool = false
+}
+
+@derive(std.Json)
+priv struct PipelineRequest {
+    runtime: Option<PipelineRuntime> = .None
+    nodes: Vec<PipelineNode>
+    checks: Vec<PipelineCheck>
+    references: bool = false
+    control: bool = false
+}
+
+priv struct PipelineIndex {
+    ids: Map<str, u64>
+    consumers: Vec<Vec<u64>>
+}
+
+priv fn pipeline_index(nodes: Vec<PipelineNode>) -> Option<PipelineIndex> {
+    let graph = PipelineIndex { ids: Map.new(), consumers: [] }
+    for i in 0..nodes.len() {
+        if graph.ids.contains(nodes[i].id) { return .None }
+        graph.ids.insert(nodes[i].id.clone(), i)
+        graph.consumers.push([])
+    }
+    for i in 0..nodes.len() {
+        for port in nodes[i].inputs {
+            if port.link.is_empty() { continue }
+            let from = graph.ids.get(port.link) ?? { continue }
+            graph.consumers[from].push(i)
+        }
+    }
+    .Some(move graph)
+}
+
+// Walk from each required input once, even when hundreds of outputs share
+// the same upstream graph. A cycle or a long chain cannot recurse.
+priv fn pipeline_reachable(graph: PipelineIndex, move pending: Vec<u64>) -> Set<u64> {
+    let seen: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let i = pending.pop() ?? { break }
+        if seen.contains(i) { continue }
+        seen.insert(i)
+        for next in graph.consumers[i] {
+            if !seen.contains(next) { pending.push(next) }
+        }
+    }
+    move seen
+}
+
+priv fn pipeline_roles(nodes: Vec<PipelineNode>, role: str, primary: bool = false) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if (primary && nodes[i].role == role) || (!primary && nodes[i].roles.contains(role)) { found.push(i) }
+    }
+    move found
+}
+
+priv fn pipeline_has(node: PipelineNode, name: str) -> bool {
+    for port in node.inputs { if port.name == name { return true } }
+    false
+}
+
+priv fn pipeline_link(node: PipelineNode, name: str) -> str {
+    for port in node.inputs { if port.name == name { return port.link.clone() } }
+    ""
+}
+
+priv fn pipeline_bound(node: PipelineNode, name: str, graph: PipelineIndex) -> bool {
+    let id = pipeline_link(node, name)
+    !id.is_empty() && graph.ids.contains(id)
+}
+
+priv fn pipeline_image_output(node: PipelineNode) -> bool {
+    node.kind == "UmbraLabSaveImage" || node.kind == "SaveImage" || node.kind == "PreviewImage"
+}
+
+priv fn pipeline_path(graph: PipelineIndex, source: u64, outputs: Vec<u64>) -> bool {
+    let reached = pipeline_reachable(graph, [source])
+    for output in outputs { if reached.contains(output) { return true } }
+    false
+}
+
+priv fn pipeline_image(nodes: Vec<PipelineNode>, graph: PipelineIndex) -> Vec<str> {
+    let issues: Vec<str> = []
+    let source = pipeline_roles(nodes, "img2img_source")
+    let resize = pipeline_roles(nodes, "img2img_resize")
+    let encode = pipeline_roles(nodes, "img2img_encode")
+    let sampler = pipeline_roles(nodes, "img2img_sampler")
+    let pixel = !sampler.is_empty() && (nodes[sampler[0]].kind == "IrisKSampler" || nodes[sampler[0]].kind == "IrisSamplerCustomAdvanced")
+    if source.len() != 1 { issues.push("exactly one img2img_source role") }
+    if resize.len() != 1 { issues.push("exactly one img2img_resize role") }
+    if pixel && !encode.is_empty() { issues.push("pixel IMG2IMG must not use a VAE encoder") }
+    if !pixel && encode.len() != 1 { issues.push("exactly one img2img_encode role") }
+    if sampler.len() != 1 { issues.push("exactly one img2img_sampler role") }
+    if !source.is_empty() && nodes[source[0]].kind != "LoadImage" { issues.push("img2img source LoadImage node") }
+    if !resize.is_empty() {
+        let node = nodes[resize[0]]
+        if node.kind != "ImageScale" { issues.push("img2img ImageScale node") }
+        if !source.is_empty() && pipeline_link(node, "image") != nodes[source[0]].id { issues.push("img2img source-to-resize binding") }
+        if !pipeline_has(node, "width") || !pipeline_has(node, "height") { issues.push("img2img resize dimensions") }
+    }
+    if !encode.is_empty() {
+        let node = nodes[encode[0]]
+        if node.kind != "VAEEncode" { issues.push("img2img VAEEncode node") }
+        if !resize.is_empty() && pipeline_link(node, "pixels") != nodes[resize[0]].id { issues.push("img2img resize-to-encode binding") }
+        if pipeline_link(node, "vae").is_empty() { issues.push("img2img VAE binding") }
+    }
+    if !sampler.is_empty() {
+        let node = nodes[sampler[0]]
+        if pixel && !resize.is_empty() && pipeline_link(node, "image") != nodes[resize[0]].id { issues.push("img2img pixels-to-sampler binding") }
+        if !encode.is_empty() && pipeline_link(node, "latent_image") != nodes[encode[0]].id { issues.push("img2img latent-to-sampler binding") }
+        let scheduler = pipeline_roles(nodes, "img2img_scheduler")
+        let adjustable = !scheduler.is_empty() && pipeline_has(nodes[scheduler[0]], "denoise") && pipeline_link(node, "sigmas") == nodes[scheduler[0]].id
+        if !pipeline_has(node, "denoise") && !adjustable { issues.push("adjustable img2img denoise binding") }
+    }
+    let outputs: Vec<u64> = []
+    for i in 0..nodes.len() { if pipeline_image_output(nodes[i]) { outputs.push(i) } }
+    if outputs.is_empty() { issues.push("img2img output") }
+    else if !source.is_empty() && !pipeline_path(graph, source[0], outputs) { issues.push("img2img source output path") }
+    move issues
+}
+
+// MOSS requires literal [string-id, numeric-slot] pairs. A numeric node ID,
+// noncanonical whitespace or an extra tuple element is not interchangeable.
+priv fn pipeline_conditioning(node: PipelineNode, encoder: str) -> bool {
+    let positive = false
+    let negative = false
+    for port in node.inputs {
+        if port.exact != encoder { continue }
+        if port.name == "positive" && port.slot == 0 { positive = true }
+        if port.name == "negative" && port.slot == 1 { negative = true }
+    }
+    positive && negative
+}
+
+priv fn pipeline_reference(nodes: Vec<PipelineNode>, graph: PipelineIndex) -> Vec<str> {
+    let issues: Vec<str> = []
+    let sources = pipeline_roles(nodes, "reference_image")
+    let encoders: Vec<u64> = []
+    let samplers: Vec<u64> = []
+    let loaders: Vec<u64> = []
+    let outputs: Vec<u64> = []
+    let vae = false
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.kind == "TextEncodeMOSSImageVision" { encoders.push(i) }
+        if node.kind == "UmbraKSamplerHiResFix" { samplers.push(i) }
+        if node.kind == "VAEEncode" { vae = true }
+        if node.kind == "CLIPLoader" && node.moss { loaders.push(i) }
+        if node.kind == "UmbraLabSaveImage" { outputs.push(i) }
+    }
+    if sources.len() != 1 || nodes[sources[0]].kind != "LoadImage" { issues.push("one reference_image LoadImage") }
+    if encoders.len() != 1 { issues.push("one MOSS visual conditioning encoder") }
+    if !encoders.is_empty() && !sources.is_empty() && pipeline_link(nodes[encoders[0]], "image") != nodes[sources[0]].id {
+        issues.push("reference-to-vision binding")
+    }
+    if vae { issues.push("Reference2IMG must not encode source latents") }
+    if samplers.len() != 1 { issues.push("one base generation sampler") }
+    for i in samplers {
+        let node = nodes[i]
+        let latent = graph.ids.get(pipeline_link(node, "latent_image")) ?? nodes.len()
+        if (latent >= nodes.len() || nodes[latent].kind != "EmptyFlux2LatentImage") && !issues.contains("empty base latent") { issues.push("empty base latent") }
+        if !node.fullDenoise && !issues.contains("full base denoise") { issues.push("full base denoise") }
+        if !encoders.is_empty() && !pipeline_conditioning(node, nodes[encoders[0]].id) && !issues.contains("visual positive and negative conditioning") {
+            issues.push("visual positive and negative conditioning")
+        }
+    }
+    if !encoders.is_empty() {
+        for node in nodes {
+            if node.kind == "UmbraImageDetailer" && !pipeline_conditioning(node, nodes[encoders[0]].id) {
+                issues.push("visual detailer conditioning")
+                break
+            }
+        }
+        let loaded = pipeline_reachable(graph, move loaders)
+        if !loaded.contains(encoders[0]) { issues.push("native MOSS vision encoder loader") }
+    }
+    let valid = !outputs.is_empty()
+    if !sources.is_empty() {
+        let reached = pipeline_reachable(graph, [sources[0]])
+        for out in outputs { if !reached.contains(out) { valid = false; break } }
+    }
+    if !valid { issues.push("reference-conditioned saved output") }
+    move issues
+}
+
+priv fn pipeline_video(nodes: Vec<PipelineNode>, graph: PipelineIndex) -> Vec<str> {
+    let issues: Vec<str> = []
+    let source = pipeline_roles(nodes, "source_video")
+    let slices = pipeline_roles(nodes, "source_video_slice")
+    let components = pipeline_roles(nodes, "source_video_components")
+    let sampler = pipeline_roles(nodes, "source_video_frame_sample")
+    let sampled = pipeline_roles(nodes, "source_video_frame_components")
+    let frames = pipeline_roles(nodes, "source_video_frames")
+    let scale = pipeline_roles(nodes, "source_video_scale")
+    let encode = pipeline_roles(nodes, "source_video_encode")
+    if source.len() != 1 { issues.push("exactly one source_video role") }
+    if components.len() != 1 { issues.push("exactly one source_video_components role") }
+    if frames.len() != 1 { issues.push("exactly one source_video_frames role") }
+    if scale.len() != 1 { issues.push("exactly one source_video_scale role") }
+    if encode.len() != 1 { issues.push("exactly one source_video_encode role") }
+    if !source.is_empty() {
+        let node = nodes[source[0]]
+        if node.kind != "LoadVideo" { issues.push("VID2VID source LoadVideo node") }
+        if !pipeline_has(node, "file") { issues.push("VID2VID source file input") }
+    }
+    if !components.is_empty() {
+        let node = nodes[components[0]]
+        if node.kind != "GetVideoComponents" { issues.push("VID2VID GetVideoComponents node") }
+        let expected = if !slices.is_empty() && !nodes[slices[0]].id.is_empty() { nodes[slices[0]].id.clone() }
+            else if !source.is_empty() { nodes[source[0]].id.clone() } else { "" }
+        if !expected.is_empty() && pipeline_link(node, "video") != expected { issues.push("VID2VID source-to-components binding") }
+    }
+    if !slices.is_empty() {
+        let node = nodes[slices[0]]
+        if slices.len() != 1 || node.kind != "Video Slice" { issues.push("VID2VID source duration slice") }
+        if !source.is_empty() && pipeline_link(node, "video") != nodes[source[0]].id { issues.push("VID2VID source-to-slice binding") }
+        if !pipeline_has(node, "duration") { issues.push("VID2VID source duration limit") }
+    }
+    if !sampler.is_empty() || !sampled.is_empty() {
+        if sampler.len() != 1 || nodes[sampler[0]].kind != "VideoFrameSample" { issues.push("VID2VID frame sampler") }
+        if sampled.len() != 1 || nodes[sampled[0]].kind != "GetVideoComponents" { issues.push("VID2VID sampled frame components") }
+        if !slices.is_empty() && !sampler.is_empty() && pipeline_link(nodes[sampler[0]], "video") != nodes[slices[0]].id { issues.push("VID2VID slice-to-frame-sampler binding") }
+        if !sampler.is_empty() && !sampled.is_empty() && pipeline_link(nodes[sampled[0]], "video") != nodes[sampler[0]].id { issues.push("VID2VID frame-sampler-to-components binding") }
+        if !sampler.is_empty() && !pipeline_has(nodes[sampler[0]], "num_frames") { issues.push("VID2VID normalized frame count") }
+    }
+    if !frames.is_empty() {
+        let node = nodes[frames[0]]
+        if node.kind != "ImageFromBatch" { issues.push("VID2VID ImageFromBatch node") }
+        let expected = if !sampled.is_empty() && !nodes[sampled[0]].id.is_empty() { nodes[sampled[0]].id.clone() }
+            else if !components.is_empty() { nodes[components[0]].id.clone() } else { "" }
+        if !expected.is_empty() && pipeline_link(node, "image") != expected { issues.push("VID2VID components-to-frames binding") }
+        if !pipeline_has(node, "length") { issues.push("VID2VID frame limit") }
+    }
+    if !scale.is_empty() {
+        let node = nodes[scale[0]]
+        if node.kind != "ImageScale" { issues.push("VID2VID ImageScale node") }
+        if !frames.is_empty() && pipeline_link(node, "image") != nodes[frames[0]].id { issues.push("VID2VID frames-to-scale binding") }
+        if !pipeline_has(node, "width") || !pipeline_has(node, "height") { issues.push("VID2VID scale dimensions") }
+    }
+    if !encode.is_empty() {
+        let node = nodes[encode[0]]
+        if node.kind != "VAEEncode" { issues.push("VID2VID VAEEncode node") }
+        if !scale.is_empty() && pipeline_link(node, "pixels") != nodes[scale[0]].id { issues.push("VID2VID scale-to-encode binding") }
+        if pipeline_link(node, "vae").is_empty() { issues.push("VID2VID VAE binding") }
+    }
+    let adjustable = false
+    let outputs: Vec<u64> = []
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.kind == "KSamplerAdvanced" && node.roles.contains("wan_high_sampler")
+            && pipeline_has(node, "start_at_step") && pipeline_has(node, "end_at_step") { adjustable = true }
+        if node.kind == "ManualSigmas" && (node.roles.contains("ltx_base_sigmas") || node.roles.contains("ltx_refine_sigmas"))
+            && pipeline_has(node, "sigmas") { adjustable = true }
+        if node.roles.contains("video_output") || node.kind == "SaveVideo" || node.kind == "VHS_VideoCombine" { outputs.push(i) }
+    }
+    if !adjustable { issues.push("adjustable VID2VID denoise binding") }
+    if outputs.is_empty() { issues.push("VID2VID output") }
+    else if !source.is_empty() && !pipeline_path(graph, source[0], outputs) { issues.push("VID2VID source output path") }
+    move issues
+}
+
+priv fn pipeline_classic(nodes: Vec<PipelineNode>, graph: PipelineIndex, check: PipelineCheck) -> Vec<str> {
+    let issues: Vec<str> = []
+    if check.adapter.is_empty() { return ["inpainting adapter declaration"] }
+    let unified = false
+    let index = nodes.len()
+    for i in 0..nodes.len() {
+        let kind = nodes[i].kind
+        if kind == "UmbraPowerPrompter" { unified = true; break }
+        if index == nodes.len() && (kind == "UmbraKSamplerHiResFix" || kind == "UmbraKSampler" || kind == "UmbraKSamplerNormal"
+            || kind == "KSampler" || kind == "KSamplerAdvanced") { index = i }
+    }
+    if !unified {
+        if index == nodes.len() { issues.push("inpaint sampler binding") }
+        else {
+            let sampler = nodes[index]
+            if !pipeline_bound(sampler, "model", graph) { issues.push("inpaint model binding") }
+            if !pipeline_bound(sampler, "positive", graph) { issues.push("inpaint positive-conditioning binding") }
+            if !pipeline_bound(sampler, "negative", graph) { issues.push("inpaint negative-conditioning binding") }
+            let vae = pipeline_bound(sampler, "vae", graph)
+            for node in nodes {
+                if node.kind == "VAEDecode" && pipeline_link(node, "samples") == sampler.id && pipeline_bound(node, "vae", graph) {
+                    vae = true
+                    break
+                }
+            }
+            if !vae { issues.push("inpaint VAE binding") }
+        }
+    }
+    if check.adapter == "qwen_image_controlnet" && !check.modelDefault { issues.push("Qwen inpainting ControlNet default") }
+    move issues
+}
+
+priv fn pipeline_image_input(node: PipelineNode) -> bool {
+    for port in node.inputs {
+        if port.name == "image" || port.name == "source_image" || port.name == "mask_image" || port.name == "filename" { return true }
+    }
+    false
+}
+
+priv fn pipeline_native(req: PipelineRequest, graph: PipelineIndex) -> Vec<str> {
+    let issues: Vec<str> = []
+    let source = pipeline_roles(req.nodes, "inpaint_source", true)
+    let mask = pipeline_roles(req.nodes, "inpaint_mask", true)
+    if source.len() != 1 { issues.push("exactly one inpaint_source role") }
+    if mask.len() != 1 { issues.push("exactly one inpaint_mask role") }
+    if !source.is_empty() && !pipeline_image_input(req.nodes[source[0]]) { issues.push("inpaint_source image input") }
+    if !mask.is_empty() && !pipeline_image_input(req.nodes[mask[0]]) { issues.push("inpaint_mask image input") }
+    let refs = false
+    let control = false
+    let outputs: Vec<u64> = []
+    for i in 0..req.nodes.len() {
+        let node = req.nodes[i]
+        if node.role.starts_with("inpaint_reference_") { refs = true }
+        if node.role.starts_with("inpaint_control_") { control = true }
+        if node.role == "inpaint_output" || pipeline_image_output(node) { outputs.push(i) }
+    }
+    if outputs.is_empty() { issues.push("inpaint output") }
+    else if !source.is_empty() && !mask.is_empty() {
+        let images = pipeline_reachable(graph, [source[0]])
+        let masks = pipeline_reachable(graph, [mask[0]])
+        let valid = for i in outputs {
+            if images.contains(i) && masks.contains(i) { break true }
+        } else { false }
+        if !valid { issues.push("inpaint source and mask output path") }
+    }
+    if refs && !req.references { issues.push("exact native reference-provider contract") }
+    if control && !req.control { issues.push("exact native control-provider contract") }
+    move issues
+}
+
+// The base graph contract is shared by all pipelines in one workflow.
+// Feature-specific failures remain separate from runtime availability.
+@derive(std.Json)
+priv struct PipelineRuntime {
+    video: bool
+    roles: Vec<str>
+    online: bool
+}
+
+@derive(std.Json)
+priv struct PipelineReport {
+    checks: Vec<Vec<str>>
+    issues: Vec<str> = []
+    missing: Vec<str> = []
+    status: str = "valid"
+    runtime: str = "ready"
+}
+
+priv fn pipeline_report(nodes: Vec<PipelineNode>, runtime: PipelineRuntime, checks: Vec<Vec<str>>) -> PipelineReport {
+    let report = PipelineReport { checks: checks.clone() }
+    let classes: Set<str> = Set.new()
+    let sampler = false
+    for node in nodes {
+        let k = node.kind
+        if classes.contains(k) { continue }
+        classes.insert(k.clone())
+        if runtime.online && !node.available { report.missing.push(k.clone()) }
+        if k == "IrisKSampler" || k == "IrisSamplerCustomAdvanced" || k == "UmbraKSampler" || k == "UmbraKSamplerNormal"
+            || k == "UmbraKSamplerHiResFix" || k == "KSampler" || k == "KSamplerAdvanced" || k == "SamplerCustom"
+            || k == "SamplerCustomAdvanced" { sampler = true }
+    }
+    if runtime.video {
+        if !runtime.roles.contains("positive_prompt") && !runtime.roles.contains("minimax_h3_conditioning") {
+            report.issues.push("positive_prompt")
+        }
+        if !runtime.roles.contains("video_output") { report.issues.push("video_output") }
+        if !classes.contains("SaveVideo") && !classes.contains("VHS_VideoCombine") && !classes.contains("DaSiWa_EnhancedVideoCombine") {
+            report.issues.push("video_writer")
+        }
+    } else {
+        if !classes.contains("UmbraPowerPrompter") {
+            if !classes.contains("UmbraPowerPrompterReader") { report.issues.push("reader") }
+            if !sampler { report.issues.push("sampler") }
+        }
+        if !classes.contains("UmbraLabSaveImage") { report.issues.push("writer") }
+    }
+    if !report.issues.is_empty() { report.status = "invalid" }
+    if !runtime.online { report.runtime = "unverified" }
+    else if !report.missing.is_empty() { report.runtime = "missing" }
+    move report
+}
+
+priv fn pipeline_plan_command(input: str) -> str {
+    let invalid = failure("request", "Invalid pipeline graph analysis request.")
+    let req = std.json.decode<PipelineRequest>(input) ?? { return invalid }
+    if req.checks.len() > 16 { return invalid }
+    let graph = pipeline_index(req.nodes) ?? { return invalid }
+    let results: Vec<Vec<str>> = []
+    for check in req.checks {
+        if check.feature == "img2img" { results.push(pipeline_image(req.nodes, graph)) }
+        else if check.feature == "ref2img" { results.push(pipeline_reference(req.nodes, graph)) }
+        else if check.feature == "vid2vid" { results.push(pipeline_video(req.nodes, graph)) }
+        else if check.feature == "inpainting" {
+            if check.adapter == "native_edit" { results.push(pipeline_native(req, graph)) }
+            else { results.push(pipeline_classic(req.nodes, graph, check)) }
+        } else { return invalid }
+    }
+    if req.runtime is .Some(runtime) { return std.json.encode(pipeline_report(req.nodes, runtime, results)) }
+    std.json.encode(results)
+}
+
+test "pipeline reachability accepts cycles but rejects duplicate node identities" {
+    let nodes: Vec<PipelineNode> = [
+        PipelineNode { id: "input", kind: "LoadImage" },
+        PipelineNode { id: "cycle", kind: "Scale", inputs: [PipelinePort { name: "image", link: "input" }, PipelinePort { name: "loop", link: "cycle" }] },
+        PipelineNode { id: "out", kind: "SaveImage", inputs: [PipelinePort { name: "image", link: "cycle" }] },
+        PipelineNode { id: "orphan", kind: "SaveImage" }
+    ]
+    let graph = pipeline_index(nodes) ?? { assert false; return }
+    let reached = pipeline_reachable(graph, [0])
+    assert reached.contains(2) && !reached.contains(3)
+    nodes.push(PipelineNode { id: "input", kind: "Filter" })
+    assert pipeline_index(nodes) is .None
+}

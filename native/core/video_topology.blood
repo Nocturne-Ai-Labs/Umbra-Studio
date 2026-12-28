@@ -1,0 +1,533 @@
+namespace umbra
+
+// Return ordered edits rather than a whole prompt graph. Existing sampler
+// seeds, user prompts, extension inputs and reference objects stay in the host.
+@derive(std.Json)
+priv struct VideoGuide {
+    frameIndex: u64
+    strength: f64
+    sourceImageName: str
+}
+
+@derive(std.Json)
+priv struct VideoPost {
+    interpolationEnabled: bool = false
+    interpolationModel: str = ""
+    interpolationMultiplier: u64 = 1
+    upscaleMode: str = "none"
+    upscaleModel: str = ""
+    upscaleScale: f64 = 1.0
+    maxDimension: u64 = 0
+    rtxVsrEnabled: bool = false
+    rtxQuality: str = ""
+}
+
+@derive(std.Json)
+priv struct VideoSpec {
+    roles: std.json.Value
+    next: u64
+    family: str
+    mode: str
+    frameGuideMode: str = "first"
+    middleImageName: str = ""
+    lastImageName: str = ""
+    width: u64
+    height: u64
+    frames: u64
+    fps: f64
+    denoise: f64
+    steps: u64 = 1
+    splitStep: u64 = 0
+    sourceAudioName: str = ""
+    preserveSourceAudio: bool = false
+    director: bool = false
+    continuity: bool = false
+    inpaintPrefix: str = ""
+    stillNext: u64 = 0
+    timedGuides: bool = false
+    twoStage: bool = false
+    audioEnabled: bool = false
+    promptEnhance: bool = false
+    storyboard: bool = false
+    invalidShots: bool = false
+    keyframes: Vec<VideoGuide> = []
+    baseSigmas: str = ""
+    refineSigmas: str = ""
+    targetWidth: u64 = 0
+    targetHeight: u64 = 0
+    requiresFinalResize: bool = false
+    postprocess: VideoPost
+}
+
+@derive(std.Json)
+priv struct VideoEdit {
+    id: str
+    op: str = "merge"
+    kind: str = ""
+    title: str = ""
+    inherit: str = ""
+    inputs: std.json.Value = .Null
+    remove: str = ""
+}
+
+@derive(std.Json)
+priv struct VideoPlan {
+    next: u64
+    edits: Vec<VideoEdit> = []
+    joined: str = ""
+    still: bool = false
+}
+
+priv fn vp_role(req: VideoSpec, name: str) -> str {
+    let .Some(node) = req.roles.get_view(name) else { return "" }
+    (node.get("id") ?? .Null).as_str() ?? ""
+}
+
+priv fn vp_kind(req: VideoSpec, name: str, fallback: str = "") -> str {
+    let .Some(node) = req.roles.get_view(name) else { return fallback.clone() }
+    let value = (node.get("kind") ?? .Null).as_str() ?? ""
+    if value.is_empty() { fallback.clone() } else { move value }
+}
+
+priv fn vp_new(mut plan: VideoPlan, kind: str, title: str, move inputs: std.json.Value, inherit: str = "") -> str {
+    let id = "${plan.next}"
+    plan.next += 1
+    plan.edits.push(VideoEdit { op: "add", id: id.clone(), kind: kind.clone(), title: title.clone(), inputs: move inputs, inherit: inherit.clone() })
+    move id
+}
+
+priv fn vp_str(mut inputs: std.json.Value, field: str, value: str) {
+    json_replace_field(mut inputs, field, .Str { value: value.clone() })
+}
+
+priv fn vp_u(mut inputs: std.json.Value, field: str, value: u64) {
+    json_replace_field(mut inputs, field, std.json.Value.from_u64(value))
+}
+
+priv fn vp_f(mut inputs: std.json.Value, field: str, value: f64) {
+    json_replace_field(mut inputs, field, std.json.Value.parse(std.json.encode(value)) ?? .Null)
+}
+
+priv fn vp_link(mut inputs: std.json.Value, field: str, id: str, slot: u64 = 0) {
+    let items = std.buf.new<std.json.Value>()
+    items.push(.Str { value: id.clone() })
+    items.push(std.json.Value.from_u64(slot))
+    json_replace_field(mut inputs, field, .List { items: move items })
+}
+
+priv fn vp_connect(mut plan: VideoPlan, target: str, field: str, id: str, slot: u64 = 0) {
+    if target.is_empty() || id.is_empty() { return }
+    let inputs = std.json.Value.Null
+    vp_link(mut inputs, field, id, slot)
+    plan.edits.push(VideoEdit { id: target.clone(), inputs: move inputs })
+}
+
+priv fn vp_image(mut plan: VideoPlan, name: str, title: str) -> str {
+    let inputs = std.json.Value.Null
+    vp_str(mut inputs, "image", name)
+    vp_new(mut plan, "LoadImage", title, move inputs)
+}
+
+priv fn vp_vision(mut plan: VideoPlan, clip: str, image: str, position: str) -> str {
+    let inputs = std.json.Value.Null
+    vp_link(mut inputs, "clip_vision", clip)
+    vp_link(mut inputs, "image", image)
+    vp_str(mut inputs, "crop", "center")
+    vp_new(mut plan, "CLIPVisionEncode", "Umbra Wan $position Frame Vision", move inputs)
+}
+
+priv struct WanFrames { first: str, last: str, vision: str, endVision: str }
+
+priv fn vp_latent(req: VideoSpec, pair: WanFrames, frames: u64) -> std.json.Value {
+    let inputs = std.json.Value.Null
+    vp_u(mut inputs, "width", req.width)
+    vp_u(mut inputs, "height", req.height)
+    vp_u(mut inputs, "length", frames)
+    vp_u(mut inputs, "batch_size", 1)
+    vp_link(mut inputs, "clip_vision_start_image", pair.vision)
+    vp_link(mut inputs, "clip_vision_end_image", pair.endVision)
+    vp_link(mut inputs, "start_image", pair.first)
+    vp_link(mut inputs, "end_image", pair.last)
+    move inputs
+}
+
+priv fn vp_wan_images(req: VideoSpec, mut plan: VideoPlan) -> str {
+    let latent = vp_role(req, "wan_video_latent")
+    let high = vp_role(req, "wan_high_sampler")
+    let low = vp_role(req, "wan_low_sampler")
+    let decode = vp_role(req, "video_decode")
+    let create = vp_role(req, "video_create")
+    let first = vp_role(req, "source_image")
+    let clip = vp_role(req, "wan_clip_vision")
+    if latent.is_empty() || high.is_empty() || low.is_empty() || decode.is_empty() || create.is_empty() || first.is_empty() || clip.is_empty() {
+        return "The locked Wan image-to-video pipeline is missing a required frame-guidance role."
+    }
+    if req.lastImageName.is_empty() { return "Stage a last frame before queueing this Wan frame-guided video." }
+    let middle = req.frameGuideMode == "first_middle_last"
+    if middle && req.middleImageName.is_empty() { return "Stage a middle frame before queueing this Wan three-frame video." }
+    if middle && req.frames < 9 { return "Wan first/middle/last guidance needs at least 9 frames." }
+    let last = vp_image(mut plan, req.lastImageName, "Umbra Wan Last Frame")
+    let v1 = vp_vision(mut plan, clip, first, "First")
+    let v3 = vp_vision(mut plan, clip, last, "Last")
+    let kind = "WanFirstLastFrameToVideo"
+    if !middle {
+        let values = vp_latent(req, WanFrames { first: first.clone(), last: last.clone(), vision: v1.clone(), endVision: v3.clone() }, req.frames)
+        plan.edits.push(VideoEdit { id: latent.clone(), op: "latent", kind: kind.clone(), inputs: move values })
+        return ""
+    }
+    let mid = vp_image(mut plan, req.middleImageName, "Umbra Wan Middle Frame")
+    let v2 = vp_vision(mut plan, clip, mid, "Middle")
+    let intervals = (req.frames + 1) / 4
+    let first_count = intervals / 2 * 4 + 1
+    let second_count = (intervals - intervals / 2) * 4 + 1
+    let left = vp_latent(req, WanFrames { first: first.clone(), last: mid.clone(), vision: v1.clone(), endVision: v2.clone() }, first_count)
+    plan.edits.push(VideoEdit { id: latent.clone(), op: "latent", kind: kind.clone(), inputs: move left })
+    let right = vp_latent(req, WanFrames { first: mid.clone(), last: last.clone(), vision: v2.clone(), endVision: v3.clone() }, second_count)
+    let second = vp_new(mut plan, kind, "Umbra Wan Middle to Last Latent", move right, latent)
+    let upper = std.json.Value.Null
+    vp_link(mut upper, "positive", second)
+    vp_link(mut upper, "negative", second, 1)
+    vp_link(mut upper, "latent_image", second, 2)
+    let second_high = vp_new(mut plan, vp_kind(req, "wan_high_sampler", "KSamplerAdvanced"), "Umbra Wan Middle to Last High Sampler", move upper, high)
+    let lower = std.json.Value.Null
+    vp_link(mut lower, "positive", second)
+    vp_link(mut lower, "negative", second, 1)
+    vp_link(mut lower, "latent_image", second_high)
+    let second_low = vp_new(mut plan, vp_kind(req, "wan_low_sampler", "KSamplerAdvanced"), "Umbra Wan Middle to Last Low Sampler", move lower, low)
+    let decoding = std.json.Value.Null
+    vp_link(mut decoding, "samples", second_low)
+    let decoded = vp_new(mut plan, vp_kind(req, "video_decode", "VAEDecode"), "Umbra Wan Middle to Last Decode", move decoding, decode)
+    let trim = std.json.Value.Null
+    vp_link(mut trim, "image", decoded)
+    vp_u(mut trim, "batch_index", 1)
+    vp_u(mut trim, "length", second_count - 1)
+    let trimmed = vp_new(mut plan, "ImageFromBatch", "Umbra Wan Remove Repeated Middle Frame", move trim)
+    let batch = std.json.Value.Null
+    vp_link(mut batch, "image1", decode)
+    vp_link(mut batch, "image2", trimmed)
+    plan.joined = vp_new(mut plan, "ImageBatch", "Umbra Wan Join Guided Segments", move batch)
+    ""
+}
+
+priv fn vp_wan_source(req: VideoSpec, mut plan: VideoPlan) -> str {
+    let source = vp_role(req, "source_video_encode")
+    let high = vp_role(req, "wan_high_sampler")
+    let low = vp_role(req, "wan_low_sampler")
+    if source.is_empty() || high.is_empty() || low.is_empty() {
+        return "The locked Wan VID2VID pipeline is missing its source latent or sampler roles."
+    }
+    let steps = std.num.max(1, req.steps)
+    let split = if steps > 1 { std.num.max(1, std.num.min(steps - 1, req.splitStep)) } else { 0 }
+    let retained = std.f64.ceil(steps.to_f64() * std.num.max(0.0, std.num.min(1.0, req.denoise))).to_u64()
+    let start = steps - std.num.max(1, retained)
+    if start < split {
+        let upper = std.json.Value.Null
+        vp_link(mut upper, "latent_image", source)
+        vp_str(mut upper, "add_noise", "enable")
+        vp_u(mut upper, "start_at_step", start)
+        vp_u(mut upper, "end_at_step", split)
+        vp_str(mut upper, "return_with_leftover_noise", "enable")
+        plan.edits.push(VideoEdit { id: high.clone(), inputs: move upper })
+    }
+    let lower = std.json.Value.Null
+    vp_link(mut lower, "latent_image", if start < split { high.clone() } else { source.clone() })
+    vp_str(mut lower, "add_noise", if start < split { "disable" } else { "enable" })
+    vp_u(mut lower, "start_at_step", std.num.max(start, split))
+    vp_u(mut lower, "end_at_step", steps)
+    vp_str(mut lower, "return_with_leftover_noise", "disable")
+    plan.edits.push(VideoEdit { id: low.clone(), inputs: move lower })
+    ""
+}
+
+priv fn vp_references(req: VideoSpec, mut plan: VideoPlan) -> str {
+    let target = vp_role(req, "minimax_h3_conditioning")
+    let first = vp_role(req, "reference_image_0")
+    if target.is_empty() || first.is_empty() { return "The locked MiniMax H3 reference pipeline is missing its conditioning or first reference image role." }
+    let refs = std.json.Value.Null
+    vp_link(mut refs, "ref_image_0", first)
+    let mid = vp_role(req, "reference_image_1")
+    let last = vp_role(req, "reference_image_2")
+    if !mid.is_empty() && !req.middleImageName.is_empty() { vp_link(mut refs, "ref_image_1", mid) }
+    if !last.is_empty() && !req.lastImageName.is_empty() { vp_link(mut refs, "ref_image_2", last) }
+    let inputs = std.json.Value.Null
+    json_replace_field(mut inputs, "ref_images", move refs)
+    plan.edits.push(VideoEdit { id: move target, inputs: move inputs })
+    ""
+}
+
+priv fn vp_audio(req: VideoSpec, mut plan: VideoPlan) -> str {
+    let create = vp_role(req, "video_create")
+    if create.is_empty() { return "" }
+    if !req.sourceAudioName.is_empty() {
+        let audio = std.json.Value.Null
+        vp_str(mut audio, "audio", req.sourceAudioName)
+        let id = vp_new(mut plan, "LoadAudio", "Umbra Source Audio", move audio)
+        vp_connect(mut plan, create, "audio", id)
+    } else if req.mode == "video_to_video" && req.preserveSourceAudio {
+        let source = vp_role(req, "source_video_components")
+        if source.is_empty() { return "The locked VID2VID pipeline is missing its source audio extractor." }
+        vp_connect(mut plan, create, "audio", source, 1)
+    } else if req.mode == "video_to_video" && req.family == "wan22" {
+        plan.edits.push(VideoEdit { id: move create, remove: "audio" })
+    }
+    ""
+}
+
+priv fn vp_finish(req: VideoSpec, mut plan: VideoPlan) -> str {
+    let decode = vp_role(req, "video_decode")
+    let direct = req.family == "minimax_h3" && vp_kind(req, "video_output") == "DaSiWa_EnhancedVideoCombine"
+    let role = if direct { "video_output" } else { "video_create" }
+    let target = vp_role(req, role)
+    let post = req.postprocess
+    if req.family == "minimax_h3" && !req.inpaintPrefix.is_empty() {
+        if req.timedGuides || post.interpolationEnabled || post.upscaleMode != "none" || post.rtxVsrEnabled {
+            return "H3 Image Inpaint saves a still frame. Remove timed guides and turn off video postprocessing."
+        }
+        if !direct || decode.is_empty() { return "H3 Image Inpaint requires the DaSiWa Director workflow and its video decoder." }
+        plan.still = true
+        if plan.next == req.next && req.stillNext > 0 { plan.next = req.stillNext }
+        let frame = std.json.Value.Null
+        vp_link(mut frame, "image", decode)
+        vp_u(mut frame, "batch_index", 0)
+        vp_u(mut frame, "length", 1)
+        let id = vp_new(mut plan, "ImageFromBatch", "H3 Inpaint Frame", move frame)
+        let save = std.json.Value.Null
+        vp_link(mut save, "images", id)
+        vp_str(mut save, "filename_prefix", req.inpaintPrefix)
+        let _ = vp_new(mut plan, "SaveImage", "Save H3 Inpaint Image", move save)
+        return ""
+    }
+    if decode.is_empty() || target.is_empty() { return "" }
+    if direct && req.continuity && (req.fps != 24.0 || post.interpolationEnabled) {
+        return "H3 continuity requires a 24 fps export with frame interpolation off so the video matches its saved checkpoint."
+    }
+    let node = req.roles.get(role) ?? .Null
+    let images = node.get("images") ?? .Null
+    let links = std.json.Value.Null
+    if !plan.joined.is_empty() { vp_link(mut links, "images", plan.joined) }
+    else if images.is_array() { json_replace_field(mut links, "images", move images) }
+    else { vp_link(mut links, "images", decode) }
+    let fps = req.fps
+    if post.interpolationEnabled && !post.interpolationModel.is_empty() {
+        let loader = std.json.Value.Null
+        vp_str(mut loader, "model_name", post.interpolationModel)
+        let model = vp_new(mut plan, "FrameInterpolationModelLoader", "Umbra Frame Interpolation Model", move loader)
+        let interp = links.clone()
+        vp_link(mut interp, "interp_model", model)
+        vp_u(mut interp, "multiplier", post.interpolationMultiplier)
+        let frames = vp_new(mut plan, "UmbraFrameInterpolate", "Umbra Frame Interpolation", move interp)
+        vp_link(mut links, "images", frames)
+        fps *= post.interpolationMultiplier.to_f64()
+    }
+    if post.upscaleMode != "none" || (!post.rtxVsrEnabled && req.requiresFinalResize) {
+        let upscale = links.clone()
+        let model = post.upscaleMode == "model"
+        vp_str(mut upscale, "mode", if model { "model" } else { "lanczos" })
+        vp_f(mut upscale, "scale_by", post.upscaleScale)
+        vp_u(mut upscale, "max_dimension", post.maxDimension)
+        vp_u(mut upscale, "target_width", req.targetWidth)
+        vp_u(mut upscale, "target_height", req.targetHeight)
+        json_replace_field(mut upscale, "enabled", std.json.Value.parse("true") ?? .Null)
+        if model { vp_str(mut upscale, "upscale_model", post.upscaleModel) }
+        let title = if post.upscaleMode == "none" { "Umbra Video Target Fit" } else { "Umbra Video Upscale" }
+        let id = vp_new(mut plan, "UmbraVideoUpscale", title, move upscale)
+        vp_link(mut links, "images", id)
+    }
+    if post.rtxVsrEnabled {
+        let rtx = links.clone()
+        vp_str(mut rtx, "resize_type", "target dimensions")
+        vp_u(mut rtx, "resize_type.width", req.targetWidth)
+        vp_u(mut rtx, "resize_type.height", req.targetHeight)
+        vp_str(mut rtx, "quality", post.rtxQuality)
+        let id = vp_new(mut plan, "RTXVideoSuperResolution", "Umbra NVIDIA RTX Video Super Resolution", move rtx)
+        vp_link(mut links, "images", id)
+    }
+    vp_f(mut links, if direct { "frame_rate" } else { "fps" }, fps)
+    plan.edits.push(VideoEdit { id: move target, inputs: move links })
+    ""
+}
+
+priv struct VpStage {
+    positive: str
+    negative: str
+    latent: str
+    negSlot: u64 = 1
+    latentSlot: u64 = 0
+}
+
+priv struct VpGuides {
+    frames: Vec<VideoGuide> = []
+    images: Vec<str> = []
+}
+
+priv fn vp_guides(req: VideoSpec, mut plan: VideoPlan) -> VpGuides {
+    let candidates: Vec<VideoGuide> = []
+    for frame in req.keyframes {
+        if frame.sourceImageName.is_empty() { continue }
+        let item = frame.clone()
+        if req.storyboard { item.frameIndex = std.num.min(req.frames - 1, (item.frameIndex + 4) / 8 * 8) }
+        candidates.push(move item)
+    }
+    if req.mode == "image_to_video" {
+        let middle = req.frameGuideMode == "first_middle_last"
+        if middle && !req.middleImageName.is_empty() {
+            candidates.push(VideoGuide {
+                frameIndex: std.num.min(req.frames - 1, (req.frames + 7) / 16 * 8),
+                sourceImageName: req.middleImageName.clone(), strength: 1.0
+            })
+        }
+        if (middle || req.frameGuideMode == "first_last") && !req.lastImageName.is_empty() {
+            candidates.push(VideoGuide { frameIndex: req.frames - 1, sourceImageName: req.lastImageName.clone(), strength: 1.0 })
+        }
+    }
+    // A later explicit middle or final image overrides an existing guide.
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..candidates.len() { index.insert(candidates[i].frameIndex, i) }
+    let guides = VpGuides {}
+    for i in 0..candidates.len() {
+        if (index.get(candidates[i].frameIndex) ?? candidates.len()) == i { guides.frames.push(candidates[i].clone()) }
+    }
+    guides.frames.sort_by { a, b => a.frameIndex.cmp(b.frameIndex) }
+    for i in 0..guides.frames.len() {
+        let n = i + 1
+        guides.images.push(vp_image(mut plan, guides.frames[i].sourceImageName, "Umbra LTX Guide $n"))
+    }
+    move guides
+}
+
+priv fn vp_chain(req: VideoSpec, mut plan: VideoPlan, guides: VpGuides, title: str, move stage: VpStage, crop: bool) -> VpStage {
+    if guides.frames.is_empty() || stage.positive.is_empty() || stage.negative.is_empty() || stage.latent.is_empty() { return move stage }
+    let newer = req.family == "ltx25"
+    let vae = vp_role(req, if newer { "ltx25_video_vae" } else { "ltx_checkpoint" })
+    if !crop && vae.is_empty() { return move stage }
+    let count = if crop { 1 } else { guides.frames.len() }
+    for i in 0..count {
+        let inputs = std.json.Value.Null
+        vp_link(mut inputs, "positive", stage.positive)
+        vp_link(mut inputs, "negative", stage.negative, stage.negSlot)
+        vp_link(mut inputs, "latent", stage.latent, stage.latentSlot)
+        let id = ""
+        if crop {
+            id = vp_new(mut plan, "LTXVCropGuides", "Umbra LTX $title Crop Guides", move inputs)
+        } else {
+            let n = i + 1
+            vp_link(mut inputs, "vae", vae, if newer { 0 } else { 2 })
+            vp_link(mut inputs, "image", guides.images[i])
+            vp_u(mut inputs, "frame_idx", guides.frames[i].frameIndex)
+            vp_f(mut inputs, "strength", guides.frames[i].strength)
+            id = vp_new(mut plan, "LTXVAddGuide", "Umbra LTX $title Guide $n", move inputs)
+        }
+        stage = VpStage { positive: id.clone(), negative: id.clone(), latent: move id, latentSlot: 2 }
+    }
+    move stage
+}
+
+priv fn vp_ltx_stage(req: VideoSpec, mut plan: VideoPlan, guides: VpGuides, base: bool, move stage: VpStage) -> VpStage {
+    let name = if base { "ltx_base" } else { "ltx_refine" }
+    let title = if base { "Base" } else { "Refine" }
+    let guided = vp_chain(req, mut plan, guides, title, move stage, false)
+    let cfg = vp_role(req, "${name}_cfg")
+    let concat = vp_role(req, "${name}_concat")
+    let sample = vp_role(req, "${name}_sample")
+    let separate = vp_role(req, "${name}_separate")
+    vp_connect(mut plan, cfg, "positive", guided.positive)
+    vp_connect(mut plan, cfg, "negative", guided.negative, guided.negSlot)
+    vp_connect(mut plan, concat, "video_latent", guided.latent, guided.latentSlot)
+    // AV samplers need time-aligned audio latents even for silent exports.
+    if base { vp_connect(mut plan, concat, "audio_latent", vp_role(req, "ltx_empty_audio")) }
+    else { vp_connect(mut plan, concat, "audio_latent", vp_role(req, "ltx_base_separate"), 1) }
+    vp_connect(mut plan, sample, "latent_image", concat)
+    vp_connect(mut plan, separate, "av_latent", sample)
+    guided.latent = separate.clone()
+    guided.latentSlot = 0
+    vp_chain(req, mut plan, guides, title, move guided, true)
+}
+
+priv fn vp_sigma(mut plan: VideoPlan, target: str, raw: str, denoise: f64) {
+    if target.is_empty() { return }
+    let numbers: Vec<f64> = []
+    for value in std.text.split(raw, ",") {
+        let part = std.text.trim(value)
+        let n = if part.is_empty() { 0.0 } else { std.num.parse_f64(part) ?? { continue } }
+        if std.f64.is_finite(n) { numbers.push(n) }
+    }
+    let inputs = std.json.Value.Null
+    if numbers.len() < 2 {
+        vp_str(mut inputs, "sigmas", std.text.trim(raw))
+        plan.edits.push(VideoEdit { id: target.clone(), inputs: move inputs })
+        return
+    }
+    if numbers[numbers.len() - 1] != 0.0 { numbers.push(0.0) }
+    let intervals = numbers.len() - 1
+    let keep = std.num.clamp(std.f64.ceil(intervals.to_f64() * denoise), 1.0, intervals.to_f64()).to_u64()
+    let values = std.buf.new<std.json.Value>()
+    for i in intervals - keep..numbers.len() { values.push(std.json.Value.parse(std.json.encode(numbers[i])) ?? .Null) }
+    json_replace_field(mut inputs, "sigmas", .List { items: move values })
+    plan.edits.push(VideoEdit { op: "sigmas", id: target.clone(), inputs: move inputs })
+}
+
+priv fn vp_ltx(req: VideoSpec, mut plan: VideoPlan) -> str {
+    if req.family == "ltx25" && req.promptEnhance {
+        vp_connect(mut plan, vp_role(req, "positive_prompt"), "text", vp_role(req, "ltx_prompt_enhance"))
+    }
+    let positive = vp_role(req, "ltx_conditioning")
+    let latent = vp_role(req, "ltx_base_video_latent")
+    if req.storyboard {
+        if req.invalidShots { return "The LTX storyboard requires at least two shots with prompts." }
+        let lora = vp_role(req, "ltx_prompt_lora")
+        if lora.is_empty() || latent.is_empty() || positive.is_empty() {
+            return "The locked LTX pipeline is missing the Umbra Director inputs required by Storyboard mode."
+        }
+        let inputs = std.json.Value.Null
+        vp_link(mut inputs, "model", lora)
+        vp_link(mut inputs, "clip", lora, 1)
+        vp_link(mut inputs, "latent", latent)
+        let director = vp_new(mut plan, "UmbraLTXDirector", "Umbra Director", move inputs)
+        vp_connect(mut plan, positive, "positive", director, 1)
+        vp_connect(mut plan, vp_role(req, "ltx_base_cfg"), "model", director)
+        vp_connect(mut plan, vp_role(req, "ltx_refine_cfg"), "model", director)
+    }
+    if req.mode == "video_to_video" {
+        vp_sigma(mut plan, vp_role(req, "ltx_base_sigmas"), req.baseSigmas, req.denoise)
+        vp_sigma(mut plan, vp_role(req, "ltx_refine_sigmas"), req.refineSigmas, req.denoise)
+    }
+    let guides = vp_guides(req, mut plan)
+    let base = vp_ltx_stage(req, mut plan, guides, true, VpStage { positive: positive.clone(), negative: positive.clone(), latent: move latent })
+    let upscale = vp_role(req, "ltx_upscale")
+    vp_connect(mut plan, upscale, "samples", base.latent, base.latentSlot)
+    let refine = vp_role(req, "ltx_refine_video_latent")
+    if vp_kind(req, "ltx_refine_video_latent") == "LTXVImgToVideoInplace" { vp_connect(mut plan, refine, "latent", upscale) }
+    let input = base.clone()
+    input.latent = if refine.is_empty() { upscale.clone() } else { refine.clone() }
+    input.latentSlot = 0
+    let final = vp_ltx_stage(req, mut plan, guides, false, move input)
+    let output = if req.twoStage { move final } else { move base }
+    vp_connect(mut plan, vp_role(req, "video_decode"), "samples", output.latent, output.latentSlot)
+    let create = vp_role(req, "video_create")
+    if req.audioEnabled && req.sourceAudioName.is_empty() && !(req.mode == "video_to_video" && req.preserveSourceAudio) {
+        let audio = vp_role(req, "ltx_audio_decode")
+        vp_connect(mut plan, audio, "samples", vp_role(req, if req.twoStage { "ltx_refine_separate" } else { "ltx_base_separate" }), 1)
+        vp_connect(mut plan, create, "audio", audio)
+    } else if !create.is_empty() { plan.edits.push(VideoEdit { id: move create, remove: "audio" }) }
+    ""
+}
+
+priv fn video_topology_command(input: str) -> str {
+    let req = std.json.decode<VideoSpec>(input) ?? { return failure("request", "Invalid video graph.") }
+    if req.frames == 0 || req.frames > 10000000 || req.next > 9007199254600000 || req.steps > 10000000 || req.keyframes.len() > 10000 {
+        return failure("request", "Invalid video graph dimensions.")
+    }
+    let plan = VideoPlan { next: req.next }
+    let issue = ""
+    if req.family == "wan22" {
+        if req.mode == "image_to_video" && req.frameGuideMode != "first" { issue = vp_wan_images(req, mut plan) }
+        if req.mode == "video_to_video" { issue = vp_wan_source(req, mut plan) }
+    } else if req.family == "minimax_h3" && req.mode == "reference_to_video" && !req.director {
+        issue = vp_references(req, mut plan)
+    }
+    if req.family == "ltx23" || req.family == "ltx25" { issue = vp_ltx(req, mut plan) }
+    if issue.is_empty() { issue = vp_audio(req, mut plan) }
+    if issue.is_empty() { issue = vp_finish(req, mut plan) }
+    if !issue.is_empty() { return failure("request", issue) }
+    std.json.encode(plan)
+}

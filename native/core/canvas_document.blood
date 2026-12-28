@@ -1,0 +1,497 @@
+namespace umbra
+
+// Workspace document v8. This is a pure transformation. The host supplies
+// one clock sample per document and handles the shared generation settings.
+// Optional fields make each entity kind a whitelist, even for imported JSON.
+@derive(std.Json)
+priv struct CanvasStroke {
+    id: str
+    mode: str
+    points: Vec<f64>
+    size: f64
+    opacity: f64
+    createdAt: f64
+    @std.Json(omit_empty) closed: Option<bool> = .None
+    @std.Json(omit_empty) color: Option<str> = .None
+}
+
+@derive(std.Json, Copy)
+priv struct CanvasFrame { x: f64, y: f64, width: f64, height: f64 }
+
+@derive(std.Json, Copy)
+priv struct CanvasAdjustments { brightness: f64, contrast: f64, saturation: f64, hue: f64, blur: f64 }
+
+@derive(std.Json, Copy)
+priv struct CanvasViewport { x: f64, y: f64, scale: f64 }
+
+@derive(std.Json)
+priv struct CanvasLayer {
+    id: str
+    kind: str
+    name: str
+    visible: bool
+    generationEnabled: bool
+    locked: bool
+    revision: f64
+    createdAt: f64
+    updatedAt: f64
+    @std.Json(omit_empty) width: Option<f64> = .None
+    @std.Json(omit_empty) height: Option<f64> = .None
+    @std.Json(omit_empty) x: Option<f64> = .None
+    @std.Json(omit_empty) y: Option<f64> = .None
+    @std.Json(omit_empty) scaleX: Option<f64> = .None
+    @std.Json(omit_empty) scaleY: Option<f64> = .None
+    @std.Json(omit_empty) rotation: Option<f64> = .None
+    @std.Json(omit_empty) opacity: Option<f64> = .None
+    @std.Json(omit_empty) feather: Option<f64> = .None
+    @std.Json(omit_empty) grow: Option<f64> = .None
+    @std.Json(omit_empty) strokeWidth: Option<f64> = .None
+    @std.Json(omit_empty) fontSize: Option<f64> = .None
+    @std.Json(omit_empty) angle: Option<f64> = .None
+    @std.Json(omit_empty) weight: Option<f64> = .None
+    @std.Json(omit_empty) beginStepPercent: Option<f64> = .None
+    @std.Json(omit_empty) endStepPercent: Option<f64> = .None
+    @std.Json(omit_empty) processorResolution: Option<f64> = .None
+    @std.Json(omit_empty) lowThreshold: Option<f64> = .None
+    @std.Json(omit_empty) highThreshold: Option<f64> = .None
+    @std.Json(omit_empty) blendMode: Option<str> = .None
+    @std.Json(omit_empty) imageUrl: Option<str> = .None
+    @std.Json(omit_empty) sourcePath: Option<str> = .None
+    @std.Json(omit_empty) operation: Option<str> = .None
+    @std.Json(omit_empty) shape: Option<str> = .None
+    @std.Json(omit_empty) fill: Option<str> = .None
+    @std.Json(omit_empty) stroke: Option<str> = .None
+    @std.Json(omit_empty) text: Option<str> = .None
+    @std.Json(omit_empty) fontFamily: Option<str> = .None
+    @std.Json(omit_empty) fontStyle: Option<str> = .None
+    @std.Json(omit_empty) align: Option<str> = .None
+    @std.Json(omit_empty) startColor: Option<str> = .None
+    @std.Json(omit_empty) endColor: Option<str> = .None
+    @std.Json(omit_empty) rasterEntityId: Option<str> = .None
+    @std.Json(omit_empty) adapterType: Option<str> = .None
+    @std.Json(omit_empty) controlMode: Option<str> = .None
+    @std.Json(omit_empty) controlType: Option<str> = .None
+    @std.Json(omit_empty) modelName: Option<str> = .None
+    @std.Json(omit_empty) method: Option<str> = .None
+    @std.Json(omit_empty) visionModelName: Option<str> = .None
+    @std.Json(omit_empty) crop: Option<str> = .None
+    @std.Json(omit_empty) strengthType: Option<str> = .None
+    @std.Json(omit_empty) ipAdapterWeightType: Option<str> = .None
+    @std.Json(omit_empty) ipAdapterCombineEmbeds: Option<str> = .None
+    @std.Json(omit_empty) ipAdapterEmbedsScaling: Option<str> = .None
+    @std.Json(omit_empty) maskEntityId: Option<str> = .None
+    @std.Json(omit_empty) inverted: Option<bool> = .None
+    @std.Json(omit_empty) closed: Option<bool> = .None
+    @std.Json(omit_empty) fillEnabled: Option<bool> = .None
+    @std.Json(omit_empty) alphaLocked: Option<bool> = .None
+    @std.Json(omit_empty) strokes: Option<Vec<CanvasStroke>> = .None
+    @std.Json(omit_empty) points: Option<Vec<f64>> = .None
+    @std.Json(omit_empty) sourceFrame: Option<CanvasFrame> = .None
+    @std.Json(omit_empty) adjustments: Option<CanvasAdjustments> = .None
+}
+
+@derive(std.Json)
+priv struct CanvasDocument {
+    version: u64 = 8
+    id: str
+    name: str
+    entities: Vec<CanvasLayer> = []
+    activeEntityId: str = ""
+    generationBbox: CanvasFrame
+    generationAlignment: f64
+    viewport: CanvasViewport
+    revision: f64
+    serverRevision: f64
+    @std.Json(omit_empty) generationPlan: Option<CanvasGenerationPlan> = .None
+    createdAt: f64
+    updatedAt: f64
+}
+
+// Match the editor's UTF-16 limits. Keep whole scalar values at a boundary.
+priv fn canvas_limit(move text: str, maximum: u64) -> str {
+    if text.len() <= maximum { return move text }
+    let units = 0u64
+    let end = 0u64
+    while end < text.len() {
+        let ch = std.text.decode_char(text, end)
+        if ch.c > 65535 { units += 2 } else { units += 1 }
+        if units > maximum { break }
+        end += ch.len
+    }
+    text[0..end].clone()
+}
+
+priv fn canvas_scalar(v: std.json.Value) -> str {
+    if v.is_null() { return "" }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.is_object() { return "[object Object]" }
+    if v is .List { items } {
+        let result = ""
+        for i in 0..items.len() {
+            if i > 0 { result.push(",") }
+            result.push(canvas_scalar(items.get(i)))
+        }
+        return move result
+    }
+    std.json.encode(v)
+}
+
+priv fn canvas_literal(row: std.json.Value, key: str) -> str {
+    let .Some(v) = row.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn canvas_string(row: std.json.Value, key: str, fallback: str = "") -> str {
+    let .Some(v) = row.get_view(key) else { return fallback.clone() }
+    if v.is_null() || v.as_bool() == .Some(false) || v.as_f64() == .Some(0.0) { return fallback.clone() }
+    let text = canvas_scalar(v)
+    if text.is_empty() && !v.is_array() { return fallback.clone() }
+    move text
+}
+
+priv fn canvas_text(row: std.json.Value, key: str, maximum: u64, fallback: str = "") -> str {
+    canvas_limit(trash_name(canvas_string(row, key, fallback)), maximum)
+}
+
+priv fn canvas_id(row: std.json.Value, key: str) -> str {
+    canvas_clean_id(canvas_string(row, key))
+}
+
+priv fn canvas_clean_id(raw: str) -> str {
+    let result = ""
+    let invalid = false
+    for c in raw.chars() {
+        if !(c == 45 || c == 46 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
+            invalid = !result.is_empty()
+            continue
+        }
+        if c == 45 && result.is_empty() { continue }
+        if invalid { result.push("-") }
+        invalid = false
+        result.push_char(c)
+    }
+    let end = result.len()
+    while end > 0 && result.byte(end - 1) == 45 { end -= 1 }
+    result[0..std.num.min(end, 120)].clone()
+}
+
+// Number("0x..."), Number("0b...") and Number("0o...") are accepted by
+// the editor's import path as well as ordinary decimal strings.
+priv fn canvas_radix(text: str, base: u8, fallback: f64) -> f64 {
+    let number = 0.0
+    for i in 2..text.len() {
+        let c = text.byte(i)
+        let digit = if c >= 48 && c <= 57 { c - 48 }
+            else if c >= 65 && c <= 70 { c - 55 }
+            else if c >= 97 && c <= 102 { c - 87 }
+            else { return fallback }
+        if digit >= base { return fallback }
+        number = number * base.to_f64() + digit.to_f64()
+        if !std.f64.is_finite(number) { return fallback }
+    }
+    number
+}
+
+priv fn canvas_num(v: std.json.Value, fallback: f64) -> f64 {
+    if v.as_f64() is .Some(n) { return n }
+    if v.as_bool() is .Some(b) { return if b { 1.0 } else { 0.0 } }
+    let text = trash_name(canvas_scalar(v))
+    if text.is_empty() { return 0.0 }
+    if text.len() > 2 && text.byte(0) == 48 {
+        let kind = text.byte(1)
+        if kind == 120 || kind == 88 { return canvas_radix(text, 16, fallback) }
+        if kind == 98 || kind == 66 { return canvas_radix(text, 2, fallback) }
+        if kind == 111 || kind == 79 { return canvas_radix(text, 8, fallback) }
+    }
+    let n = std.num.parse_f64(text) ?? { return fallback }
+    if std.f64.is_finite(n) { n } else { fallback }
+}
+
+priv fn canvas_bound(row: std.json.Value, key: str, fallback: f64, low: f64, high: f64) -> f64 {
+    let .Some(value) = row.get_view(key) else { return fallback }
+    std.num.clamp(canvas_num(value, fallback), low, high)
+}
+
+priv fn canvas_round(n: f64) -> f64 {
+    let lower = std.f64.floor(n)
+    if n - lower >= 0.5 { lower + 1.0 } else { lower }
+}
+
+priv fn canvas_stamp(row: std.json.Value, key: str, fallback: f64 = 0.0) -> f64 {
+    let .Some(value) = row.get_view(key) else { return fallback }
+    let n = canvas_num(value, fallback)
+    if n == 0.0 { return fallback }
+    std.num.max(0.0, canvas_round(n))
+}
+
+priv fn canvas_bool(row: std.json.Value, key: str, fallback: bool = false) -> bool {
+    let .Some(value) = row.get_view(key) else { return fallback }
+    value.as_bool() ?? fallback
+}
+
+priv fn canvas_choice(row: std.json.Value, key: str, choices: Vec<str>) -> str {
+    let value = canvas_string(row, key)
+    if choices.contains(value) { return move value }
+    choices[0].clone()
+}
+
+priv fn canvas_color(row: std.json.Value, key: str, fallback: str = "#ffffff") -> str {
+    let value = canvas_string(row, key)
+    if value.len() == 7 && value.starts_with("#") {
+        for i in 1..7 {
+            let c = value.byte(i)
+            if !(c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return fallback.clone() }
+        }
+        return move value
+    }
+    fallback.clone()
+}
+
+priv fn canvas_axis(row: std.json.Value, key: str) -> f64 {
+    canvas_bound(row, key, 0.0, -100000000.0, 100000000.0)
+}
+
+priv fn canvas_scale(row: std.json.Value, key: str) -> f64 {
+    let n = canvas_bound(row, key, 1.0, -1024.0, 1024.0)
+    if n == 0.0 { 1.0 } else { n }
+}
+
+priv fn canvas_points(row: std.json.Value, maximum: u64) -> Vec<f64> {
+    let result: Vec<f64> = []
+    let .Some(value) = row.get_view("points") else { return move result }
+    if value is .List { items } {
+        for i in 0..std.num.min(items.len(), maximum) {
+            result.push(std.num.clamp(canvas_num(items.get(i), 0.0), -100000000.0, 100000000.0))
+        }
+    }
+    move result
+}
+
+priv fn canvas_strokes(row: std.json.Value, mask: bool, label: str, now: f64, mut strokes: Vec<CanvasStroke>) -> str {
+    let .Some(value) = row.get_view("strokes") else { return "" }
+    if value is .List { items } {
+        if mask && items.len() > 100000 { return "Mask $label contains too many strokes." }
+        for i in 0..std.num.min(items.len(), 100000) {
+            let stroke = items.get(i)
+            let id = canvas_id(stroke, "id")
+            let points = canvas_points(stroke, 1000000)
+            if id.is_empty() || points.len() < 2 || points.len() % 2 != 0 {
+                let kind = if mask { "Mask" } else { "Raster" }
+                let index = i + 1
+                return "$kind stroke $index is invalid."
+            }
+            strokes.push(CanvasStroke {
+                id: move id, mode: if canvas_literal(stroke, "mode") == "erase" { "erase" } else { "paint" },
+                points: move points, size: canvas_bound(stroke, "size", 64.0, 1.0, 2048.0),
+                opacity: canvas_bound(stroke, "opacity", 1.0, 0.01, 1.0), createdAt: canvas_stamp(stroke, "createdAt", now),
+                closed: if mask { .Some(canvas_bool(stroke, "closed")) } else { .None },
+                color: if mask { .None } else { .Some(canvas_color(stroke, "color")) }
+            })
+        }
+    }
+    ""
+}
+
+priv fn canvas_adapter(row: std.json.Value, mut layer: CanvasLayer) {
+    layer.rasterEntityId = .Some(canvas_id(row, "rasterEntityId"))
+    layer.modelName = .Some(canvas_text(row, "modelName", 4096).replace("\\", "/"))
+    layer.weight = .Some(canvas_bound(row, "weight", 1.0, -10.0, 10.0))
+    layer.beginStepPercent = .Some(canvas_bound(row, "beginStepPercent", 0.0, 0.0, 1.0))
+    layer.endStepPercent = .Some(canvas_bound(row, "endStepPercent", 1.0, 0.0, 1.0))
+    if layer.kind == "control" {
+        layer.adapterType = .Some(canvas_text(row, "adapterType", 64, "controlnet"))
+        layer.controlMode = .Some(canvas_text(row, "controlMode", 64, "balanced"))
+        layer.controlType = .Some(canvas_text(row, "controlType", 64, "raw"))
+        layer.processorResolution = .Some(canvas_round(canvas_bound(row, "processorResolution", 512.0, 64.0, 8192.0)))
+        layer.lowThreshold = .Some(canvas_round(canvas_bound(row, "lowThreshold", 100.0, 0.0, 255.0)))
+        layer.highThreshold = .Some(canvas_round(canvas_bound(row, "highThreshold", 200.0, 0.0, 255.0)))
+    } else {
+        layer.method = .Some(canvas_text(row, "method", 64, "ip_adapter"))
+        layer.visionModelName = .Some(canvas_text(row, "visionModelName", 4096).replace("\\", "/"))
+        layer.crop = .Some(canvas_choice(row, "crop", ["center", "none"]))
+        layer.strengthType = .Some(canvas_choice(row, "strengthType", ["multiply", "attn_bias"]))
+        layer.ipAdapterWeightType = .Some(canvas_text(row, "ipAdapterWeightType", 64, "linear"))
+        layer.ipAdapterCombineEmbeds = .Some(canvas_text(row, "ipAdapterCombineEmbeds", 64, "concat"))
+        layer.ipAdapterEmbedsScaling = .Some(canvas_text(row, "ipAdapterEmbedsScaling", 64, "V only"))
+        layer.maskEntityId = .Some(canvas_id(row, "maskEntityId"))
+    }
+}
+
+priv fn canvas_drawable(row: std.json.Value, mut layer: CanvasLayer, label: str, now: f64) -> str {
+    let width = canvas_round(canvas_bound(row, "width", 1.0, 1.0, 65536.0))
+    let height = canvas_round(canvas_bound(row, "height", 1.0, 1.0, 65536.0))
+    layer.width = .Some(width)
+    layer.height = .Some(height)
+    layer.x = .Some(canvas_axis(row, "x"))
+    layer.y = .Some(canvas_axis(row, "y"))
+    layer.scaleX = .Some(canvas_scale(row, "scaleX"))
+    layer.scaleY = .Some(canvas_scale(row, "scaleY"))
+    layer.rotation = .Some(canvas_bound(row, "rotation", 0.0, -360000.0, 360000.0))
+    if layer.kind == "mask" || layer.kind == "raster" {
+        let strokes: Vec<CanvasStroke> = []
+        let error = canvas_strokes(row, layer.kind == "mask", label, now, mut strokes)
+        if !error.is_empty() { return move error }
+        layer.strokes = .Some(move strokes)
+    }
+    if layer.kind == "mask" {
+        layer.imageUrl = .Some(canvas_text(row, "imageUrl", 8192))
+        layer.sourcePath = .Some(canvas_text(row, "sourcePath", 8192))
+        layer.operation = .Some(canvas_choice(row, "operation", ["add", "subtract", "intersect", "replace"]))
+        layer.inverted = .Some(canvas_bool(row, "inverted"))
+        layer.feather = .Some(canvas_bound(row, "feather", 12.0, 0.0, 512.0))
+        layer.grow = .Some(canvas_bound(row, "grow", 0.0, -512.0, 512.0))
+        return ""
+    }
+    layer.opacity = .Some(canvas_bound(row, "opacity", 1.0, 0.0, 1.0))
+    layer.blendMode = .Some(canvas_choice(row, "blendMode", ["source-over", "multiply", "screen", "overlay", "darken",
+        "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion"]))
+    if layer.kind == "shape" || layer.kind == "path" {
+        layer.fill = .Some(canvas_color(row, "fill", "#22d3ee"))
+        layer.stroke = .Some(canvas_color(row, "stroke"))
+        if layer.kind == "shape" {
+            layer.shape = .Some(canvas_choice(row, "shape", ["rectangle", "ellipse"]))
+            layer.strokeWidth = .Some(canvas_bound(row, "strokeWidth", 0.0, 0.0, 2048.0))
+        } else {
+            let points = canvas_points(row, 200000)
+            if points.len() < 4 || points.len() % 2 != 0 { return "Canvas path $label is invalid." }
+            layer.points = .Some(move points)
+            layer.closed = .Some(canvas_bool(row, "closed"))
+            layer.fillEnabled = .Some(canvas_bool(row, "fillEnabled"))
+            layer.strokeWidth = .Some(canvas_bound(row, "strokeWidth", 8.0, 0.5, 2048.0))
+        }
+    } else if layer.kind == "text" {
+        layer.text = .Some(canvas_limit(canvas_string(row, "text"), 1000000))
+        let font = canvas_text(row, "fontFamily", 160)
+        layer.fontFamily = .Some(if font.is_empty() { "Arial" } else { move font })
+        layer.fontSize = .Some(canvas_bound(row, "fontSize", 64.0, 1.0, 4096.0))
+        layer.fontStyle = .Some(canvas_choice(row, "fontStyle", ["normal", "bold", "italic", "bold italic"]))
+        layer.align = .Some(canvas_choice(row, "align", ["left", "center", "right"]))
+        layer.fill = .Some(canvas_color(row, "fill"))
+    } else if layer.kind == "gradient" {
+        layer.startColor = .Some(canvas_color(row, "startColor", "#22d3ee"))
+        layer.endColor = .Some(canvas_color(row, "endColor", "#f43f5e"))
+        layer.angle = .Some(canvas_bound(row, "angle", 0.0, -360000.0, 360000.0))
+    } else {
+        layer.imageUrl = .Some(trash_name(canvas_string(row, "imageUrl")))
+        layer.sourcePath = .Some(canvas_text(row, "sourcePath", 4096))
+        if row.get_view("sourceFrame") is .Some(frame) && (frame.is_object() || frame.is_array()) {
+            layer.sourceFrame = .Some(CanvasFrame {
+                x: canvas_axis(frame, "x"), y: canvas_axis(frame, "y"),
+                width: canvas_round(canvas_bound(frame, "width", width, 1.0, 65536.0)),
+                height: canvas_round(canvas_bound(frame, "height", height, 1.0, 65536.0))
+            })
+        }
+        layer.alphaLocked = .Some(canvas_bool(row, "alphaLocked"))
+        let adjust = row.get("adjustments") ?? std.json.Value.Null
+        layer.adjustments = .Some(CanvasAdjustments {
+            brightness: canvas_bound(adjust, "brightness", 0.0, -100.0, 100.0),
+            contrast: canvas_bound(adjust, "contrast", 0.0, -100.0, 100.0),
+            saturation: canvas_bound(adjust, "saturation", 0.0, -100.0, 200.0),
+            hue: canvas_bound(adjust, "hue", 0.0, -180.0, 180.0),
+            blur: canvas_bound(adjust, "blur", 0.0, 0.0, 128.0)
+        })
+    }
+    ""
+}
+
+priv fn canvas_default_name(kind: str, index: u64) -> str {
+    if kind == "mask" { return "Inpaint Mask $index" }
+    if kind == "raster" { return "Image $index" }
+    if kind == "control" { return "Control Layer $index" }
+    if kind == "reference" { return "Reference Layer $index" }
+    "Layer $index"
+}
+
+priv fn canvas_layers(rows: std.json.Value, active: str, now: f64, mut doc: CanvasDocument) -> str {
+    if rows is .List { items } {
+        // Regional masks can precede the guidance which owns them.
+        let removed: Set<str> = Set.new()
+        for i in 0..items.len() {
+            let row = items.get(i)
+            if canvas_literal(row, "kind") == "regional-guidance" {
+                let mask = canvas_id(row, "maskEntityId")
+                if !mask.is_empty() { removed.insert(move mask) }
+            }
+        }
+        let kept: Vec<u64> = []
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let kind = canvas_literal(row, "kind")
+            if kind == "regional-guidance" || kind == "mask" && removed.contains(canvas_id(row, "id")) { continue }
+            if kept.len() >= 4096 { return "A Canvas project cannot contain more than 4096 entities." }
+            kept.push(i)
+        }
+        for i in kept {
+            let row = items.get(i)
+            let kind = canvas_literal(row, "kind")
+            let id = canvas_id(row, "id")
+            let index = doc.entities.len() + 1
+            if id.is_empty() || !(kind == "mask" || kind == "raster" || kind == "text" || kind == "path"
+                || kind == "control" || kind == "reference" || kind == "shape" || kind == "gradient") {
+                return "Canvas entity $index is invalid or unsupported."
+            }
+            if id == active { doc.activeEntityId = active.clone() }
+            let name = canvas_text(row, "name", 240)
+            if name.is_empty() { name = canvas_default_name(kind, index) }
+            let layer = CanvasLayer {
+                id: move id, kind: move kind, name: move name, visible: canvas_bool(row, "visible", true),
+                generationEnabled: canvas_bool(row, "generationEnabled", true), locked: canvas_bool(row, "locked"),
+                revision: canvas_stamp(row, "revision"), createdAt: canvas_stamp(row, "createdAt", now),
+                updatedAt: canvas_stamp(row, "updatedAt", now)
+            }
+            if layer.kind == "control" || layer.kind == "reference" { canvas_adapter(row, mut layer) }
+            else {
+                let error = canvas_drawable(row, mut layer, canvas_string(row, "name", "$index"), now)
+                if !error.is_empty() { return move error }
+            }
+            doc.entities.push(move layer)
+        }
+    }
+    ""
+}
+
+priv fn canvas_document_command(input: str, links_only: bool = false) -> str {
+    let raw = std.json.decode<std.json.Value>(input) ?? { return failure("request", "Invalid Canvas workspace document.") }
+    let now = canvas_stamp(raw, "now")
+    let version = canvas_stamp(raw, "version", 1.0)
+    if version > 8.0 {
+        let n = if version <= 9007199254740991.0 { std.json.encode(version.to_u64()) } else { std.json.encode(version) }
+        return failure("request", "Canvas project version $n is newer than this Umbra build supports.")
+    }
+    let id = canvas_id(raw, "id")
+    if id.is_empty() { return failure("request", "A valid Canvas project id is required.") }
+    let name = canvas_text(raw, "name", 240)
+    let step = std.num.clamp(canvas_stamp(raw, "generationAlignment", 8.0), 1.0, 256.0)
+    let view = raw.get("viewport") ?? std.json.Value.Null
+    let box = raw.get("generationBbox") ?? std.json.Value.Null
+    let doc = CanvasDocument {
+        id: move id, name: if name.is_empty() { "Untitled Canvas" } else { move name },
+        viewport: CanvasViewport { x: canvas_axis(view, "x"), y: canvas_axis(view, "y"), scale: canvas_bound(view, "scale", 1.0, 0.05, 8.0) },
+        generationAlignment: step,
+        generationBbox: CanvasFrame {
+            x: canvas_round(canvas_axis(box, "x")), y: canvas_round(canvas_axis(box, "y")),
+            width: canvas_round(canvas_bound(box, "width", 1024.0, step, 65536.0) / step) * step,
+            height: canvas_round(canvas_bound(box, "height", 1024.0, step, 65536.0) / step) * step
+        },
+        revision: canvas_stamp(raw, "revision"), serverRevision: canvas_stamp(raw, "serverRevision"),
+        createdAt: canvas_stamp(raw, "createdAt", now), updatedAt: canvas_stamp(raw, "updatedAt", now)
+    }
+    if raw.get_view("entities") is .Some(rows) {
+        let error = canvas_layers(rows, canvas_string(raw, "activeEntityId"), now, mut doc)
+        if !error.is_empty() { return failure("request", error) }
+    }
+    if links_only { return canvas_stored_links(raw) }
+    if raw.get_view("generationInputs") is .Some(generation) {
+        doc.generationPlan = .Some(canvas_generation_plan(generation, now))
+    }
+    // The host applies the exact compact JSON size limit after attaching generation history.
+    std.json.encode(doc)
+}
+
+test "Canvas document trims Unicode and safe IDs while retaining geometry" {
+    assert canvas_limit("雪🎨🌙", 3) == "雪🎨"
+    let doc = std.json.decode<std.json.Value>(r#"{"id":" -oh--~$😎-yes-","points":[1,-1.5,"2",true,null,900000000]}"#)?
+    assert canvas_id(doc, "id") == "oh----yes"
+    let points = canvas_points(doc, 6)
+    assert points.len() == 6 && points[1] == -1.5 && points[2] == 2.0 && points[3] == 1.0 && points[5] == 100000000.0
+}

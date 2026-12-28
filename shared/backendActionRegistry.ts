@@ -338,6 +338,7 @@ export const actionRoutes = [
   {"method": "POST","route": "/api/powerprompter/queue/mutate","group": "Shared","process": "Umbra main","display": "/api/powerprompter/queue/mutate","suffix": false},
   {"method": "POST","route": "/api/powerprompter/queues","group": "Shared","process": "Umbra main","display": "/api/powerprompter/queues","suffix": false},
   {"method": "POST","route": "/api/powerprompter/queues/restore","group": "Shared","process": "Umbra main","display": "/api/powerprompter/queues/restore","suffix": false},
+  {"method": "POST","route": "/api/powerprompter/resolution-plan","group": "Shared","process": "Umbra main","display": "/api/powerprompter/resolution-plan","suffix": false},
   {"method": "POST","route": "/api/powerprompter/selections","group": "Shared","process": "Umbra main","display": "/api/powerprompter/selections","suffix": false},
   {"method": "POST","route": "/api/powerprompter/session/open","group": "Shared","process": "Umbra main","display": "/api/powerprompter/session/open","suffix": false},
   {"method": "POST","route": "/api/powerprompter/settings","group": "Shared","process": "Umbra main","display": "/api/powerprompter/settings","suffix": false},

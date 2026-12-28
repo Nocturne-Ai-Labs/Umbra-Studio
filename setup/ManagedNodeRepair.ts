@@ -1,3 +1,4 @@
+import { managedPin, managedStep, ManagedAction } from './ComfyNodePolicy';
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { managedChildPath, type ManagedNodeRequirement } from './ManagedToolRequirements';
@@ -46,22 +47,31 @@ export function repairManagedNodeCheckout(
   const commits = [...new Set(requirements.map((requirement) => requirement.minimumCommit))];
   const contains = (ancestor: string, descendant: string) => ancestor === descendant
     || git(['merge-base', '--is-ancestor', ancestor, descendant], nodePath).status === 0;
-  if (commits.every((commit) => contains(commit, head)) && existsSync(managedChildPath(nodePath, '__init__.py'))) {
+  const covered = commits.every(commit => contains(commit, head));
+  const complete = covered && existsSync(managedChildPath(nodePath, '__init__.py'));
+  if (managedStep('existing', cloned, covered, complete) === ManagedAction.Reuse) {
     hooks.afterUpdate?.(nodePath);
     hooks.log?.(`${node.name}: installed commit already includes all reviewed requirements.`);
     return head;
   }
   for (const commit of commits) checked(['fetch', 'origin', commit]);
-  const target = commits.find((candidate) => commits.every((commit) => contains(commit, candidate)));
-  if (!target) throw new Error(`${node.name} has incompatible managed pins; update Umbra Studio before repairing this suite.`);
-  if (!cloned && !contains(head, target)) throw new Error(`${node.name} has local or divergent commits. Its checkout was preserved; review it before retrying.`);
+  const target = managedPin(commits, contains);
+  const decision = managedStep('target', cloned, !!target, !!target && !cloned && contains(head, target));
+  if (decision === ManagedAction.Incompatible || !target) throw new Error(`${node.name} has incompatible managed pins; update Umbra Studio before repairing this suite.`);
+  if (decision === ManagedAction.Diverged) throw new Error(`${node.name} has local or divergent commits. Its checkout was preserved; review it before retrying.`);
 
   let patchRemoved = false;
   try {
-    if (!cloned) hooks.beforeUpdate?.(nodePath);
+    if (decision === ManagedAction.Prepare) hooks.beforeUpdate?.(nodePath);
     patchRemoved = true;
-    if (!cloned && checked(['status', '--porcelain', '--untracked-files=no'])) {
+    const clean = decision !== ManagedAction.Prepare || !checked(['status', '--porcelain', '--untracked-files=no']);
+    if (managedStep('local', cloned, clean) === ManagedAction.Dirty) {
       throw new Error(`${node.name} contains local tracked changes. Save or review them before retrying; Setup did not overwrite them.`);
+    }
+    // An intervening local commit can leave a perfectly clean tree while
+    // invalidating the ancestry check above. Never detach from that revision.
+    if (managedStep('revision', cloned, checked(['rev-parse', 'HEAD']) === head) !== ManagedAction.Checkout) {
+      throw new Error(`${node.name} changed during repair. Its checkout was preserved. Review the current commit before retrying.`);
     }
     // A non-forced checkout also refuses collisions with user-owned untracked files.
     checked(['checkout', '--detach', target]);

@@ -1,0 +1,99 @@
+namespace rules
+
+// Pending output claims count against the same limit as active writers.
+// Capacity has precedence over a path collision in the public API.
+@export("forgeJobAdmission")
+pub fn forge_job_admission(running: u32, pending: u32, duplicate: u32) -> u32 {
+    if running >= 8 || pending >= 8 || running + pending >= 8 { return 429 }
+    if duplicate != 0 { return 409 }
+    0
+}
+
+@export("forgeJobKeep")
+pub fn forge_job_keep(rank: u32, finished: f64, now: f64) -> u32 {
+    if rank < 100 && finished >= now - 86400000.0 { 1 } else { 0 }
+}
+
+// Stable on equal start times. Prefer the newest active job to inactive ones.
+@export("forgeJobNewer")
+pub fn forge_job_newer(active: u32, started: f64, prior_active: u32, prior_started: f64) -> u32 {
+    if active > prior_active || (active == prior_active && started > prior_started) { 1 } else { 0 }
+}
+
+// Zero is a no-op. 1 pause, 2 resume, 3 stop, 4 invalid action,
+// 5 invalid rate. A valid rate always occupies the disjoint range 10..100.
+@export("forgeJobControl")
+pub fn forge_job_control(running: u32, stopping: u32, action: u32, rate: f64) -> u32 {
+    if running == 0 { return 0 }
+    if action < 1 || action > 4 { return 4 }
+    if action == 4 && (!std.f64.is_finite(rate) || rate < 10.0 || rate > 100.0) { return 5 }
+    if stopping != 0 { return 0 }
+    if action == 4 { return corpus_rounded(rate).to_u32() }
+    action
+}
+
+// Success, cooperative stop or failure. Bit 2 requests the artist transform
+// once the output stream has closed, including completed rows after a stop.
+@export("forgeJobResult")
+pub fn forge_job_result(exit: f64, requested: u32, transform: u32) -> u32 {
+    let state: u32 = 1
+    if requested != 0 || exit == 75.0 { state = 2 }
+    else if exit != 0.0 { return 3 }
+    if transform != 0 { return state + 4 }
+    state
+}
+
+test "collection admission, retention and stop precedence" {
+    assert forge_job_admission(6, 2, 1) == 429
+    assert forge_job_admission(6, 1, 1) == 409
+    assert forge_job_keep(99, 0.0, 86400000.0) == 1
+    assert forge_job_keep(100, 0.0, 86400000.0) == 0
+    assert forge_job_newer(1, 1.0, 0, 2.0) == 1
+    assert forge_job_control(1, 0, 4, 88.5) == 89
+    assert forge_job_control(1, 1, 2, 100.0) == 0
+    assert forge_job_result(75.0, 0, 1) == 6
+    assert forge_job_result(1.0, 0, 1) == 3
+}
+
+// Blocks of decoded lines. The prefix has one slot per input unit plus
+// one extra unit so a tag can grow by '@' without clobbering unread text.
+// Mode 1 preserves the first row. Modes 2 and 3 continue a single large
+// nonblank row before its first comma. A high bit asks for another piece.
+@export("forgeArtistBlock")
+pub fn forge_artist_block(mut data: [u16], mode: u32) -> u32 {
+    if data.len() < 1 || data.len() > 131073 || data.len() % 2 == 0 || mode > 3 { return 0 }
+    let offset = data.len() / 2 + 1
+    let read = offset
+    let written: u64 = 0
+    while read < data.len() {
+        let start = read
+        let blank = true
+        while read < data.len() && data[read] != 10 {
+            if !migration_trim(data[read]) { blank = false }
+            read += 1
+        }
+        let pos = start
+        if mode >= 2 || (!blank && (mode == 0 || start != offset)) {
+            if mode != 3 {
+                data[written] = 64
+                written += 1
+            }
+            while pos < read && data[pos] != 44 {
+                let c = data[pos]
+                if c != 34 && c != 95 && !migration_trim(c) {
+                    data[written] = c
+                    written += 1
+                }
+                pos += 1
+            }
+            if mode >= 2 && pos == read { return written.to_u32() + 262144 }
+        }
+        if read < data.len() { read += 1 }
+        while pos < read {
+            data[written] = data[pos]
+            written += 1
+            pos += 1
+        }
+    }
+    written.to_u32()
+}

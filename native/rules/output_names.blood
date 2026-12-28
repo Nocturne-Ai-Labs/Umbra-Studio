@@ -1,0 +1,65 @@
+namespace rules
+
+priv fn output_reserved(c: u16) -> bool {
+    c == 60 || c == 62 || c == 58 || c == 34 || c == 124 || c == 63 || c == 42
+}
+
+// Each mode keeps the historical order of filtering, collapsing,
+// trimming and truncation. 0 style/date, 1 video, 2 backup, 3 workflow.
+// The first three words hold length, visible length and separator state.
+// A non-trailing character beyond the limit can make a dot or dash at the
+// cutoff visible. Do not truncate the input before deciding that.
+@export("outputSegment")
+pub fn output_segment(mut page: [u16], mode: u32) -> u32 {
+    if page.len() < 123 || mode > 3 { return 0 }
+    let limit = if mode == 0 { 80u64 } else if mode == 1 { 100u64 } else if mode == 2 { 72u64 } else { 120u64 }
+    let size = page[0].to_u64()
+    let visible = page[1].to_u64()
+    let separated = page[2] != 0
+    if size > limit || visible > size { return 0 }
+    for i in 123..page.len() {
+        let c = page[i]
+        if mode < 2 {
+            if output_reserved(c) { continue }
+        } else if output_reserved(c) || update_slash(c) || c < 32 {
+            c = if mode == 2 { 95 } else { 32 }
+        }
+        let space = migration_trim(c) || (mode == 0 && update_slash(c)) || (mode == 2 && c == 45)
+        if space {
+            if separated || (size == 0 && mode >= 2) { continue }
+            c = if mode == 1 { 95 } else if mode == 2 { 45 } else { 32 }
+        }
+        if mode == 1 && size == 0 && c == 46 { continue }
+        separated = space
+        if size < limit {
+            page[size + 3] = c
+            size += 1
+        }
+        let trim = if mode == 0 { space || c == 46 }
+            else if mode == 1 { c == 46 } else { space }
+        if !trim {
+            visible = size
+            if visible == limit { break }
+        }
+    }
+    page[0] = size.to_u16()
+    page[1] = visible.to_u16()
+    page[2] = if separated { 1 } else { 0 }
+    visible.to_u32() + if visible == limit { 256 } else { 0 }
+}
+
+@export("outputLayout")
+pub fn output_layout(prompter: u32, image: u32, set: f64) -> u32 {
+    if prompter == 0 || image == 0 { return 0 }
+    if set >= 10.0 { return 10 }
+    if !(set >= 1.0) { return 1 }
+    std.f64.floor(set).to_u64().to_u32()
+}
+
+test "output labels preserve historical set selection" {
+    assert output_layout(0, 1, 8.0) == 0
+    assert output_layout(1, 0, 3.2) == 0
+    assert output_layout(1, 1, 3.9) == 3
+    assert output_layout(1, 1, -1.0) == 1
+    assert output_layout(1, 1, 18.0) == 10
+}

@@ -1,0 +1,202 @@
+namespace umbra
+
+priv fn merge_category(value: str) -> bool {
+    value == "diffusion_models" || value == "checkpoints" || value == "unet"
+}
+
+priv fn merge_source(root: str, id: str, lora: bool, mut scratch: std.bytes.Bytes)
+    -> str needs { FsInfo, std.sys.Fs } fails { MergeInvalid } {
+    let invalid = MergeInvalid { message: "Select a local safetensors model." }
+    let parts = id.split("/")
+    if parts.len() < 2 || !std.text.ascii_lower_str(id).ends_with(".safetensors")
+        || (lora && parts[0] != "loras") || (!lora && !merge_category(parts[0])) { fail invalid }
+    let path = root.clone()
+    for part in parts {
+        if !portable_file_segment(part) { fail invalid }
+        path = merge_join(path, part)
+    }
+    let outside = MergeInvalid { message: "Model must be inside the configured model folder." }
+    let real = h3_physical(path, mut scratch) ?? { fail outside }
+    if !remote_inside(root, real) || (std.sys.Fs.lstat(real) ?? { fail outside }).kind != .File { fail outside }
+    move real
+}
+
+priv fn merge_filename(raw: str) -> Option<str> {
+    let name = js_trim(raw)
+    if std.text.ascii_lower_str(name).ends_with(".safetensors") { name = name[0..name.len() - 12].clone() }
+    if name.is_empty() || name.len() > 100 || name.ends_with(".") || name.ends_with(" ") { return .None }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if i == 0 || (c != 32 && c != 46 && c != 95 && c != 45) { return .None }
+    }
+    let base = std.text.ascii_lower_str(name).split(".")[0]
+    if base == "con" || base == "prn" || base == "nul" || base == "aux"
+        || (base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt"))
+            && base.byte(3) >= 49 && base.byte(3) <= 57) { return .None }
+    .Some(move name)
+}
+
+@derive(std.Json)
+priv struct MergeActive { path: str, strength: f64 }
+
+priv fn merge_active(root: str, stack: Vec<MergeSlot>, mut scratch: std.bytes.Bytes)
+    -> Vec<MergeActive> needs { FsInfo, std.sys.Fs } fails { MergeInvalid } {
+    let result = Vec.new<MergeActive>()
+    for slot in stack {
+        if slot.enabled && slot.strength != 0.0 {
+            let path = merge_source(root, slot.model, true, mut scratch)?
+            result.push(MergeActive { path: move path, strength: slot.strength })
+        }
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct MergeInspection { action: str = "inspect", mode: str, a: str, b: str }
+
+@derive(std.Json)
+priv struct MergeBlueprint { id: str, title: str, createdAt: str, setup: std.json.Value }
+
+@derive(std.Json)
+priv struct MergeWorker {
+    action: str = "merge"
+    mode: str
+    a: str
+    b: str
+    ratio: f64
+    blocks: std.json.Value
+    lorasA: Vec<MergeActive>
+    lorasB: Vec<MergeActive>
+    cleanMetadata: bool
+    blueprint: MergeBlueprint
+    blueprintPath: str
+    @std.Json(omit_empty) comfyRoot: str
+    output: str
+    partial: str
+    cancel: str
+}
+
+@derive(std.Json)
+priv struct MergeJob {
+    id: str
+    mode: str
+    phase: str = "checking"
+    progress: u64 = 0
+    a: str
+    b: str
+    ratio: f64
+    output: str
+    outputModelId: str
+    blueprintId: str
+}
+
+@derive(std.Json)
+priv struct MergeOwner { id: str, category: str, models: str, work: str }
+
+@derive(std.Json)
+priv struct MergeLaunch { job: MergeJob, request: MergeWorker, owner: MergeOwner }
+
+priv fn merge_job(req: MergeRequest, root: str, mut scratch: std.bytes.Bytes)
+    -> str needs { std.sys.Fs, FsInfo } fails { MergeInvalid } {
+    let input = req.value
+    let first = merge_string(input, "a")
+    let second = merge_string(input, "b")
+    if req.action == "inspect" {
+        let mode = merge_mode(input)?
+        let a = merge_source(root, first, false, mut scratch)?
+        let b = if mode == "lora_bake" { "" } else { merge_source(root, second, false, mut scratch)? }
+        return std.json.encode(MergeInspection { mode: move mode, a: move a, b: move b })
+    }
+    let options = merge_options(input)?
+    let a = merge_source(root, first, false, mut scratch)?
+    let b = if options.mode == "lora_bake" { "" } else { merge_source(root, second, false, mut scratch)? }
+    if a == b { fail MergeInvalid { message: "Choose two different source models." } }
+    let ratio = (input.get("ratio") ?? .Null).as_f64() ?? -1.0
+    if !(ratio >= 0.0 && ratio <= 1.0) { fail MergeInvalid { message: "Mix must be between 0 and 100 percent." } }
+    let lorasA = merge_active(root, options.lorasA, mut scratch)?
+    let lorasB = merge_active(root, options.lorasB, mut scratch)?
+    if options.mode == "lora_bake" && lorasA.is_empty() {
+        fail MergeInvalid { message: "Enable at least one LoRA with a non-zero strength." }
+    }
+    let name = merge_filename(merge_string(input, "name")) ?? {
+        fail MergeInvalid { message: "Use a filename of 1-100 letters, numbers, spaces, dots, underscores, or hyphens." }
+    }
+    let id = req.id
+    if !merge_id(id) || !merge_absolute(req.work) { return failure("request", "Invalid merge job.") }
+    let category = first.split("/")[0]
+    let destination = merge_join(merge_join(root, category), "Merges")
+    let outside = failure("io", "Output folder must remain inside the model folder.")
+    if !(portable_directory(destination) ?? false) { return outside }
+    if !remote_inside(root, h3_physical(destination, mut scratch) ?? { return outside }) { return outside }
+    let output = merge_join(destination, "$name.safetensors")
+    if (preference_identity(output) ?? "occupied") != "" {
+        return failure("conflict", "Output already exists. Choose a new name.")
+    }
+    let records = merge_join(req.work, "Blueprints")
+    if !(portable_directory(records) ?? false) { return failure("io", "Invalid merge history location.") }
+    let partial = merge_join(destination, ".$id.partial")
+    let marker = merge_join(req.work, "$id.cancel")
+    let history = merge_join(records, "$id.json")
+    for path in [partial.clone(), marker.clone(), history.clone(), merge_join(records, "$id.tmp")] {
+        if (preference_identity(path) ?? "occupied") != "" {
+            return failure("conflict", "A merge job already uses this ID. Try again.")
+        }
+    }
+    let setup = merge_setup(input, options, name, false)
+    if options.mode == "lora_bake" { json_replace_field(mut setup, "b", .Str { value: "" }) }
+    let blueprint = MergeBlueprint { id: id.clone(), title: name.clone(), createdAt: req.created.clone(), setup: move setup }
+    let request = MergeWorker {
+        mode: options.mode.clone(), a: move a, b: move b, ratio, blocks: options.blocks.clone(),
+        lorasA: move lorasA, lorasB: move lorasB, cleanMetadata: options.clean, blueprint: move blueprint,
+        blueprintPath: move history, comfyRoot: req.comfyRoot.clone(),
+        output: output.clone(), partial: move partial, cancel: move marker
+    }
+    let job = MergeJob {
+        id: id.clone(), mode: options.mode.clone(), a: move first,
+        b: if options.mode == "lora_bake" { "" } else { move second }, ratio, output: move output,
+        outputModelId: "$category/Merges/$name.safetensors", blueprintId: id.clone()
+    }
+    let owner = MergeOwner { id: id.clone(), category: category.clone(), models: root.clone(), work: req.work.clone() }
+    std.json.encode(MergeLaunch { job: move job, request: move request, owner: move owner })
+}
+
+// The process adapter submits the captured owner only after close and any
+// pending marker write. Reconstruct only the disposable leaves, never accept
+// raw cleanup paths, and never remove a model or a published blueprint.
+priv fn merge_finish(req: MergeRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !merge_id(req.id) || !merge_category(req.category) || !merge_absolute(req.models)
+        || !merge_absolute(req.work) || !portable_directory_safe(req.work) {
+        return failure("request", "Invalid merge job.")
+    }
+    let marker = merge_join(req.work, "${req.id}.cancel")
+    if !portable_leaf(marker) { return failure("io", "Invalid merge marker.") }
+    if req.action == "mark" {
+        std.sys.Fs.write_durable(marker, "cancel", .Stable)?
+        return "true"
+    }
+    let cancelled = std.sys.Fs.exists(marker)?
+    let directory = merge_join(merge_join(req.models, req.category), "Merges")
+    let partial = merge_join(directory, ".${req.id}.partial")
+    if cancelled { std.sys.Fs.remove(marker)? }
+    if portable_directory_safe(directory) && portable_leaf(partial) && std.sys.Fs.exists(partial)? {
+        std.sys.Fs.remove(partial)?
+    }
+    // Forced termination can skip the worker's finally block after it
+    // staged the blueprint but before its exclusive publish.
+    let records = merge_join(req.work, "Blueprints")
+    let staged = merge_join(records, "${req.id}.tmp")
+    if portable_directory_safe(records) && portable_leaf(staged) && std.sys.Fs.exists(staged)? {
+        std.sys.Fs.remove(staged)?
+    }
+    if !req.failed { return "null" }
+    if cancelled { "\"cancelled\"" } else { "\"failed\"" }
+}
+
+test "merge worker filenames keep one suffix and exclude portable device names" {
+    assert (merge_filename("  Example.SAFETENSORS  ") ?? "") == "Example"
+    assert merge_filename("COM1.log").is_none()
+    assert merge_filename("CON").is_none()
+    assert merge_filename("COM10").is_some()
+    assert merge_filename("../bad").is_none()
+}

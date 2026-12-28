@@ -1,0 +1,202 @@
+namespace umbra
+
+// Setup and the interactive manager execute reviewed host routines only.
+// These decisions do not carry paths, shell commands or repository URLs.
+@derive(std.Json)
+priv struct ToolMaintenance {
+    operation: str
+    name: str = ""
+    update: bool = false
+    present: bool = false
+    checkout: bool = false
+    repository: bool = false
+    automatic: bool = false
+    nonInteractive: bool = false
+    coreOnly: bool = false
+    reviewed: bool = false
+    scaffold: bool = false
+    alternate: bool = false
+    entries: Vec<str> = []
+    patterns: Vec<Vec<str>> = []
+}
+
+@derive(std.Json)
+priv struct ToolInvocation {
+    action: str
+    admission: str
+    comfyPython: bool = false
+    toolkitPython: bool = false
+    helpers: bool = false
+    gpu: bool = false
+    background: bool = false
+    models: bool = false
+    h3: bool = false
+}
+
+// Unknown actions keep the interactive ComfyUI path and its idle check.
+// In particular, a substring is never enough to select a trainer update.
+priv fn maintenance_invocation(arg: str) -> ToolInvocation {
+    if arg == "fizgig" || arg == "update-fizgig" { return ToolInvocation { action: "fizgig", admission: "fizgig" } }
+    let toolkit = arg == "aitoolkit" || arg == "update-aitoolkit" || arg == "update-python-aitoolkit" || arg == "update-pytorch-aitoolkit"
+    let helper = arg == "python-helpers" || arg == "waifu-tagger"
+    let independent = helper || arg == "shortcuts" || arg == "umbra-ui-models"
+    let action = "interactive"
+    if helper { action = "python-helpers" }
+    else if arg == "comfy-nodes-only" { action = "comfy-nodes" }
+    else if arg == "comfy-h3-nodes" { action = "comfy-node" }
+    else if arg == "downgrade-comfyui" { action = "set-comfyui-version" }
+    else if arg == "install-sage-attention-comfyui" { action = "install-sageattention-comfyui" }
+    else if toolkit || independent || arg == "comfyui" || arg == "all" || arg == "umbra-nodes"
+        || arg == "comfy-nodes" || arg == "comfy-node" || arg == "update-python-comfyui"
+        || arg == "update-comfyui" || arg == "background-compatibility" || arg == "managed-comfyui"
+        || arg == "set-comfyui-version" || arg == "update-pytorch-comfyui" || arg == "install-sageattention-comfyui" {
+        action = arg.clone()
+    }
+    let comfy = arg.is_empty() || arg.contains("comfy")
+    ToolInvocation {
+        action: move action, admission: if toolkit { "aitoolkit" } else if independent { "none" } else { "comfyui" },
+        comfyPython: comfy || arg == "all", toolkitPython: arg.contains("aitoolkit"),
+        helpers: helper || arg == "all", gpu: arg != "umbra-ui-models" && arg != "umbra-nodes",
+        background: (comfy || arg == "umbra-nodes") && !arg.starts_with("update-pytorch-")
+            && !arg.starts_with("install-sage") && arg != "update-python-comfyui",
+        models: arg == "comfy-nodes", h3: arg == "comfy-h3-nodes"
+    }
+}
+
+@derive(std.Json)
+priv struct ToolInstallPlan {
+    prompt: bool
+    clone: bool
+    sync: str
+    finish: str
+    updating: bool
+}
+
+// Updating a missing tool is a fresh noninteractive install. Repairing a
+// missing checkout in an existing tool still refreshes the branch on update.
+priv fn maintenance_install(req: ToolMaintenance) -> ToolInstallPlan {
+    let update = req.update && req.present
+    let sync = "none"
+    if req.repository && update { sync = "pull" }
+    else if req.repository && req.checkout { sync = if req.nonInteractive { "verify" } else { "check" } }
+    ToolInstallPlan {
+        prompt: !req.present && !req.automatic && !req.update,
+        clone: req.repository && !req.checkout, sync: move sync, updating: update,
+        finish: if req.name == "aitoolkit" { "toolkit" } else if req.coreOnly { "core" } else { "comfy" }
+    }
+}
+
+priv fn maintenance_repair(req: ToolMaintenance) -> str {
+    if !req.reviewed { return "unreviewed" }
+    if !req.present && req.alternate { return "alternate" }
+    if !req.present || req.scaffold { return "install" }
+    "preserve"
+}
+
+@derive(std.Json, Copy)
+priv struct ToolPin { index: u64, length: u64, frontend: bool }
+
+// Match the same JS word boundary after a reviewed package name. Return
+// UTF-16 lengths into the original trimmed lines, never synthesized specs.
+priv fn maintenance_pins(entries: Vec<str>) -> Vec<ToolPin> {
+    let pins: Vec<ToolPin> = []
+    for i in 0..entries.len() {
+        let line = entries[i]
+        let lower = std.text.ascii_lower_str(line)
+        for pkg in ["comfy-aimdo", "comfyui-frontend-package", "comfyui-workflow-templates", "comfyui-embedded-docs"] {
+            if !lower.starts_with(pkg) { continue }
+            if lower.len() > pkg.len() {
+                let c = lower.byte(pkg.len())
+                if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 { continue }
+            }
+            let length: u64 = 0
+            for ch in line.chars() {
+                if ch == 35 || ch == 59 || csv_space(ch) { break }
+                length += if ch > 65535 { 2 } else { 1 }
+            }
+            pins.push(ToolPin { index: i, length, frontend: pkg != "comfy-aimdo" })
+            break
+        }
+    }
+    move pins
+}
+
+// Tool Manager preserves its existing per-pattern, then per-entry order.
+// Snapshot each available installation once, including menus that only need
+// presence and should not shell out to Git for a display-only version.
+priv fn maintenance_inventory(req: ToolMaintenance) -> Vec<i64> {
+    let positions: Vec<i64> = []
+    for patterns in req.patterns {
+        let index: i64 = -1
+        for pattern in patterns {
+            for i in 0..req.entries.len() {
+                if req.entries[i].contains(pattern) { index = i.to_i64(); break }
+            }
+            if index >= 0 { break }
+        }
+        positions.push(index)
+    }
+    move positions
+}
+
+priv fn maintenance_cuda(html: str) -> u64 {
+    let latest: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i + 5 <= html.len() {
+        if html.byte(i) == 99 && html.byte(i + 1) == 117 {
+            let code: u64 = 0
+            let valid = for j in 2..5 {
+                let digit = html.byte(i + j)
+                if digit < 48 || digit > 57 { break false }
+                code = code * 10 + (digit.to_u64() - 48)
+            } else { true }
+            if valid {
+                found = true
+                if code > latest { latest = code }
+                i += 5
+                continue
+            }
+        }
+        i += 1
+    }
+    if found { latest } else { 121 }
+}
+
+priv fn tool_maintenance_command(input: str) -> str {
+    let invalid = failure("request", "Invalid tool maintenance facts.")
+    let req = std.json.decode<ToolMaintenance>(input) ?? { return invalid }
+    if req.operation == "command" { return std.json.encode(maintenance_invocation(req.name)) }
+    if req.operation == "install" {
+        if (req.name != "comfyui" && req.name != "aitoolkit") || (req.checkout && (!req.repository || !req.present)) {
+            return invalid
+        }
+        return std.json.encode(maintenance_install(req))
+    }
+    if req.operation == "repair" { return std.json.encode(maintenance_repair(req)) }
+    if req.operation == "pins" { return std.json.encode(maintenance_pins(req.entries)) }
+    if req.operation == "updates" {
+        let states: Vec<str> = []
+        for status in req.entries {
+            if status.is_empty() { states.push("error checking") }
+            else if status.contains("behind") { states.push("update available") }
+            else { states.push("up to date") }
+        }
+        return std.json.encode(states)
+    }
+    if req.operation == "inventory" { return std.json.encode(maintenance_inventory(req)) }
+    if req.operation == "cuda" { return std.json.encode(maintenance_cuda(req.name)) }
+    invalid
+}
+
+test "installer admission, repair and update retain their distinct safeguards" {
+    assert maintenance_invocation("update-python-aitoolkit").admission == "aitoolkit"
+    assert maintenance_invocation("update-fizgig").admission == "fizgig"
+    assert maintenance_invocation("other-aitoolkit").admission == "comfyui"
+    assert !maintenance_invocation("update-python-comfyui").background
+    let req = ToolMaintenance { operation: "install", name: "comfyui", repository: true, update: true, coreOnly: true }
+    let fresh = maintenance_install(req)
+    assert fresh.clone && !fresh.prompt && fresh.sync == "none" && fresh.finish == "core"
+    req.present = true
+    assert maintenance_install(req).sync == "pull"
+}

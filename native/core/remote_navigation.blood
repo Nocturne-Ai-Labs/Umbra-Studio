@@ -1,0 +1,155 @@
+namespace umbra
+
+// The host resolves configured locations with the host's drive and cwd
+// rules. Build grants and protected roots in the same call as the physical
+// inventory, so no intermediate policy is usable as an authorization.
+@derive(std.Json)
+priv struct RemoteLayout {
+    runtimeRoot: str
+    sourceRoot: str
+    comfyRoot: str = ""
+    extraRoots: Vec<str> = []
+    mediaPreviewRoots: Vec<str> = []
+}
+
+priv fn remote_parts(path: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let separator = if std.path.host_flavor() == .Windows { "\\" } else { "/" }
+    for segment in path.split(separator) {
+        if !segment.is_empty() { parts.push(segment.clone()) }
+    }
+    move parts
+}
+
+priv fn remote_layout(input: RemoteLayout) -> RemoteSpec {
+    let flavor = std.path.host_flavor()
+    let user = std.path.join_in(flavor, input.runtimeRoot, "User")
+    let tools = std.path.join_in(flavor, input.runtimeRoot, "Tools")
+    let bundled = std.path.join_in(flavor, tools, "ComfyUI")
+    let comfy = if input.comfyRoot.is_empty() { bundled.clone() } else { input.comfyRoot.clone() }
+    let installs: Vec<str> = [bundled.clone()]
+    if comfy != bundled { installs.push(comfy.clone()) }
+    let builtins = Vec.new<str>()
+    for name in ["Outputs", "Output", "PowerPrompter", "MangaStudio", "Fonts", "UmbraUI", "Datasets", "Trash", "FontforWatermark"] {
+        builtins.push(std.path.join_in(flavor, user, name))
+    }
+    builtins.push(std.path.join_in(flavor, std.path.join_in(flavor, user, "Temp"), "ImageInspector"))
+    builtins.push(std.path.join_in(flavor, std.path.join_in(flavor, user, "ComfyUI"), "input"))
+    let guards = Vec.new<str>()
+    for name in ["Config", "Cache", "Logs", "Models"] { guards.push(std.path.join_in(flavor, user, name)) }
+    guards.push(std.path.join_in(flavor, input.runtimeRoot, "Runtime"))
+    for install in installs {
+        for name in ["output", "input", "temp"] { builtins.push(std.path.join_in(flavor, install, name)) }
+        for name in ["models", "user", "custom_nodes", "venv", ".venv"] {
+            guards.push(std.path.join_in(flavor, install, name))
+        }
+    }
+    let ancestors = Vec.new<str>()
+    if remote_inside(remote_key(tools), remote_key(comfy)) {
+        let at = remote_parts(tools).len()
+        let names = remote_parts(comfy)
+        if at < names.len() { ancestors.push(std.path.join_in(flavor, tools, names[at])) }
+    }
+    if remote_key(input.runtimeRoot) != remote_key(input.sourceRoot) { guards.push(input.sourceRoot.clone()) }
+    // Do not deduplicate grants. Preview-only entries form the tail and
+    // must never widen an ordinary configured root, or vice versa.
+    let allowed = builtins.clone()
+    for root in input.extraRoots { allowed.push(root.clone()) }
+    for root in input.mediaPreviewRoots { allowed.push(root.clone()) }
+    RemoteSpec { runtimeRoot: input.runtimeRoot.clone(), sourceRoot: input.sourceRoot.clone(),
+        builtinRoots: move builtins, allowedRoots: move allowed, protectedRoots: move guards,
+        contentAncestorRoots: move ancestors, comfyRoots: move installs, mediaPreviewRoots: input.mediaPreviewRoots.clone() }
+}
+
+@derive(std.Json)
+priv struct RemoteNavigation {
+    folder: str
+    roots: Vec<str>
+    tree: bool
+    depth: f64
+}
+
+@derive(std.Json)
+priv struct RemoteBranch {
+    parent: u64
+    name: str
+    path: str
+    read: bool
+    remaining: u64
+}
+
+// Preserve depth-first worker request order even when grants interleave
+// siblings. The navigation depth bounds recursion to nine components.
+priv fn remote_order(nodes: Vec<RemoteBranch>, edges: Vec<Vec<u64>>, index: u64, parent: u64, mut rows: Vec<RemoteBranch>) {
+    for child in edges[index] {
+        let row = nodes[child].clone()
+        row.parent = parent
+        rows.push(move row)
+        let next = rows.len()
+        remote_order(nodes, edges, child + 1, next, mut rows)
+    }
+}
+
+// Build the virtual tree once in root order. The caller sends only grants
+// reauthorized for this operation. A real branch stops expansion at the
+// first authorized root and delegates its remaining depth to the worker.
+priv fn remote_branches(nav: RemoteNavigation) -> str {
+    let flavor = std.path.host_flavor()
+    let folder = remote_key(nav.folder)
+    if !std.path.is_abs_in(flavor, nav.folder) || nav.folder.contains("\0") { return "null" }
+    let skip = remote_parts(nav.folder).len()
+    let depth = if nav.tree { std.f64.floor(std.num.clamp(nav.depth, 0.0, 8.0)).to_u64() } else { 0u64 }
+    let roots = Set.new<str>()
+    let nested = Vec.new<u64>()
+    for i in 0..nav.roots.len() {
+        let key = remote_key(nav.roots[i])
+        if remote_inside(key, folder) { return "null" }
+        if !remote_inside(folder, key) { continue }
+        roots.insert(move key)
+        nested.push(i)
+    }
+    let seen = Map.new<str, u64>()
+    let nodes = Vec.new<RemoteBranch>()
+    for i in nested {
+        let segments = remote_parts(nav.roots[i])
+        if skip >= segments.len() { continue }
+        let path = nav.folder.clone()
+        let parent = 0u64
+        for j in skip..std.num.min(segments.len(), skip + depth + 1) {
+            let name = segments[j]
+            if name == "." || name == ".." || name.contains("\0") { return "null" }
+            path = std.path.join_in(flavor, path, name)
+            let content = roots.contains(remote_key(path))
+            let level = j - skip + 1
+            if (try seen.get(path)) is .Ok(index) { parent = index }
+            else {
+                let read = content && level <= depth
+                nodes.push(RemoteBranch { parent: parent, name: name.clone(), path: path.clone(), read: read,
+                    remaining: if read { depth - level } else { 0u64 } })
+                parent = nodes.len()
+                seen.insert(path.clone(), parent)
+            }
+            if content { break }
+        }
+    }
+    if nodes.is_empty() { return "null" }
+    if depth == 0 { return std.json.encode(nodes) }
+    let edges: Vec<Vec<u64>> = [[]]
+    for i in 0..nodes.len() {
+        edges[nodes[i].parent].push(i)
+        edges.push([])
+    }
+    let ordered = Vec.new<RemoteBranch>()
+    remote_order(nodes, edges, 0, 0, mut ordered)
+    std.json.encode(ordered)
+}
+
+test "Runtime paths stop virtual navigation at real grants" {
+    let base = if std.path.host_flavor() == .Windows { "D:\\root" } else { "/root" }
+    let sub = std.path.join_in(std.path.host_flavor(), base, "Sub")
+    let real = std.path.join_in(std.path.host_flavor(), sub, "Content")
+    let nav = RemoteNavigation { folder: base.clone(), roots: [real.clone(), sub.clone()], tree: true, depth: 2.0 }
+    let rows = std.json.decode<Vec<RemoteBranch>>(remote_branches(nav)) ?? []
+    assert rows.len() == 1 && rows[0].read && rows[0].remaining == 1
+    assert remote_branches(RemoteNavigation { folder: move real, roots: [move sub], tree: false, depth: 0.0 }) == "null"
+}

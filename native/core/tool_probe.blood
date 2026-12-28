@@ -1,0 +1,132 @@
+namespace umbra
+
+// Only the server's local tool discovery supplies installation roots.
+// Neither an arbitrary executable nor an argument vector is accepted.
+@derive(std.Json)
+priv struct ToolProbe {
+    action: str
+    directory: str = ""
+    environment: str = "venv"
+    nested: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct ComfyHelp {
+    supportsCorsHeader: bool
+    supportsDisableAutoLaunch: bool
+    supportsPreviewMethod: bool
+}
+
+priv fn comfy_flags(help: str) -> str {
+    let text = std.text.ascii_lower_str(std.text.trim(help))
+    if text.is_empty() { return "null" }
+    std.json.encode(ComfyHelp {
+        supportsCorsHeader: text.contains("--enable-cors-header"),
+        supportsDisableAutoLaunch: text.contains("--disable-auto-launch"),
+        supportsPreviewMethod: text.contains("--preview-method")
+    })
+}
+
+priv fn tool_gpu(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("blackwell") { return true }
+    let parts = lower.split("rtx")
+    for i in 1..parts.len() {
+        let part = std.text.trim_start(parts[i])
+        if part.len() >= 4 && part.starts_with("50") && part.byte(2) >= 48 && part.byte(2) <= 57
+            && part.byte(3) >= 48 && part.byte(3) <= 57 { return true }
+    }
+    false
+}
+
+priv fn tool_version(text: str) -> str {
+    for line in text.split("\n") {
+        if !line.starts_with("Version:") { continue }
+        let raw = std.text.trim(line[8..line.len()])
+        let end: u64 = 0
+        for component in 0..3 {
+            if component != 0 {
+                if end == raw.len() || raw.byte(end) != 46 { return "null" }
+                end += 1
+            }
+            let start = end
+            while end < raw.len() && raw.byte(end) >= 48 && raw.byte(end) <= 57 { end += 1 }
+            if start == end || end > 64 { return "null" }
+        }
+        return std.json.encode(raw[0..end].clone())
+    }
+    "null"
+}
+
+@derive(std.Json)
+priv struct ToolPythonEvidence { version: str, prefix: str, base: str }
+
+priv fn probe_tool(req: ToolProbe) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let action = req.action
+    if action != "gpu" && req.directory.is_empty() { return failure("request", "Missing tool directory.") }
+    let cmd = std.sys.command("git")
+    cmd.cwd = req.directory.clone()
+    cmd.timeout_ns = 5000000000
+    if action == "git" { cmd.args = ["rev-parse", "--short", "HEAD"] }
+    else if action == "gpu" {
+        cmd.program = "nvidia-smi"
+        cmd.args = ["--query-gpu=name", "--format=csv,noheader"]
+        cmd.cwd = ""
+        cmd.timeout_ns = 3000000000
+    } else {
+        if req.environment != "venv" && req.environment != ".venv" && req.environment != "env" {
+            return failure("request", "Invalid tool environment.")
+        }
+        let env = std.path.join(req.directory, req.environment)
+        let win = std.os.target() is .Windows
+        cmd.program = std.path.join(env, if win { "Scripts/python.exe" } else { "bin/python" })
+        if action == "comfy" {
+            cmd.args = [std.path.join(req.directory, if req.nested { "source/main.py" } else { "main.py" }), "--help"]
+            cmd.timeout_ns = 2000000000
+        } else if action == "toolkit-python" {
+            cmd.args = ["-I", "-c", r#"import sys,ssl,venv,pip,json; print(json.dumps({"version":sys.version.split()[0],"prefix":sys.prefix,"base":sys.base_prefix}))"#]
+        } else if action == "sage" {
+            cmd.args = ["-c", "import importlib.util,sys;sys.stdout.write('1' if importlib.util.find_spec('sageattention') else '0')"]
+            cmd.timeout_ns = 1500000000
+        } else if action == "torch" {
+            cmd.program = std.path.join(env, if win { "Scripts/pip.exe" } else { "bin/pip" })
+            cmd.args = ["show", "torch"]
+            cmd.timeout_ns = 10000000000
+        } else { return failure("request", "Unknown tool probe.") }
+    }
+    let output = std.sys.run_bytes(cmd, 1048576)?
+    if output.truncated || output.timed_out { return "null" }
+    let stdout = std.text.from_utf8_lossy(output.stdout)
+    if action == "comfy" {
+        let stderr = std.text.from_utf8_lossy(output.stderr)
+        return comfy_flags("$stdout\n$stderr")
+    }
+    if output.status != (std.sys.Exit.Code { code: 0 }) { return "null" }
+    if action == "toolkit-python" {
+        let evidence = std.json.decode<ToolPythonEvidence>(std.text.trim(stdout)) ?? { return "null" }
+        if evidence.version.is_empty() || evidence.prefix.is_empty() { return "null" }
+        return std.json.encode(evidence)
+    }
+    if action == "sage" { return std.json.encode(std.text.trim(stdout) == "1") }
+    if action == "gpu" { return std.json.encode(tool_gpu(stdout)) }
+    if action == "torch" { return tool_version(stdout) }
+    let revision = std.text.trim(stdout)
+    if revision.is_empty() || revision.len() > 64 { return "null" }
+    for c in revision.chars() {
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return "null" }
+    }
+    std.json.encode(revision)
+}
+
+priv fn tool_probe_command(input: str) -> str needs { std.sys.Process } {
+    let req = std.json.decode<ToolProbe>(input) ?? { return failure("request", "Invalid tool probe.") }
+    probe_tool(req) ?? "null"
+}
+
+test "tool status hints are bounded and cannot run an arbitrary command" {
+    assert tool_gpu("GPU\nGeForce RTX  5090") && tool_gpu("Blackwell") && !tool_gpu("RTX4090")
+    assert tool_version("Name: torch\r\nVersion: 2.9.1+cu130\r\n") == "\"2.9.1\""
+    assert tool_version("Version: 3.0dev") == "null"
+    assert comfy_flags("  ") == "null"
+    assert comfy_flags("--disable-auto-launch --preview-method").contains("\"supportsCorsHeader\":false")
+}

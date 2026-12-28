@@ -1,0 +1,428 @@
+namespace umbra
+
+// All full paths are resolved against the configured model roots by the server.
+// The client-facing paths are separate so the index never exposes absolute paths
+// for portable Studio data. No model weights are opened by this scanner.
+@derive(std.Json)
+priv struct ModelIndexRequest {
+    operation: str
+    path: str
+    fullPath: str
+    includeMetadata: bool = true
+}
+
+@derive(std.Json)
+priv struct ModelSnapshot {
+    source: str
+    capturedAt: f64
+    modelId: f64
+    modelName: str
+    creator: str
+    description: str
+    tags: Vec<str>
+    trainedWords: Vec<str>
+    baseModel: str
+    sourceUrl: str
+    previewImageUrl: str
+    thumbnailPath: str
+    workflow: std.json.Value
+    metadata: std.json.Value
+    localInspection: std.json.Value
+    raw: std.json.Value
+}
+
+@derive(std.Json)
+priv struct ModelIndexFile {
+    name: str
+    path: str
+    size: u64
+    modifiedMs: i64
+    extension: str
+    modelType: str
+    @std.Json(omit_empty)
+    snapshot: Option<ModelSnapshot>
+}
+
+@derive(std.Json)
+priv struct ModelFolder { name: str, path: str, folderCount: i32 = -1, fileCount: i32 = -1 }
+
+@derive(std.Json)
+priv struct ModelTreeNode { name: str, path: str, hasChildren: bool = true }
+
+@derive(std.Json, Copy)
+priv struct ModelFolderCounts { folders: u64, files: u64 }
+
+@derive(std.Json)
+priv struct ModelFolderList {
+    path: str
+    folders: Vec<ModelFolder>
+    files: Vec<ModelIndexFile>
+    counts: ModelFolderCounts
+    complete: bool
+}
+
+@derive(std.Json)
+priv struct ModelTree { path: str, folders: Vec<ModelTreeNode> }
+
+@derive(std.Json)
+priv struct ModelSummary { path: str, folderCount: u64, fileCount: u64 }
+
+@derive(std.Json, Copy)
+priv struct ModelRecursiveCounts { files: u64 }
+
+@derive(std.Json)
+priv struct ModelRecursiveList {
+    path: str
+    recursive: bool = true
+    folders: u64
+    files: Vec<ModelIndexFile>
+    counts: ModelRecursiveCounts
+}
+
+priv fn model_extension(name: str) -> str {
+    let pos = std.text.rfind(name, ".") ?? { return "" }
+    std.text.ascii_lower_str(name[pos..name.len()].clone())
+}
+
+priv fn model_kind(ext: str) -> str {
+    if ext == ".safetensors" || ext == ".ckpt" || ext == ".pt" || ext == ".pth" { return "model" }
+    if ext == ".onnx" || ext == ".engine" || ext == ".gguf" { return "runtime" }
+    if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".bmp" || ext == ".avif" { return "preview-image" }
+    if ext == ".mp4" || ext == ".webm" { return "preview-video" }
+    if ext == ".json" || ext == ".yaml" || ext == ".yml" || ext == ".txt" { return "metadata" }
+    if ext == ".bin" { return "other" }
+    ""
+}
+
+priv fn model_file_kind(name: str, ext: str) -> str {
+    // Older listings included bare basenames like "bin" as untyped files.
+    if ext.is_empty() && !model_kind(std.text.ascii_lower_str(".$name")).is_empty() { return "other" }
+    model_kind(ext)
+}
+
+priv fn model_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(s) { return std.text.trim(s) }
+    if value.is_bool() || value.is_number() { return value.encode() }
+    ""
+}
+
+priv fn model_label(obj: std.json.Value, key: str) -> str {
+    let .Some(field) = obj.get_view(key) else { return "" }
+    model_text(field)
+}
+
+priv fn model_default(value: str, fallback: str) -> str {
+    if value.is_empty() { return fallback.clone() }
+    value.clone()
+}
+
+priv fn model_strings(value: std.json.Value) -> Vec<str> {
+    let result = Vec.new<str>()
+    if value is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            if item.as_bool() is .Some(false) || (item.as_f64() ?? 1.0) == 0.0 { continue }
+            let text = model_text(item)
+            if !text.is_empty() { result.push(move text) }
+        }
+    }
+    move result
+}
+
+priv fn model_prefer(obj: std.json.Value, preferred: str, fallback: str) -> std.json.Value {
+    let value = model_field(obj, preferred)
+    if value.is_null() { return model_field(obj, fallback) }
+    move value
+}
+
+priv struct ModelArtifacts {
+    names: Set<str>
+    legacy: Set<str>
+    thumbnails: Map<str, str>
+}
+
+priv fn model_thumbnail(mut table: Map<str, str>, name: str, parent: str) {
+    let pos = std.text.rfind(name, ".umbra-model-thumb.") ?? { return }
+    let base = name[0..pos].clone()
+    if !table.contains(base) { table.insert(move base, std.path.join(parent, name)) }
+}
+
+priv fn model_artifacts(req: ModelIndexRequest, entries: Vec<std.sys.DirEntry>) -> Option<ModelArtifacts> needs { std.sys.Fs } {
+    let result = ModelArtifacts { names: Set.new(), legacy: Set.new(), thumbnails: Map.new() }
+    if !req.includeMetadata { return .Some(move result) }
+    let folder = std.path.join(req.fullPath, ".umbra")
+    let client = std.path.join(req.path, ".umbra")
+    // Only immediate, regular children of a physical sibling directory can
+    // provide model metadata. Reject links and junctions before listing them.
+    for entry in entries {
+        if entry.name != ".umbra" { continue }
+        if entry.kind != .Dir { return .None }
+        let stat = std.sys.Fs.lstat(folder) ?? { return .None }
+        if stat.kind != .Dir { return .None }
+        let parent = std.sys.Fs.resolve(req.fullPath) ?? { return .None }
+        let physical = std.sys.Fs.resolve(folder) ?? { return .None }
+        if std.text.replace(physical, "\\", "/") != std.path.join(std.text.replace(parent, "\\", "/"), ".umbra") { return .None }
+        let artifacts = std.sys.Fs.list(folder) ?? { return .None }
+        for artifact in artifacts {
+            // A broken preferred artifact must not expose an old legacy copy.
+            result.names.insert(artifact.name.clone())
+            if artifact.kind == .File { model_thumbnail(mut result.thumbnails, artifact.name, client) }
+        }
+        break
+    }
+    for entry in entries {
+        if entry.kind != .File { continue }
+        result.legacy.insert(entry.name.clone())
+        model_thumbnail(mut result.thumbnails, entry.name, req.path)
+    }
+    .Some(move result)
+}
+
+priv fn model_snapshot(req: ModelIndexRequest, name: str, ext: str, artifacts: ModelArtifacts, recursive: bool) -> Option<ModelSnapshot>
+    needs { std.sys.Fs } {
+    let leaf = "$name.umbra-model.json"
+    let folder = std.path.join(req.fullPath, ".umbra")
+    let current = artifacts.names.contains(leaf)
+    if !current && !artifacts.legacy.contains(leaf) { return .None }
+    let path = if current { std.path.join(folder, leaf) } else { std.path.join(req.fullPath, leaf) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? { return .None }
+    let raw = std.json.decode_bytes<std.json.Value>(bytes) ?? { return .None }
+    if !raw.is_object() { return .None }
+    let model = model_field(raw, "model")
+    let version = model_field(raw, "version")
+    let file = model_field(raw, "file")
+    let inspection = model_field(raw, "localInspection")
+    let source = model_default(model_label(raw, "source"), "civitai")
+    let id = model_number(model_field(model, "id"))
+    let creator = model_label(model, "creator")
+    let thumbnail = ""
+    if recursive {
+        if id == 0.0 { id = model_number(model_field(version, "modelId")) }
+        if !inspection.is_object() || inspection.len() == 0 {
+            if id <= 0.0 { return .None }
+            inspection = .Null
+        }
+        id = id.floor()
+        creator = model_label(model_field(model, "creator"), "username")
+    } else {
+        thumbnail = artifacts.thumbnails.get(name) ?? ""
+        // Local identity and report links follow renames and portable copies.
+        if source == "local" {
+            let stem = if ext == ".safetensors" || ext == ".gguf" { name[0..name.len() - ext.len()].clone() } else { name.clone() }
+            json_replace_field(mut model, "name", .Str { value: move stem })
+            json_replace_field(mut file, "name", .Str { value: name.clone() })
+            json_replace_field(mut raw, "model", model.clone())
+            json_replace_field(mut raw, "file", file.clone())
+        }
+        if inspection.is_object() && inspection.len() > 0 {
+            let report = "$name.umbra-model-inspection.txt"
+            let report_path = ""
+            if artifacts.names.contains(report) {
+                if (try std.sys.Fs.lstat(std.path.join(folder, report))) is .Ok(stat) {
+                    if stat.kind == .File { report_path = std.path.join(req.path, ".umbra/$report") }
+                }
+            }
+            json_replace_field(mut inspection, "reportPath", .Str { value: move report_path })
+            json_replace_field(mut raw, "localInspection", inspection.clone())
+        }
+    }
+    let captured = model_number(model_field(raw, "capturedAt"))
+    if captured == 0.0 { captured = model_number(model_field(raw, "savedAt")) }
+    .Some(ModelSnapshot {
+        source: move source, capturedAt: captured, modelId: id,
+        modelName: model_default(model_label(model, "name"), model_label(raw, "modelName")),
+        creator: model_default(creator, model_label(raw, "creator")),
+        description: model_default(model_label(model, "description"), model_default(model_label(version, "description"), model_label(raw, "description"))),
+        tags: model_strings(model_field(model, "tags")), trainedWords: model_strings(model_field(version, "trainedWords")),
+        baseModel: model_label(version, "baseModel"),
+        sourceUrl: model_default(model_label(model, "url"), model_label(raw, "modelPageUrl")),
+        previewImageUrl: model_default(model_label(file, "previewImageUrl"), model_label(raw, "previewImageUrl")),
+        thumbnailPath: move thumbnail, workflow: model_prefer(raw, "workflow", "workflowJson"),
+        metadata: model_prefer(raw, "metadata", "imageMeta"), localInspection: move inspection, raw: move raw
+    })
+}
+
+// Tree and summary deliberately skip file stats, snapshot parsing and child
+// folder probes. A full list reads metadata only for model/runtime extensions.
+priv fn model_index_file(req: ModelIndexRequest, name: str, artifacts: ModelArtifacts, recursive: bool) -> Option<ModelIndexFile>
+    needs { std.sys.Fs } {
+    let ext = model_extension(name)
+    let kind = model_file_kind(name, ext)
+    if kind.is_empty() { return .None }
+    if recursive {
+        if (kind != "model" && ext != ".gguf") || ext.len() == name.len() { return .None }
+        kind = "model"
+    }
+    let snapshot: Option<ModelSnapshot> = .None
+    if req.includeMetadata && (kind == "model" || kind == "runtime") {
+        snapshot = model_snapshot(req, name, ext, artifacts, recursive)
+    }
+    if recursive && snapshot.is_none() { return .None }
+    let stat = std.sys.Fs.lstat(std.path.join(req.fullPath, name)) ?? { return .None }
+    if stat.kind != .File { return .None }
+    .Some(ModelIndexFile {
+        name: name.clone(), path: std.path.join(req.path, name), size: stat.len,
+        modifiedMs: stat.modified.ns / 1000000, extension: move ext, modelType: move kind, snapshot: move snapshot
+    })
+}
+
+priv fn model_directory(req: ModelIndexRequest) -> str needs { std.sys.Fs } {
+    if req.operation == "root" && (req.fullPath.is_empty() || !(std.sys.Fs.exists(req.fullPath) ?? false)) { return "null" }
+    let entries = std.sys.Fs.list(req.fullPath) ?? { return failure("io", "Unable to list this model folder.") }
+    if req.operation == "summary" || req.operation == "root" {
+        let summary = ModelSummary { path: req.path.clone(), folderCount: 0, fileCount: 0 }
+        for entry in entries {
+            if entry.kind == .Dir && entry.name != ".umbra" { summary.folderCount += 1 }
+            if entry.kind == .File && !model_file_kind(entry.name, model_extension(entry.name)).is_empty() { summary.fileCount += 1 }
+        }
+        return std.json.encode(summary)
+    }
+    if req.operation == "tree" {
+        let nodes = Vec.new<ModelTreeNode>()
+        for entry in entries {
+            if entry.kind != .Dir || entry.name == ".umbra" { continue }
+            nodes.push(ModelTreeNode { name: entry.name.clone(), path: std.path.join(req.path, entry.name) })
+        }
+        return std.json.encode(ModelTree { path: req.path.clone(), folders: move nodes })
+    }
+    if req.operation != "list" { return failure("request", "Unknown model index operation.") }
+    let .Some(artifacts) = model_artifacts(req, entries) else { return failure("io", "Model artifact folder is not a regular directory.") }
+    let folders = Vec.new<ModelFolder>()
+    let files = Vec.new<ModelIndexFile>()
+    for entry in entries {
+        if entry.kind == .Dir && entry.name != ".umbra" {
+            folders.push(ModelFolder { name: entry.name.clone(), path: std.path.join(req.path, entry.name) })
+        } else if entry.kind == .File {
+            if model_index_file(req, entry.name, artifacts, false) is .Some(row) { files.push(move row) }
+        }
+    }
+    let counts = ModelFolderCounts { folders: folders.len(), files: files.len() }
+    std.json.encode(ModelFolderList {
+        path: req.path.clone(), folders: move folders, files: move files, counts, complete: req.includeMetadata
+    })
+}
+
+priv fn model_recursive(root: ModelIndexRequest) -> str needs { std.sys.Fs } {
+    let pending = Vec.new<ModelIndexRequest>()
+    pending.push(root.clone())
+    let folders = 0u64
+    let files = Vec.new<ModelIndexFile>()
+    while pending.len() > 0 {
+        let current = pending.pop() ?? { break }
+        folders += 1
+        let entries = std.sys.Fs.list(current.fullPath) ?? { continue }
+        for entry in entries {
+            if entry.kind != .Dir || entry.name == ".umbra" { continue }
+            let path = std.path.join(current.fullPath, entry.name)
+            let stat = std.sys.Fs.lstat(path) ?? { continue }
+            if stat.kind != .Dir { continue }
+            pending.push(ModelIndexRequest { operation: "recursive", path: std.path.join(current.path, entry.name), fullPath: move path })
+        }
+        let .Some(artifacts) = model_artifacts(current, entries) else { continue }
+        for entry in entries {
+            if entry.kind != .File { continue }
+            if model_index_file(current, entry.name, artifacts, true) is .Some(row) { files.push(move row) }
+        }
+    }
+    let counts = ModelRecursiveCounts { files: files.len() }
+    std.json.encode(ModelRecursiveList { path: root.path.clone(), folders, files: move files, counts })
+}
+
+// Reconciliation processes parents first. Use the growing result as a queue
+// instead of shifting all remaining directories once per folder.
+priv fn model_repair_folders(root: str) -> str needs { std.sys.Fs } {
+    let folders: Vec<str> = [""]
+    let at = 0u64
+    while at < folders.len() {
+        let relative = folders[at].clone()
+        at += 1
+        let path = std.path.join(root, relative)
+        if !relative.is_empty() {
+            let stat = std.sys.Fs.lstat(path) ?? { continue }
+            if stat.kind != .Dir { continue }
+        }
+        let entries = std.sys.Fs.list(path) ?? { continue }
+        for entry in entries {
+            if entry.kind != .Dir || entry.name == ".umbra" { continue }
+            let child = if relative.is_empty() { entry.name.clone() } else { std.path.join(relative, entry.name) }
+            let stat = std.sys.Fs.lstat(std.path.join(root, child)) ?? { continue }
+            if stat.kind == .Dir { folders.push(move child) }
+        }
+    }
+    std.json.encode(folders)
+}
+
+// Both inventories are fresh. A reconciliation can have changed files since
+// the last cached browser listing, and it never needs the model weights.
+@derive(std.Json)
+priv struct ModelRepairInventory {
+    models: Vec<str>
+    snapshots: Vec<str>
+    thumbnails: Vec<ReconcileThumb> = []
+}
+
+priv fn model_repair_inventory(req: ModelIndexRequest) -> str needs { std.sys.Fs } {
+    let rows = ModelRepairInventory { models: [], snapshots: [] }
+    let entries = std.sys.Fs.list(req.fullPath) ?? { return failure("io", "Could not enumerate the model directory.") }
+    if req.includeMetadata {
+        let folder = std.path.join(req.fullPath, ".umbra")
+        if (try std.sys.Fs.lstat(folder)) is .Ok(info) && info.kind == .Dir {
+            let artifacts = std.sys.Fs.list(folder) ?? []
+            for file in artifacts {
+                if file.kind != .File { continue }
+                if file.name.ends_with(".umbra-model.json") {
+                    rows.snapshots.push(std.path.join(".umbra", file.name))
+                } else { reconcile_thumbnail(file.name, true, mut rows.thumbnails) }
+            }
+        }
+    }
+    for entry in entries {
+        if entry.kind != .File { continue }
+        if reconcile_thumbnail(entry.name, false, mut rows.thumbnails) { continue }
+        let ext = model_extension(entry.name)
+        if ext.len() != entry.name.len() && (model_kind(ext) == "model" || ext == ".gguf") {
+            rows.models.push(entry.name.clone())
+        } else if entry.name.ends_with(".umbra-model.json") {
+            rows.snapshots.push(entry.name.clone())
+        }
+    }
+    std.json.encode(rows)
+}
+
+priv fn model_inpaint(root: str) -> str needs { std.sys.Fs } {
+    let stack: Vec<str> = [""]
+    let results: Vec<str> = []
+    while stack.len() != 0 && results.len() < 2000 {
+        let relative = stack.pop() ?? { break }
+        let dir = std.path.join(root, relative)
+        if !relative.is_empty() {
+            let info = std.sys.Fs.lstat(dir) ?? { continue }
+            if info.kind != .Dir { continue }
+        }
+        let entries = std.sys.Fs.list(dir) ?? { continue }
+        for entry in entries {
+            if results.len() >= 2000 { break }
+            let name = if relative.is_empty() { entry.name.clone() } else { std.path.join(relative, entry.name) }
+            if entry.kind == .Dir {
+                stack.push(move name)
+            } else if entry.kind == .File {
+                let ext = model_extension(entry.name)
+                if ext.len() == entry.name.len() { continue }
+                if ext == ".pt" || ext == ".pth" || ext == ".safetensors" || ext == ".patch" {
+                    let client = std.text.replace(name, "\\", "/")
+                    if !client.starts_with("../") { results.push(move client) }
+                }
+            }
+        }
+    }
+    std.json.encode(results)
+}
+
+priv fn model_index_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<ModelIndexRequest>(input) ?? { return failure("request", "Invalid model index request.") }
+    if req.operation == "recursive" { return model_recursive(req) }
+    if req.operation == "repair-folders" { return model_repair_folders(req.fullPath) }
+    if req.operation == "repair-inventory" { return model_repair_inventory(req) }
+    if req.operation == "inpaint" { return model_inpaint(req.fullPath) }
+    model_directory(req)
+}

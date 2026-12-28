@@ -1,0 +1,108 @@
+namespace rules
+
+// Decisions for the async index owner. Negative values denote closed,
+// reset-in-progress and busy. Zero ignores stale work. Recovery and pause
+// return the metadata state to publish, using corpusStatus state numbers.
+@export("corpusLifecycle")
+pub fn corpus_lifecycle(op: u32, closed: u32, current: u32, aborted: u32, runner: u32,
+        starting: u32, resetting: u32, state: u32, indexed: f64) -> i32 {
+    let stale = current == 0 || aborted != 0
+    let building = runner != 0 || starting != 0
+    let busy = building || resetting != 0
+    // The reservation gates run before a possible asynchronous reset or
+    // write. Staleness is checked again inside the serialized write turn.
+    if op == 1 { return if state == CORPUS_RUNNING && !building { CORPUS_PAUSED.to_i32() } else { 0 } }
+    if op == 2 { return if stale || busy { 0 } else { 1 } }
+    if op == 3 { return if stale || closed != 0 { 0 } else { 1 } }
+    if op == 6 { return if busy { -3 } else { 1 } }
+    if op == 7 { return if resetting != 0 { -2 } else { 1 } }
+    if closed != 0 { return -1 }
+    if op == 0 { return 1 }
+    if stale { return 0 }
+    if op == 4 { return 1 }
+    if op == 5 && state == CORPUS_RUNNING {
+        return if indexed > 0.0 { CORPUS_PAUSED.to_i32() } else { CORPUS_EMPTY.to_i32() }
+    }
+    0
+}
+
+// A large import yields before encoding. During ranking, include the
+// final partial page in the CPU budget before returning its ICU order.
+@export("corpusMatrixWork")
+pub fn corpus_matrix_work(import_rows: u32, elapsed: f64) -> u32 {
+    if import_rows >= 512 || elapsed >= 5.0 { 1 } else { 0 }
+}
+
+// Keep at most one active reader, including the period between a forced
+// termination and its close event. Waiting requests can still be canceled.
+@export("corpusWorker")
+pub fn corpus_worker(op: u32, disposed: u32, aborted: u32, stopping: u32, active: u32,
+        queued: u32, maximum: f64, bytes: f64) -> i32 {
+    if op == 0 {
+        if disposed != 0 { return -1 }
+        if aborted != 0 { return -2 }
+        return if queued.to_f64() >= maximum { -3 } else { 1 }
+    }
+    if op == 1 { return if bytes <= 131072.0 { 1 } else { 0 } }
+    if op == 2 { return if disposed == 0 && stopping == 0 && active == 0 && queued > 0 { 1 } else { 0 } }
+    if op == 3 { return if active != 0 { 2 } else if queued != 0 { 1 } else { 0 } }
+    if op == 4 && bytes <= 2097152.0 { return 1 }
+    0
+}
+
+// Only the active query may request an ICU observation or publish a
+// complete result. Cache hits and misses have the same wire shape.
+@export("corpusReply")
+pub fn corpus_reply(matched: u32, page: u32, success: u32, valid: u32) -> i32 {
+    if matched == 0 { return -1 }
+    if page != 0 { return 1 }
+    if success != 0 && valid != 0 { 2 } else { 0 }
+}
+
+// Stream lower-cased UTF-16 through bounded chunks. Unit zero carries
+// started, whitespace and rewrite flags. Unit one marks the last non-underscore
+// end in this chunk, allowing trailing underscores to span any number of
+// chunks without backtracking. Internal literal underscores are preserved.
+@export("corpusTag")
+pub fn corpus_tag(mut units: [u16]) -> u32 {
+    if units.len() < 2 || units.len() > 8194 { return 0 }
+    let started = (units[0] & 1) != 0
+    let space = (units[0] & 2) != 0
+    let changed = false
+    let n = 2u64
+    units[1] = 0
+    for i in 2..units.len() {
+        let c = units[i]
+        if migration_trim(c) {
+            changed = true
+            if started && !space { units[n] = 95; n += 1 }
+            space = true
+        } else {
+            space = false
+            if c != 95 { started = true; units[1] = (n - 1).to_u16() }
+            if started { units[n] = c; n += 1 }
+        }
+    }
+    units[0] = if !started { 0 } else if space { 3 } else if changed { 5 } else { 1 }
+    (n - 2).to_u32()
+}
+
+@export("corpusQuery")
+pub fn corpus_query(mut values: [f64]) -> u32 {
+    if values.len() != 3 { return 0 }
+    values[0] = integer(values[0],80.0,1.0,160.0)
+    values[1] = integer(values[1],20.0,1.0,100000.0)
+    values[2] = integer(values[2],500000.0,100.0,500000.0)
+    1
+}
+
+test "corpus reader accepts only the active ICU page or complete native result" {
+    assert corpus_reply(0, 1, 1, 1) == -1
+    assert corpus_reply(1, 1, 0, 0) == 1
+    assert corpus_reply(1, 0, 1, 0) == 0
+    assert corpus_reply(1, 0, 0, 1) == 0
+    assert corpus_reply(1, 0, 1, 1) == 2
+    assert corpus_matrix_work(511, 4.9) == 0
+    assert corpus_matrix_work(512, 0.0) == 1
+    assert corpus_matrix_work(0, 5.0) == 1
+}

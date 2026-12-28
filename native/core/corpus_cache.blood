@@ -1,0 +1,67 @@
+namespace umbra
+
+// Per-reader LRU. Canonicalize seed order only in the cache identity.
+// The public result always carries the caller's original seed order.
+@derive(std.Json)
+priv struct CorpusCacheKey {
+    tags: Vec<str>
+    classifier: str
+    includeExplicit: bool
+    limit: u64
+    minimumSupport: u64
+    sampleLimit: u64
+}
+
+priv fn corpus_cache_key(req: CorpusQuery) -> str {
+    let tags = req.tags.clone()
+    tags.sort_by { a, b => a.cmp(b) }
+    std.json.encode(CorpusCacheKey {
+        tags: move tags, classifier: req.classifier.clone(), includeExplicit: req.includeExplicit,
+        limit: req.limit, minimumSupport: req.minimumSupport, sampleLimit: req.sampleLimit
+    })
+}
+
+priv struct CorpusCached { key: str, result: str }
+
+priv struct CorpusCache {
+    revision: str = ""
+    entries: Vec<CorpusCached> = []
+    bytes: u64 = 0
+}
+
+priv fn corpus_cached(mut cache: CorpusCache, revision: str, key: str) -> Option<str> {
+    if revision != cache.revision { return .None }
+    for i in 0..cache.entries.len() {
+        if key != cache.entries[i].key { continue }
+        let entry = cache.entries.remove(i) ?? { return .None }
+        let result = entry.result.clone()
+        cache.entries.insert(0, move entry) ?? { return .None }
+        return .Some(move result)
+    }
+    .None
+}
+
+priv fn cache_corpus(mut cache: CorpusCache, revision: str, key: str, result: str) {
+    if revision != cache.revision { cache = CorpusCache { revision: revision.clone() } }
+    let size = key.len() + result.len()
+    if size > 8388608 { return }
+    while cache.entries.len() >= 32 || cache.bytes + size > 8388608 {
+        let oldest = cache.entries.pop() ?? { return }
+        cache.bytes -= oldest.key.len() + oldest.result.len()
+    }
+    cache.entries.insert(0, CorpusCached { key: key.clone(), result: result.clone() }) ?? { return }
+    cache.bytes += size
+}
+
+test "corpus cache promotes hits, evicts the oldest and invalidates by revision" {
+    let cache = CorpusCache {}
+    for i in 0..32 { cache_corpus(mut cache, "a", "$i", "v$i") }
+    assert (corpus_cached(mut cache, "a", "0") ?? "") == "v0"
+    cache_corpus(mut cache, "a", "32", "v32")
+    assert corpus_cached(mut cache, "a", "1") is .None
+    assert (corpus_cached(mut cache, "a", "0") ?? "") == "v0"
+    assert corpus_cached(mut cache, "b", "0") is .None
+    cache_corpus(mut cache, "b", "2", "new")
+    assert cache.entries.len() == 1 && cache.bytes == 4
+    assert (corpus_cached(mut cache, "b", "2") ?? "") == "new"
+}

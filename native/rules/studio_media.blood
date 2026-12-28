@@ -1,0 +1,152 @@
+namespace rules
+
+// Studio serves one byte interval. Saturate decimal accumulation at file
+// length, so arbitrarily long suffixes and end offsets remain exact without
+// allocating big integers.
+// Slot groups [0..4] and [4..8] receive little endian 64-bit start and end.
+priv fn studio_media_bound(mut frame: [u16], at: u64, value: u64) {
+    let n = value
+    for i in 0..4 {
+        frame[at+i] = (n % 65536).to_u16()
+        n /= 65536
+    }
+}
+
+@export("studioMediaRange")
+pub fn studio_media_range(mut frame: [u16], size: f64) -> u32 {
+    if !(size >= 1.0 && size <= 9007199254740991.0) || size != size.floor() { return 0 }
+    if frame.len() < 8 || !update_matches(frame, 0, "bytes=") { return 0 }
+    let length = size.to_u64()
+    let start = 0u64
+    let end = 0u64
+    let dash = 0u64
+    for i in 6..frame.len() {
+        let c = frame[i]
+        if c == 45 && dash == 0 {
+            dash = i
+            continue
+        }
+        if c < 48 || c > 57 { return 0 }
+        let digit = (c-48).to_u64()
+        if dash == 0 { start = std.num.min(length, 10*start + digit) }
+        else { end = std.num.min(length, 10*end + digit) }
+    }
+    if dash == 0 || start >= length { return 0 }
+    if dash == 6 {
+        if end == 0 { return 0 }
+        start = length - end
+        end = length - 1
+    } else {
+        if dash+1 == frame.len() || end == length { end = length - 1 }
+        if end < start { return 0 }
+    }
+    studio_media_bound(mut frame, 0, start)
+    studio_media_bound(mut frame, 4, end)
+    1
+}
+
+priv fn studio_media_equal(data: [u16], at: u64, end: u64, tag: u64) -> bool {
+    if end-at != data.len()-tag { return false }
+    for i in 0..(end-at) { if data[at+i] != data[tag+i] { return false } }
+    true
+}
+
+priv fn studio_media_ows(c: u16) -> bool { c == 32 || c == 9 }
+
+// A studio thumbnail or clip requires the exact weak tag. Original media
+// and grid/viewer variants accept valid weak lists, with commas allowed
+// inside an opaque tag. Validate the entire list even after finding a hit.
+@export("studioMediaMatch")
+pub fn studio_media_match(data: [u16], width: u32, mode: u32) -> u32 {
+    let n = width.to_u64()
+    if n == 0 || n > data.len() { return 0 }
+    if mode == 2 {
+        // A legacy vN thumbnail revision still requires revalidation.
+        if n < 2 || update_fold(data[0]) != 118 { return 1 }
+        for i in 1..n { if data[i] < 48 || data[i] > 57 { return 1 } }
+        return 0
+    }
+    if mode == 3 {
+        if n == 3 && (update_matches(data,0,"mp4") || update_matches(data,0,"mov")
+            || update_matches(data,0,"avi") || update_matches(data,0,"mkv") || update_matches(data,0,"m4v")
+            || update_matches(data,0,"flv") || update_matches(data,0,"wmv")) { return 1 }
+        return if n == 4 && update_matches(data,0,"webm") { 1 } else { 0 }
+    }
+    if mode == 1 { return if studio_media_equal(data, 0, n, n) { 1 } else { 0 } }
+    let tag = if n+2 <= data.len() && data[n] == 87 && data[n+1] == 47 { n+2 } else { n }
+    let begin = 0u64
+    while begin < n && migration_trim(data[begin]) { begin += 1 }
+    if begin < n && data[begin] == 42 {
+        for i in (begin+1)..n { if !migration_trim(data[i]) { return 0 } }
+        return 1
+    }
+    let hit = 0u32
+    let i = 0u64
+    while i < n {
+        while i < n && studio_media_ows(data[i]) { i += 1 }
+        if i+2 <= n && data[i] == 87 && data[i+1] == 47 { i += 2 }
+        if i == n || data[i] != 34 { return 0 }
+        let first = i
+        i += 1
+        while i < n && data[i] != 34 {
+            if data[i] < 33 || data[i] == 127 || data[i] > 255 { return 0 }
+            i += 1
+        }
+        if i == n { return 0 }
+        i += 1
+        if studio_media_equal(data,first,i,tag) { hit = 1 }
+        while i < n && studio_media_ows(data[i]) { i += 1 }
+        if i == n { return hit }
+        if data[i] != 44 { return 0 }
+        i += 1
+    }
+    0
+}
+
+// target 0 original, 1 grid/viewer, 2 thumbnail, 3 video. A request with
+// If-Range cannot match Studio's weak tags. Missing variants either fall
+// back to the original, redirect, or retain the deferred placeholder.
+@export("studioMediaStep")
+pub fn studio_media_step(target: u32, matched: u32, range: u32, size: f64, result: u32) -> u32 {
+    if matched != 0 { return 304 }
+    if target == 0 {
+        if range == 1 && size > 0.0 { return 416 }
+        if range == 2 { return 206 }
+        return 200
+    }
+    if result == 1 { return 200 }
+    if target == 1 { return 0 }
+    if target == 2 && result == 2 { return 1 }
+    302
+}
+
+// Preview preparation owns only promises, slots and bytes in the host.
+// Keep generation, coalescing and pressure decisions consistent across
+// thumbnails, clips, viewer and derived gallery previews.
+@export("studioThumbnailStep")
+pub fn studio_thumbnail_step(event: u32, flags: u32, value: f64) -> f64 {
+    if event == 0 {
+        let slots = if std.f64.is_nan(value) || value == 0.0 { 3.0 } else { value.clamp(1.0,6.0) }
+        return if flags.to_f64() < slots { 1.0 } else { 0.0 }
+    }
+    if event == 1 { return if flags == 0 && value >= 60000.0 { 1.0 } else { 0.0 } }
+    if event == 2 {
+        if flags & 1 == 0 { return 0.0 }
+        if flags & 2 != 0 { return 1.0 }
+        if flags & 4 != 0 { return 2.0 }
+        return 3.0
+    }
+    if event == 3 { return (value / 1048576.0).round() }
+    0.0
+}
+
+test "studio media conditional routing and generation" {
+    assert studio_media_step(0,1,2,10.0,0) == 304
+    assert studio_media_step(0,0,1,0.0,0) == 200
+    assert studio_media_step(2,0,0,10.0,2) == 1
+    assert studio_thumbnail_step(2,3,0.0) == 1.0
+    assert studio_thumbnail_step(2,5,0.0) == 2.0
+    assert studio_thumbnail_step(2,1,0.0) == 3.0
+    assert studio_thumbnail_step(2,6,0.0) == 0.0
+}
+

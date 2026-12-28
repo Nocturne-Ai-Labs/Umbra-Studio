@@ -1,11 +1,5 @@
-import {
-  constants,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-} from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { runBlood } from './native/BloodSession';
 
 export interface SeedBundledWorkflowResult {
   copied: string[];
@@ -13,35 +7,31 @@ export interface SeedBundledWorkflowResult {
   sourceAvailable: boolean;
 }
 
-export function seedBundledWorkflowDirectory(
-  sourceDirectory: string,
-  targetDirectory: string,
-): SeedBundledWorkflowResult {
-  const result: SeedBundledWorkflowResult = {
-    copied: [],
-    preserved: [],
-    sourceAvailable: existsSync(sourceDirectory),
-  };
-  if (!result.sourceAvailable) return result;
-
-  mkdirSync(targetDirectory, { recursive: true });
-  const entries = readdirSync(sourceDirectory, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.json'))
-    .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }));
-
-  for (const entry of entries) {
-    const targetPath = join(targetDirectory, entry.name);
-    if (existsSync(targetPath)) {
-      result.preserved.push(entry.name);
-      continue;
-    }
-    try {
-      copyFileSync(join(sourceDirectory, entry.name), targetPath, constants.COPYFILE_EXCL);
-      result.copied.push(entry.name);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error;
-      result.preserved.push(entry.name);
-    }
-  }
+export async function seedBundledWorkflowDirectory(sourceDirectory: string, targetDirectory: string) {
+  const result = await runBlood<SeedBundledWorkflowResult>('workflow-files', {
+    action: 'seed', source: resolve(sourceDirectory), directory: resolve(targetDirectory),
+  });
+  const byName = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: 'base' });
+  result.copied.sort(byName);
+  result.preserved.sort(byName);
   return result;
+}
+
+export function listWorkflowFiles(directory: string): Promise<string[]> {
+  return runBlood('workflow-files', { action: 'list', directory: resolve(directory) });
+}
+
+export function importWorkflowFile(directory: string, name: string, document: unknown) {
+  return runBlood<string>('workflow-files', {
+    action: 'import', directory: resolve(directory), name, content: JSON.stringify(document, null, 2),
+  });
+}
+
+type WorkflowFile = { size: number; mtimeMs: number; document: unknown };
+
+export function readWorkflowFile(path: string): Promise<WorkflowFile | null> {
+  const fullPath = resolve(path);
+  return runBlood('workflow-files', {
+    action: 'read', directory: dirname(fullPath), name: basename(fullPath),
+  });
 }

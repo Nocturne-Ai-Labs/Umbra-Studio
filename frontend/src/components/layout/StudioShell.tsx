@@ -46,7 +46,7 @@ export const StudioShell = ({ children }: { children: React.ReactNode }) => {
   const [bootStatusChecked, setBootStatusChecked] = useState(false);
   const [bootFilesystemWarmComplete, setBootFilesystemWarmComplete] = useState(false);
   const bootInitializedRef = useRef(false);
-  const { appSettings, booting, fetchSystemStatus } = useStore();
+  const { appSettings, booting, fetchSystemStatus, activeWorkspace } = useStore();
   const hasBootScreen = bootAnimation !== 'none' || bootGraphEnabled;
   
   useEffect(() => {
@@ -57,9 +57,10 @@ export const StudioShell = ({ children }: { children: React.ReactNode }) => {
 
   const autoLaunchTargets = useMemo(() => {
     const targets: Array<{ key: 'comfyui' | 'gallery' | 'comfyuiVersions'; label: string }> = [];
-    targets.push({ key: 'comfyuiVersions', label: 'Workspace Config' });
+    // ComfyUI's version picker is mounted only in its own workspace.
+    if (activeWorkspace === 'comfyui') targets.push({ key: 'comfyuiVersions', label: 'Workspace Config' });
     return targets;
-  }, []);
+  }, [activeWorkspace]);
 
   const splashMinDurationMs = useMemo(() => {
     const base = bootAnimation === 'fade'

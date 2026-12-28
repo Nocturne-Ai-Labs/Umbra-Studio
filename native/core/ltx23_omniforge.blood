@@ -1,0 +1,524 @@
+namespace umbra
+
+// Unlike upstream captures, OmniForge timelines already omit inactive
+// tracks. Empty names on consumed tracks must still fail validation.
+@derive(std.Json)
+priv struct OmniStaged {
+    segments: Vec<OgMediaItem>
+    audio: Vec<str>
+    motion: Vec<str>
+    retake: Option<str>
+    nodes: Vec<OgMediaItem>
+}
+
+priv fn omni_staged_names(manifest: OmniStaged) -> Vec<str> {
+    let files = OgFiles { names: [], seen: Set.new() }
+    for segment in manifest.segments {
+        if segment.kind == "image" { og_add(mut files, segment.name) }
+    }
+    for name in manifest.audio { og_add(mut files, name) }
+    for name in manifest.motion { og_add(mut files, name) }
+    if manifest.retake is .Some(name) { og_add(mut files, name) }
+    for node in manifest.nodes {
+        if node.kind == "DaSiWa_Watermark" { og_add(mut files, node.name) }
+    }
+    move files.names
+}
+
+test "OmniForge selects consumed media and keeps invalid names in first-use order" {
+    let names = omni_staged_names(OmniStaged {
+        segments: [OgMediaItem { kind: "text", name: "ignored" }, OgMediaItem { kind: "image", name: "a" }],
+        audio: ["a", ""], motion: ["m"], retake: .Some("r"),
+        nodes: [OgMediaItem { kind: "ignored", name: "other" }, OgMediaItem { kind: "DaSiWa_Watermark", name: "w" }]
+    })
+    assert names.len() == 5
+    assert names[0] == "a" && names[1] == "" && names[2] == "m"
+    assert names[3] == "r" && names[4] == "w"
+}
+
+// Normalized controls stay in Studio. Send only the switches and validation
+// data needed to select paths. Literal inputs and links are emitted here,
+// while { from: ... } references preserve host strings and numeric precision.
+@derive(std.Json)
+priv struct OmniRequest {
+    director: OgDirector
+    frames: u64
+    width: u64
+    height: u64
+    passes: u64
+    namedLoras: Vec<bool>
+    audio: bool
+    gguf: bool
+    ggufEncoder: bool
+    triton: bool
+    attention: bool
+    chunk: bool
+    tuner: bool
+    blocks: Vec<str>
+    nag: bool
+    preview: bool
+    tiled: bool
+    color: bool
+    targetFrame: bool
+    resize: bool
+    upscale: bool
+    rtx: bool
+    marks: Vec<OmniMark>
+}
+
+@derive(std.Json)
+priv struct OmniMark { enabled: bool, file: str }
+
+@derive(std.Json)
+priv struct OmniNode {
+    id: str
+    kind: str
+    inputs: std.json.Value
+    meta: std.json.Value
+    director: bool = false
+}
+
+@derive(std.Json)
+priv struct OmniGraph {
+    issue: str = ""
+    director: OgPlan = OgPlan {}
+    nodes: Vec<OmniNode> = []
+}
+
+priv struct OmniField { key: str, value: std.json.Value }
+
+priv fn omni_object(fields: Vec<OmniField>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for field in fields {
+        keys.push(field.key.clone())
+        values.push(field.value.clone())
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+priv fn omni_text(key: str, value: str) -> OmniField {
+    OmniField { key: key.clone(), value: .Str { value: value.clone() } }
+}
+
+priv fn omni_flag(key: str, value: bool) -> OmniField {
+    OmniField { key: key.clone(), value: .Bool { value } }
+}
+
+priv fn omni_number(key: str, value: f64) -> OmniField {
+    OmniField { key: key.clone(), value: std.json.Value.from_f64(value) }
+}
+
+priv fn omni_bind(key: str, source: str) -> OmniField {
+    OmniField { key: key.clone(), value: omni_object([omni_text("from", source)]) }
+}
+
+priv fn omni_link(key: str, id: str, slot: u64 = 0) -> OmniField {
+    let items = std.buf.new<std.json.Value>()
+    items.push(.Str { value: id.clone() })
+    items.push(std.json.Value.from_u64(slot))
+    OmniField { key: key.clone(), value: .List { items: move items } }
+}
+
+priv struct OmniResource { id: str, input: str, kind: str, label: str }
+
+priv fn omni_resource(resource: OmniResource) -> std.json.Value {
+    let id = resource.id
+    omni_object([
+        omni_text("id", "omniforge.$id"), omni_text("inputName", resource.input), omni_text("kind", resource.kind),
+        omni_text("label", resource.label), omni_flag("required", true)
+    ])
+}
+
+priv fn omni_pipelines() -> OmniField {
+    let items = std.buf.new<std.json.Value>()
+    let features: Vec<str> = ["txt2vid", "img2vid"]
+    for feature in features {
+        let sources = std.buf.new<std.json.Value>()
+        sources.push(.Str { value: "unet" })
+        sources.push(.Str { value: "gguf" })
+        items.push(omni_object([
+            omni_text("feature", feature), omni_text("modelFamily", "LTX-2.3 OmniForge"),
+            OmniField { key: "modelSources", value: .List { items: move sources } },
+            omni_number("priority", 100.0)
+        ]))
+    }
+    OmniField { key: "umbra_ui_pipelines", value: .List { items: move items } }
+}
+
+priv fn omni_add(mut graph: OmniGraph, id: str, kind: str, fields: Vec<OmniField>, role: str = "", resources: Vec<std.json.Value> = []) {
+    let meta: Vec<OmniField> = [omni_text("title", "LTX OmniForge $id")]
+    if !role.is_empty() { meta.push(omni_text("umbra_role", role)) }
+    if !resources.is_empty() {
+        let items = std.buf.new<std.json.Value>()
+        for res in resources { items.push(res.clone()) }
+        meta.push(OmniField { key: "umbra_resources", value: .List { items: move items } })
+    }
+    if id == "model" {
+        meta.push(omni_text("umbra_media_type", "video"))
+        meta.push(omni_text("umbra_video_family", "ltx23"))
+        meta.push(omni_pipelines())
+    }
+    graph.nodes.push(OmniNode {
+        id: id.clone(), kind: kind.clone(), inputs: omni_object(fields), meta: omni_object(meta), director: id == "director"
+    })
+}
+
+priv fn omni_vae(mut graph: OmniGraph, id: str, source: str, label: str) {
+    omni_add(mut graph, id, "VAELoaderKJ", [
+        omni_bind("vae_name", source), omni_text("device", "main_device"), omni_text("weight_dtype", "bf16")
+    ], "", [omni_resource(OmniResource { id: id.clone(), input: "vae_name", kind: "vae", label: label.clone() })])
+}
+
+priv fn omni_loaders(req: OmniRequest, mut graph: OmniGraph) {
+    let model: Vec<OmniField> = [omni_bind("unet_name", "modelName")]
+    if !req.gguf { model.push(omni_text("weight_dtype", "default")) }
+    omni_add(mut graph, "model", if req.gguf { "UnetLoaderGGUF" } else { "UNETLoader" }, model, "ltx23_omniforge_model",
+        [omni_resource(OmniResource { id: "model", input: "unet_name", kind: if req.gguf { "gguf" } else { "unet" }, label: "LTX-2.3 transformer" })])
+    let clip: Vec<OmniField> = [
+        omni_bind("clip_name1", "textEncoder"), omni_bind("clip_name2", "connector"), omni_text("type", "ltxv")
+    ]
+    if !req.ggufEncoder { clip.push(omni_text("device", "default")) }
+    omni_add(mut graph, "encoder", if req.ggufEncoder { "DualCLIPLoaderGGUF" } else { "DualCLIPLoader" }, clip, "", [
+        omni_resource(OmniResource { id: "encoder", input: "clip_name1", kind: "text_encoder", label: "Gemma text encoder" }),
+        omni_resource(OmniResource { id: "connector", input: "clip_name2", kind: "text_encoder", label: "LTX-2.3 text projection" })
+    ])
+    omni_vae(mut graph, "video_vae", "videoVae", "LTX-2.3 video VAE")
+    if req.triton {
+        omni_add(mut graph, "triton_vae", "PatchTritonVAE", [
+            omni_link("vae", "video_vae"), omni_bind("fuse_norm_silu", "tritonVae.fuseNormSilu"),
+            omni_bind("channels_last", "tritonVae.channelsLast"), omni_bind("int8_conv", "tritonVae.int8Conv"),
+            omni_bind("autotune", "tritonVae.autotune")
+        ])
+    }
+    omni_vae(mut graph, "audio_vae", "audioVae", "LTX-2.3 audio VAE")
+    omni_add(mut graph, "loras", "DaSiWa_LTX2LoraLoader", [
+        omni_link("model", "model"), omni_link("clip", "encoder"), omni_text("model_type", "LTX-2.3"),
+        omni_flag("use_cache", false), omni_bind("stack_data", "stack")
+    ])
+    omni_add(mut graph, "prompt", "PrimitiveStringMultiline", [omni_bind("value", "job.prompt")], "positive_prompt")
+    omni_add(mut graph, "negative", "CLIPTextEncode", [
+        omni_link("clip", "loras", 1), omni_bind("text", "job.negativePrompt")
+    ], "negative_prompt")
+    // The host merges the director's serialized widgets first. Replacing
+    // global_prompt with this link retains its original position.
+    omni_add(mut graph, "director", "LTXDirector", [
+        omni_link("model", "loras"), omni_link("clip", "loras", 1), omni_link("audio_vae", "audio_vae"),
+        omni_link("global_prompt", "prompt"), omni_text("display_mode", "seconds"),
+        omni_bind("custom_width", "job.width"), omni_bind("custom_height", "job.height"), omni_number("divisible_by", 32.0)
+    ], "ltx23_omniforge_director")
+}
+
+priv fn omni_model(req: OmniRequest, mut graph: OmniGraph) -> str {
+    omni_add(mut graph, "torch_settings", "ModelPatchTorchSettings", [
+        omni_link("model", "director"), omni_bind("enable_fp16_accumulation", "fp16Accumulation")
+    ])
+    let model = "torch_settings"
+    if req.attention {
+        omni_add(mut graph, "attention", "ModelAttentionBackend", [
+            omni_link("model", model), omni_bind("attention", "attentionBackend")
+        ])
+        model = "attention"
+    }
+    if req.chunk {
+        omni_add(mut graph, "chunk", "LTXVChunkFeedForward", [
+            omni_link("model", model), omni_bind("chunks", "chunkFeedForward.chunks"), omni_number("dim_threshold", 4096.0)
+        ])
+        model = "chunk"
+    }
+    if req.tuner {
+        omni_add(mut graph, "attention_tuner", "LTX2AttentionTunerPatch", [
+            omni_link("model", model), omni_bind("blocks", "attentionTuner.blocks"),
+            omni_bind("video_scale", "attentionTuner.videoScale"), omni_bind("audio_scale", "attentionTuner.audioScale"),
+            omni_bind("audio_to_video_scale", "attentionTuner.audioToVideoScale"),
+            omni_bind("video_to_audio_scale", "attentionTuner.videoToAudioScale"),
+            omni_bind("triton_kernels", "attentionTuner.tritonKernels")
+        ])
+        model = "attention_tuner"
+    }
+    if req.nag {
+        omni_add(mut graph, "nag", "LTX2_NAG", [
+            omni_link("model", model), omni_bind("nag_scale", "nag.scale"), omni_bind("nag_alpha", "nag.alpha"),
+            omni_bind("nag_tau", "nag.tau"), omni_link("nag_cond_video", "negative"), omni_link("nag_cond_audio", "negative"),
+            omni_flag("inplace", true)
+        ])
+        model = "nag"
+    }
+    if req.preview {
+        omni_vae(mut graph, "preview_vae", "samplingPreview.previewVae", "LTX preview TAE")
+        omni_add(mut graph, "sampling_preview", "LTX2SamplingPreviewOverride", [
+            omni_link("model", model), omni_link("vae", "preview_vae"), omni_bind("preview_rate", "samplingPreview.previewRate")
+        ])
+        model = "sampling_preview"
+    }
+    omni_add(mut graph, "conditioning", "LTXVConditioning", [
+        omni_link("positive", "director", 1), omni_link("negative", "negative"), omni_bind("frame_rate", "job.fps")
+    ])
+    omni_add(mut graph, "noise", "RandomNoise", [omni_bind("noise_seed", "job.seed")])
+    if req.passes > 1 {
+        omni_add(mut graph, "latent_upscaler", "LatentUpscaleModelLoader", [omni_bind("model_name", "latentUpscaleModel")], "",
+            [omni_resource(OmniResource { id: "latent_upscaler", input: "model_name", kind: "model", label: "LTX-2.3 x2 latent upscaler" })])
+    }
+    move model
+}
+
+priv struct OmniRelay {
+    conditioning: str = "conditioning"
+    latent: str = "director"
+    latentSlot: u64 = 2
+    audio: str = "director"
+    audioSlot: u64 = 3
+}
+
+// The next pass consumes the cropped video/conditioning and separated
+// audio. Only pass two upscales, and pass three crops twice.
+priv fn omni_pass(req: OmniRequest, mut graph: OmniGraph, index: u64, model: str, vae: str, mut relay: OmniRelay) {
+    let number = index + 1
+    let base = "pass_$number"
+    let params = "passes.$index"
+    if index == 1 {
+        omni_add(mut graph, "${base}_upscale", "LTXVLatentUpsampler", [
+            omni_link("samples", relay.latent, relay.latentSlot), omni_link("upscale_model", "latent_upscaler"),
+            omni_link("vae", vae)
+        ])
+        relay.latent = "${base}_upscale"
+        relay.latentSlot = 0
+    }
+    if index == 2 {
+        omni_add(mut graph, "${base}_crop_input", "LTXVCropGuides", [
+            omni_link("positive", relay.conditioning), omni_link("negative", relay.conditioning, 1),
+            omni_link("latent", relay.latent, relay.latentSlot)
+        ])
+        relay.conditioning = "${base}_crop_input"
+        relay.latent = "${base}_crop_input"
+        relay.latentSlot = 2
+    }
+    let guide = "${base}_guide"
+    let lora = if req.namedLoras[index] { omni_bind("ic_lora_name", "$params.icLoraName") } else { omni_text("ic_lora_name", "None") }
+    omni_add(mut graph, guide, "LTXDirectorGuide", [
+        omni_link("positive", relay.conditioning), omni_link("negative", relay.conditioning, 1),
+        omni_link("vae", vae), omni_link("latent", relay.latent, relay.latentSlot),
+        omni_link("guide_data", "director", 4), omni_link("motion_guide_data", "director", 5),
+        omni_link("model", model), move lora, omni_bind("ic_lora_strength", "$params.icLoraStrength"),
+        omni_number("scale_by", if index == 0 && req.passes > 1 { 0.5 } else { 1.0 }),
+        omni_text("upscale_method", "bicubic"), omni_bind("image_attention_strength", "$params.imageAttentionStrength"),
+        omni_text("crop", "center"), omni_flag("auto_snap_ic_grid", true), omni_flag("use_tiled_encode", false),
+        omni_number("tile_size", 512.0), omni_number("tile_overlap", 128.0), omni_flag("retake_mode", req.director.retake)
+    ])
+    omni_add(mut graph, "${base}_guider", "CFGGuider", [
+        omni_link("model", guide, 3), omni_link("positive", guide), omni_link("negative", guide, 1), omni_bind("cfg", "$params.cfg")
+    ])
+    omni_add(mut graph, "${base}_sigmas", "BasicScheduler", [
+        omni_link("model", guide, 3), omni_bind("scheduler", "$params.scheduler"), omni_bind("steps", "$params.steps"),
+        omni_bind("denoise", "$params.denoise")
+    ])
+    omni_add(mut graph, "${base}_sampler", "KSamplerSelect", [omni_bind("sampler_name", "$params.sampler")])
+    omni_add(mut graph, "${base}_av", "LTXVConcatAVLatent", [
+        omni_link("video_latent", guide, 2), omni_link("audio_latent", relay.audio, relay.audioSlot)
+    ])
+    omni_add(mut graph, "${base}_sample", "SamplerCustomAdvanced", [
+        omni_link("noise", "noise"), omni_link("guider", "${base}_guider"), omni_link("sampler", "${base}_sampler"),
+        omni_link("sigmas", "${base}_sigmas"), omni_link("latent_image", "${base}_av")
+    ])
+    omni_add(mut graph, "${base}_separate", "LTXVSeparateAVLatent", [omni_link("av_latent", "${base}_sample")])
+    relay.audio = "${base}_separate"
+    relay.audioSlot = 1
+    let crop = if index == 2 { "LTXVCropGuides" } else { "LTXDirectorCropGuides" }
+    omni_add(mut graph, "${base}_crop", crop, [
+        omni_link("positive", guide), omni_link("negative", guide, 1), omni_link("latent", relay.audio)
+    ])
+    relay.conditioning = "${base}_crop"
+    relay.latent = "${base}_crop"
+    relay.latentSlot = 2
+}
+
+priv fn omni_decode(req: OmniRequest, mut graph: OmniGraph, vae: str, relay: OmniRelay) -> str {
+    if req.tiled {
+        omni_add(mut graph, "decode", "LTXVSpatioTemporalTiledVAEDecode", [
+            omni_link("vae", vae), omni_link("latents", relay.latent, relay.latentSlot),
+            omni_bind("spatial_tiles", "tiledDecode.spatialTileSize"), omni_bind("spatial_overlap", "tiledDecode.spatialOverlap"),
+            omni_bind("temporal_tile_length", "tiledDecode.temporalTileSize"), omni_bind("temporal_overlap", "tiledDecode.temporalOverlap"),
+            omni_flag("last_frame_fix", false), omni_text("working_device", "auto"), omni_text("working_dtype", "auto")
+        ])
+    } else {
+        omni_add(mut graph, "decode", "VAEDecode", [
+            omni_link("vae", vae), omni_link("samples", relay.latent, relay.latentSlot)
+        ])
+    }
+    let image = "decode"
+    if req.color {
+        let source = graph.director.guides[0]
+        omni_add(mut graph, "color_reference", "LoadImage", [omni_bind("image", "segments.$source.sourceImageName")])
+        let fields: Vec<OmniField> = [
+            omni_link("image_target", image), omni_link("image_ref", "color_reference"),
+            omni_bind("method", "colorTransfer.method"), omni_bind("source_stats", "colorTransfer.sourceStats")
+        ]
+        if req.targetFrame { fields.push(omni_bind("source_stats.target_index", "colorTransfer.targetIndex")) }
+        fields.push(omni_bind("strength", "colorTransfer.strength"))
+        omni_add(mut graph, "color_transfer", "ColorTransfer", fields)
+        image = "color_transfer"
+    }
+    if req.resize {
+        omni_add(mut graph, "resize", "DaSiWa_TorchResize", [
+            omni_link("image", image), omni_bind("size_mode", "resize.sizeMode"), omni_bind("aspect_mode", "resize.aspectMode"),
+            omni_bind("target_width", "resize.targetWidth"), omni_bind("target_height", "resize.targetHeight"),
+            omni_bind("scale_multiplier", "resize.scaleMultiplier"), omni_bind("interpolation", "resize.interpolation"),
+            omni_bind("gamma_correct", "resize.gammaCorrect"), omni_bind("divisible_by", "resize.divisibleBy"),
+            omni_bind("pad_color", "resize.padColor"), omni_bind("crop_position", "resize.cropPosition"),
+            omni_bind("batch_size", "resize.batchSize"), omni_bind("max_batch_megapixels", "resize.maxBatchMegapixels"),
+            omni_bind("cache_size", "resize.cacheSize")
+        ])
+        image = "resize"
+    }
+    if req.upscale {
+        omni_add(mut graph, "pixel_upscale_model", "UpscaleModelLoader", [omni_bind("model_name", "modelUpscale.modelName")],
+            "", [omni_resource(OmniResource { id: "pixel_upscale_model", input: "model_name", kind: "model", label: "Pixel upscale model" })])
+        omni_add(mut graph, "pixel_upscale", "UpscaleWithModelAdvanced", [
+            omni_link("upscale_model", "pixel_upscale_model"), omni_link("image", image),
+            omni_bind("max_batch_size", "modelUpscale.maxBatchSize"), omni_bind("tile_size", "modelUpscale.tileSize"),
+            omni_bind("channels_last", "modelUpscale.channelsLast"), omni_bind("precision", "modelUpscale.precision")
+        ])
+        image = "pixel_upscale"
+    }
+    if req.rtx {
+        omni_add(mut graph, "rtx", "DaSiWa_RTX_UpscalerRefiner", [
+            omni_link("images", image), omni_bind("denoise", "rtx.denoise"), omni_bind("denoise_quality", "rtx.denoiseQuality"),
+            omni_bind("deblur", "rtx.deblur"), omni_bind("deblur_quality", "rtx.deblurQuality"),
+            omni_bind("upscale", "rtx.upscale"), omni_bind("upscale_quality", "rtx.upscaleQuality"),
+            omni_bind("resize_type", "rtx.resizeType"), omni_bind("scale", "rtx.scale"), omni_bind("megapixels", "rtx.megapixels"),
+            omni_bind("width", "rtx.width"), omni_bind("height", "rtx.height"), omni_bind("divisible_by", "rtx.divisibleBy"),
+            omni_bind("ratio_preset", "rtx.ratioPreset"), omni_bind("resize_method", "rtx.resizeMethod"),
+            omni_bind("device_id", "rtx.deviceId"), omni_bind("empty_cache", "rtx.emptyCache"),
+            omni_bind("use_mmap", "rtx.useMmap"), omni_bind("auto_unload_models", "rtx.autoUnloadModels"),
+            omni_bind("chunking", "rtx.chunking"), omni_bind("lossless_fp16", "rtx.losslessFp16"),
+            omni_bind("chunk_frames", "rtx.chunkFrames")
+        ])
+        image = "rtx"
+    }
+    move image
+}
+
+priv fn omni_output(req: OmniRequest, mut graph: OmniGraph, image: str, relay: OmniRelay) {
+    let latest = image.clone()
+    for i in 0..req.marks.len() {
+        if !req.marks[i].enabled { continue }
+        let number = i + 1
+        let source = "watermarks.$i"
+        omni_add(mut graph, "watermark_$number", "DaSiWa_Watermark", [
+            omni_link("images", latest), omni_bind("watermark_path", "$source.imageName"),
+            omni_bind("position", "$source.position"), omni_bind("scale", "$source.scale"),
+            omni_bind("resampling", "$source.resampling"), omni_bind("transparency", "$source.transparency"),
+            omni_bind("rotation", "$source.rotation"), omni_bind("padding_x", "$source.paddingX"),
+            omni_bind("padding_y", "$source.paddingY"), omni_bind("optical_padding", "$source.opticalPadding"),
+            omni_bind("optical_strength", "$source.opticalStrength"), omni_bind("random_switches", "$source.randomSwitches"),
+            omni_bind("fade", "$source.fade"), omni_bind("fade_margin", "$source.fadeMargin"),
+            omni_bind("randomize_position", "$source.randomizePosition"), omni_bind("random_seed", "$source.randomSeed")
+        ])
+        latest = "watermark_$number"
+    }
+    let fields: Vec<OmniField> = [omni_link("images", latest)]
+    if req.audio {
+        omni_add(mut graph, "audio_decode", "LTXVAudioVAEDecode", [
+            omni_link("samples", relay.audio, relay.audioSlot), omni_link("audio_vae", "audio_vae")
+        ])
+        fields.push(omni_link("audio", "audio_decode"))
+    }
+    fields.push(omni_bind("frame_rate", "job.fps"))
+    fields.push(omni_bind("codec", "outputEncoding.codec"))
+    fields.push(omni_bind("container", "outputEncoding.container"))
+    fields.push(omni_bind("bit_depth", "outputEncoding.bitDepth"))
+    fields.push(omni_bind("quality", "outputEncoding.quality"))
+    fields.push(omni_text("log_level", "Standard"))
+    fields.push(omni_bind("pingpong", "outputEncoding.pingpong"))
+    fields.push(omni_flag("save_metadata", true))
+    fields.push(omni_text("filename_prefix", "video/Umbra_LTX23_OmniForge"))
+    fields.push(omni_flag("save_output", true))
+    fields.push(omni_flag("pass_frames", false))
+    fields.push(omni_bind("crop_to_audio", "outputEncoding.cropToAudio"))
+    fields.push(omni_bind("audio_codec", "outputEncoding.audioCodec"))
+    fields.push(omni_bind("audio_bitrate", "outputEncoding.audioBitrate"))
+    fields.push(omni_bind("save_first_frame", "outputEncoding.saveFirstFrame"))
+    fields.push(omni_bind("save_last_frame", "outputEncoding.saveLastFrame"))
+    fields.push(omni_bind("seed", "job.seed"))
+    omni_add(mut graph, "output", "DaSiWa_EnhancedVideoCombine", fields, "video_output")
+}
+
+priv fn omni_validate(req: OmniRequest, director: OgPlan) -> str {
+    if !director.issue.is_empty() { return director.issue.clone() }
+    if !req.audio && (director.audio || director.audioOverride) {
+        return "The LTX Director has a custom audio track. Enable \"Include audio in output\" or disable that track before queueing."
+    }
+    if req.tuner {
+        for part in req.blocks {
+            if !og_numbered(part, "") { return "Attention tuner blocks must be comma-separated nonnegative block numbers." }
+        }
+    }
+    if req.color {
+        if !director.main { return "Color transfer needs an active main timeline image." }
+        if director.guides.is_empty() { return "Color transfer needs a staged image in the main timeline." }
+    }
+    for mark in req.marks {
+        if mark.enabled && !og_safe_file(mark.file) {
+            return "LTX Director media must be uploaded to this ComfyUI instance. Choose the media again."
+        }
+    }
+    ""
+}
+
+priv fn omni_build(mut req: OmniRequest) -> OmniGraph {
+    if req.frames < 9 || req.frames > 9993 || (req.frames - 1) % 8 != 0 {
+        return OmniGraph { issue: "LTX Director requires 8n+1 frames, from 9 to 9993. Shorten the video or adjust its frame count." }
+    }
+    if req.width < 64 || req.width > 8192 || req.width % 32 != 0 || req.height < 64 || req.height > 8192 || req.height % 32 != 0 {
+        return OmniGraph { issue: "LTX Director width and height must be multiples of 32, from 64 to 8192." }
+    }
+    if req.passes < 1 || req.passes > 3 || req.passes > req.namedLoras.len() || req.marks.len() > 2 {
+        return OmniGraph { issue: "Invalid LTX OmniForge graph configuration." }
+    }
+    req.director.duration = req.frames
+    let director = og_director(mut req.director)
+    let issue = omni_validate(req, director)
+    if !issue.is_empty() { return OmniGraph { issue: move issue } }
+    let graph = OmniGraph { director: move director }
+    omni_loaders(req, mut graph)
+    let vae = if req.triton { "triton_vae" } else { "video_vae" }
+    let model = omni_model(req, mut graph)
+    let relay = OmniRelay {}
+    for i in 0..req.passes { omni_pass(req, mut graph, i, model, vae, mut relay) }
+    let image = omni_decode(req, mut graph, vae, relay)
+    omni_output(req, mut graph, image, relay)
+    move graph
+}
+
+priv fn ltx23_omniforge_command(input: str) -> str {
+    let req = std.json.decode<OmniRequest>(input) ?? { return failure("request", "Invalid LTX OmniForge graph configuration.") }
+    std.json.encode(omni_build(mut req))
+}
+
+test "OmniForge pass relay upscales then switches to the terminal crop" {
+    let req = OmniRequest {
+        director: OgDirector {
+            duration: 121, main: true, retake: false, pipe: false, file: "", frames: 0, start: 0, length: 0,
+            audio: false, customAudio: false, motion: false, customMotion: false, audioOverride: false,
+            segments: [], sounds: [], videos: []
+        },
+        frames: 121, width: 640, height: 384, passes: 3, namedLoras: [false, true, false],
+        audio: true, gguf: false, ggufEncoder: false, triton: false, attention: false, chunk: false,
+        tuner: false, blocks: [], nag: false, preview: false, tiled: false, color: false, targetFrame: false,
+        resize: false, upscale: false, rtx: false, marks: []
+    }
+    let graph = OmniGraph {}
+    let relay = OmniRelay {}
+    omni_pass(req, mut graph, 0, "model", "vae", mut relay)
+    assert relay.latent == "pass_1_crop" && relay.latentSlot == 2
+    assert relay.audio == "pass_1_separate" && relay.audioSlot == 1
+    let second = graph.nodes.len()
+    omni_pass(req, mut graph, 1, "model", "vae", mut relay)
+    assert graph.nodes[second].kind == "LTXVLatentUpsampler"
+    assert relay.conditioning == "pass_2_crop"
+    let third = graph.nodes.len()
+    omni_pass(req, mut graph, 2, "model", "vae", mut relay)
+    assert graph.nodes[third].id == "pass_3_crop_input"
+    assert graph.nodes[graph.nodes.len() - 1].kind == "LTXVCropGuides"
+    assert relay.audio == "pass_3_separate" && relay.latent == "pass_3_crop"
+}

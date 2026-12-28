@@ -1,209 +1,93 @@
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-} from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { spawn, spawnSync, type SpawnOptions } from 'node:child_process';
+import { basename, dirname, join, relative, resolve } from 'node:path';
+import { runBlood } from '../backend/native/BloodSession';
 import { FirstRunService } from '../backend/FirstRunService';
 import {
   normalizeUmbraAppLanguage,
   type UmbraMigrationRequest,
 } from '../shared/onboarding/firstRun';
 import { resolveUmbraWindowsLauncher } from '../shared/portableLauncher';
-import { assertSeparateMigrationPaths } from '../shared/migrationPaths';
+import { assertSeparateMigrationPaths, resolveMigrationPath } from '../shared/migrationPaths';
 import { MigrationTransferJournal } from './MigrationTransferJournal';
+import {
+  migrationRules, nextMigrationStep, MigrationStep,
+  migrationDelay, migrationNodeSync, NodeSync, migrationRelaunch, Relaunch, admitMigrationRequest,
+} from './MigrationPolicy';
 
-const MIGRATION_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
-
-function quoteSqlIdentifier(value: string): string {
-  return `"${value.replace(/"/g, '""')}"`;
-}
-
-function replaceRootText(value: string, sourceRoot: string, destinationRoot: string): string {
-  const replacements = [
-    [sourceRoot, destinationRoot],
-    [sourceRoot.replace(/\\/g, '/'), destinationRoot.replace(/\\/g, '/')],
-    [sourceRoot.replace(/\//g, '\\'), destinationRoot.replace(/\//g, '\\')],
-  ] as const;
-  let result = value;
-  for (const [source, destination] of replacements) {
-    if (!source || source === destination) continue;
-    result = result.split(source).join(destination);
-  }
-  return result;
-}
-
-function rewriteJsonValue(value: unknown, sourceRoot: string, destinationRoot: string): unknown {
-  if (typeof value === 'string') {
-    return replaceRootText(value, sourceRoot, destinationRoot);
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => rewriteJsonValue(entry, sourceRoot, destinationRoot));
-  }
-  if (value && typeof value === 'object') {
-    const next: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      next[replaceRootText(key, sourceRoot, destinationRoot)] = rewriteJsonValue(
-        entry,
-        sourceRoot,
-        destinationRoot,
-      );
-    }
-    return next;
-  }
-  return value;
-}
-
-function collectFiles(rootPath: string, extensions: Set<string>, results: string[] = []): string[] {
-  if (!existsSync(rootPath)) return results;
-  for (const entry of readdirSync(rootPath, { withFileTypes: true })) {
-    const fullPath = join(rootPath, entry.name);
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) {
-      collectFiles(fullPath, extensions, results);
-      continue;
-    }
-    if (entry.isFile() && extensions.has(extname(entry.name).toLowerCase())) results.push(fullPath);
-  }
-  return results;
+function relocation(source: string, destination: string) {
+  // Preserve context-sensitive Greek final sigma in Windows path comparisons.
+  const sigma = source.replace(/[σς]/g, 'Σ').toLowerCase().replace(/[^σς]/g, '').replaceAll('σ', '0').replaceAll('ς', '1');
+  return { source, destination, sigma };
 }
 
 export { isExcludedMigrationPath } from './MigrationTransferJournal';
 
-export function rewritePortableJsonFiles(
-  destinationRoot: string,
-  sourceRoot: string,
-): number {
-  const configRoot = join(destinationRoot, 'User', 'Config');
-  const jsonFiles = collectFiles(configRoot, new Set(['.json']));
-  let rewritten = 0;
-  for (const filePath of jsonFiles) {
-    if (basename(filePath).toLowerCase() === 'onboarding.json') continue;
-    try {
-      const raw = readFileSync(filePath, 'utf8');
-      const parsed = JSON.parse(raw);
-      const next = JSON.stringify(rewriteJsonValue(parsed, sourceRoot, destinationRoot), null, 2);
-      if (`${next}\n` !== raw && next !== raw) {
-        writeFileSync(filePath, `${next}\n`, 'utf8');
-        rewritten += 1;
-      }
-    } catch {
-      // Non-JSON files and partially written legacy settings are left untouched.
-    }
-  }
-  return rewritten;
+export function rewritePortableJsonFiles(destinationRoot: string, sourceRoot: string) {
+  return portableTransaction({ action: 'documents', ...relocation(sourceRoot, destinationRoot) });
 }
 
-export async function rewritePortableDatabasePaths(
-  destinationRoot: string,
-  sourceRoot: string,
-): Promise<number> {
-  const databaseFiles = collectFiles(
-    join(destinationRoot, 'User'),
-    new Set(['.db', '.sqlite', '.sqlite3']),
-  ).filter(path => !/^Recovery[\\/]Migrations(?:[\\/]|$)/i.test(relative(join(destinationRoot, 'User'), path)));
-  if (databaseFiles.length === 0) return 0;
-  const { Database } = await import('bun:sqlite');
-  let changedDatabases = 0;
-
-  for (const databasePath of databaseFiles) {
-    let database: InstanceType<typeof Database> | null = null;
-    try {
-      database = new Database(databasePath, { create: false, strict: true });
-      const tables = database.query(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-      ).all() as Array<{ name: string }>;
-      let touched = false;
-      database.run('BEGIN IMMEDIATE');
-      for (const table of tables) {
-        const tableName = String(table.name || '');
-        if (!tableName) continue;
-        const columns = database.query(`PRAGMA table_info(${quoteSqlIdentifier(tableName)})`).all() as Array<{
-          name: string;
-          type: string;
-        }>;
-        for (const column of columns) {
-          const columnName = String(column.name || '');
-          const columnType = String(column.type || '').toUpperCase();
-          if (!columnName || (!columnType.includes('TEXT') && !columnType.includes('CHAR') && !columnType.includes('CLOB'))) {
-            continue;
-          }
-          for (const [source, destination] of [
-            [sourceRoot, destinationRoot],
-            [sourceRoot.replace(/\\/g, '/'), destinationRoot.replace(/\\/g, '/')],
-          ]) {
-            if (source === destination) continue;
-            const statement = database.query(
-              `UPDATE ${quoteSqlIdentifier(tableName)}
-               SET ${quoteSqlIdentifier(columnName)} = replace(${quoteSqlIdentifier(columnName)}, ?, ?)
-               WHERE instr(${quoteSqlIdentifier(columnName)}, ?) > 0`,
-            );
-            const result = statement.run(source, destination, source);
-            if (Number(result.changes) > 0) touched = true;
-          }
-        }
-      }
-      database.run('COMMIT');
-      if (touched) changedDatabases += 1;
-    } catch {
-      try {
-        database?.run('ROLLBACK');
-      } catch {
-        // Best-effort rollback for unknown legacy databases.
-      }
-    } finally {
-      database?.close();
-    }
-  }
-  return changedDatabases;
+// All active paths live in the prepared Studio database. User-selected
+// roots are data only. The native executable comes from the launcher tree.
+function portableTransaction<T = number>(request: object): Promise<T> {
+  // An offline relocation may rewrite an entire library in one transaction.
+  // Allow the maximum timer interval instead of the interactive RPC deadline.
+  return runBlood<T>('portable', request, { sourceRoot: resolve(import.meta.dir, '..'), timeoutMs: 0x7fffffff });
 }
 
-export function updateMigratedLanguage(destinationRoot: string, language: string) {
-  const settingsPath = join(destinationRoot, 'User', 'Config', 'settings.json');
-  let settings: Record<string, any> = {};
-  try {
-    if (existsSync(settingsPath)) {
-      settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, any>;
-    }
-  } catch {
-    settings = {};
-  }
-  settings.app = settings.app && typeof settings.app === 'object' && !Array.isArray(settings.app)
-    ? settings.app
-    : {};
-  settings.app['ui.language'] = normalizeUmbraAppLanguage(language);
-  mkdirSync(dirname(settingsPath), { recursive: true });
-  writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
+export async function rewritePortableDatabasePaths(destinationRoot: string, sourceRoot: string): Promise<number> {
+  return portableTransaction({ action: 'rewrite', ...relocation(sourceRoot, destinationRoot) });
 }
 
-function isProcessAlive(pid: number): boolean {
+// A first launch prepares the empty destination before the user chooses
+// to import. Very old installs can supply standalone indexes without a
+// GalleryDb. Reopen only those imports once per completed file transfer.
+async function prepareTransferredImports(journal: MigrationTransferJournal) {
+  const { run, gallery, editor, corpus, downloads } = await journal.imports();
+  const imports = migrationRules().migrationImports(gallery, editor, corpus, downloads);
+  if (!imports) return;
+  await portableTransaction({
+    action: 'imports',
+    destination: journal.destinationRoot,
+    marker: `move-import:${basename(journal.root)}:${run}`,
+    editor: !!(imports & 1),
+    downloads: !!(imports & 4),
+    corpus: !!(imports & 2),
+  });
+}
+
+export async function updateMigratedLanguage(destinationRoot: string, language: string, sourceRoot = destinationRoot) {
+  await portableTransaction<{ saved: boolean }>({
+    action: 'preferences', ...relocation(sourceRoot, destinationRoot), language: normalizeUmbraAppLanguage(language),
+  });
+}
+
+function probeServer(pid: number) {
   try {
     process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+    return 'alive' as const;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ESRCH' || code === 'EPERM' ? code : 'unknown';
   }
 }
 
 async function waitForServerExit(pid: number) {
   const startedAt = Date.now();
-  while (isProcessAlive(pid)) {
-    if (Date.now() - startedAt > MIGRATION_WAIT_TIMEOUT_MS) {
-      throw new Error('Umbra did not shut down within ten minutes. Migration was not started.');
-    }
-    await Bun.sleep(250);
+  for (;;) {
+    const probe = probeServer(pid);
+    await Bun.sleep(migrationDelay(probe, Date.now() - startedAt));
+    if (probe === 'ESRCH') return;
   }
-  await Bun.sleep(500);
 }
 
 function syncLatestUmbraNodes(request: UmbraMigrationRequest): { synced: boolean; warning: string } {
   const comfyRoot = join(request.destinationRoot, 'Tools', 'ComfyUI');
-  if (!existsSync(comfyRoot)) return { synced: false, warning: '' };
   const setupScript = join(request.destinationSourceRoot, 'setup-tools.ts');
-  if (!existsSync(setupScript)) {
+  const installed = existsSync(comfyRoot);
+  const step = migrationNodeSync(installed, installed && existsSync(setupScript));
+  if (step === NodeSync.Skip) return { synced: false, warning: '' };
+  if (step === NodeSync.Missing) {
     return { synced: false, warning: 'Umbra-Nodes setup script was not found.' };
   }
   const result = spawnSync(process.execPath, [setupScript, 'umbra-nodes'], {
@@ -216,7 +100,7 @@ function syncLatestUmbraNodes(request: UmbraMigrationRequest): { synced: boolean
     windowsHide: true,
   });
   const output = `${result.stdout || ''}\n${result.stderr || ''}`.trim();
-  if (result.status === 0 && output.includes('UMBRA_VERIFY_OK|setup-tools')) {
+  if (migrationNodeSync(true, true, result.status, output) === NodeSync.Verified) {
     return { synced: true, warning: '' };
   }
   return {
@@ -225,30 +109,39 @@ function syncLatestUmbraNodes(request: UmbraMigrationRequest): { synced: boolean
   };
 }
 
-function relaunchUmbra(request: UmbraMigrationRequest) {
+function spawnLauncher(command: string, args: string[], options: SpawnOptions) {
+  const child = spawn(command, args, options);
+  child.once('error', error => console.warn('[UmbraMigration] Could not relaunch Studio. Open it manually.', error));
+  child.unref();
+}
+
+function relaunchUmbra(request: UmbraMigrationRequest, enabled: boolean) {
   const windowsLauncher = process.platform === 'win32'
     ? resolveUmbraWindowsLauncher(request.destinationRoot)
     : null;
   const linuxLauncher = join(request.destinationRoot, 'start-umbra.sh');
-  if (windowsLauncher) {
-    spawn(windowsLauncher.command, windowsLauncher.args, {
+  const windows = process.platform === 'win32';
+  const plan = migrationRelaunch(enabled, request.restartOwner, windows, windows ? !!windowsLauncher : existsSync(linuxLauncher));
+  if (plan === Relaunch.Skip) return;
+  if (plan === Relaunch.Windows && windowsLauncher) {
+    spawnLauncher(windowsLauncher.command, windowsLauncher.args, {
       cwd: request.destinationRoot,
       detached: true,
       stdio: 'ignore',
       windowsHide: false,
-    }).unref();
+    });
     return;
   }
-  if (process.platform !== 'win32' && existsSync(linuxLauncher)) {
-    spawn(linuxLauncher, [], {
+  if (plan === Relaunch.Shell) {
+    spawnLauncher(linuxLauncher, [], {
       cwd: request.destinationRoot,
       detached: true,
       stdio: 'ignore',
-    }).unref();
+    });
     return;
   }
   const sourceLauncher = join(request.destinationSourceRoot, 'launcher', 'UmbraWebLauncher.ts');
-  spawn(process.execPath, [
+  spawnLauncher(process.execPath, [
     sourceLauncher,
     '--root',
     request.destinationRoot,
@@ -262,14 +155,13 @@ function relaunchUmbra(request: UmbraMigrationRequest) {
       ...process.env,
       UMBRA_ROOT: request.destinationRoot,
     },
-  }).unref();
+  });
 }
 
 function appendMigrationLog(request: UmbraMigrationRequest, message: string) {
   const logPath = join(request.destinationRoot, 'Runtime', 'Migration', 'migration.log');
   mkdirSync(dirname(logPath), { recursive: true });
-  const previous = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
-  writeFileSync(logPath, `${previous}[${new Date().toISOString()}] ${message}\n`, 'utf8');
+  appendFileSync(logPath, `[${new Date().toISOString()}] ${message}\n`, 'utf8');
 }
 
 function writeMigrationConsole(message: string) {
@@ -280,6 +172,7 @@ export async function runMigrationRequest(
   request: UmbraMigrationRequest,
   options: { waitForServer?: boolean; relaunch?: boolean } = {},
 ) {
+  const rules = migrationRules();
   const service = new FirstRunService(request.destinationRoot, request.destinationSourceRoot);
   // Validate again in the worker before writing state or waiting on another process.
   service.inspectMigrationSource(request.sourceRoot);
@@ -290,23 +183,20 @@ export async function runMigrationRequest(
   const shouldRelaunch = options.relaunch !== false;
   let journal: MigrationTransferJournal | null = null;
   try {
-    if (shouldWaitForServer) {
-      appendMigrationLog(request, `Waiting for Umbra server process ${request.serverPid} to exit.`);
-      await waitForServerExit(request.serverPid);
-    }
-    service.inspectMigrationSource(request.sourceRoot);
-    appendMigrationLog(request, `Migrating from ${request.sourceRoot}.`);
-    writeMigrationConsole(`Moving data from ${request.sourceRoot}`);
-    journal = new MigrationTransferJournal(request.sourceRoot, request.destinationRoot);
-    journal.plan();
-    const progress = journal.progress();
+    const progress = { totalFiles: 0, processedFiles: 0, totalBytes: 0, processedBytes: 0, currentItem: '' };
+    let conflicts = 0;
+    let rewrittenJsonFiles = 0;
+    let rewrittenDatabases = 0;
+    let nodeSync = { synced: false, warning: '' };
     let movedUser = false;
     let movedTools = false;
     let lastProgressWriteAt = 0;
     let lastConsoleProgressAt = 0;
     const writeProgress = (force = false) => {
       const now = Date.now();
-      if (!force && now - lastProgressWriteAt < 250) return;
+      const percent = rules.migrationProgress(+force, now - lastProgressWriteAt, now - lastConsoleProgressAt,
+        progress.totalFiles, progress.processedFiles, progress.totalBytes, progress.processedBytes);
+      if (percent === -2) return;
       lastProgressWriteAt = now;
       service.writeState({
         schemaVersion: 1,
@@ -325,104 +215,157 @@ export async function runMigrationRequest(
           error: '',
         },
       });
-      if (force || now - lastConsoleProgressAt >= 2000) {
+      if (percent >= 0) {
         lastConsoleProgressAt = now;
-        const ratio = progress.totalBytes > 0
-          ? progress.processedBytes / progress.totalBytes
-          : progress.totalFiles > 0
-            ? progress.processedFiles / progress.totalFiles
-            : 0;
-        const percent = Math.max(0, Math.min(100, Math.round(ratio * 100)));
         writeMigrationConsole(
           `${percent}% · ${progress.processedFiles}/${progress.totalFiles} files · ${progress.currentItem || 'Preparing'}`,
         );
       }
     };
-    writeProgress(true);
-    appendMigrationLog(
-      request,
-      `Move inventory ready: ${progress.totalFiles} files, ${progress.totalBytes} bytes.`,
-    );
 
-    journal.move((current) => { Object.assign(progress, current); writeProgress(); });
-    movedUser = journal.hasTree('User');
-    movedTools = journal.hasTree('Tools');
-    writeProgress(true);
-    appendMigrationLog(request, 'User and Tools transfers committed; recovery receipts retained.');
-    writeMigrationConsole('User and Tools transfers complete.');
-
-    const rewrittenJsonFiles = rewritePortableJsonFiles(request.destinationRoot, request.sourceRoot);
-    const rewrittenDatabases = await rewritePortableDatabasePaths(request.destinationRoot, request.sourceRoot);
-    updateMigratedLanguage(request.destinationRoot, request.language);
-    const nodeSync = syncLatestUmbraNodes(request);
-    const completedAt = new Date().toISOString();
-
-    service.writeState({
-      schemaVersion: 1,
-      phase: 'complete',
-      language: normalizeUmbraAppLanguage(request.language),
-      completedAt,
-      migration: {
-        mode: 'move',
-        sourceRoot: request.sourceRoot,
-        startedAt: request.createdAt,
-        completedAt,
-        movedUser,
-        movedTools,
-        umbraNodesSynced: nodeSync.synced,
-        ...progress,
-        currentItem: '',
-        error: nodeSync.warning,
-        recoveryRoot: journal.root,
-        conflictFiles: journal.conflictCount(),
-      },
-    });
-    journal.complete();
-    try { journal.writeRecoveryReport(); }
-    catch (error) { console.warn('[UmbraMigration] Migration completed; the readable report could not be refreshed. SQLite receipts are retained.', error); }
-    appendMigrationLog(request, `Recovery receipts and ${journal.conflictCount()} retained conflict(s): ${journal.root}`);
-    appendMigrationLog(
-      request,
-      `Migration complete. JSON files updated: ${rewrittenJsonFiles}; databases updated: ${rewrittenDatabases}.`,
-    );
-    writeMigrationConsole('Migration complete. Returning control to Umbra.');
+    // All side effects stay here. Blood chooses each step only after the
+    // previous one succeeds, including the journal commit before publication.
+    let step = MigrationStep.Done;
+    for (;;) {
+      step = nextMigrationStep(step, shouldWaitForServer, progress);
+      if (step === MigrationStep.Done) break;
+      if (step === MigrationStep.Wait) {
+        appendMigrationLog(request, `Waiting for Umbra server process ${request.serverPid} to exit.`);
+        await waitForServerExit(request.serverPid);
+        continue;
+      }
+      if (step === MigrationStep.Inspect) {
+        service.inspectMigrationSource(request.sourceRoot);
+        appendMigrationLog(request, `Migrating from ${request.sourceRoot}.`);
+        writeMigrationConsole(`Moving data from ${request.sourceRoot}`);
+        continue;
+      }
+      if (step === MigrationStep.Plan) {
+        journal = await MigrationTransferJournal.open(request.sourceRoot, request.destinationRoot);
+        await journal.plan();
+        Object.assign(progress, await journal.progress());
+        writeProgress(true);
+        appendMigrationLog(
+          request,
+          `Move inventory ready: ${progress.totalFiles} files, ${progress.totalBytes} bytes.`,
+        );
+        continue;
+      }
+      if (!journal) throw new Error('Migration inventory is unavailable.');
+      switch (step) {
+        case MigrationStep.Transfer: {
+          await journal.move((current) => { Object.assign(progress, current); writeProgress(); });
+          const summary = await journal.summary();
+          movedUser = !!summary.user;
+          movedTools = !!summary.tools;
+          conflicts = summary.conflicts;
+          // Very large byte totals may have lost precision during JS addition.
+          if (!Number.isSafeInteger(progress.totalBytes)) Object.assign(progress, await journal.progress());
+          writeProgress(true);
+          appendMigrationLog(request, 'User and Tools transfers committed; recovery receipts retained.');
+          writeMigrationConsole('User and Tools transfers complete.');
+          break;
+        }
+        case MigrationStep.Imports: await prepareTransferredImports(journal); break;
+        case MigrationStep.Preferences:
+          await updateMigratedLanguage(request.destinationRoot, request.language, request.sourceRoot);
+          break;
+        case MigrationStep.Documents:
+          rewrittenJsonFiles = await rewritePortableJsonFiles(request.destinationRoot, request.sourceRoot);
+          break;
+        case MigrationStep.Database:
+          rewrittenDatabases = await rewritePortableDatabasePaths(request.destinationRoot, request.sourceRoot);
+          break;
+        case MigrationStep.Nodes: nodeSync = syncLatestUmbraNodes(request); break;
+        case MigrationStep.Commit: await journal.complete(); break;
+        case MigrationStep.Publish: {
+          const completedAt = new Date().toISOString();
+          service.writeState({
+            schemaVersion: 1,
+            phase: 'complete',
+            language: normalizeUmbraAppLanguage(request.language),
+            completedAt,
+            migration: {
+              mode: 'move',
+              sourceRoot: request.sourceRoot,
+              startedAt: request.createdAt,
+              completedAt,
+              movedUser,
+              movedTools,
+              umbraNodesSynced: nodeSync.synced,
+              ...progress,
+              currentItem: '',
+              error: nodeSync.warning,
+              recoveryRoot: journal.root,
+              conflictFiles: conflicts,
+            },
+          });
+          break;
+        }
+        default: throw new Error('Unsupported migration step.');
+      }
+    }
+    // A failed report or log cannot undo an already published migration.
+    if (journal) {
+      try { await journal.writeRecoveryReport(); }
+      catch (error) { console.warn('[UmbraMigration] Migration completed; the readable report could not be refreshed. SQLite receipts are retained.', error); }
+      try {
+        appendMigrationLog(request, `Recovery receipts and ${conflicts} retained conflict(s): ${journal.root}`);
+        appendMigrationLog(
+          request,
+          `Migration complete. JSON files updated: ${rewrittenJsonFiles}; databases updated: ${rewrittenDatabases}.`,
+        );
+        writeMigrationConsole('Migration complete. Returning control to Umbra.');
+      } catch (error) { console.warn('[UmbraMigration] Migration completed. Log output was unavailable.', error); }
+    }
   } catch (error) {
-    try { journal?.writeRecoveryReport(); } catch { /* Preserve the original migration failure; SQLite receipts remain authoritative. */ }
+    try { await journal?.writeRecoveryReport(); } catch { /* Preserve the original migration failure; SQLite receipts remain authoritative. */ }
     const detail = error instanceof Error ? error.message : String(error);
     const message = journal ? `${detail} Recovery receipts: ${journal.root}` : detail;
-    const previous = service.readState().migration;
-    let durableProgress = {};
-    try { durableProgress = journal?.progress() || {}; } catch { /* Keep the last published UI progress if the journal itself is unavailable. */ }
-    service.writeState({
-      schemaVersion: 1,
-      phase: 'failed',
-      language: normalizeUmbraAppLanguage(request.language),
-      completedAt: null,
-      migration: {
-        mode: 'move',
-        sourceRoot: request.sourceRoot,
-        startedAt: request.createdAt,
+    try {
+      const previous = service.readState().migration;
+      let durableProgress = {};
+      let conflictFiles = previous?.conflictFiles || 0;
+      try {
+        if (journal) {
+          durableProgress = await journal.progress();
+          conflictFiles = (await journal.summary()).conflicts;
+        }
+      } catch { /* Keep the last published UI progress if the journal itself is unavailable. */ }
+      service.writeState({
+        schemaVersion: 1,
+        phase: 'failed',
+        language: normalizeUmbraAppLanguage(request.language),
         completedAt: null,
-        movedUser: previous?.movedUser === true,
-        movedTools: previous?.movedTools === true,
-        umbraNodesSynced: false,
-        totalFiles: previous?.totalFiles || 0,
-        processedFiles: previous?.processedFiles || 0,
-        totalBytes: previous?.totalBytes || 0,
-        processedBytes: previous?.processedBytes || 0,
-        currentItem: previous?.currentItem || '',
-        ...durableProgress,
-        error: message,
-        recoveryRoot: journal?.root || previous?.recoveryRoot,
-        conflictFiles: journal?.conflictCount() || previous?.conflictFiles || 0,
-      },
-    });
-    appendMigrationLog(request, `Migration failed: ${message}`);
-    writeMigrationConsole(`Migration failed: ${message}`);
+        migration: {
+          mode: 'move',
+          sourceRoot: request.sourceRoot,
+          startedAt: request.createdAt,
+          completedAt: null,
+          movedUser: previous?.movedUser === true,
+          movedTools: previous?.movedTools === true,
+          umbraNodesSynced: false,
+          totalFiles: previous?.totalFiles || 0,
+          processedFiles: previous?.processedFiles || 0,
+          totalBytes: previous?.totalBytes || 0,
+          processedBytes: previous?.processedBytes || 0,
+          currentItem: previous?.currentItem || '',
+          ...durableProgress,
+          error: message,
+          recoveryRoot: journal?.root || previous?.recoveryRoot,
+          conflictFiles,
+        },
+      });
+      appendMigrationLog(request, `Migration failed: ${message}`);
+      writeMigrationConsole(`Migration failed: ${message}`);
+    } catch (reportError) {
+      console.warn('[UmbraMigration] Could not publish the migration failure.', reportError);
+    }
     throw error;
   } finally {
-    journal?.close();
-    if (shouldRelaunch && request.restartOwner !== 'launcher') relaunchUmbra(request);
+    await journal?.close();
+    try { relaunchUmbra(request, shouldRelaunch); }
+    catch (error) { console.warn('[UmbraMigration] Could not relaunch Studio. Open it manually.', error); }
   }
 }
 
@@ -434,18 +377,29 @@ function readRequestPath(argv: string[]): string {
 }
 
 async function main() {
-  const requestPath = resolve(readRequestPath(Bun.argv.slice(2)));
-  if (!requestPath || !existsSync(requestPath) || basename(requestPath).includes('\0')) {
+  const supplied = readRequestPath(Bun.argv.slice(2));
+  if (!supplied || supplied.includes('\0') || !existsSync(supplied) || !lstatSync(supplied).isFile()) {
     throw new Error('A valid migration request is required.');
   }
+  const requestPath = resolve(supplied);
   const parsed = JSON.parse(readFileSync(requestPath, 'utf8')) as UmbraMigrationRequest;
+  // The detached worker may start in a different working directory. Neither
+  // setup scripts nor the source launcher may come from the import tree.
+  const trusted = resolveMigrationPath(resolve(import.meta.dir, '..'));
+  const runtime = process.env.UMBRA_ROOT;
+  const validPath = (value: unknown): value is string => typeof value === 'string' && !!value && !value.includes('\0');
+  const shape = parsed?.schemaVersion === 1 && validPath(parsed.requestPath) && validPath(parsed.sourceRoot)
+    && validPath(parsed.destinationRoot) && validPath(parsed.destinationSourceRoot)
+    && Number.isSafeInteger(parsed.serverPid) && parsed.serverPid >= 1;
+  const matching = shape && resolve(parsed.requestPath) === requestPath;
+  const trustedSource = matching && relative(trusted, resolveMigrationPath(parsed.destinationSourceRoot)) === '';
+  admitMigrationRequest(shape, matching, trustedSource,
+    trustedSource && (!runtime || relative(resolveMigrationPath(runtime), resolveMigrationPath(parsed.destinationRoot)) === ''));
   const request: UmbraMigrationRequest = {
     ...parsed,
+    destinationSourceRoot: trusted,
     restartOwner: parsed.restartOwner === 'launcher' ? 'launcher' : 'worker',
   };
-  if (request.schemaVersion !== 1 || resolve(request.requestPath) !== requestPath) {
-    throw new Error('The migration request is invalid or unsupported.');
-  }
   await runMigrationRequest(request);
 }
 

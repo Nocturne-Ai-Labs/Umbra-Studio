@@ -1,0 +1,136 @@
+namespace rules
+
+// Input is UTF-16 from the host. Every path decision uses the exact original
+// code units, including non-ASCII file names. Only ASCII A-Z are folded.
+priv fn update_fold(code: u16) -> u16 {
+    if code >= 65 && code <= 90 { return code + 32 }
+    code
+}
+
+priv fn update_slash(code: u16) -> bool { code == 47 || code == 92 }
+
+priv fn update_matches(value: [u16], at: u64, name: str) -> bool {
+    if at + name.len() > value.len() { return false }
+    for i in 0..name.len() {
+        if update_fold(value[at + i]).to_u32() != name.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+priv fn update_reserved(value: [u16], at: u64, end: u64) -> bool {
+    if end - at < 3 { return false }
+    if end == at + 3 || value[at + 3] == 46 {
+        return update_matches(value, at, "con") || update_matches(value, at, "prn")
+            || update_matches(value, at, "aux") || update_matches(value, at, "nul")
+    }
+    if end > at + 4 && value[at + 4] != 46 { return false }
+    value[at + 3] >= 49 && value[at + 3] <= 57 &&
+        (update_matches(value, at, "com") || update_matches(value, at, "lpt"))
+}
+
+// 0 unsafe, 1 size/count, 2 non-regular, otherwise 3 + the length of
+// the single leading ./ prefix. The host still confines the resolved path.
+@export("updateEntry")
+pub fn update_entry(value: [u16], windows: u32, count: f64, total: f64, kind: u32) -> u32 {
+    if count > 100000.0 || !std.f64.is_finite(total) || total != std.f64.floor(total)
+        || total < -MAX_SAFE || total > 17179869184.0 { return 1 }
+    if kind != 0 && kind != 32768 && kind != 16384 { return 2 }
+    let start: u64 = 0
+    if value.len() > 1 && value[0] == 46 && update_slash(value[1]) {
+        start = 2
+        while start < value.len() && update_slash(value[start]) { start += 1 }
+    }
+    if start == value.len() || update_slash(value[start]) { return 0 }
+    let first = update_fold(value[start])
+    if start + 1 < value.len() && first >= 97 && first <= 122 && value[start + 1] == 58 { return 0 }
+    let segment = start
+    for i in start..(value.len() + 1) {
+        if i == value.len() || update_slash(value[i]) {
+            if i == segment + 2 && value[segment] == 46 && value[segment + 1] == 46 { return 0 }
+            if windows != 0 && i > segment {
+                if value[i - 1] == 46 || value[i - 1] == 32 || update_reserved(value, segment, i) { return 0 }
+            }
+            segment = i + 1
+        } else {
+            let c = value[i]
+            if c < 32 || (windows != 0 && (c == 60 || c == 62 || c == 58 || c == 34 || c == 124 || c == 63 || c == 42)) {
+                return 0
+            }
+        }
+    }
+    start.to_u32() + 3
+}
+
+// Ordered host allowlist: 13 app components, exe, bat, Linux desktop,
+// Windows setup, Linux setup. Unknown Windows launchers refuse replacement.
+@export("updateInventory")
+pub fn update_inventory(flavor: u32) -> u32 {
+    let common: u32 = 8191
+    let setup: u32 = 65536
+    if flavor == 1 { return common + 8192 + setup }
+    if flavor == 2 { return common + 16384 + setup }
+    if flavor == 3 { return common + 32768 + 131072 }
+    0
+}
+
+// Release archives require literal equality, including build metadata.
+// Ignore one optional v on each side. Report the payload prefix length
+// for the host's original mismatch diagnostic (bit 1).
+@export("updateVersion")
+pub fn update_version(value: [u16], boundary: u32) -> u32 {
+    let end = boundary.to_u64()
+    if end > value.len() { return 0 }
+    let payload: u64 = if end > 0 && update_fold(value[0]) == 118 { 1 } else { 0 }
+    let target = if end < value.len() && update_fold(value[end]) == 118 { end + 1 } else { end }
+    let prefix = payload.to_u32() * 2
+    if end - payload != value.len() - target { return prefix }
+    for i in 0..(end - payload) {
+        if value[payload + i] != value[target + i] { return prefix }
+    }
+    prefix + 1
+}
+
+// Match whole names after ECMAScript trimming and case folding. Normalized
+// names are used only for comparison, never for filesystem operations.
+@export("updateProtected")
+pub fn update_protected(value: [u16]) -> u32 {
+    if value.len() == 4 && update_matches(value, 0, "user") { return 1 }
+    if value.len() == 5 && update_matches(value, 0, "tools") { return 1 }
+    0
+}
+
+// 0 skip, 1 transfer, 2 redirected, 3 existing destination. A failed swap
+// may have moved only a prefix of the interpreters out of the backup.
+@export("updatePreserve")
+pub fn update_preserve(source: u32, redirected: u32, destination: u32, restoring: u32) -> u32 {
+    if source == 0 { return 0 }
+    if redirected != 0 { return 2 }
+    if destination == 0 { return 1 }
+    if restoring != 0 { return 0 }
+    3
+}
+
+// With no application backup, recover legacy preserved entries only if
+// the application still exists. Never replace a live User or Tools folder.
+@export("updateRecovery")
+pub fn update_recovery(legacy: u32, source: u32, destination: u32) -> u32 {
+    if legacy != 0 {
+        if source == 0 { return 0 }
+        if destination != 0 { return 3 }
+        return 1
+    }
+    if source != 0 { return 1 }
+    if destination != 0 { return 0 }
+    2
+}
+
+// 0 no managed checkout, 1 missing prerequisites, 2 run the fixed recipe,
+// 3 independently confirmed by exit status and marker, 4 warn and continue.
+@export("updateNodeResult")
+pub fn update_node_result(installed: u32, available: u32, finished: u32, success: u32, confirmed: u32) -> u32 {
+    if installed == 0 { return 0 }
+    if available == 0 { return 1 }
+    if finished == 0 { return 2 }
+    if success != 0 && confirmed != 0 { return 3 }
+    4
+}

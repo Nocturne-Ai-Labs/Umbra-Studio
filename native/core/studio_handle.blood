@@ -1,0 +1,56 @@
+namespace umbra
+
+// Keep a connection across requests, never a transaction or read cursor.
+// Verify the file identity as well as the path before reusing it. A restore,
+// schema migration or another Studio root must not inherit the old handle.
+priv struct StudioConnection {
+    handle: u64 = 0
+    identity: str = ""
+    schema: str = ""
+}
+
+priv fn studio_close(mut connection: StudioConnection) needs { Sql } {
+    if connection.handle != 0 { Sql.close(connection.handle) }
+    connection.handle = 0
+}
+
+// One handle per serial Blood pipe. Read and write pipes are separate.
+// Reopen on replacement, migration or a switch to another portable root.
+// The editor and model stores validate their own schema marker on each
+// request, including the first operation after an externally changed DB.
+priv fn studio_handle(mut connection: StudioConnection, directory: str, marker: str = "") -> u64
+    needs { Sql, std.sys.Fs } fails { DbError } {
+    let path = std.path.join(directory, "GalleryDb.db")
+    let file = std.sys.Fs.lstat(path) ?? { fail DbError { code: 14 } }
+    if file.kind != .File { fail DbError { code: 14 } }
+    let key = "${file.dev}/${file.inode}/${file.inode_hi}/$path"
+    if connection.handle != 0 && (connection.identity != key
+        || scalar(connection.handle, "PRAGMA main.schema_version")? != connection.schema
+        || scalar(connection.handle, "PRAGMA journal_mode")? != "wal") {
+        studio_close(mut connection)
+    }
+    if connection.handle == 0 {
+        let db = Sql.existing(path)
+        if db == 0 { fail DbError { code: 14 } }
+        connection.handle = db
+        execute(db, "PRAGMA busy_timeout=100")?
+        execute(db, "PRAGMA synchronous=FULL")?
+        execute(db, "PRAGMA foreign_keys=ON")?
+        execute(db, "PRAGMA temp_store=MEMORY")?
+        if !marker.is_empty() && (!installed(db, marker)? || scalar(db, "PRAGMA journal_mode")? != "wal") { fail DbError { code: 11 } }
+        connection.identity = move key
+        connection.schema = scalar(db, "PRAGMA main.schema_version")?
+    }
+    connection.handle
+}
+
+priv fn serve_studio_session(action: str) -> u8 needs { Sql, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let connection = StudioConnection {}
+    defer studio_close(mut connection)
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        if action == "editor" { write_session_reply(editor_request(mut connection, line))? }
+        else if action == "model-store" { write_session_reply(model_store_request(mut connection, line))? }
+        else { write_session_reply(gallery_request(mut connection, line))? }
+    }
+}

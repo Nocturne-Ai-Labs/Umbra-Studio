@@ -1,0 +1,239 @@
+namespace rules
+
+// The host interns opaque profile names. Row indices are zero-based, so
+// an unknown edge can refer to its original name without copying strings.
+// Header: count, request length. Six columns per profile: order, stack,
+// selected, noDownload, next edge, end edge. Requests precede the edges.
+@export("setupSelection")
+pub fn setup_selection(mut words: [u32]) -> u32 {
+    if words.len() < 2 { return 0 }
+    let n = words[0].to_u64()
+    let requested = words[1].to_u64()
+    if requested == 0 || requested > n { return 2 }
+    let start = 2 + 6 * n
+    let first = start + requested
+    if first > words.len() { return 0 }
+    for i in 0..n {
+        let row = 2 + i * 6
+        words[row + 2] = 0
+        let begin = words[row + 4].to_u64()
+        let end = words[row + 5].to_u64()
+        if begin < first || begin > end || end > words.len() { return 0 }
+    }
+    let count: u64 = 0
+    for i in start..first {
+        let id = words[i].to_u64()
+        if id >= n { return 3 }
+        if words[4 + id * 6] == 0 {
+            words[4 + id * 6] = 1
+            words[2 + count * 6] = id.to_u32()
+            count += 1
+        }
+    }
+    // Reserve every explicit request before walking its children. An
+    // explicit dependency is expanded at its own position, even in a cycle.
+    let roots = count
+    for root in 0..roots {
+        let depth: u64 = 1
+        words[3] = words[2 + root * 6]
+        while depth > 0 {
+            let id = words[3 + (depth - 1) * 6].to_u64()
+            let row = 2 + id * 6
+            let cursor = words[row + 4]
+            if cursor >= words[row + 5] {
+                depth -= 1
+                continue
+            }
+            words[row + 4] += 1
+            let child = words[cursor.to_u64()].to_u64()
+            if child >= n {
+                words[0] = child.to_u32()
+                return 4
+            }
+            if words[4 + child * 6] != 0 { continue }
+            words[4 + child * 6] = 1
+            words[2 + count * 6] = child.to_u32()
+            words[3 + depth * 6] = child.to_u32()
+            count += 1
+            depth += 1
+        }
+    }
+    let kept: u64 = 0
+    for i in 0..count {
+        let id = words[2 + i * 6]
+        if words[5 + id.to_u64() * 6] == 0 {
+            words[2 + kept * 6] = id
+            kept += 1
+        }
+    }
+    words[0] = kept.to_u32()
+    1
+}
+
+// Catalog, shared support, evidence and installability are different
+// views. A manual Flux 3 checkpoint counts as evidence but never a download.
+@export("setupModel")
+pub fn setup_model(view: u32, policy: u32, reference: u32, selected: u32,
+                   flux: u32, files: u32) -> u32 {
+    if view == 0 {
+        if policy == 1 { return 1 }
+        return if policy == 2 && reference != 0 { 2 } else { 0 }
+    }
+    if view == 1 { return if policy == 1 { 1 } else { 0 } }
+    if view == 2 { return if policy == 1 && selected != 0 { 1 } else { 0 } }
+    if view == 3 {
+        if selected == 0 || (policy != 1 && flux == 0) { return 0 }
+        return if policy == 2 { 2 } else { 1 }
+    }
+    if view == 4 && policy == 1 && selected != 0 && files != 0 { return 1 }
+    0
+}
+
+// Input facts are collected by the host without forwarding paths, receipts,
+// private tokens or model files. A false receipt never repairs a size mismatch.
+@export("setupEvidence")
+pub fn setup_evidence(kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32,
+                      f: u32, g: u32, h: u32, i: u32) -> u32 {
+    if kind == 1 { return if a != 0 && (b != 0 || c != 0) { 1 } else { 0 } }
+    if kind == 2 {
+        // Installed core, no pending upgrade, healthy interpreter, no
+        // newer Python, verified files, Python, ancestry and minimums.
+        if a == 0 || b != 0 || c == 0 || d != 0 { return 0 }
+        return if e != 0 && f != 0 && g != 0 && h != 0 && i != 0 { 1 } else { 0 }
+    }
+    if kind == 3 {
+        // AI Toolkit includes its UI assets and one unambiguous environment.
+        if a == 0 || b == 0 || c == 0 || d != 0 { return 0 }
+        return if e != 0 && f == 0 && g == 0 { 1 } else { 0 }
+    }
+    if kind == 4 {
+        if a == 1 { return 1 }
+        return if a == 2 && (b != 0 || c != 0) && (b == 0 || d != 0) && (c == 0 || e != 0) { 1 } else { 0 }
+    }
+    if kind == 5 { return if a != 0 && b != 0 && c != 0 { 1 } else { 0 } }
+    if kind == 6 { return if a == 1 && b != 0 && c != 0 && d != 0 { 1 } else { 0 } }
+    if kind == 7 { return if a != 0 { 1 } else if b == 1 { 2 } else { 0 } }
+    if kind == 8 { return if a != 0 && b != 0 && c != 0 && d != 0 { 1 } else { 0 } }
+    0
+}
+
+// Bits 0..6 correspond to displayed steps, then the missing checkpoint
+// and missing media diagnostics. A stale fingerprint holds only step 6.
+@export("setupStage")
+pub fn setup_stage(language: u32, core: u32, training: u32, nodes: u32, support: u32,
+                   generation: u32, media: u32, integrity: u32, fingerprint: u32,
+                   profiles: u32, checkpoint: u32) -> u32 {
+    let mask: u32 = 0
+    if language != 0 { mask += 1 }
+    if core != 0 { mask += 2 }
+    if training != 0 { mask += 4 }
+    if nodes != 0 { mask += 8 }
+    if support != 0 { mask += 16 }
+    if generation != 0 { mask += 32 }
+    if mask == 63 && media != 0 && integrity != 0 && fingerprint != 0 { mask += 64 }
+    if profiles != 0 && checkpoint == 0 { mask += 128 }
+    if media == 0 { mask += 256 }
+    mask
+}
+
+// Validation is split at the manifest read and checkpoint await so no
+// update may merge stale state or save while another installer owns Setup.
+@export("setupState")
+pub fn setup_state(field: u32, valid: u32, count: u32, allowed: u32) -> u32 {
+    if field == 0 {
+        if valid == 0 { return 1 }
+        if allowed == 0 { return 2 }
+    } else if field == 1 || field == 2 {
+        if valid == 0 { return 3 }
+        if field == 1 && (count > 1 || allowed == 0) { return 4 }
+        if count > 0 { return 5 }
+    } else if field == 3 {
+        if valid == 0 || count > 6 { return 6 }
+    } else if field == 4 {
+        if valid == 0 || count == 0 { return 7 }
+    } else if field == 5 {
+        if count != 0 { return 8 }
+        if valid == 0 || allowed == 0 { return 9 }
+    } else if field == 6 {
+        if valid == 0 || allowed == 0 { return 10 }
+    } else { return 11 }
+    0
+}
+
+// Kinds 1..6 are Data Forge, PixAI, legacy Umbra UI, requirements,
+// support and Python Helpers. The host supplies only token validity.
+@export("setupAdmission")
+pub fn setup_admission(kind: u32, automatic: u32, token: u32, check: u32) -> u32 {
+    if kind < 1 || kind > 6 { return 1 }
+    if (kind == 4 || kind == 5) && automatic == 0 { return 2 }
+    if token == 0 { return 3 }
+    if kind == 1 || kind == 2 || kind == 6 {
+        return if check == 0 { 5 } else { 4 }
+    }
+    6
+}
+
+// Plan the next installer command (0 done, 1 helpers, 2 WD, 3 captions,
+// 4 PixAI packages, 5 PixAI weights, 6 requirements, 7 support). Operation
+// 1 settles a job, 2 chooses the cancellation channel, 3 checks ownership.
+@export("setupTransition")
+pub fn setup_transition(op: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if op == 0 {
+        if a == 1 { return if b == 0 { 2 } else if b == 2 { 3 } else { 0 } }
+        if a == 2 {
+            if b == 0 && c == 0 { return 1 }
+            if b == 0 || b == 1 { return 4 }
+            if b == 4 { return 5 }
+            return 0
+        }
+        if b != 0 { return 0 }
+        if a == 6 { return 1 }
+        if d == 0 { return 0 }
+        if a == 4 { return 6 }
+        if a == 3 || a == 5 { return 7 }
+        return 0
+    }
+    if op == 1 { return if a != 0 { 1 } else if b != 0 { 3 } else { 2 } }
+    if op == 2 {
+        if a == 0 || b == 0 { return 0 }
+        return if c != 0 { 1 } else if d != 0 { 2 } else { 3 }
+    }
+    if op == 3 { return if a != 0 || b != 0 || c != 0 || d != 0 { 1 } else { 0 } }
+    // Dependency installs can target only FFmpeg, ComfyUI, or a node
+    // declared in this build. Package steps belong to approved repairs.
+    if op == 4 {
+        if a == 1 && b != 0 { return 1 }
+        if a == 2 && c != 0 { return 2 }
+        if a == 3 && d != 0 { return 3 }
+        return 0
+    }
+    // Maintenance actions 1..5 are install, core, version, nodes and
+    // custom nodes. Only a verified ComfyUI node install refreshes proof.
+    if op == 5 {
+        if a == 0 && (b < 1 || b > 3) { return 0 }
+        return if c != 0 && (b == 1 || b == 4 || b == 5) { 2 } else { 1 }
+    }
+    // Post-install verification for direct actions and approved repairs.
+    // A disappeared target is a failure even if no node reported an error.
+    if op == 6 {
+        if a == 3 && (b == 0 || c != 0) { return 1 }
+        if a == 2 && d == 0 { return 2 }
+        if a == 4 && d == 0 { return 3 }
+    }
+    0
+}
+
+test "Setup holds incomplete readiness and selects verified installation paths" {
+    assert setup_evidence(4, 2, 1, 1, 1, 0, 0, 0, 0, 0) == 0
+    assert setup_evidence(1, 0, 1, 1, 0, 0, 0, 0, 0, 0) == 0
+    assert setup_stage(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1) == 127
+    assert setup_stage(1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1) == 63
+    assert setup_transition(0, 2, 0, 0, 0) == 1
+    assert setup_transition(0, 2, 1, 0, 0) == 4
+    assert setup_transition(0, 2, 4, 0, 0) == 5
+    assert setup_transition(0, 2, 5, 0, 0) == 0
+    assert setup_transition(4, 3, 0, 0, 0) == 0
+    assert setup_transition(5, 0, 4, 1, 0) == 0
+    assert setup_transition(5, 1, 4, 1, 0) == 2
+    assert setup_transition(6, 3, 0, 0, 1) == 1
+}

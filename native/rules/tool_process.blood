@@ -1,0 +1,209 @@
+namespace rules
+
+// Lifecycle admission is synchronous. Starting during Stop is busy, another
+// Stop joins its flight, and a first Stop invalidates discovery before waiting.
+// Automatic startup is consumed once, even with a disabled preference.
+@export("toolAdmission")
+pub fn tool_admission(op: u32, starting: u32, stopping: u32, attempted: u32,
+    enabled: u32, host: u32, changed: u32) -> u32 {
+    if op == 0 {
+        if stopping != 0 { return 1 }
+        return if starting != 0 { 2 } else { 3 }
+    }
+    if op == 1 { return if stopping != 0 { 4 } else { 5 } }
+    if op == 2 { return if attempted == 0 && enabled == 1 { 3 } else { 0 } }
+    if op == 3 {
+        if enabled > 1 { return 6 }
+        if host == 0 && changed != 0 { return 7 }
+    }
+    0
+}
+
+// Launch phases: inspect existing owner, resolve target, verify local files,
+// inspect occupied AI Toolkit port, settle connectivity, guard spawn.
+// Launch outcomes 1..10 correspond to LaunchAction in ToolProcess.ts.
+@export("toolLaunch")
+pub fn tool_launch(phase: u32, official: u32, alive: u32, handle: u32, local: u32,
+    installed: u32, path: u32, entry: u32, open: u32, healthy: u32,
+    current: u32, shutdown: u32) -> u32 {
+    if phase == 0 {
+        if official != 0 { return 1 }
+        if alive != 0 { return 2 }
+        return if handle != 0 { 3 } else { 4 }
+    }
+    if phase == 1 { return if local != 0 { 4 } else { 5 } }
+    if phase == 2 {
+        return if installed != 0 && path != 0 && entry != 0 { 4 } else { 6 }
+    }
+    if phase == 3 { return if open != 0 { 5 } else { 4 } }
+    if phase == 4 {
+        if healthy != 0 { return 7 }
+        return if local != 0 { 8 } else { 9 }
+    }
+    if phase == 5 && current != 0 && shutdown == 0 { return 4 }
+    10
+}
+
+// Every dynamic launch input must still match the selected installation.
+// Only a compatible ComfyUI listener may be adopted. An open socket with
+// no PID evidence still blocks a duplicate launch on hosts without lsof.
+@export("toolDiscovery")
+pub fn tool_discovery(toolkit: u32, pending: u32, target: u32, port: u32,
+    address: u32, path: u32, interpreter: u32, script: u32, ready: u32,
+    vram: u32, attention: u32, owner: u32, unresolved: u32) -> u32 {
+    if pending != 0 || target == 0 || port == 0 || address == 0 || path == 0 || interpreter == 0 { return 1 }
+    if toolkit != 0 { return 4 }
+    if script == 0 || ready == 0 || vram == 0 || attention == 0 { return 1 }
+    if owner == 3 { return 2 }
+    if owner == 4 || unresolved != 0 { return 3 }
+    4
+}
+
+// Active is sampled both before and after the asynchronous HTTP probe.
+// A healthy response wins over an old log error, never over replacement.
+@export("toolReadiness")
+pub fn tool_readiness(active: u32, same: u32, alive: u32, stopping: u32,
+    healthy: u32, failed: u32, elapsed: f64) -> u32 {
+    if active == 0 || same == 0 || alive == 0 || stopping != 0 { return 1 }
+    if healthy != 0 { return 2 }
+    if failed != 0 { return 3 }
+    if elapsed >= 0.0 { return 4 }
+    0
+}
+
+// 0 status cache, 1 completion, 2..4 listener checks. Start and Stop must
+// bypass both settled and pending polls. Before authentication require the
+// same live handle, PID and launch port after each asynchronous inventory.
+@export("toolOwnership")
+pub fn tool_ownership(phase: u32, force: u32, same_port: u32, same_handle: u32,
+    same_pid: u32, alive: u32, age: f64, pending: u32, listeners: u32, family: u32) -> u32 {
+    if phase == 0 {
+        if force != 0 { return 0 }
+        if same_port != 0 && same_handle != 0 && same_pid != 0 && alive != 0 && age >= 0.0 && age < 30000.0 { return 1 }
+        return if pending != 0 { 2 } else { 0 }
+    }
+    if same_port == 0 || same_handle == 0 || same_pid == 0 || alive == 0 { return 0 }
+    if phase == 1 || phase == 2 { return 1 }
+    if listeners == 0 { return 0 }
+    if phase == 3 || (phase == 4 && family != 0) { return 1 }
+    0
+}
+
+// 0 Comfy target, 1 Comfy listener, 2 owner recheck, 3 Comfy result,
+// 4 Toolkit listener, 5 Toolkit result. Open sockets never authorize a
+// signal. The OS host must still prove child identity before every signal.
+@export("toolStop")
+pub fn tool_stop(phase: u32, local: u32, tracked: u32, owner: u32, open: u32,
+    healthy: u32, current: u32, same: u32, gone: u32, remaining: u32) -> u32 {
+    if phase == 0 { return if local == 0 && tracked == 0 { 1 } else { 2 } }
+    if phase == 1 {
+        if owner == 4 || (open != 0 && tracked == 0) { return 3 }
+        if owner == 3 && tracked == 0 { return 4 }
+        return 2
+    }
+    if phase == 3 { return if owner == 2 || remaining != 0 { 5 } else { 6 } }
+    if current == 0 || (same == 0 && gone == 0) { return 7 }
+    if phase == 2 { return 2 }
+    if phase == 4 {
+        if tracked != 0 { return 2 }
+        if healthy != 0 { return 4 }
+        return if open != 0 { 8 } else { 9 }
+    }
+    if phase == 5 { return if tracked != 0 { 5 } else { 6 } }
+    7
+}
+
+// Mode 0 managed Comfy, 1 configured Comfy, 2 AI Toolkit. Phase 0 chooses
+// the next observation, phase 1 decides whether a health probe is justified.
+// Final word: bit 0 running, bit 1 healthy, owner code * 4, and owner PID
+// source (32 tracked, 64 listener). Status never grants lifecycle authority.
+@export("toolStatus")
+pub fn tool_status(phase: u32, mode: u32, local: u32, running: u32,
+    reachable: u32, listening: u32, healthy: u32, owner: u32, alive: u32) -> u32 {
+    let managed = mode == 0
+    let open = reachable != 0 || listening != 0
+    if phase == 0 {
+        if managed { return if running == 0 && reachable == 0 { 1 } else { 2 } }
+        return if local == 0 || reachable != 0 { 3 } else { 0 }
+    }
+    if phase == 1 { return if open { 3 } else { 0 } }
+    let result: u32 = 0
+    if running != 0 || open || healthy != 0 { result += 1 }
+    if healthy != 0 { result += 2 }
+    if managed { return result + 4 * owner + (if alive != 0 { 32 } else { 64 }) }
+    if running != 0 { return result + 8 + 32 }
+    if healthy != 0 { return result + 12 }
+    if open { return result + 16 }
+    result
+}
+
+// Preserve the status API's legacy 999 marker for an observed service
+// without a local start timestamp. Configured Comfy ignores stale handles.
+@export("toolUptime")
+pub fn tool_uptime(mode: u32, running: u32, open: u32, healthy: u32, start: f64, now: f64) -> f64 {
+    if start != 0.0 && (mode != 1 || running != 0) { return std.f64.floor((now - start) / 1000.0) }
+    if (mode == 0 && open != 0) || (mode != 0 && healthy != 0) { 999.0 } else { 0.0 }
+}
+
+test "Tool lifecycle bypasses status cache and rejects stale launch or listener evidence" {
+    assert tool_admission(0, 1, 1, 0, 0, 0, 0) == 1
+    assert tool_admission(1, 1, 1, 0, 0, 0, 0) == 4
+    assert tool_launch(5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1) == 10
+    assert tool_discovery(0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 3, 0) == 1
+    assert tool_discovery(0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1) == 3
+    assert tool_readiness(1, 0, 1, 0, 1, 0, 0.0) == 1
+    assert tool_ownership(0, 1, 1, 1, 1, 1, 100.0, 1, 1, 1) == 0
+    assert tool_ownership(4, 0, 1, 0, 1, 1, 0.0, 0, 1, 1) == 0
+    assert tool_ownership(4, 0, 1, 1, 1, 1, 0.0, 0, 1, 0) == 0
+    assert tool_stop(1, 1, 0, 4, 1, 1, 1, 1, 0, 0) == 3
+    assert tool_status(0, 0, 1, 0, 0, 0, 0, 1, 0) == 1
+    assert tool_uptime(1, 0, 0, 1, 1234.0, 12345.0) == 999.0
+}
+
+// API readiness deadlines are optional. Positive and negative finite user
+// values share the same 5s to 30min range. Zero denotes no deadline internally.
+@export("toolWaitLimit")
+pub fn tool_wait_limit(value: f64) -> f64 {
+    if !std.f64.is_finite(value) { return 0.0 }
+    std.num.clamp(std.f64.floor(value), 5000.0, 1800000.0)
+}
+
+// 0 probe, positive delay in milliseconds, or a terminal reason.
+// A late reply cannot resurrect a disconnected request or a changed target.
+@export("toolWait")
+pub fn tool_wait(kind: u32, flags: u32, elapsed: f64, limit: f64) -> f64 {
+    if kind > 2 || (flags & 1) != 0 { return -2.0 }
+    if (flags & 2) != 0 || (limit > 0.0 && elapsed >= limit) { return -1.0 }
+    if kind != 0 && (flags & 4) != 0 { return -3.0 }
+    if kind == 1 && (flags & 8) != 0 { return -4.0 }
+    if (flags & 16) != 0 { return -5.0 }
+    if (flags & 32) == 0 { return 0.0 }
+    let delay = if kind == 0 { 1000.0 } else if kind == 1 { 300.0 } else { 500.0 }
+    if limit > 0.0 && elapsed + delay > limit { return limit - elapsed }
+    delay
+}
+
+// Toolkit status is accepted only as a bounded JSON response. The optional
+// credential retry requires fresh evidence for the configured local listener.
+@export("toolProbe")
+pub fn tool_probe(stage: u32, flags: u32, size: f64) -> u32 {
+    if (flags & 1) != 0 { return 0 }
+    if stage == 0 { return if (flags & 14) == 14 { 1 } else { 0 } }
+    if stage == 1 { return if (flags & 6) == 6 && !(size > 65536.0) { 1 } else { 0 } }
+    if stage == 2 { return if size >= 0.0 && size <= 65536.0 { 1 } else { 0 } }
+    if stage == 3 { return if (flags & 6) == 6 { 1 } else { 0 } }
+    0
+}
+
+test "backend polling respects cancellation deadlines and target ownership" {
+    assert tool_wait_limit(1.0) == 5000.0 && tool_wait_limit(9800.5) == 9800.0
+    assert tool_wait_limit(9000000.0) == 1800000.0
+    assert tool_wait(0, 1, 500000.0, 0.0) == -2.0
+    assert tool_wait(0, 32, 4950.0, 5000.0) == 50.0
+    assert tool_wait(1, 16, 5000.0, 5000.0) == -1.0
+    assert tool_wait(2, 20, 1.0, 0.0) == -3.0
+    assert tool_wait(1, 8, 1.0, 0.0) == -4.0
+    assert tool_wait(2, 16, 1.0, 0.0) == -5.0
+    assert tool_probe(0, 14, 0.0) == 1 && tool_probe(0, 15, 0.0) == 0
+    assert tool_probe(1, 6, 65536.0) == 1 && tool_probe(2, 0, 65537.0) == 0
+}

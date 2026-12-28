@@ -1,0 +1,10 @@
+bin/
+core/vendor/
+build/
+**/.blood/
+**/*.obj
+**/*.o
+**/*.pdb
+**/*.ilk
+**/*.lib
+**/*.exp

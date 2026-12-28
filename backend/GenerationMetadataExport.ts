@@ -1,70 +1,46 @@
 import { Readable } from 'node:stream';
 import type { ImageMetadata } from './MetadataParser';
 import { createJpegGenerationMetadata, JpegMetadataWireBudget } from './JpegMetadataText';
-import { decodePngMetadataText, MAX_METADATA_TEXT_BYTES } from './PngMetadataText';
-import { upsertPngTextMetadataBuffer } from './PngTextMetadata';
+import { generationRules } from './native/GenerationRules';
+import { MAX_METADATA_TEXT_BYTES } from './native/ImageMetadataRules';
+import { replacePngMetadata } from './PngTextMetadata';
+
+const structured = ['prompt', 'workflow', 'umbra_api_workflow', 'umbra_power_prompter', 'umbra_inpaint', 'umbra_metadata'] as const;
+const labels = ['Steps', 'Sampler', 'Schedule type', 'CFG scale', 'Seed', 'Model', 'Size'];
 
 export function generationMetadataChunks(metadata: ImageMetadata): Record<string, string> {
-  const chunks: Record<string, string> = {};
-  for (const key of ['prompt', 'workflow', 'umbra_api_workflow', 'umbra_power_prompter', 'umbra_inpaint', 'umbra_metadata'] as const) {
-    if (metadata[key] !== undefined) chunks[key] = JSON.stringify(metadata[key]);
-  }
+  const api = generationRules();
   const source = metadata.source_file || metadata.sourceFile;
-  if (source) chunks.source_file = source;
-  if (metadata.positive_prompt || metadata.negative_prompt || metadata.model || metadata.seed != null) {
-    const controls = [
-      `Steps: ${metadata.steps ?? ''}`,
-      metadata.sampler ? `Sampler: ${metadata.sampler}` : '',
-      metadata.scheduler ? `Schedule type: ${metadata.scheduler}` : '',
-      metadata.cfg != null ? `CFG scale: ${metadata.cfg}` : '',
-      metadata.seed != null ? `Seed: ${metadata.seed}` : '',
-      metadata.model ? `Model: ${metadata.model}` : '',
-      metadata.width && metadata.height ? `Size: ${metadata.width}x${metadata.height}` : '',
-    ].filter(Boolean).join(', ');
-    chunks.parameters = [metadata.positive_prompt || '', metadata.negative_prompt ? `Negative prompt: ${metadata.negative_prompt}` : '', controls].filter(Boolean).join('\n');
+  const fields = [source, metadata.positive_prompt, metadata.negative_prompt, metadata.model,
+    metadata.seed != null, metadata.sampler, metadata.scheduler, metadata.cfg != null, metadata.width, metadata.height];
+  let flags = 0;
+  for (const [i, key] of structured.entries()) if (metadata[key] !== undefined) flags |= 1 << i;
+  for (const [i, value] of fields.entries()) if (value) flags |= 64 << i;
+  const plan = api.metadataExport(flags);
+  const chunks: Record<string, string> = {};
+  let remaining = MAX_METADATA_TEXT_BYTES;
+  function append(key: string, value: string) {
+    const bytes = Buffer.byteLength(key) + 5 + Buffer.byteLength(value);
+    remaining = api.pngAllowance(bytes, bytes, remaining);
+    if (remaining < 0) throw new Error('Generation metadata exceeds the export limit');
+    chunks[key] = value;
   }
-  if (Object.entries(chunks).reduce((sum, [key, text]) => sum + Buffer.byteLength(key) + 5 + Buffer.byteLength(text), 0) > MAX_METADATA_TEXT_BYTES) {
-    throw new Error('Generation metadata exceeds the export limit');
+  for (const [i, key] of structured.entries()) if (plan & (1 << i)) append(key, JSON.stringify(metadata[key]));
+  if (plan & 64) append('source_file', source!);
+  if (plan & 128) {
+    const values = [metadata.steps ?? '', metadata.sampler, metadata.scheduler, metadata.cfg, metadata.seed,
+      metadata.model, (plan & 16384) ? `${metadata.width}x${metadata.height}` : ''];
+    const parts: string[] = [];
+    if (plan & 32768) parts.push(metadata.positive_prompt!);
+    if (plan & 65536) parts.push('Negative prompt: ' + metadata.negative_prompt);
+    parts.push(labels.flatMap((label, i) => plan & (256 << i) ? [label + ': ' + values[i]] : []).join(', '));
+    append('parameters', parts.join('\n'));
   }
   return chunks;
 }
 
 export function embedPngGenerationMetadata(buffer: Buffer, chunks: Record<string, string>): Buffer {
-  if (!Object.keys(chunks).length) return buffer;
-  if (!buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) throw new Error('Invalid PNG export signature');
-  const replacements = new Set(Object.keys(chunks));
-  let wireBytes = 0, decodedBytes = 0;
-  for (const [key, value] of Object.entries(chunks)) {
-    const bytes = Buffer.byteLength(value);
-    wireBytes += Buffer.byteLength(key) + 5 + bytes;
-    decodedBytes += bytes;
-  }
-  const checkBudget = () => {
-    if (wireBytes > MAX_METADATA_TEXT_BYTES || decodedBytes > MAX_METADATA_TEXT_BYTES) throw new Error('PNG metadata exceeds the export limit');
-  };
-  checkBudget();
-  let offset = 8, foundEnd = false;
-  // Count unrelated retained text before allocating rewritten image buffers.
-  // Metadata replaced by this export is removed, so does not consume its budget.
-  for (let index = 0; index < 100_000; index++) {
-    if (offset + 12 > buffer.length) throw new Error('PNG export metadata is truncated');
-    const length = buffer.readUInt32BE(offset), type = buffer.toString('ascii', offset + 4, offset + 8);
-    const end = offset + 12 + length;
-    if (end > buffer.length) throw new Error('PNG export metadata is truncated');
-    if (type === 'tEXt' || type === 'zTXt' || type === 'iTXt') {
-      const data = buffer.subarray(offset + 8, end - 4), separator = data.indexOf(0);
-      if (!replacements.has(separator < 0 ? '' : data.toString('latin1', 0, separator))) {
-        wireBytes += length;
-        checkBudget();
-        decodedBytes += decodePngMetadataText(type, data, MAX_METADATA_TEXT_BYTES - decodedBytes).bytes;
-      }
-    }
-    offset = end;
-    if (type === 'IEND') { foundEnd = true; break; }
-  }
-  if (!foundEnd) throw new Error('PNG export is missing IEND or exceeds the chunk limit');
-  for (const [key, value] of Object.entries(chunks)) buffer = upsertPngTextMetadataBuffer(buffer, key, value);
-  return buffer;
+  return replacePngMetadata(buffer, new Map(Object.entries(chunks)), true);
 }
 
 export function embedJpegGenerationMetadata(buffer: Buffer, chunks: Record<string, string>): Buffer {
@@ -87,19 +63,23 @@ export function jpegGenerationMetadataStream(image: Readable, metadata: Promise<
       const chunks = generationMetadataChunks(await metadata);
       const segments = Object.keys(chunks).length ? createJpegGenerationMetadata(chunks) : [];
       const budget = segments.length ? new JpegMetadataWireBudget() : null;
-      let pending: Buffer | null = null;
+      // An encoder may fragment the two-byte SOI marker. Never concatenate
+      // the following image block just to read its first byte.
+      const signature = Buffer.alloc(2);
+      let seen = 0;
       let started = !segments.length;
       for await (const value of image) {
         const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value);
         if (started) { budget?.consume(bytes); yield bytes; continue; }
-        pending = pending ? Buffer.concat([pending, bytes]) : bytes;
-        if (pending.length < 2) continue;
-        if (pending[0] !== 0xff || pending[1] !== 0xd8) throw new Error('Invalid JPEG export signature');
-        const signature = pending.subarray(0, 2), rest = pending.subarray(2);
+        const taken = bytes.copy(signature, seen, 0, 2 - seen);
+        seen += taken;
+        if (seen < 2) continue;
+        if (signature[0] !== 0xff || signature[1] !== 0xd8) throw new Error('Invalid JPEG export signature');
+        const rest = bytes.subarray(taken);
         budget?.consume(signature); yield signature;
         for (const segment of segments) { budget?.consume(segment); yield segment; }
         budget?.consume(rest); yield rest;
-        pending = null; started = true;
+        started = true;
       }
       if (!started) throw new Error('JPEG export is truncated');
       budget?.finish();

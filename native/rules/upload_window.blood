@@ -1,0 +1,99 @@
+namespace rules
+
+// Window-local stack. The first four words hold quote/escape carry,
+// the final separator, and trailing/leading split string boundaries. Pairs after those are [position, last
+// sibling separator]. Positions are one-based UTF-16 offsets. A matching
+// open/close within this window is popped and left to the host JSON parser.
+// Emit only unmatched delimiters, and at most one separator per container.
+// This avoids producing a token or a host call for every array element.
+@export("uploadWindow")
+pub fn upload_window(text: [u16], mut marks: [u32], carry: u32) -> i32 {
+    if carry > 6 || text.len() > 65536 || marks.len() < 4 + 2 * text.len() { return -1 }
+    let quoted = carry
+    let end = 4u64
+    let opening = 0u32
+    let closing = 0u32
+    let base = end
+    let comma = 0u32
+    for i in 0..text.len() {
+        let c = text[i]
+        if quoted != 0 {
+            if c < 32 { return -1 }
+            // Carry 2 means a trailing backslash. Carry 3..6 counts a
+            // partial Unicode escape so the host can split before it.
+            if quoted >= 3 {
+                if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return -1 }
+                quoted = if quoted == 6 { 1 } else { quoted + 1 }
+            } else if quoted == 2 {
+                quoted = if c == 117 { 3 } else { 1 }
+            } else if c == 34 {
+                if opening == 0 { closing = i.to_u32() + 1 }
+                opening = 0
+                quoted = 0
+            } else if c == 92 { quoted = 2 }
+            continue
+        }
+        if c == 34 {
+            opening = i.to_u32() + 1
+            quoted = 1
+        } else if c == 44 {
+            comma = i.to_u32() + 1
+        } else if c == 91 || c == 123 {
+            marks[end] = i.to_u32() + 1
+            marks[end + 1] = comma
+            end += 2
+            comma = 0
+        } else if c == 93 || c == 125 {
+            if end > base {
+                end -= 2
+                if text[marks[end].to_u64() - 1] + 2 != c { return -1 }
+                comma = marks[end + 1]
+            } else {
+                marks[end] = i.to_u32() + 1
+                marks[end + 1] = 0
+                end += 2
+                base = end
+                comma = 0
+            }
+        }
+    }
+    marks[0] = quoted
+    marks[1] = comma
+    marks[2] = closing
+    marks[3] = opening
+    end.to_i32()
+}
+
+// 1 accept another transfer on this socket (bound backlog including the
+// unfinished transfer), 2 select synchronous or cooperative parsing, 3
+// supersede only a matching transfer or logical request. A later unrelated
+// end frame never overtakes a transfer already parsing for this client.
+pub fn upload_schedule(stage: u32, bytes: u32, count: u32, reserved: u32,
+                       transfer: u32, request: u32) -> u32 {
+    if stage == 1 {
+        if count >= 8 || reserved > 268435456 || bytes > 268435456 - reserved { return 0 }
+        return 1
+    }
+    if stage == 2 {
+        if count != 0 || bytes >= 2097152 { return 2 }
+        return 1
+    }
+    if stage == 3 && (transfer != 0 || request != 0) { return 1 }
+    0
+}
+
+test "upload windows preserve quoted separators and nested sibling cuts" {
+    let page: [u16; 12] = [91, 49, 44, 123, 34, 98, 34, 58, 91, 34, 44, 92]
+    let marks: [u32; 28] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    assert upload_window(page, mut marks, 0) == 10
+    assert marks[0] == 2 && marks[1] == 0
+    assert marks[4] == 1 && marks[6] == 4 && marks[7] == 3 && marks[8] == 9 && marks[3] == 10
+    let rest: [u16; 6] = [34, 93, 34, 93, 125, 93]
+    assert upload_window(rest, mut marks, 2) == 10
+    assert marks[0] == 0 && marks[2] == 3 && marks[4] == 4 && marks[6] == 5 && marks[8] == 6
+    assert upload_schedule(1, 1, 7, 268435455, 0, 0) == 1
+    assert upload_schedule(1, 1, 8, 0, 0, 0) == 0
+    assert upload_schedule(1, 2, 1, 268435455, 0, 0) == 0
+    assert upload_schedule(2, 100, 1, 0, 0, 0) == 2
+    assert upload_schedule(2, 100, 0, 0, 0, 0) == 1
+}

@@ -1,23 +1,18 @@
-import { Database } from 'bun:sqlite';
-import { calculateDanbooruRelatedTags, normalizeTag, normalizeTagString, type DanbooruRelatedOptions, type DanbooruRelatedResult } from './DanbooruRelatedQuery';
+import { generationRules } from './native/GenerationRules';
+import { prepareCorpusBatch, type CorpusBatchInput } from './DanbooruMatrixRank';
+import { normalizeTag } from './DanbooruRelatedQuery';
 export type { DanbooruRelatedOptions, DanbooruRelatedResult, DanbooruRelatedSuggestion } from './DanbooruRelatedQuery';
-import { existsSync, mkdirSync, statSync } from 'fs';
-import { dirname, join } from 'path';
-import {
-  classifyDanbooruTag,
-  hasExplicitDanbooruClassifier,
-  type DanbooruTagClassifierId,
-} from '../shared/danbooru/tagClassifiers';
+import { dirname } from 'path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createBloodCore } from './native/BloodCore';
+import { bloodRoot, closeBloodLane, runBlood } from './native/BloodSession';
+import { studioDatabasePath } from './StudioDatabase';
+import type { DanbooruTagClassifierId } from '../shared/danbooru/tagClassifiers';
 
-const DEFAULT_TARGET_POSTS = 2_000_000;
-const MAX_TARGET_POSTS = 50_000_000;
-const DEFAULT_REQUEST_DELAY_MS = 1_050;
-const DEFAULT_FULL_SCAN_REQUEST_DELAY_MS = 250;
-const DEFAULT_FULL_SCAN_CONCURRENCY = 5;
-const MAX_FULL_SCAN_CONCURRENCY = 6;
-const DANBOORU_POST_BATCH_SIZE = 200;
-const AVAILABLE_POST_COUNT_TTL_MS = 60 * 60 * 1_000;
 const TAG_MATRIX_SIZE = 10;
+const lifecycle = {
+  open: 0, recover: 1, start: 2, current: 3, requireCurrent: 4, pause: 5, ingest: 6, reset: 7,
+} as const;
 
 type CorpusRunState = 'empty' | 'running' | 'paused' | 'completed' | 'failed';
 type CorpusMode = 'sample' | 'all';
@@ -82,70 +77,71 @@ export type DanbooruCorpusStartOptions = {
   requestConcurrency?: number;
 };
 
-
-function validCorpusPostId(value: unknown): number | null {
-  const id = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
-}
-
-function clampInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return fallback;
-  return Math.max(minimum, Math.min(maximum, Math.floor(numeric)));
-}
-
-
-function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, milliseconds);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
+interface ScanPlan {
+  all: boolean;
+  score: number;
+  target: number;
+  delay: number;
+  concurrency: number;
+  refresh: boolean;
+  countQuery: string;
+  complete: boolean;
+  changes: Record<string, string | number | null>;
+  pages: string[];
+  window: object;
+  wait: number;
 }
 
 function emptyTagMatrix(): DanbooruCorpusTagMatrix {
-  return {
-    updatedAt: null,
-    sampledPosts: 0,
-    cursorId: null,
-    tags: [],
-    cells: [],
-    maxPairCount: 0,
-  };
+  return { updatedAt: null, sampledPosts: 0, cursorId: null, tags: [], cells: [], maxPairCount: 0 };
 }
 
-function parseTagMatrix(value: unknown): DanbooruCorpusTagMatrix {
+// Each accessor uses the buffer synchronously. Recreate the typed view so
+// allocation by another rule cannot leave us with detached WASM memory.
+let corpusPointer: number | undefined;
+function corpusBuffer(length: number) {
+  const rules = generationRules();
+  corpusPointer ??= rules.blood_alloc(124 * 8, 16);
+  return new Float64Array(rules.memory.buffer, corpusPointer, length);
+}
+
+const states: Array<CorpusRunState | undefined> = [undefined, 'empty', 'running', 'paused', 'completed', 'failed'];
+function stateCode(state: string | undefined) {
+  if (!state) return 0;
+  const index = states.indexOf(state as CorpusRunState);
+  return index < 0 ? states.length : index;
+}
+
+function parseTagMatrix(value: string): DanbooruCorpusTagMatrix {
+  if (!value) return emptyTagMatrix();
   try {
-    const parsed = JSON.parse(String(value || '')) as Partial<DanbooruCorpusTagMatrix>;
+    const parsed = JSON.parse(value) as Partial<DanbooruCorpusTagMatrix>;
     if (!Array.isArray(parsed.tags) || !Array.isArray(parsed.cells)) return emptyTagMatrix();
-    const tags = parsed.tags.slice(0, TAG_MATRIX_SIZE).map((entry) => ({
+    const tags = parsed.tags.slice(0, TAG_MATRIX_SIZE).map(entry => ({
       tag: normalizeTag(entry?.tag),
-      count: clampInteger(entry?.count, 0, 0, Number.MAX_SAFE_INTEGER),
+      count: Number(entry?.count),
       classifiers: Array.isArray(entry?.classifiers) ? entry.classifiers : [],
       explicit: entry?.explicit === true,
-    })).filter((entry) => Boolean(entry.tag));
-    if (tags.length === 0 || parsed.cells.length < tags.length) return emptyTagMatrix();
-    const cells = parsed.cells.slice(0, tags.length).map((row) => (
-      Array.isArray(row)
-        ? row.slice(0, tags.length).map((cell) => clampInteger(cell, 0, 0, Number.MAX_SAFE_INTEGER))
-        : []
-    ));
-    if (cells.some((row) => row.length !== tags.length)) return emptyTagMatrix();
+    })).filter(entry => entry.tag);
+    const field = corpusBuffer(124);
+    field.set([Number(parsed.updatedAt), Number(parsed.sampledPosts), Number(parsed.cursorId), Number(parsed.maxPairCount)]);
+    for (let i = 0; i < tags.length; i++) {
+      const row = parsed.cells[i];
+      field[4 + i] = tags[i].count;
+      field[14 + i] = Array.isArray(row) ? row.length : 0;
+      for (let j = 0; j < tags.length; j++) field[24 + i * TAG_MATRIX_SIZE + j] = Number(row?.[j]);
+    }
+    if (!generationRules().corpusMatrix(field.byteOffset, field.length, tags.length, parsed.cells.length)) {
+      return emptyTagMatrix();
+    }
+    const cells = tags.map((entry, i) => {
+      entry.count = field[4 + i];
+      const start = 24 + i * TAG_MATRIX_SIZE;
+      return Array.from(field.subarray(start, start + tags.length));
+    });
     return {
-      updatedAt: clampInteger(parsed.updatedAt, 0, 0, Number.MAX_SAFE_INTEGER) || null,
-      sampledPosts: clampInteger(parsed.sampledPosts, 0, 0, Number.MAX_SAFE_INTEGER),
-      cursorId: clampInteger(parsed.cursorId, 0, 0, Number.MAX_SAFE_INTEGER) || null,
-      tags,
-      cells,
-      maxPairCount: clampInteger(parsed.maxPairCount, 0, 0, Number.MAX_SAFE_INTEGER),
+      updatedAt: field[0] || null, sampledPosts: field[1], cursorId: field[2] || null,
+      maxPairCount: field[3], tags, cells,
     };
   } catch {
     return emptyTagMatrix();
@@ -154,8 +150,8 @@ function parseTagMatrix(value: unknown): DanbooruCorpusTagMatrix {
 
 export class DanbooruTagCorpusService {
   readonly databasePath: string;
-  private readonly db: Database;
-  private indexedPosts = 0;
+  private metadata: Record<string, string> = {};
+  private initializing?: Promise<void>;
   private abortController: AbortController | null = null;
   private runner: Promise<void> | null = null;
   private starting = false;
@@ -164,89 +160,111 @@ export class DanbooruTagCorpusService {
   private runFailure: { error: string; updatedAt: number } | null = null;
   private latestTagMatrix = emptyTagMatrix();
 
-  constructor(userDir: string, databasePath = join(userDir, 'Config', 'DataForge', 'DanbooruTagCorpus.db')) {
-    this.databasePath = databasePath;
-    if (databasePath !== ':memory:') mkdirSync(dirname(databasePath), { recursive: true });
-    this.db = new Database(databasePath);
-    this.db.run('PRAGMA journal_mode = WAL');
-    this.db.run('PRAGMA synchronous = NORMAL');
-    this.db.run('PRAGMA temp_store = MEMORY');
-    this.db.run('PRAGMA cache_size = -65536');
-    this.ensureSchema();
-    this.indexedPosts = Number((this.db.query(
-      'SELECT COUNT(*) AS count FROM danbooru_corpus_posts',
-    ).get() as { count?: number } | null)?.count || 0);
-    this.setMetaValues({ indexed_posts: this.indexedPosts });
-    this.latestTagMatrix = parseTagMatrix(this.getMeta('tag_matrix_json'));
+  private readonly core: ReturnType<typeof createBloodCore>;
+  private indexTail = Promise.resolve();
+  private readonly ingestPipe = crypto.randomUUID();
+  private resetting = false;
 
-    if (this.getMeta('state') === 'running') {
-      this.setMetaValues({ state: 'paused', updated_at: Date.now() });
+  constructor(userDir: string, private readonly sourceRoot = bloodRoot) {
+    this.core = createBloodCore(sourceRoot);
+    this.databasePath = studioDatabasePath(dirname(userDir));
+  }
+
+  // A token may change at any await, including while a write is queued.
+  // Re-check before entering native storage. Always publish committed rows.
+  private decision(op: keyof typeof lifecycle, token = this.runToken, signal?: AbortSignal,
+    state?: string, indexed = 0) {
+    const result = generationRules().corpusLifecycle(lifecycle[op], +this.closed, +(token === this.runToken),
+      +!!signal?.aborted, +!!this.runner, +this.starting, +this.resetting, stateCode(state), indexed);
+    if (result === -1) throw new Error('The corpus database is closed.');
+    if (result === -2) throw new Error('A tag index reset is already in progress.');
+    if (result === -3) throw new Error('Tag index is busy.');
+    return result;
+  }
+
+  async ready() {
+    this.decision('open');
+    this.initializing ??= this.initialize().catch(error => {
+      this.initializing = undefined;
+      throw error;
+    });
+    await this.initializing;
+    this.decision('open');
+  }
+
+  private async initialize() {
+    this.publish(await this.requestMetadata());
+    const recovered = this.decision('recover', this.runToken, undefined, this.getMeta('state'));
+    if (recovered) await this.setMetaValues({ state: states[recovered]!, updated_at: Date.now() });
+  }
+
+  private requestMetadata(changes?: Record<string, string | number | null>) {
+    return runBlood<{ metadata: Record<string, string> }>('corpus-meta', {
+      directory: dirname(this.databasePath),
+      expected: this.getMeta('search_revision'),
+      changes: changes ? JSON.stringify(changes) : '',
+    }, { sourceRoot: this.sourceRoot, lane: changes ? 'corpus-write' : 'corpus-read' });
+  }
+
+  private publish({ metadata }: { metadata: Record<string, string> }) {
+    if (metadata.tag_matrix_json !== this.metadata.tag_matrix_json) {
+      this.latestTagMatrix = parseTagMatrix(metadata.tag_matrix_json);
     }
+    this.metadata = metadata;
+  }
+
+  private serializeIndex<T>(action: () => Promise<T>) {
+    const result = this.indexTail.then(action);
+    this.indexTail = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   close(): void {
     if (this.closed) return;
-    try { this.pause(); }
-    finally {
-      this.closed = true;
-      this.db.close();
-    }
+    this.closed = true;
+    this.runToken++;
+    this.abortController?.abort();
   }
 
   getStatus(): DanbooruCorpusStatus {
-    const indexedPosts = this.indexedPosts;
-    const targetPosts = clampInteger(this.getMeta('target_posts'), DEFAULT_TARGET_POSTS, 1, MAX_TARGET_POSTS);
-    const mode: CorpusMode = this.getMeta('corpus_mode') === 'sample' ? 'sample' : 'all';
-    const scannedPosts = clampInteger(this.getMeta('scanned_posts'), indexedPosts, 0, Number.MAX_SAFE_INTEGER);
-    const availablePosts = clampInteger(this.getMeta('available_posts'), 0, 0, MAX_TARGET_POSTS);
-    const availablePostsCheckedAt = this.metaNumber('available_posts_checked_at');
-    const rawState = String(this.getMeta('state') || (indexedPosts > 0 ? 'paused' : 'empty')) as CorpusRunState;
-    const progressPosts = mode === 'all' ? scannedPosts : indexedPosts;
-    const state: CorpusRunState = this.runFailure ? 'failed'
-      : progressPosts >= targetPosts && rawState !== 'running' && rawState !== 'failed' ? 'completed' : rawState;
-    const startedAt = this.metaNumber('started_at');
-    const updatedAt = this.runFailure?.updatedAt ?? this.metaNumber('updated_at');
-    const completedAt = this.metaNumber('completed_at');
-    const elapsedMs = startedAt ? Math.max(0, (completedAt || Date.now()) - startedAt) : 0;
-    const runStartedPosts = clampInteger(this.getMeta('run_started_posts'), 0, 0, Number.MAX_SAFE_INTEGER);
-    const runProgressPosts = Math.max(0, progressPosts - runStartedPosts);
-    const rate = elapsedMs > 0 ? runProgressPosts / elapsedMs : 0;
-    const estimatedRemainingMs = state === 'running' && rate > 0
-      ? Math.max(0, Math.round((targetPosts - progressPosts) / rate))
-      : null;
-
+    // Read one committed metadata snapshot. The bounded WASM call has no
+    // storage or process dependency and recomputes ETA at the polling time.
+    const meta = this.metadata;
+    const failed = this.runFailure;
+    const mode: CorpusMode = meta.corpus_mode === 'sample' ? 'sample' : 'all';
+    const field = corpusBuffer(17);
+    field.set([
+      Number(meta.target_posts), Number(meta.available_posts), Number(meta.available_posts_checked_at),
+      Number(meta.indexed_posts), Number(meta.scanned_posts ?? ''), Number(meta.minimum_score),
+      Number(meta.last_post_id), Number(meta.request_count), Number(meta.last_batch_size),
+      Number(meta.started_at), failed?.updatedAt ?? Number(meta.updated_at), Number(meta.completed_at),
+      Number(meta.corpus_bytes), Number(meta.run_started_posts),
+    ]);
+    const state = generationRules().corpusStatus(
+      field.byteOffset, field.length, stateCode(meta.state), +(mode === 'all'), +!!failed, Date.now(),
+    );
     return {
-      state,
-      mode,
-      targetPosts,
-      availablePosts,
-      availablePostsCheckedAt,
-      indexedPosts,
-      scannedPosts,
-      progress: state === 'completed'
-        ? 100
-        : targetPosts > 0 ? Math.min(100, Math.round((progressPosts / targetPosts) * 10_000) / 100) : 0,
-      minimumScore: clampInteger(this.getMeta('minimum_score'), 0, 0, 1_000_000),
-      lastPostId: this.metaNumber('last_post_id'),
-      requestCount: clampInteger(this.getMeta('request_count'), 0, 0, Number.MAX_SAFE_INTEGER),
-      lastBatchSize: clampInteger(
-        this.getMeta('last_batch_size'),
-        0,
-        0,
-        DANBOORU_POST_BATCH_SIZE * MAX_FULL_SCAN_CONCURRENCY,
-      ),
-      startedAt,
-      updatedAt,
-      completedAt,
-      elapsedMs,
-      estimatedRemainingMs,
-      databaseBytes: this.databasePath === ':memory:'
-        ? 0
-        : [this.databasePath, `${this.databasePath}-wal`, `${this.databasePath}-shm`]
-          .reduce((total, path) => total + (existsSync(path) ? statSync(path).size : 0), 0),
-      tagMatrix: this.latestTagMatrix,
-      error: this.runFailure?.error ?? String(this.getMeta('error') || ''),
+      state: states[state] ?? (meta.state as CorpusRunState), mode,
+      targetPosts: field[0], availablePosts: field[1], availablePostsCheckedAt: field[2] || null,
+      indexedPosts: field[3], scannedPosts: field[4], minimumScore: field[5], lastPostId: field[6] || null,
+      requestCount: field[7], lastBatchSize: field[8], startedAt: field[9] || null,
+      updatedAt: field[10] || null, completedAt: field[11] || null, databaseBytes: field[12],
+      elapsedMs: field[14], estimatedRemainingMs: field[15] < 0 ? null : field[15], progress: field[16],
+      tagMatrix: this.latestTagMatrix, error: failed?.error ?? meta.error ?? '',
     };
+  }
+
+  private plan(action: string, fields: object, status?: DanbooruCorpusStatus) {
+    // Never send the network options, authorization or cached matrix to the planner.
+    return runBlood<ScanPlan>('corpus-policy', {
+      action, now: Date.now(), ...fields,
+      status: status && {
+        mode: status.mode, state: status.state, minimumScore: status.minimumScore,
+        indexedPosts: status.indexedPosts, scannedPosts: status.scannedPosts, targetPosts: status.targetPosts,
+        availablePosts: status.availablePosts, availablePostsCheckedAt: status.availablePostsCheckedAt,
+        lastPostId: status.lastPostId, requestCount: status.requestCount,
+      },
+    }, { sourceRoot: this.sourceRoot });
   }
 
   async refreshAvailablePostCount(options: {
@@ -256,56 +274,45 @@ export class DanbooruTagCorpusService {
     force?: boolean;
     signal?: AbortSignal;
   } = {}): Promise<DanbooruCorpusStatus> {
-    if (this.closed) throw new Error('The corpus database is closed.');
     const token = this.runToken;
+    await this.ready();
+    // A start or reset owns the count until it publishes the new score.
+    if (this.starting || this.resetting || !this.decision('current', token, options.signal)) return this.getStatus();
     const current = this.getStatus();
-    const minimumScore = clampInteger(options.minimumScore, current.minimumScore, 0, 1_000_000);
-    const cachedScore = clampInteger(this.getMeta('available_posts_minimum_score'), 0, 0, 1_000_000);
-    const cacheFresh = Boolean(
-      current.availablePosts > 0
-      && current.availablePostsCheckedAt
-      && Date.now() - current.availablePostsCheckedAt < AVAILABLE_POST_COUNT_TTL_MS
-      && cachedScore === minimumScore,
-    );
-    if (!options.force && cacheFresh) return current;
-
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      'User-Agent': String(options.userAgent || 'UmbraStudio/1.0 (Data Forge corpus count)').trim(),
-    };
-    if (options.authorization) headers.Authorization = String(options.authorization).trim();
-    const params = new URLSearchParams();
-    if (minimumScore > 0) params.set('tags', `score:>=${minimumScore}`);
-    const availablePosts = await this.fetchPostCount(
-      `https://danbooru.donmai.us/counts/posts.json${params.size > 0 ? `?${params}` : ''}`,
-      headers,
-      options.signal,
-    );
-    if (this.closed) throw new Error('The corpus database is closed.');
-    if (token !== this.runToken || options.signal?.aborted) return this.getStatus();
-    const now = Date.now();
-    const values: Record<string, string | number | null> = {
-      available_posts: availablePosts,
-      available_posts_checked_at: now,
-      available_posts_minimum_score: minimumScore,
-    };
-    if (current.mode === 'all' && current.scannedPosts === 0 && current.state !== 'running') {
-      values.target_posts = availablePosts;
-    }
-    this.setMetaValues(values);
+    const plan = await this.plan('refresh', {
+      score: Number(options.minimumScore), cachedScore: Number(this.getMeta('available_posts_minimum_score')),
+      force: !!options.force,
+    }, current);
+    if (!plan.refresh || !this.decision('current', token, options.signal)) return this.getStatus();
+    const countBody = await this.fetchPostCount(plan.countQuery, options, options.signal);
+    if (!this.decision('requireCurrent', token, options.signal)) return this.getStatus();
+    const { changes } = await this.plan('count', { score: plan.score, countBody }, this.getStatus());
+    if (!this.decision('requireCurrent', token, options.signal)) return this.getStatus();
+    await this.setMetaValues(changes, token, options.signal);
     return this.getStatus();
   }
 
+  private fetchPostCount(query: string, options: DanbooruCorpusStartOptions, signal?: AbortSignal) {
+    return this.fetchPayload(
+      'https://danbooru.donmai.us/counts/posts.json' + query,
+      this.headers(options, 'corpus count'), 'post-count', signal,
+    );
+  }
+
   shouldRefreshAvailablePostCount(status = this.getStatus()): boolean {
-    return !status.availablePosts
-      || !status.availablePostsCheckedAt
-      || Date.now() - status.availablePostsCheckedAt >= AVAILABLE_POST_COUNT_TTL_MS;
+    return !!generationRules().corpusRefresh(status.availablePosts, status.availablePostsCheckedAt ?? 0, Date.now());
   }
 
   async start(options: DanbooruCorpusStartOptions = {}): Promise<DanbooruCorpusStatus> {
-    if (this.closed) throw new Error('The corpus database is closed.');
-    if (this.runner || this.starting) return this.getStatus();
-    if (options.rebuild) this.reset();
+    const before = this.runToken;
+    await this.ready();
+    if (!this.decision('start', before)) return this.getStatus();
+    if (options.rebuild) {
+      const reset = this.reset();
+      const token = this.runToken;
+      await reset;
+      if (!this.decision('requireCurrent', token)) return this.getStatus();
+    } else this.decision('open');
     const token = ++this.runToken;
     const controller = new AbortController();
     this.starting = true;
@@ -313,8 +320,7 @@ export class DanbooruTagCorpusService {
     try {
       return await this.startBuild(options, token, controller);
     } catch (error) {
-      if (this.closed) throw new Error('The corpus database is closed.');
-      if (this.runToken !== token || controller.signal.aborted) return this.getStatus();
+      if (!this.decision('requireCurrent', token, controller.signal)) return this.getStatus();
       throw error;
     } finally {
       if (this.runToken === token) {
@@ -325,66 +331,29 @@ export class DanbooruTagCorpusService {
   }
 
   private async startBuild(options: DanbooruCorpusStartOptions, token: number, controller: AbortController): Promise<DanbooruCorpusStatus> {
-    let current = this.getStatus();
-    const mode: CorpusMode = options.allPosts === true ? 'all' : options.allPosts === false ? 'sample' : current.mode;
-    const minimumScore = clampInteger(options.minimumScore, current.minimumScore, 0, 1_000_000);
-    if ((current.indexedPosts > 0 || current.scannedPosts > 0) && minimumScore !== current.minimumScore) {
-      throw new Error('The score floor cannot change for an existing corpus. Rebuild the corpus to use a different floor.');
+    const fields = {
+      all: typeof options.allPosts === 'boolean' ? options.allPosts : undefined,
+      score: Number(options.minimumScore), target: Number(options.targetPosts),
+      delay: Number(options.requestDelayMs), concurrency: Number(options.requestConcurrency),
+    };
+    // Previously queued imports must be visible to the first scan window.
+    await this.indexTail;
+    if (!this.decision('current', token, controller.signal)) return this.getStatus();
+    let plan = await this.plan('begin', {
+      ...fields, cachedScore: Number(this.getMeta('available_posts_minimum_score')),
+    }, this.getStatus());
+    if (!this.decision('current', token, controller.signal)) return this.getStatus();
+    if (plan.refresh) {
+      const countBody = await this.fetchPostCount(plan.countQuery, options, controller.signal);
+      if (!this.decision('requireCurrent', token, controller.signal)) return this.getStatus();
+      plan = await this.plan('begin-count', { ...fields, all: plan.all, score: plan.score, countBody }, this.getStatus());
     }
-    if (mode === 'all') {
-      current = await this.refreshAvailablePostCount({
-        minimumScore,
-        authorization: options.authorization,
-        userAgent: options.userAgent,
-        force: current.scannedPosts === 0,
-        signal: controller.signal,
-      });
-      if (this.closed) throw new Error('The corpus database is closed.');
-      if (this.runToken !== token || controller.signal.aborted) return this.getStatus();
-    }
-    const targetPosts = mode === 'all'
-      ? current.availablePosts || current.targetPosts
-      : clampInteger(options.targetPosts, current.targetPosts || DEFAULT_TARGET_POSTS, 1, MAX_TARGET_POSTS);
-    const progressPosts = mode === 'all' ? current.scannedPosts : current.indexedPosts;
-    if (progressPosts >= targetPosts) {
-      this.setMetaValues({ corpus_mode: mode, target_posts: targetPosts, state: 'completed', completed_at: Date.now(), updated_at: Date.now(), error: '' });
-      this.runFailure = null;
-      return this.getStatus();
-    }
-
-    const now = Date.now();
-    this.setMetaValues({
-      state: 'running',
-      corpus_mode: mode,
-      target_posts: targetPosts,
-      minimum_score: minimumScore,
-      // ETA should reflect the active run's throughput, not earlier pauses or a previous scan strategy.
-      started_at: now,
-      run_started_posts: progressPosts,
-      completed_at: '',
-      updated_at: now,
-      error: '',
-    });
-
+    await this.setMetaValues(plan.changes, token);
+    if (!this.decision('current', token, controller.signal)) return this.getStatus();
     this.runFailure = null;
-    this.runner = this.runCorpusBuild({
-      targetPosts,
-      allPosts: mode === 'all',
-      minimumScore,
-      authorization: String(options.authorization || '').trim(),
-      userAgent: String(options.userAgent || 'UmbraStudio/1.0 (Data Forge corpus)').trim(),
-      requestDelayMs: clampInteger(
-        options.requestDelayMs,
-        mode === 'all' ? DEFAULT_FULL_SCAN_REQUEST_DELAY_MS : DEFAULT_REQUEST_DELAY_MS,
-        50,
-        30_000,
-      ),
-      requestConcurrency: mode === 'all'
-        ? clampInteger(options.requestConcurrency, DEFAULT_FULL_SCAN_CONCURRENCY, 1, MAX_FULL_SCAN_CONCURRENCY)
-        : 1,
-      signal: controller.signal,
-      token,
-    }).finally(() => {
+    if (plan.complete) return this.getStatus();
+    const headers = this.headers(options, 'corpus');
+    this.runner = this.runCorpusBuild(plan, headers, controller.signal, token).finally(() => {
       controller.abort();
       if (this.runToken === token) {
         this.runner = null;
@@ -395,405 +364,163 @@ export class DanbooruTagCorpusService {
     return this.getStatus();
   }
 
-  pause(): DanbooruCorpusStatus {
-    this.runToken += 1;
+  async pause(): Promise<DanbooruCorpusStatus> {
+    const token = ++this.runToken;
     this.abortController?.abort();
     this.abortController = null;
     this.runner = null;
     this.starting = false;
-    const current = this.getStatus();
-    if (current.state === 'running') {
+    await this.ready();
+    await this.indexTail;
+    const snapshot = this.getStatus();
+    const next = this.decision('pause', token, undefined, snapshot.state, snapshot.indexedPosts);
+    if (next) {
       try {
-        this.setMetaValues({ state: current.indexedPosts > 0 ? 'paused' : 'empty', updated_at: Date.now() });
+        await this.setMetaValues({ state: states[next]!, updated_at: Date.now() }, token);
       } catch (error) {
-        this.recordRunFailure(error);
+        await this.recordRunFailure(error, token);
         throw error;
       }
     }
     return this.getStatus();
   }
 
-  reset(): DanbooruCorpusStatus {
-    this.pause();
-    const tx = this.db.transaction(() => {
-      this.db.run('DELETE FROM danbooru_corpus_posts');
-      this.db.run('DELETE FROM danbooru_corpus_fts');
-      this.db.run('DELETE FROM danbooru_corpus_characters');
-      this.db.run('DELETE FROM danbooru_corpus_context');
-      this.db.run('DELETE FROM danbooru_corpus_related_cache');
-      this.db.run('DELETE FROM danbooru_corpus_meta');
-    });
-    tx();
-    this.seedMeta();
-    this.runFailure = null;
-    this.indexedPosts = 0;
-    this.latestTagMatrix = emptyTagMatrix();
-    this.db.run("INSERT INTO danbooru_corpus_fts(danbooru_corpus_fts) VALUES('optimize')");
-    return this.getStatus();
-  }
-
-  ingestPosts(posts: DanbooruCorpusPost[]): { inserted: number; lastPostId: number | null } {
-    return this.ingestBatch(posts);
-  }
-
-  private ingestBatch(
-    posts: DanbooruCorpusPost[],
-    progress?: (lastPostId: number | null) => Record<string, string | number | null>,
-  ): { inserted: number; lastPostId: number | null } {
-    const insertPost = this.db.query(`
-      INSERT OR IGNORE INTO danbooru_corpus_posts (id, score, rating, created_at, tag_count)
-      VALUES (?, ?, ?, ?, ?)
-    `);
-    const insertTags = this.db.query('INSERT INTO danbooru_corpus_fts(rowid, tags) VALUES (?, ?)');
-    const insertContext = this.db.query('INSERT OR REPLACE INTO danbooru_corpus_context(post_id, copyrights) VALUES (?, ?)');
-    const clearCharacters = this.db.query('DELETE FROM danbooru_corpus_characters WHERE post_id = ?');
-    const insertCharacter = this.db.query('INSERT OR IGNORE INTO danbooru_corpus_characters(character, post_id) VALUES (?, ?)');
-    let inserted = 0;
-    let lastPostId: number | null = null;
-    const normalizedPosts = posts.map((post) => {
-      // IDs identify source rows and pagination; clamping would invent another post.
-      const id = validCorpusPostId(post?.id);
-      if (id === null) return null;
-      return {
-        id,
-        score: clampInteger(post?.score, 0, -1_000_000, 1_000_000),
-        rating: String(post?.rating || '').slice(0, 2),
-        createdAt: String(post?.created_at || ''),
-        tags: normalizeTagString(post?.tag_string_general),
-        characters: typeof post.tag_string_character === 'string' ? normalizeTagString(post.tag_string_character) : null,
-        copyrights: normalizeTagString(post.tag_string_copyright).join(' '),
-      };
-    }).filter((post): post is NonNullable<typeof post> => Boolean(post));
-
-    for (const post of normalizedPosts) lastPostId = lastPostId === null ? post.id : Math.min(lastPostId, post.id);
-    const progressValues = progress?.(lastPostId) || {};
-    const tagMatrix = this.buildTagMatrix(
-      normalizedPosts.filter((post) => post.tags.length > 0).map((post) => post.tags),
-      lastPostId,
-    );
-
-    const tx = this.db.transaction(() => {
-      for (const post of normalizedPosts) {
-        if (post.tags.length === 0) continue;
-        const result = insertPost.run(
-          post.id,
-          post.score,
-          post.rating,
-          post.createdAt,
-          post.tags.length,
-        );
-        if (Number(result.changes || 0) > 0) {
-          insertTags.run(post.id, post.tags.join(' '));
-          inserted += 1;
-        }
-        // Existing general-only rows can acquire context when fetched again.
-        if (post.characters !== null) {
-          insertContext.run(post.id, post.copyrights);
-          clearCharacters.run(post.id);
-          for (const character of post.characters) insertCharacter.run(character, post.id);
-        }
-      }
-      this.setMetaValues({
-        ...progressValues,
-        indexed_posts: this.indexedPosts + inserted,
-        tag_matrix_json: JSON.stringify(tagMatrix),
+  async reset(): Promise<DanbooruCorpusStatus> {
+    this.decision('reset');
+    this.resetting = true;
+    try {
+      await this.pause();
+      await this.serializeIndex(async () => {
+        this.decision('open');
+        this.publish(await this.core.resetCorpus(dirname(this.databasePath), this.getMeta('search_revision')));
+        this.runFailure = null;
       });
-    });
-    tx();
-    // Publish cached status only after rows, search data and the cursor commit together.
-    this.indexedPosts += inserted;
-    this.latestTagMatrix = tagMatrix;
+      return this.getStatus();
+    } finally { this.resetting = false; }
+  }
+
+  async ingestPosts(posts: DanbooruCorpusPost[]) {
+    const token = this.runToken;
+    await this.ready();
+    this.decision('ingest');
+    // Snapshot the public JS import's selected fields and coercions.
+    // Network pages travel as raw text to the native scanner instead.
+    const page = posts.map(post => ({
+      id: typeof post?.id === 'number' || typeof post?.id === 'string' ? Number(post.id) : null,
+      score: Number(post?.score),
+      rating: String(post?.rating || ''),
+      created_at: String(post?.created_at || ''),
+      tag_string_general: String(post?.tag_string_general || ''),
+      tag_string_character: typeof post?.tag_string_character === 'string' ? post.tag_string_character : null,
+      tag_string_copyright: String(post?.tag_string_copyright || ''),
+    }));
+    const { inserted, lastPostId } = await this.ingestBatch({ posts: page }, token);
     return { inserted, lastPostId };
   }
 
-  private buildTagMatrix(tagRows: string[][], cursorId: number | null): DanbooruCorpusTagMatrix {
-    if (tagRows.length === 0) return emptyTagMatrix();
-    const frequencies = new Map<string, number>();
-    for (const row of tagRows) {
-      for (const tag of row) frequencies.set(tag, (frequencies.get(tag) || 0) + 1);
-    }
-    const selected = Array.from(frequencies.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, TAG_MATRIX_SIZE);
-    const tagIndex = new Map(selected.map(([tag], index) => [tag, index]));
-    const cells = Array.from({ length: selected.length }, () => Array(selected.length).fill(0));
-    let maxPairCount = 0;
-    for (const row of tagRows) {
-      const present = row
-        .map((tag) => tagIndex.get(tag))
-        .filter((index): index is number => index !== undefined)
-        .sort((a, b) => a - b);
-      for (let left = 0; left < present.length; left += 1) {
-        const leftIndex = present[left];
-        cells[leftIndex][leftIndex] += 1;
-        for (let right = left + 1; right < present.length; right += 1) {
-          const rightIndex = present[right];
-          cells[leftIndex][rightIndex] += 1;
-          cells[rightIndex][leftIndex] += 1;
-          maxPairCount = Math.max(maxPairCount, cells[leftIndex][rightIndex]);
-        }
+  private async ingestBatch(input: CorpusBatchInput, token: number) {
+    const canceled = { inserted: 0, lastPostId: null, complete: false };
+    return this.serializeIndex(async () => {
+      // The input is snapshotted and this page owns its place in the queue.
+      // Let interactive reads run before encoding a full import page.
+      if ('payloads' in input || generationRules().corpusMatrixWork(input.posts.length, 0)) await delay(0);
+      if (!this.decision('current', token)) return canceled;
+      // Own the pipe until confirmation or cancellation. A fresh worker
+      // cannot accept an orphaned confirmation, and no write is replayed.
+      const options = { sourceRoot: this.sourceRoot, lane: this.ingestPipe };
+      const revision = crypto.randomUUID();
+      let committed = false;
+      try {
+        const prepared = await prepareCorpusBatch({
+          directory: dirname(this.databasePath), expected: this.getMeta('search_revision'), revision, ...input,
+        }, options, () => !this.decision('current', token));
+        if (!prepared) return canceled;
+        // Last cancellation point before approving the atomic write.
+        await delay(0);
+        if (!this.decision('current', token)) return canceled;
+        const result = await runBlood<{ inserted?: number; metadata: Record<string, string> }>('corpus-ingest', {
+          revision, updatedAt: Date.now(),
+        }, { ...options, timeoutMs: 120_000 });
+        committed = true;
+        this.publish(result);
+        return { inserted: result.inserted ?? 0, lastPostId: prepared.lastPostId, complete: prepared.complete };
+      } finally {
+        if (!committed) await closeBloodLane('corpus-ingest', this.ingestPipe, this.sourceRoot);
       }
-    }
-    return {
-      updatedAt: Date.now(),
-      sampledPosts: tagRows.length,
-      cursorId,
-      tags: selected.map(([tag, count]) => {
-        const classifiers = classifyDanbooruTag(tag, 0);
-        return {
-          tag,
-          count,
-          classifiers,
-          explicit: hasExplicitDanbooruClassifier(classifiers),
-        };
-      }),
-      cells,
-      maxPairCount,
-    };
-  }
-
-  getRelatedTags(options: DanbooruRelatedOptions): DanbooruRelatedResult {
-    return calculateDanbooruRelatedTags(this.db, this.getStatus(), options);
-  }
-
-  private ensureSchema(): void {
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS danbooru_corpus_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      )
-    `);
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS danbooru_corpus_posts (
-        id INTEGER PRIMARY KEY,
-        score INTEGER NOT NULL DEFAULT 0,
-        rating TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL DEFAULT '',
-        tag_count INTEGER NOT NULL DEFAULT 0
-      )
-    `);
-    this.db.run(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS danbooru_corpus_fts
-      USING fts5(tags, tokenize="unicode61 tokenchars '_'")
-    `);
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS danbooru_corpus_related_cache (
-        cache_key TEXT PRIMARY KEY,
-        payload TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      )
-    `);
-    this.db.run('CREATE TABLE IF NOT EXISTS danbooru_corpus_context (post_id INTEGER PRIMARY KEY, copyrights TEXT NOT NULL)');
-    this.db.run('CREATE TABLE IF NOT EXISTS danbooru_corpus_characters (character TEXT NOT NULL, post_id INTEGER NOT NULL, PRIMARY KEY(character, post_id)) WITHOUT ROWID');
-    this.db.run('CREATE INDEX IF NOT EXISTS danbooru_corpus_character_post ON danbooru_corpus_characters(post_id)');
-    this.seedMeta();
-  }
-
-  private seedMeta(): void {
-    const defaults: Record<string, string | number> = {
-      state: 'empty',
-      corpus_mode: 'all',
-      target_posts: DEFAULT_TARGET_POSTS,
-      available_posts: 0,
-      available_posts_checked_at: 0,
-      available_posts_minimum_score: 0,
-      scanned_posts: 0,
-      indexed_posts: 0,
-      run_started_posts: 0,
-      minimum_score: 0,
-      request_count: 0,
-      last_batch_size: 0,
-      tag_matrix_json: '',
-      error: '',
-    };
-    const insert = this.db.query('INSERT OR IGNORE INTO danbooru_corpus_meta (key, value) VALUES (?, ?)');
-    const tx = this.db.transaction(() => {
-      for (const [key, value] of Object.entries(defaults)) insert.run(key, String(value));
     });
-    tx();
   }
 
   private getMeta(key: string): string {
-    return String((this.db.query('SELECT value FROM danbooru_corpus_meta WHERE key = ?').get(key) as { value?: string } | null)?.value || '');
+    return this.metadata[key] ?? '';
   }
 
-  private metaNumber(key: string): number | null {
-    const numeric = Number(this.getMeta(key));
-    return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
-  }
-
-  private setMetaValues(values: Record<string, string | number | null>): void {
-    const upsert = this.db.query(`
-      INSERT INTO danbooru_corpus_meta (key, value)
-      VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value
-    `);
-    const tx = this.db.transaction(() => {
-      for (const [key, value] of Object.entries(values)) upsert.run(key, value === null ? '' : String(value));
+  private async setMetaValues(values: Record<string, string | number | null>, token = this.runToken, signal?: AbortSignal) {
+    await this.serializeIndex(async () => {
+      if (!this.decision('current', token, signal)) return;
+      this.publish(await this.requestMetadata(values));
     });
-    tx();
   }
 
-  private recordRunFailure(error: unknown): void {
-    this.runFailure = {
+  private async recordRunFailure(error: unknown, token: number) {
+    if (!this.decision('current', token)) return;
+    const failure = this.runFailure = {
       error: error instanceof Error ? error.message : 'Danbooru corpus build failed.',
       updatedAt: Date.now(),
     };
     try {
-      this.setMetaValues({ state: 'failed', error: this.runFailure.error, updated_at: this.runFailure.updatedAt });
+      await this.setMetaValues({ state: 'failed', error: failure.error, updated_at: failure.updatedAt }, token);
     } catch (persistError) {
       // A storage failure must not hide the stopped runner behind stale database status.
-      this.runFailure.error += ` Could not save the failure status: ${persistError instanceof Error ? persistError.message : String(persistError)}`;
+      failure.error += ` Could not save the failure status: ${persistError instanceof Error ? persistError.message : String(persistError)}`;
     }
   }
 
-  private async runCorpusBuild(options: {
-    targetPosts: number;
-    allPosts: boolean;
-    minimumScore: number;
-    authorization: string;
-    userAgent: string;
-    requestDelayMs: number;
-    requestConcurrency: number;
-    signal: AbortSignal;
-    token: number;
-  }): Promise<void> {
+  private headers(options: DanbooruCorpusStartOptions, kind: string) {
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'User-Agent': options.userAgent,
+      'User-Agent': String(options.userAgent || `UmbraStudio/1.0 (Data Forge ${kind})`).trim(),
     };
-    if (options.authorization) headers.Authorization = options.authorization;
+    if (options.authorization) headers.Authorization = String(options.authorization).trim();
+    return headers;
+  }
 
+  private async runCorpusBuild(plan: ScanPlan, headers: Record<string, string>, signal: AbortSignal, token: number) {
+    const current = () => this.decision('current', token, signal);
+    const { all, score, target, concurrency } = plan;
+    const fields = { all, score, target, concurrency };
     try {
-      while (!options.signal.aborted && this.runToken === options.token) {
-        const status = this.getStatus();
-        const progressPosts = options.allPosts ? status.scannedPosts : status.indexedPosts;
-        if (progressPosts >= options.targetPosts) {
-          this.setMetaValues({ state: 'completed', completed_at: Date.now(), updated_at: Date.now(), error: '' });
-          break;
+      let page = plan;
+      while (current()) {
+        const payloads = await Promise.all(page.pages.map(query =>
+          this.fetchPayload('https://danbooru.donmai.us/posts.json?' + query, headers, 'corpus', signal)));
+        if (!current()) return;
+        const batch = await this.ingestBatch({ window: page.window, payloads }, token);
+        if (!current() || batch.complete) return;
+        page = await this.plan('pages', fields, this.getStatus());
+        if (!current()) return;
+        if (page.complete) {
+          await this.setMetaValues(page.changes, token);
+          return;
         }
-
-        if (options.allPosts && status.lastPostId) {
-          const firstRangeHigh = status.lastPostId - 1;
-          if (firstRangeHigh < 1) {
-            this.setMetaValues({ state: 'completed', completed_at: Date.now(), updated_at: Date.now(), error: '' });
-            break;
-          }
-
-          const ranges: Array<{ low: number; high: number }> = [];
-          let rangeHigh = firstRangeHigh;
-          for (let worker = 0; worker < options.requestConcurrency && rangeHigh >= 1; worker += 1) {
-            const rangeLow = Math.max(1, rangeHigh - DANBOORU_POST_BATCH_SIZE + 1);
-            ranges.push({ low: rangeLow, high: rangeHigh });
-            rangeHigh = rangeLow - 1;
-          }
-
-          const batches = await Promise.all(ranges.map(({ low, high }) => {
-            const rangeTags = [`id:${low}..${high}`];
-            if (options.minimumScore > 0) rangeTags.push(`score:>=${options.minimumScore}`);
-            const params = new URLSearchParams({
-              limit: String(DANBOORU_POST_BATCH_SIZE),
-              tags: rangeTags.join(' '),
-              only: 'id,score,rating,created_at,tag_string_general,tag_string_character,tag_string_copyright',
-            });
-            return this.fetchPostBatch(`https://danbooru.donmai.us/posts.json?${params}`, headers, options.signal);
-          }));
-          if (options.signal.aborted || this.runToken !== options.token) return;
-
-          const ingestedBatch = batches.flat();
-          const nextCursor = ranges[ranges.length - 1].low;
-          this.ingestBatch(ingestedBatch, () => ({
-            last_post_id: nextCursor,
-            request_count: status.requestCount + ranges.length,
-            last_batch_size: ingestedBatch.length,
-            scanned_posts: status.scannedPosts + ingestedBatch.length,
-            updated_at: Date.now(),
-            error: '',
-          }));
-
-          const nextStatus = this.getStatus();
-          if (nextStatus.scannedPosts >= options.targetPosts) continue;
-          await abortableDelay(options.requestDelayMs, options.signal);
-          continue;
-        }
-
-        const params = new URLSearchParams({
-          limit: String(DANBOORU_POST_BATCH_SIZE),
-          only: 'id,score,rating,created_at,tag_string_general,tag_string_character,tag_string_copyright',
-        });
-        if (options.minimumScore > 0) params.set('tags', `score:>=${options.minimumScore}`);
-        if (status.lastPostId) params.set('page', `b${status.lastPostId}`);
-        const data = await this.fetchPostBatch(`https://danbooru.donmai.us/posts.json?${params}`, headers, options.signal);
-        if (options.signal.aborted || this.runToken !== options.token) return;
-        if (data.length === 0) {
-          this.setMetaValues({ state: 'completed', completed_at: Date.now(), updated_at: Date.now(), error: '' });
-          break;
-        }
-
-        const remainingPosts = Math.max(0, options.targetPosts - progressPosts);
-        // Malformed source rows must not consume the remaining sample slots.
-        const ingestedBatch = data.filter((post) => validCorpusPostId(post?.id) !== null).slice(0, remainingPosts);
-        this.ingestBatch(ingestedBatch, (nextCursor) => {
-          if (!nextCursor || (status.lastPostId && nextCursor >= status.lastPostId)) {
-            throw new Error('Danbooru corpus pagination stopped advancing. The partial corpus was preserved.');
-          }
-          return {
-            last_post_id: nextCursor,
-            request_count: status.requestCount + 1,
-            last_batch_size: ingestedBatch.length,
-            scanned_posts: status.scannedPosts + ingestedBatch.length,
-            updated_at: Date.now(),
-            error: '',
-          };
-        });
-
-        const nextStatus = this.getStatus();
-        if ((options.allPosts ? nextStatus.scannedPosts : nextStatus.indexedPosts) >= options.targetPosts) continue;
-        await abortableDelay(options.requestDelayMs, options.signal);
+        await delay(plan.delay, undefined, { signal });
       }
     } catch (error) {
-      if (options.signal.aborted || this.runToken !== options.token) return;
-      this.recordRunFailure(error);
+      if (!current()) return;
+      await this.recordRunFailure(error, token);
     }
   }
 
-  private async fetchPostBatch(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<DanbooruCorpusPost[]> {
-    let lastError = '';
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const response = await fetch(url, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
-      if (response.ok) {
-        const payload = await response.json();
-        if (!Array.isArray(payload)) throw new Error('Danbooru returned an invalid corpus response.');
-        return payload as DanbooruCorpusPost[];
-      }
+  private async fetchPayload(url: string, headers: Record<string, string>, kind: 'corpus' | 'post-count', signal?: AbortSignal): Promise<string> {
+    const cancel = signal ?? new AbortController().signal;
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetch(url, { headers, signal: AbortSignal.any([cancel, AbortSignal.timeout(30_000)]) });
+      if (response.ok) return response.text();
       const body = await response.text().catch(() => '');
-      lastError = `Danbooru corpus request failed: ${response.status}${body ? ` ${body.slice(0, 160)}` : ''}`;
-      if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 4) break;
-      const retryAfterSeconds = Number(response.headers.get('retry-after') || 0);
-      const waitMs = retryAfterSeconds > 0 ? retryAfterSeconds * 1_000 : Math.min(60_000, 5_000 * (2 ** attempt));
-      await abortableDelay(waitMs, signal);
+      const { wait } = await this.plan('retry', {
+        response: response.status, attempt, retryAfter: response.headers.get('retry-after') ?? '',
+      });
+      if (!wait) throw new Error('Danbooru ' + kind + ' request failed: ' + response.status + (body ? ' ' + body.slice(0, 160) : ''));
+      await delay(wait, undefined, { signal: cancel });
     }
-    throw new Error(lastError || 'Danbooru corpus request failed.');
-  }
-
-  private async fetchPostCount(url: string, headers: Record<string, string>, signal?: AbortSignal): Promise<number> {
-    let lastError = '';
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const timeout = AbortSignal.timeout(30_000);
-      const response = await fetch(url, { headers, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-      if (response.ok) {
-        const payload = await response.json() as { counts?: { posts?: unknown } };
-        const count = clampInteger(payload?.counts?.posts, 0, 1, MAX_TARGET_POSTS);
-        if (!count) throw new Error('Danbooru returned an invalid public post count.');
-        return count;
-      }
-      const body = await response.text().catch(() => '');
-      lastError = `Danbooru post-count request failed: ${response.status}${body ? ` ${body.slice(0, 160)}` : ''}`;
-      if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 4) break;
-      const retryAfterSeconds = Number(response.headers.get('retry-after') || 0);
-      const waitMs = retryAfterSeconds > 0 ? retryAfterSeconds * 1_000 : Math.min(60_000, 5_000 * (2 ** attempt));
-      await abortableDelay(waitMs, signal || new AbortController().signal);
-    }
-    throw new Error(lastError || 'Danbooru post-count request failed.');
   }
 }

@@ -1,0 +1,157 @@
+namespace rules
+
+// Host supplies reference equality for opaque process handles. A vacant slot
+// may follow exactly one release. An intervening replacement invalidates it.
+// Flags: current epoch, same owner, observed release, desired and active.
+@export("galleryLifecycleOwnership")
+pub fn gallery_lifecycle_ownership(shutdown: u32, desired: u32, epoch: f64, captured_epoch: f64,
+    request_epoch: f64, revision: f64, captured_revision: f64, same_handle: u32,
+    captured: u32, occupied: u32, pid_matches: u32) -> u32 {
+    let flags = 0u32
+    if shutdown == 0 {
+        if desired != 0 { flags += 8 }
+        if epoch == captured_epoch && epoch == request_epoch { flags += 1 }
+    }
+    if captured != 0 && pid_matches == 0 { return flags }
+    if same_handle != 0 && revision == captured_revision { flags += 2 }
+    if captured != 0 && occupied == 0 && revision == captured_revision + 1.0 { flags += 4 }
+    flags
+}
+
+// Commands use the existing gallery_bridge_start outcome numbers. A health
+// result is evidence for its original child only, even when the OS reuses
+// a PID. Ownership checks and the effects they authorize share one JS turn.
+@export("galleryLifecycleStart")
+pub fn gallery_lifecycle_start(stage: u32, current: u32, same: u32, alive: u32,
+    healthy: u32, occupied: u32, entry: u32, elapsed: f64) -> u32 {
+    if current == 0 { return 1 }
+    if stage == 0 {
+        if same == 0 { return 1 }
+        return gallery_bridge_start(0, 0, alive, healthy, 0, 0, 0.0)
+    }
+    if stage == 1 || stage == 2 {
+        if same == 0 || alive != 0 { return 1 }
+        // 12 = stat the entry, only for a clear listener.
+        if stage == 1 && occupied == 0 { return 12 }
+        return gallery_bridge_start(1, 0, 0, 0, occupied, entry, 0.0)
+    }
+    if same == 0 || alive == 0 { return 8 }
+    if stage == 3 { return 13 }
+    if stage == 4 { return gallery_bridge_start(2, 0, alive, healthy, 0, 0, elapsed) }
+    1
+}
+
+// Intent: ignore, cancel, wait for Stop, join Start, wait for recovery,
+// proceed, retain a live child, retire, retire and recover, join Stop.
+// Error events can report a failed signal or IPC send on a live child.
+@export("galleryLifecycleIntent")
+pub fn gallery_lifecycle_intent(stage: u32, current: u32, same: u32, active: u32, alive: u32,
+    stopping: u32, starting: u32, recovering: u32, internal: u32) -> u32 {
+    if stage == 0 {
+        if current == 0 { return 1 }
+        if stopping != 0 { return 2 }
+        if starting != 0 { return 3 }
+        if recovering != 0 && internal == 0 { return 4 }
+        return 5
+    }
+    if stage == 1 { return if stopping != 0 { 9 } else { 5 } }
+    if same == 0 { return 0 }
+    if stage == 2 || stage == 3 {
+        if stage == 2 && alive != 0 { return 6 }
+        if current != 0 && active != 0 && recovering == 0 { return 8 }
+        return 7
+    }
+    if stage == 4 && current != 0 { return 5 }
+    0
+}
+
+// Drain only the tracked private pipe. 6500ms is the existing SQLite
+// flush grace period. Revalidate the handle after every asynchronous wait.
+// 1 done, 2 changed, 3 join, 4 send Q, 5 terminate, 7 release, larger values are wait times in ms.
+@export("galleryLifecycleCleanup")
+pub fn gallery_lifecycle_cleanup(stage: u32, same: u32, alive: u32, pending: u32,
+    writable: u32, elapsed: f64) -> u32 {
+    if stage == 2 {
+        if same != 0 && alive == 0 { return 7 }
+        return 0
+    }
+    if alive == 0 { return 1 }
+    if same == 0 { return 2 }
+    if stage == 0 {
+        if pending != 0 { return 3 }
+        if writable != 0 { return 4 }
+    }
+    if stage == 1 && writable != 0 && elapsed < 6500.0 { return 50 }
+    5
+}
+
+// Missing owner is admissible only on an observed transition from the
+// captured child to vacant. A replaced child that exits in turn is stale.
+@export("galleryLifecycleRecovery")
+pub fn gallery_lifecycle_recovery(stage: u32, enabled: u32, active: u32, current: u32,
+    same: u32, released: u32, recovering: u32, elapsed: f64, alive: u32, healthy: u32, starting: u32) -> u32 {
+    let schedule = if stage == 0 { 1u32 } else { 0u32 }
+    let matching = if same != 0 || released != 0 { 1u32 } else { 0u32 }
+    let action = gallery_bridge_recover(schedule, enabled, active, current, matching, recovering, elapsed)
+    if action != 1 || stage == 0 { return action }
+    // A successful health probe supersedes a queued watchdog restart.
+    if stage == 1 {
+        if starting != 0 { return 4 }
+        if alive != 0 { return 5 }
+        return 7
+    }
+    if stage == 2 {
+        if healthy != 0 && same != 0 { return 9 }
+        if alive != 0 { return 6 }
+        return 7
+    }
+    if alive != 0 { return 10 }
+    if stage == 3 { return 7 }
+    if stage == 4 { return 8 }
+    0
+}
+
+// Preserve public reply shapes. Bits: success, running, healthy, PID
+// field, unhealthy mode, stopped, was running, notify running, log suppression,
+// release stale handle. 14 = Stop settlement.
+@export("galleryLifecycleResult")
+pub fn gallery_lifecycle_result(code: u32, alive: u32, healthy: u32, stopped: u32, had: u32, enabled: u32) -> u32 {
+    if code == 14 {
+        let flags = 0u32
+        if alive == 0 && stopped != 0 { flags += 32 }
+        if had != 0 { flags += 64 }
+        if healthy != 0 { return flags + 14 }
+        if alive != 0 { return flags + 26 }
+        return flags + 1
+    }
+    if code == 4 { return 15 + 128 + 512 }
+    if code == 2 || code == 9 { return 15 + 128 }
+    if code == 10 && enabled == 0 { return 27 + 128 + 256 }
+    if code == 3 || code == 10 { return 27 + 128 }
+    if code == 8 { return 8 }
+    0
+}
+
+test "gallery lifecycle stale owners, graceful cleanup and recovery" {
+    assert gallery_lifecycle_start(1, 1, 1, 0, 0, 0, 0, 0.0) == 12
+    assert gallery_lifecycle_start(2, 1, 0, 0, 0, 0, 1, 0.0) == 1
+    assert gallery_lifecycle_start(4, 1, 0, 1, 1, 0, 0, 200.0) == 8
+    assert gallery_lifecycle_intent(0, 1, 1, 1, 1, 1, 1, 1, 0) == 2
+    assert gallery_lifecycle_intent(2, 1, 1, 1, 1, 0, 0, 0, 0) == 6
+    assert gallery_lifecycle_intent(3, 1, 0, 1, 0, 0, 0, 0, 0) == 0
+    assert gallery_lifecycle_cleanup(1, 1, 1, 0, 1, 6499.0) == 50
+    assert gallery_lifecycle_cleanup(1, 1, 1, 0, 1, 6500.0) == 5
+    assert gallery_lifecycle_cleanup(1, 0, 1, 0, 1, 6500.0) == 2
+    assert gallery_lifecycle_recovery(2, 1, 1, 1, 1, 0, 0, 0.0, 1, 1, 0) == 9
+    assert gallery_lifecycle_recovery(3, 1, 1, 1, 0, 1, 0, 0.0, 0, 0, 0) == 7
+    assert gallery_lifecycle_recovery(4, 1, 1, 1, 0, 0, 0, 0.0, 0, 0, 0) == 3
+    assert gallery_lifecycle_result(14, 0, 0, 1, 1, 0) == 97
+    assert gallery_lifecycle_result(10, 1, 0, 0, 0, 0) == 411
+    assert gallery_lifecycle_result(4, 0, 0, 0, 0, 1) == 655
+    assert gallery_lifecycle_intent(0, 1, 1, 1, 0, 0, 0, 1, 1) == 5
+    assert gallery_lifecycle_recovery(1, 1, 1, 1, 1, 0, 1, 0.0, 1, 0, 1) == 4
+    assert gallery_lifecycle_cleanup(1, 1, 1, 0, 0, 0.0) == 5
+    assert gallery_lifecycle_ownership(0, 1, 2.0, 2.0, 2.0, 3.0, 2.0, 0, 1, 0, 1) == 13
+    assert gallery_lifecycle_ownership(0, 1, 2.0, 2.0, 2.0, 5.0, 2.0, 0, 1, 0, 1) == 9
+    assert gallery_lifecycle_ownership(0, 1, 2.0, 2.0, 1.0, 2.0, 2.0, 1, 1, 1, 1) == 10
+}

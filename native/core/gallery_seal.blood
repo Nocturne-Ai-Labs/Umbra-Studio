@@ -1,0 +1,91 @@
+namespace umbra
+
+// Verify exactly the metadata emitted by the streaming writer. A manifest
+// holds only lengths, never filenames or media. Reconstruct ZIP64 boundaries
+// independently and skip payloads, whose CRC was computed during encoding.
+@derive(Copy, std.Json)
+priv struct GallerySealRow { width: u64, size: u64 }
+
+@derive(std.Json)
+priv struct GallerySealRequest {
+    path: str
+    device: str
+    inode: str
+    modified: str
+    bytes: u64
+    digest: str
+    rows: Vec<GallerySealRow>
+}
+
+priv fn gallery_seal_leaf(name: str) -> bool {
+    if name.len() < 47 || !name.ends_with(".zip") { return false }
+    let split = name.len() - 40
+    if name.byte(split - 1) != 45 { return false }
+    let prefix = name[0..split]
+    (prefix == "umbra-originals-" || prefix == "umbra-jpeg-metadata-" || prefix == "umbra-jpeg-clean-"
+        || prefix == "umbra-export-") && archive_uuid(name[split..split + 36])
+}
+
+priv fn gallery_seal_range(fd: std.os.Fd, start: u64, length: u64, mut scratch: std.bytes.Bytes,
+        mut digest: std.crypto.Sha256) -> bool needs { std.sys.Fs } {
+    let cursor = start
+    let end = start + length
+    while cursor < end {
+        scratch.clear()
+        let want = std.num.min(262144u64, end - cursor)
+        let got = std.sys.Fs.read_at(fd, cursor, want, mut scratch) ?? { return false }
+        if got == 0 { return false }
+        digest.update(scratch)
+        cursor += got
+    }
+    true
+}
+
+priv fn gallery_seal_records(fd: std.os.Fd, req: GallerySealRequest) -> bool needs { std.sys.Fs } {
+    let scratch = std.bytes.Bytes.new()
+    let digest = std.crypto.Sha256.new()
+    let offset = 0u64
+    let directory = 0u64
+    for row in req.rows {
+        if row.width == 0 || row.width > 65535 || row.size > req.bytes { return false }
+        let wide = row.size >= 4294967295 || offset >= 4294967295
+        let header = 30u64 + row.width
+        let descriptor = if wide { 24u64 } else { 16u64 }
+        directory += row.width + (if wide { 83u64 } else { 55u64 })
+        if offset + header + row.size + descriptor > req.bytes { return false }
+        if !gallery_seal_range(fd, offset, header, mut scratch, mut digest) { return false }
+        offset += header + row.size
+        if !gallery_seal_range(fd, offset, descriptor, mut scratch, mut digest) { return false }
+        offset += descriptor
+    }
+    let tail = directory + (if offset >= 4294967295 { 98u64 } else { 22u64 })
+    if offset + tail != req.bytes || !gallery_seal_range(fd, offset, tail, mut scratch, mut digest) { return false }
+    std.enc.hex_32(digest.finish()) == req.digest
+}
+
+priv fn gallery_seal_command(input: str) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Invalid gallery archive manifest.")
+    let req = std.json.decode<GallerySealRequest>(input) ?? { return invalid }
+    let flavor = std.path.host_flavor()
+    let leaf = std.path.file_name_in(flavor, req.path) ?? { return invalid }
+    if !file_task_target(req.path, flavor) || !gallery_seal_leaf(leaf) || req.rows.len() > 1000
+        || req.bytes < 22 || req.bytes > 9007199254740991 || req.digest.len() != 64
+        || !archive_digits(req.digest, true) { return invalid }
+    let changed = failure("conflict", "Archive source changed during export. Select the files again.")
+    let fd = std.sys.Fs.open(req.path, .ReadNonBlockNoFollow) ?? { return changed }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let info = std.sys.Fs.stat_fd(fd) ?? { return changed }
+    let stamp = transfer_batch_stamp(info)
+    if info.kind != .File || info.len != req.bytes || stamp.inode != req.inode
+        || stamp.device != req.device || stamp.modified != req.modified { return changed }
+    if !gallery_seal_records(fd, req) || (std.sys.Fs.stat_fd(fd) ?? { return changed }) != info
+        || (std.sys.Fs.lstat(req.path) ?? { return changed }) != info { return changed }
+    "${info.len}"
+}
+
+test "gallery seals accept only generated download names" {
+    assert gallery_seal_leaf("umbra-export-12345678-1234-4ffe-a789-0123456789ab.zip")
+    assert gallery_seal_leaf("umbra-jpeg-metadata-12345678-1234-4ffe-a789-0123456789ab.zip")
+    assert !gallery_seal_leaf("umbra-export-12345678-1234-3ffe-a789-0123456789ab.zip")
+    assert !gallery_seal_leaf("other-folder-12345678-1234-4ffe-a789-0123456789ab.zip")
+}

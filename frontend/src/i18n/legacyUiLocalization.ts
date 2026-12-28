@@ -1,11 +1,19 @@
 import type { AppLanguage } from '@/lib/appSettings';
-import { CHINESE_UI_TEXT } from './chineseUiCatalog';
-import { GERMAN_UI_TEXT } from './germanUiCatalog';
-import { JAPANESE_UI_TEXT } from './japaneseUiCatalog';
-import { KOREAN_UI_TEXT } from './koreanUiCatalog';
-import { RECENT_UI_TEXT } from './recentUiCatalog';
-import { FEATURE_UI_TEXT } from './featureUiCatalog';
 import { NUMERIC_UI_PATTERNS } from './numericUiTemplates';
+
+const loaders = {
+  de: () => import('./catalogs/germanUiCatalog'),
+  ja: () => import('./catalogs/japaneseUiCatalog'),
+  ko: () => import('./catalogs/koreanUiCatalog'),
+  'zh-CN': () => import('./catalogs/chineseUiCatalog'),
+};
+const catalogs = new Map<AppLanguage, ReadonlyMap<string, string>>();
+
+export async function loadLegacyUiCatalog(language: AppLanguage): Promise<void> {
+  if (language === 'en' || catalogs.has(language)) return;
+  const { default: catalog } = await loaders[language]();
+  catalogs.set(language, catalog);
+}
 
 const ORIGINAL_TEXT = new WeakMap<Text, string>();
 const LAST_RENDERED_TEXT = new WeakMap<Text, string>();
@@ -239,11 +247,7 @@ const GERMAN_NOUN_SUFFIXES = new Map<string, string>([
 
 function lookupLocalized(language: AppLanguage, value: string): string | null {
   const key = value.trim().toLocaleLowerCase('en-US');
-  if (language === 'ja') return FEATURE_UI_TEXT.ja.get(key) || RECENT_UI_TEXT.ja.get(key) || JAPANESE_UI_TEXT.get(key) || null;
-  if (language === 'zh-CN') return FEATURE_UI_TEXT['zh-CN'].get(key) || RECENT_UI_TEXT['zh-CN'].get(key) || CHINESE_UI_TEXT.get(key) || null;
-  if (language === 'ko') return FEATURE_UI_TEXT.ko.get(key) || RECENT_UI_TEXT.ko.get(key) || KOREAN_UI_TEXT.get(key) || null;
-  if (language === 'de') return FEATURE_UI_TEXT.de.get(key) || RECENT_UI_TEXT.de.get(key) || GERMAN_UI_TEXT.get(key) || null;
-  return null;
+  return catalogs.get(language)?.get(key) || null;
 }
 
 export function hasLegacyUiTranslation(language: AppLanguage, value: string): boolean {
@@ -545,6 +549,12 @@ function localizeSubtree(root: Node, language: AppLanguage) {
 export function mountLegacyUiLocalization(language: AppLanguage): () => void {
   if (typeof document === 'undefined' || !document.body) return () => undefined;
 
+  // Restore previously translated text when returning to English, but
+  // avoid a permanent DOM observer for the source language.
+  if (language === 'en') {
+    if (catalogs.size) localizeSubtree(document.body, language);
+    return () => undefined;
+  }
   localizeSubtree(document.body, language);
   const pending = new Set<Node>();
   let frame = 0;

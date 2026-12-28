@@ -1,0 +1,288 @@
+namespace umbra
+
+// The server supplies a trusted configuration directory. All writes target
+// the existing library in GalleryDb.db. Reads never acquire a writer lock.
+@derive(std.Json)
+priv struct ModelStoreRequest {
+    directory: str
+    operation: str
+    waitMs: u64 = 5000
+    payload: std.json.Value = .Null
+    mediaUrl: str = ""
+    maxEntries: u64 = 0
+    maxBytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ModelClip {
+    id: u64
+    capturedAt: u64
+    model: std.json.Value
+}
+
+@derive(std.Json)
+priv struct ModelState {
+    hasState: bool
+    openedModelIds: Vec<u64>
+    civitaiClipboard: Vec<ModelClip>
+    removed: Option<ModelClip> = .None
+    savedId: u64 = 0
+}
+
+priv fn model_field(obj: std.json.Value, field: str) -> std.json.Value {
+    obj.get(field) ?? .Null
+}
+
+priv fn model_number(value: std.json.Value) -> f64 {
+    if value.as_f64() is .Some(n) { return n }
+    let .Some(text) = value.as_str() else { return 0.0 }
+    std.num.parse_f64(std.text.trim(text)) ?? 0.0
+}
+
+priv fn model_id(value: std.json.Value) -> u64 {
+    let number = model_number(value)
+    if !(number >= 1.0 && number <= 9007199254740991.0) { return 0 }
+    number.to_u64()
+}
+
+priv fn model_ids(list: std.json.Value, add: u64 = 0, remove: u64 = 0) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    if add > 0 {
+        ids.push(add)
+        seen.insert(add)
+    }
+    if list is .List { items } {
+        for i in 0..items.len() {
+            let id = model_id(items.get(i))
+            if id == 0 || id == remove || seen.contains(id) { continue }
+            ids.push(id)
+            seen.insert(id)
+        }
+    }
+    move ids
+}
+
+priv fn model_clip(entry: std.json.Value, now: u64) -> Option<ModelClip> {
+    let model = model_field(entry, "model")
+    if !model.is_object() { return .None }
+    let explicit = model_field(entry, "id")
+    let id = if explicit.is_null() { model_id(model_field(model, "id")) } else { model_id(explicit) }
+    if id == 0 { return .None }
+    let captured = model_id(model_field(entry, "capturedAt"))
+    let versions = std.buf.new<std.json.Value>()
+    let remaining = 5u64
+    if model_field(model, "modelVersions") is .List { items: source } {
+        for i in 0..source.len() {
+            let version = source.get(i).clone()
+            if !version.is_object() { continue }
+            let images = std.buf.new<std.json.Value>()
+            if model_field(version, "images") is .List { items } {
+                for j in 0..items.len() {
+                    if remaining == 0 { break }
+                    if !items.get(j).is_object() { continue }
+                    images.push(items.get(j).clone())
+                    remaining -= 1
+                }
+            }
+            json_replace_field(mut version, "images", .List { items: move images })
+            versions.push(move version)
+        }
+    }
+    json_replace_field(mut model, "id", std.json.Value.from_u64(id))
+    json_replace_field(mut model, "modelVersions", .List { items: move versions })
+    json_replace_field(mut model, "communityMedia", .List { items: std.buf.new<std.json.Value>() })
+    .Some(ModelClip { id, capturedAt: if captured > 0 { captured } else { now }, model: move model })
+}
+
+priv fn model_clips(list: std.json.Value, now: u64) -> Vec<ModelClip> {
+    let clips = Vec.new<ModelClip>()
+    let seen = Set.new<u64>()
+    if list is .List { items } {
+        for i in 0..items.len() {
+            let .Some(clip) = model_clip(items.get(i), now) else { continue }
+            if seen.contains(clip.id) { continue }
+            seen.insert(clip.id)
+            clips.push(move clip)
+        }
+    }
+    move clips
+}
+
+priv struct ModelRows { ids: str, clips: str }
+
+priv fn read_model_state(db: u64) -> ModelRows needs { Sql } fails { DbError } {
+    // Called inside one snapshot, so opened ids and clipboard always agree.
+    let raw = scalar(db, "SELECT COALESCE(NULLIF(value,''),'[]') FROM model_manager_state WHERE key='opened_model_ids'")?
+    let rows = scalar(db, "SELECT json_group_array(json_object('id',model_id,'capturedAt',captured_at,'model',json(model_json))) FROM (SELECT * FROM model_manager_clipboard WHERE model_id>0 AND json_valid(model_json) ORDER BY captured_at DESC)")?
+    ModelRows { ids: move raw, clips: move rows }
+}
+
+// Decode and sanitize provider metadata only after releasing the WAL writer.
+priv fn model_result(rows: ModelRows, now: u64, saved_id: u64 = 0, removed: str = "") -> str {
+    let opened = std.json.Value.parse(rows.ids) ?? .Null
+    let clips = std.json.Value.parse(rows.clips) ?? { return failure("damaged", "Invalid Studio model clipboard.") }
+    std.json.encode(ModelState {
+        hasState: !rows.ids.is_empty(),
+        openedModelIds: model_ids(opened),
+        civitaiClipboard: model_clips(clips, now),
+        removed: model_clip(std.json.Value.parse(removed) ?? .Null, now),
+        savedId: saved_id
+    })
+}
+
+priv fn has_model_state(db: u64) -> bool needs { Sql } fails { DbError } {
+    scalar(db, "SELECT 1 WHERE EXISTS(SELECT 1 FROM model_manager_state WHERE key='opened_model_ids') OR EXISTS(SELECT 1 FROM model_manager_clipboard WHERE model_id>0 AND CASE WHEN json_valid(model_json) THEN json_type(model_json)='object' ELSE 0 END)")? == "1"
+}
+
+priv fn model_edit(db: u64, req: ModelStoreRequest, now: u64, deadline: u64) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    let seed = req.operation == "seed"
+    let add = model_id(model_field(req.payload, "addModelId"))
+    let remove = model_id(model_field(req.payload, "deleteModelId"))
+    let replace = req.payload.get_view("openedModelIds").is_some()
+    let clips = if seed { model_clips(model_field(req.payload, "civitaiClipboard"), now) } else { Vec.new<ModelClip>() }
+    if !seed {
+        if add > 0 && replace { return failure("request", "Invalid model ID update") }
+        if model_clip(req.payload, now) is .Some(clip) {
+            if add > 0 && clip.id != add { return failure("request", "Snapshot model ID does not match") }
+            clips.push(move clip)
+        } else if req.payload.get_view("id").is_some() {
+            return failure("request", "Invalid refreshed model snapshot.")
+        }
+    }
+    let list = model_field(req.payload, "openedModelIds")
+    let rows = std.json.encode(clips)
+    begin_write(db, deadline)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    // Recheck before importing legacy state. A simultaneous update wins,
+    // including an explicitly empty selection saved in another process.
+    let skip = seed && has_model_state(db)?
+    let removed = ""
+    if !skip {
+        if !seed && !replace {
+            let current = scalar(db, "SELECT value FROM model_manager_state WHERE key='opened_model_ids'")?
+            list = std.json.Value.parse(current) ?? .Null
+        }
+        let ids = model_ids(list, add, remove)
+        execute(db, "INSERT INTO model_manager_state(key,value,updated_ms) VALUES ('opened_model_ids',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_ms=excluded.updated_ms", std.json.encode(ids), "$now")?
+        if remove > 0 {
+            removed = scalar(db, "DELETE FROM model_manager_clipboard WHERE model_id=? RETURNING CASE WHEN json_valid(model_json) THEN json_object('id',model_id,'capturedAt',captured_at,'model',json(model_json)) END", "$remove")?
+        }
+        if clips.len() > 0 {
+            execute(db, "INSERT INTO model_manager_clipboard(model_id,captured_at,model_json) SELECT value->>'$.id',value->>'$.capturedAt',value->'$.model' FROM json_each(?) WHERE 1 ON CONFLICT(model_id) DO UPDATE SET captured_at=excluded.captured_at,model_json=excluded.model_json", rows)?
+        }
+    }
+    let state = read_model_state(db)?
+    execute(db, "COMMIT")?
+    let saved = if !seed && clips.len() > 0 { clips[0].id } else { 0u64 }
+    model_result(state, now, saved, removed)
+}
+
+// Read and remove return the same row shape, including a nullable MIME type.
+priv const MODEL_MEDIA_ROW: str = "json_object('mediaUrl',media_url,'localPath',local_path,'mimeType',mime_type,'sizeBytes',size_bytes,'fetchedAt',fetched_at)"
+
+priv fn model_media_rank(db: u64, url: str, count: u64, size: u64, paged: bool) -> str needs { Sql } fails { DbError } {
+    if model_media_within_budget(db, count, size)? { return "[]" }
+    // Keep the newest prefix (protected URL first). Even a protected item
+    // gets evicted when it cannot fit. Return victims oldest-first for unlink.
+    let row = MODEL_MEDIA_ROW
+    let page = if paged { " LIMIT 80" } else { "" }
+    scalar(db, "WITH ranked AS (SELECT *,ROW_NUMBER() OVER w AS pos,SUM(size_bytes) OVER w AS bytes FROM model_manager_media_cache WINDOW w AS (ORDER BY (media_url=?1) DESC,fetched_at DESC,media_url DESC ROWS UNBOUNDED PRECEDING)) SELECT json_group_array($row) FROM (SELECT * FROM ranked WHERE pos>$count OR bytes>$size ORDER BY pos DESC$page)", url)?
+}
+
+priv fn model_trim(db: u64, req: ModelStoreRequest) -> str needs { Sql } fails { DbError } {
+    let victims = model_media_rank(db, req.mediaUrl, req.maxEntries, req.maxBytes, false)?
+    if victims == "[]" { return "[]" }
+    execute(db, "DELETE FROM model_manager_media_cache WHERE media_url IN (SELECT value->>'$.mediaUrl' FROM json_each(?))", victims)?
+    victims
+}
+
+priv fn model_media(db: u64, req: ModelStoreRequest, now: u64, deadline: u64) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    let row = MODEL_MEDIA_ROW
+    let url = std.text.trim(req.mediaUrl)
+    if req.operation == "media-read" {
+        let result = model_media_read(db, url)?
+        return if result.is_empty() { "null" } else { move result }
+    }
+    let records = ""
+    if req.operation == "media-write" {
+        if !req.payload.is_array() || req.payload.len() > 256 { return failure("request", "Invalid media cache batch.") }
+        records = std.json.encode(req.payload)
+    }
+    begin_write(db, deadline)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    let result = "null"
+    if req.operation == "media-write" {
+        execute(db, "INSERT INTO model_manager_media_cache(media_url,local_path,mime_type,size_bytes,fetched_at) SELECT trim(value->>'$.mediaUrl'),trim(value->>'$.localPath'),nullif(value->>'$.mimeType',''),max(0,coalesce(cast(value->>'$.sizeBytes' AS INTEGER),0)),coalesce(cast(value->>'$.fetchedAt' AS INTEGER),?2) FROM json_each(?1) WHERE trim(value->>'$.mediaUrl')<>'' AND trim(value->>'$.localPath')<>'' ON CONFLICT(media_url) DO UPDATE SET local_path=excluded.local_path,mime_type=excluded.mime_type,size_bytes=excluded.size_bytes,fetched_at=excluded.fetched_at", records, "$now")?
+    } else if req.operation == "media-delete" {
+        let deleted = scalar(db, "DELETE FROM model_manager_media_cache WHERE media_url=? RETURNING $row", url)?
+        if !deleted.is_empty() { result = move deleted }
+    } else {
+        result = model_trim(db, req)?
+    }
+    execute(db, "COMMIT")?
+    result
+}
+
+priv fn model_store(db: u64, req: ModelStoreRequest, now: u64) -> str needs { Sql, std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let deadline = std.sys.Clock.now() + req.waitMs * 1000000
+    let ms = std.num.min(req.waitMs, 100u64)
+    execute(db, "PRAGMA busy_timeout=$ms")?
+    if !installed(db, "library-v1")? || scalar(db, "PRAGMA journal_mode")? != "wal" {
+        return failure("damaged", "Studio storage has not finished preparing.")
+    }
+    if (req.operation == "read" || req.operation == "edit") && !has_model_state(db)? {
+        // Only a missing selection can be seeded. Never hold a database lock
+        // while opening, validating or importing an old portable JSON file.
+        let path = std.path.join(req.directory, "model-manager.json")
+        let present = std.sys.Fs.exists(path) ?? { return failure("io", "Could not check the legacy model library.") }
+        if present {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? { return failure("io", "Could not read the legacy model library.") }
+            let legacy = std.json.decode_bytes<std.json.Value>(bytes) ?? { return failure("damaged", "Invalid legacy model library. The original was retained.") }
+            if !legacy.is_object() { return failure("damaged", "Invalid legacy model library.") }
+            let seed = ModelStoreRequest { operation: "seed", directory: req.directory.clone(), payload: move legacy }
+            let result = model_edit(db, seed, now, deadline)?
+            if req.operation == "read" { return result }
+        }
+    }
+    if req.operation == "read" {
+        execute(db, "BEGIN")?
+        errdefer { execute(db, "ROLLBACK") ?? () }
+        let state = read_model_state(db)?
+        execute(db, "COMMIT")?
+        return model_result(state, now)
+    }
+    if req.operation == "seed" || req.operation == "edit" { return model_edit(db, req, now, deadline)? }
+    if req.operation == "media-read" || req.operation == "media-write" || req.operation == "media-delete"
+        || req.operation == "media-trim" {
+        return model_media(db, req, now, deadline)?
+    }
+    failure("request", "Unknown model store operation.")
+}
+
+priv fn model_store_request(mut connection: StudioConnection, input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs } {
+    let req = std.json.decode<ModelStoreRequest>(input) ?? { return failure("request", "Invalid model request.") }
+    if req.waitMs > 5000 || req.maxBytes > 9007199254740991 || req.maxEntries > 9007199254740991 {
+        return failure("request", "Invalid model cache limits or write timeout.")
+    }
+    try {
+        let db = studio_handle(mut connection, req.directory)?
+        let now = std.sys.Clock.wall().ns.to_u64() / 1000000
+        model_store(db, req, now)?
+    } catch {
+        DbError { code } => {
+            studio_close(mut connection)
+            if code == 5 || code == 6 {
+                failure("busy", "Another operation is writing to Studio storage. Please try again.")
+            } else if code == 14 {
+                failure("io", "Could not open the Studio database.")
+            } else { failure("io", "Could not access the Studio model library.") }
+        }
+    }
+}
+
+priv fn model_store_command(input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs } {
+    let connection = StudioConnection {}
+    defer studio_close(mut connection)
+    model_store_request(mut connection, input)
+}

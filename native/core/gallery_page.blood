@@ -1,0 +1,130 @@
+namespace umbra
+
+// Preserve the ICU-sorted input ordinals. Only the small stat probes touch
+// the filesystem, never the asynchronous metadata queue or a DB transaction.
+@derive(std.Json, Copy)
+priv struct GalleryPositionTie { index: u64, previous: u64 }
+
+@derive(std.Json)
+priv struct GalleryPageRequest {
+    action: str
+    directory: str = ""
+    names: Vec<str> = []
+    sortBy: str = ""
+    descending: bool = false
+    count: u64 = 0
+    ties: Vec<u64> = []
+    linked: Vec<GalleryPositionTie> = []
+    keys: Vec<Option<i64>> = []
+}
+
+priv fn gallery_child_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+        && (!std.os.windows() || (!name.contains("\\") && !name.contains(":")))
+}
+
+priv fn gallery_page_inspect(req: GalleryPageRequest) -> str needs { FsInfo } {
+    let directory = req.directory
+    if directory.contains("\0") || !std.path.is_abs_in(std.path.host_flavor(), directory)
+        || req.names.len() > 1024 { return failure("request", "Invalid Gallery page probe.") }
+    let details: Vec<FsFileInfo> = []
+    let dates: Vec<Option<i64>> = []
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    let registering = req.action == "register"
+    for i in 0..req.names.len() {
+        let name = req.names[i]
+        if !gallery_child_name(name) { return failure("request", "Invalid Gallery child name.") }
+        let path = std.path.join_in(std.path.host_flavor(), directory, name)
+        let status = FsInfo.info(path, mut fields)
+        if status < 0 { return failure("io", "Could not inspect Gallery media.") }
+        if status != 1 {
+            if !registering { dates.push(.None) }
+            continue
+        }
+        let row = fs_details(i, fields)
+        if registering {
+            details.push(row)
+        } else {
+            // The Gallery DB normalizes timestamps to nonnegative whole
+            // milliseconds. Comparing fractional stat times changes ties.
+            let ms = if req.sortBy == "created" { row.createdMs } else { row.modifiedMs }
+            dates.push(.Some(std.f64.floor(std.num.max(0.0, ms)).to_i64()))
+        }
+    }
+    if registering { return std.json.encode(details) }
+    std.json.encode(dates)
+}
+
+@derive(Copy)
+priv struct GalleryPageRank { index: u64, group: u64, key: i64, pending: bool }
+
+priv fn gallery_page_order(req: GalleryPageRequest) -> Option<Vec<u64>> {
+    let custom = req.sortBy == "custom"
+    let named = req.sortBy == "name"
+    if (!custom && !named && req.sortBy != "created" && req.sortBy != "modified")
+        || (named && req.count > 4000000) || (!named && req.count != req.keys.len()) {
+        return .None
+    }
+    if named && (!req.descending || req.ties.is_empty()) {
+        let order: Vec<u64> = []
+        for i in 0..req.count {
+            order.push(if req.descending { req.count - 1 - i } else { i })
+        }
+        return .Some(move order)
+    }
+    let rows: Vec<GalleryPageRank> = []
+    let group = 0u64
+    let next_tie = 0u64
+    let link = 0u64
+    for i in 0..req.count {
+        if next_tie < req.ties.len() && req.ties[next_tie] == i {
+            next_tie += 1
+        } else { group = i }
+        let key: Option<i64> = if named { .Some(0) } else { req.keys[i] }
+        if !custom && key.is_none() { continue }
+        // New custom entries follow existing positions in input name order.
+        // Their future ordinals are distinct even for canonically equal names.
+        let pending = key.is_none()
+        // Duplicate paths in the worker can be separated in the input but
+        // adjacent when grouped by the same custom position.
+        if custom && link < req.linked.len() && req.linked[link].index == i {
+            let previous = req.linked[link].previous
+            if previous >= rows.len() { return .None }
+            group = rows[previous].group
+            link += 1
+        }
+        rows.push(GalleryPageRank {
+            index: i, group: if pending { i } else { group }, key: key ?? 0, pending: pending,
+        })
+    }
+    let desc = req.descending
+    rows.sort_by { left, right =>
+        let a = if desc { right } else { left }
+        let b = if desc { left } else { right }
+        if a.pending != b.pending {
+            if a.pending { .Greater } else { .Less }
+        } else if a.key != b.key { a.key.cmp(b.key) }
+        else if a.group != b.group { a.group.cmp(b.group) }
+        else { left.index.cmp(right.index) }
+    }
+    let order: Vec<u64> = []
+    for row in rows { order.push(row.index) }
+    .Some(move order)
+}
+
+priv fn gallery_page_command(input: str) -> str needs { FsInfo } {
+    let req = std.json.decode<GalleryPageRequest>(input) ?? { return failure("request", "Invalid Gallery page request.") }
+    if req.action == "register" || (req.action == "dates" && (req.sortBy == "created" || req.sortBy == "modified")) {
+        return gallery_page_inspect(req)
+    }
+    failure("request", "Unknown Gallery page operation.")
+}
+
+test "Gallery paging keeps stable ties and orders missing custom positions" {
+    let dated = GalleryPageRequest { action: "order", sortBy: "created", count: 5, descending: true,
+        keys: [.Some(12), .Some(12), .Some(12), .None, .Some(15)], ties: [1] }
+    assert (gallery_page_order(dated) ?? []) == [4,2,0,1]
+    let custom = GalleryPageRequest { action: "order", sortBy: "custom", count: 4,
+        keys: [.None, .Some(12), .None, .Some(3)] }
+    assert (gallery_page_order(custom) ?? []) == [3,1,0,2]
+}

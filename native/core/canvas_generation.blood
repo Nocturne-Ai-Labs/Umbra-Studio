@@ -1,0 +1,239 @@
+namespace umbra
+
+// Large prompts, opaque signatures and shared pipeline codecs stay in Studio.
+// Normalize all generation metadata against the same document clock.
+@derive(std.Json)
+priv struct CanvasWorkflowEntry { key: str, value: str }
+
+@derive(std.Json)
+priv struct CanvasPromptSegment {
+    id: str
+    @std.Json(omit_empty) label: Option<str> = .None
+    @std.Json(omit_empty) slotType: Option<str> = .None
+    @std.Json(omit_empty) variantId: Option<str> = .None
+    @std.Json(omit_empty) variantName: Option<str> = .None
+    @std.Json(omit_empty) preserveRepeatedTerms: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct CanvasLora {
+    id: str, name: str, modelFamilyKey: str, enabled: bool
+    strengthModel: f64, strengthClip: f64
+    trainedTags: Vec<str>, triggerWords: Vec<str>
+    thumbnailUrl: str, thumbnailUrls: Vec<str>, civitaiUrl: str
+}
+
+priv fn canvas_segment_info(row: std.json.Value, key: str, limit: u64) -> Option<str> {
+    let value = canvas_text(row, key, limit)
+    if value.is_empty() { return .None }
+    .Some(move value)
+}
+
+priv fn canvas_segments(settings: std.json.Value) -> Vec<CanvasPromptSegment> {
+    let out: Vec<CanvasPromptSegment> = []
+    let rows = settings.get_view("promptSegments") ?? { return move out }
+    if rows is .List { items } {
+        for i in 0..std.num.min(items.len(), 64) {
+            let row = items.get(i)
+            let id = canvas_id(row, "id")
+            out.push(CanvasPromptSegment {
+                id: if id.is_empty() { "canvas-prompt-${i + 1}" } else { move id },
+                label: canvas_segment_info(row, "label", 160), slotType: canvas_segment_info(row, "slotType", 160),
+                variantId: canvas_segment_info(row, "variantId", 240), variantName: canvas_segment_info(row, "variantName", 240),
+                preserveRepeatedTerms: if canvas_bool(row, "preserveRepeatedTerms") { .Some(true) } else { .None }
+            })
+        }
+    }
+    move out
+}
+
+priv fn canvas_workflow_entries(settings: std.json.Value) -> Vec<CanvasWorkflowEntry> {
+    let out: Vec<CanvasWorkflowEntry> = []
+    let rows = settings.get_view("workflowResources") ?? { return move out }
+    if rows is .List { items } {
+        for i in 0..std.num.min(items.len(), 64) {
+            let row = items.get(i)
+            out.push(CanvasWorkflowEntry {
+                key: canvas_limit(canvas_literal(row, "key"), 160),
+                value: canvas_limit(canvas_string(row, "value"), 4096)
+            })
+        }
+    }
+    move out
+}
+
+priv fn canvas_lora_strings(row: std.json.Value, key: str, count: u64, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows = row.get_view(key) ?? { return move out }
+    if rows is .List { items } {
+        for i in 0..std.num.min(items.len(), count) {
+            let value = items.get(i)
+            if value.is_null() || value.as_bool() == .Some(false) || value.as_f64() == .Some(0.0) { continue }
+            let text = canvas_limit(trash_name(canvas_scalar(value)), limit)
+            if !text.is_empty() { out.push(move text) }
+        }
+    }
+    move out
+}
+
+priv fn canvas_loras(settings: std.json.Value) -> Vec<CanvasLora> {
+    let out: Vec<CanvasLora> = []
+    let rows = settings.get_view("loras") ?? { return move out }
+    if rows is .List { items } {
+        for i in 0..std.num.min(items.len(), 64) {
+            let row = items.get(i)
+            let name = canvas_text(row, "name", 4096).replace("\\", "/")
+            if name.is_empty() { continue }
+            let id = canvas_id(row, "id")
+            out.push(CanvasLora {
+                id: if id.is_empty() { "canvas-lora-${i + 1}" } else { move id },
+                name: move name, modelFamilyKey: canvas_text(row, "modelFamilyKey", 160),
+                enabled: canvas_bool(row, "enabled", true),
+                strengthModel: canvas_bound(row, "strengthModel", 1.0, -10.0, 10.0),
+                strengthClip: canvas_bound(row, "strengthClip", 1.0, -10.0, 10.0),
+                trainedTags: canvas_lora_strings(row, "trainedTags", 512, 512),
+                triggerWords: canvas_lora_strings(row, "triggerWords", 512, 512),
+                thumbnailUrl: canvas_text(row, "thumbnailUrl", 4096),
+                thumbnailUrls: canvas_lora_strings(row, "thumbnailUrls", 32, 4096),
+                civitaiUrl: canvas_text(row, "civitaiUrl", 4096)
+            })
+        }
+    }
+    move out
+}
+
+@derive(std.Json)
+priv struct CanvasGenerationSettings {
+    clipSkip: f64
+    seedIncrement: f64
+    steps: f64
+    cfg: f64
+    denoise: f64
+    samples: f64
+    maskGrow: f64
+    maskFeather: f64
+    contextPadding: f64
+    colorMatch: f64
+    differentialStrength: f64
+    softInpaintPreservation: f64
+    softInpaintTransitionContrast: f64
+    softInpaintMaskInfluence: f64
+    modelFamily: str
+    modelSource: str
+    checkpointName: str
+    seed: str
+    seedMode: str
+    samplerName: str
+    scheduler: str
+    softInpaintEnabled: bool
+    workflowResources: Vec<CanvasWorkflowEntry>
+    promptSegments: Vec<CanvasPromptSegment>
+    loras: Vec<CanvasLora>
+    @std.Json(omit_empty) editArea: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CanvasPending {
+    index: u64, id: str, jobId: str, bbox: CanvasFrame
+    acceptanceMaskUrl: str, status: str
+    settings: CanvasGenerationSettings
+    projectRevision: f64, createdAt: f64, updatedAt: f64
+}
+
+@derive(std.Json)
+priv struct CanvasStaged {
+    index: u64, id: str, jobId: str, itemId: str, seed: f64
+    imageUrl: str, sourcePath: str, bbox: CanvasFrame
+    acceptanceMaskUrl: str, acceptedEntityId: str, pinned: bool
+    projectRevision: f64, createdAt: f64
+}
+
+@derive(std.Json)
+priv struct CanvasGenerationPlan {
+    settings: Option<CanvasGenerationSettings> = .None
+    pending: Vec<CanvasPending> = []
+    staging: Vec<CanvasStaged> = []
+}
+
+priv fn canvas_generation_settings(row: std.json.Value) -> CanvasGenerationSettings {
+    let area = canvas_literal(row, "editArea")
+    CanvasGenerationSettings {
+        editArea: if area == "whole" || area == "mask" { .Some(move area) } else { .None },
+        workflowResources: canvas_workflow_entries(row), promptSegments: canvas_segments(row), loras: canvas_loras(row),
+        clipSkip: canvas_round(canvas_bound(row, "clipSkip", 1.0, -128.0, 128.0)),
+        seedIncrement: canvas_round(canvas_bound(row, "seedIncrement", 1.0, -1000000.0, 1000000.0)),
+        steps: canvas_round(canvas_bound(row, "steps", 20.0, 1.0, 10000.0)),
+        cfg: canvas_bound(row, "cfg", 1.0, -1000.0, 1000.0),
+        denoise: canvas_bound(row, "denoise", 0.65, 0.0, 1.0),
+        samples: canvas_round(canvas_bound(row, "samples", 1.0, 1.0, 1000.0)),
+        maskGrow: canvas_round(canvas_bound(row, "maskGrow", 8.0, 0.0, 2048.0)),
+        maskFeather: canvas_round(canvas_bound(row, "maskFeather", 12.0, 0.0, 2048.0)),
+        contextPadding: canvas_round(canvas_bound(row, "contextPadding", 64.0, 0.0, 2048.0)),
+        colorMatch: canvas_bound(row, "colorMatch", 0.5, 0.0, 1.0),
+        differentialStrength: canvas_bound(row, "differentialStrength", 0.75, 0.0, 1.0),
+        softInpaintPreservation: canvas_bound(row, "softInpaintPreservation", 0.35, 0.0, 1.0),
+        softInpaintTransitionContrast: canvas_bound(row, "softInpaintTransitionContrast", 1.75, 0.25, 8.0),
+        softInpaintMaskInfluence: canvas_bound(row, "softInpaintMaskInfluence", 0.0, 0.0, 1.0),
+        modelFamily: canvas_text(row, "modelFamily", 160),
+        modelSource: canvas_text(row, "modelSource", 160),
+        checkpointName: canvas_text(row, "checkpointName", 4096).replace("\\", "/"),
+        seed: canvas_text(row, "seed", 64),
+        seedMode: canvas_text(row, "seedMode", 64, "fixed"),
+        samplerName: canvas_text(row, "samplerName", 160, "euler"),
+        scheduler: canvas_text(row, "scheduler", 160, "normal"),
+        softInpaintEnabled: canvas_bool(row, "softInpaintEnabled", true)
+    }
+}
+
+priv fn canvas_generation_bounds(entry: std.json.Value) -> CanvasFrame {
+    let row = entry.get("bbox") ?? std.json.Value.Null
+    CanvasFrame {
+        x: canvas_round(canvas_axis(row, "x")), y: canvas_round(canvas_axis(row, "y")),
+        width: canvas_round(canvas_bound(row, "width", 1024.0, 1.0, 65536.0)),
+        height: canvas_round(canvas_bound(row, "height", 1024.0, 1.0, 65536.0))
+    }
+}
+
+priv fn canvas_generation_plan(raw: std.json.Value, now: f64) -> CanvasGenerationPlan {
+    let plan = CanvasGenerationPlan {}
+    if raw.get_view("settings") is .Some(settings) && settings.is_object() {
+        plan.settings = .Some(canvas_generation_settings(settings))
+    }
+    if raw.get_view("pending") is .Some(rows) && rows is .List { items } {
+        for i in 0..std.num.min(items.len(), 64) {
+            let row = items.get(i)
+            let job = canvas_id(row, "jobId")
+            let .Some(settings) = row.get_view("settings") else { continue }
+            if job.is_empty() || !settings.is_object() { continue }
+            let id = canvas_id(row, "id")
+            plan.pending.push(CanvasPending {
+                index: i, id: if id.is_empty() { job.clone() } else { move id }, jobId: move job,
+                bbox: canvas_generation_bounds(row),
+                acceptanceMaskUrl: canvas_text(row, "acceptanceMaskUrl", 8192), status: canvas_text(row, "status", 64, "queued"),
+                projectRevision: canvas_stamp(row, "projectRevision"),
+                createdAt: canvas_stamp(row, "createdAt", now), updatedAt: canvas_stamp(row, "updatedAt", now),
+                settings: canvas_generation_settings(settings)
+            })
+        }
+    }
+    if raw.get_view("staging") is .Some(rows) && rows is .List { items } {
+        for i in 0..std.num.min(items.len(), 1024) {
+            let row = items.get(i)
+            let url = canvas_text(row, "imageUrl", 8192)
+            let path = canvas_text(row, "sourcePath", 8192)
+            if url.is_empty() || path.is_empty() { continue }
+            let id = canvas_id(row, "id")
+            plan.staging.push(CanvasStaged {
+                index: i, id: if id.is_empty() { "canvas-stage-${i+1}" } else { move id },
+                jobId: canvas_id(row, "jobId"), itemId: canvas_id(row, "itemId"),
+                seed: canvas_round(canvas_bound(row, "seed", 0.0, -9007199254740991.0, 9007199254740991.0)),
+                imageUrl: move url, sourcePath: move path,
+                bbox: canvas_generation_bounds(row),
+                acceptanceMaskUrl: canvas_text(row, "acceptanceMaskUrl", 8192), acceptedEntityId: canvas_id(row, "acceptedEntityId"),
+                projectRevision: canvas_stamp(row, "projectRevision"), createdAt: canvas_stamp(row, "createdAt", now),
+                pinned: canvas_bool(row, "pinned")
+            })
+        }
+    }
+    move plan
+}

@@ -1,0 +1,62 @@
+namespace umbra
+
+// Each lane has one operation and at most one unacknowledged request.
+// The sender encodes a compact JSON record and waits for the response
+// before sending another. Partial UTF-8 codepoints survive pipe boundaries.
+priv fn read_session_request() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= 67108864 {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { return .None }
+        if bytes.len() > 67108865 { return .None }
+        if bytes.byte(bytes.len() - 1) == 10 { return .Some(bytes.to_str() ?? { return .None }) }
+    }
+    .None
+}
+
+priv fn write_session_reply(output: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if output.len() > 67108864 {
+        std.sys.Stdio.write_out_no_sigpipe(failure("large", "Native response exceeds 64 MiB."))?
+    } else {
+        std.sys.Stdio.write_out_no_sigpipe(output)?
+    }
+    // A standalone dot cannot occur inside a valid JSON response, even
+    // when a stored document contains pretty-printed nested values.
+    std.sys.Stdio.write_out_no_sigpipe("\n.\n")?
+}
+
+priv fn serve_requests(action: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, Sql, FsInfo, PreferenceGuard } fails { std.sys.IoError } {
+    if action == "gallery" || action == "editor" || action == "model-store" {
+        return serve_studio_session(action)?
+    }
+    if action == "anima-merge" { return serve_anima_merge()? }
+    if action == "model-media" { return serve_model_media()? }
+    if action == "activity-ledger" { return serve_media_activity()? }
+    if action == "review-store" { return serve_review_store()? }
+    if action == "migration-journal" { return serve_migration_journal()? }
+    if action == "canvas-publication" { return serve_canvas_publication()? }
+    if action == "checkpoint-verify" { return serve_checkpoint_verify()? }
+    if action == "worker-write" { return serve_worker_write()? }
+    if action == "model-proof" { return serve_model_proof()? }
+    if action == "pinned-video" { return serve_pinned_video()? }
+    if action == "gallery-zip" { return serve_gallery_pack()? }
+    if action == "dataset-move-stream" { return serve_dataset_move_stream()? }
+    if action == "gallery-upload" { return serve_gallery_upload()? }
+    if action == "transfer-tree" { return serve_transfer_tree()? }
+    if action == "copy-stream" { return serve_copy_stream()? }
+    if action == "thumbnail-io" { return serve_thumbnail_io()? }
+    if action == "thumbnail" { return serve_thumbnail_session()? }
+    if action == "discovery" { return serve_discovery()? }
+    if action == "prompt-build" { return serve_prompt_build()? }
+    if action == "prompt-catalog" { return serve_prompt_catalog()? }
+    if action == "prompt-expansion" { return serve_prompt_expansion()? }
+    if action == "gallery-search" { return serve_gallery_search()? }
+    if action == "gallery-listing" { return serve_gallery_listing()? }
+    if action == "tag-search" { return serve_tag_search_session()? }
+    if action == "corpus-ingest" { return serve_corpus_ingest()? }
+    if action == "tag-csv" { return serve_tag_csv_session()? }
+    if action == "warmup" { return serve_warmup_session()? }
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(dispatch(action, line))?
+    }
+}

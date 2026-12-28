@@ -1,0 +1,240 @@
+namespace umbra
+
+priv const CHECKPOINT_PAGE: u64 = 1000
+priv const CHECKPOINT_SAFE: u64 = 9007199254740991
+
+@derive(std.Json)
+priv struct CheckpointRequest { action: str, directory: str, path: str = "" }
+
+@derive(std.Json)
+priv struct CheckpointFile { path: str, bytes: u64 }
+
+@derive(Copy)
+priv struct CheckpointSpan { start: u64, end: u64 }
+
+priv fn checkpoint_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains("\0")
+        || name.contains("\\") || name.contains("/") { return false }
+    !std.os.windows() || !name.contains(":") && !name.ends_with(".") && !name.ends_with(" ")
+}
+
+// Selection is independent of the display page. Validate every segment,
+// including the permitted depth and tree, before touching the file.
+priv fn checkpoint_locate(req: CheckpointRequest) -> Option<str> needs { std.sys.Fs } {
+    if !req.path.starts_with("checkpoints/") && !req.path.starts_with("diffusion_models/") { return .None }
+    if !std.text.ascii_lower_str(req.path).ends_with(".safetensors") { return .None }
+    let parts = req.path.split("/")
+    if parts.len() > 10 { return .None }
+    for part in parts { if !checkpoint_component(part) { return .None } }
+    let path = std.path.join(req.directory, req.path)
+    if !migration_stage_safe(path) { return .None }
+    .Some(move path)
+}
+
+priv fn checkpoint_walk(folder: str, prefix: str, depth: u64, mut files: Vec<CheckpointFile>)
+    needs { std.sys.Fs, std.os.Libc } {
+    if files.len() >= CHECKPOINT_PAGE || depth > 8 { return }
+    let dir = std.os.DirFd.open_dir_nofollow(folder) ?? { return }
+    defer dir.close_quiet()
+    let entries: Vec<std.sys.DirEntry> = []
+    dir.list_dir_into(mut entries) ?? { return }
+    for entry in entries {
+        if files.len() >= CHECKPOINT_PAGE { break }
+        if !checkpoint_component(entry.name) { continue }
+        let target = std.path.join(folder, entry.name)
+        let name = entry.name
+        if entry.kind == .Dir {
+            checkpoint_walk(target, "$prefix/$name", depth + 1, mut files)
+        } else if entry.kind == .File && std.text.ascii_lower_str(name).ends_with(".safetensors") {
+            let info = std.sys.Fs.lstat(target) ?? { continue }
+            if info.kind == .File {
+                files.push(CheckpointFile { path: "$prefix/$name", bytes: info.len })
+            }
+        }
+    }
+}
+
+priv fn checkpoint_inventory(req: CheckpointRequest) -> str needs { std.sys.Fs, std.os.Libc } {
+    let files: Vec<CheckpointFile> = []
+    if !portable_directory_safe(req.directory) { return "[]" }
+    for folder in ["checkpoints", "diffusion_models"] {
+        checkpoint_walk(std.path.join(req.directory, folder), folder, 0, mut files)
+    }
+    // Keep a saved or automatic selection visible at the display limit.
+    if files.len() == CHECKPOINT_PAGE && !req.path.is_empty() {
+        let missing = for file in files { if file.path == req.path { break false } } else { true }
+        if missing && checkpoint_locate(req) is .Some(path) {
+            if (try std.sys.Fs.lstat(path)) is .Ok(info) && info.kind == .File {
+                files[CHECKPOINT_PAGE - 1] = CheckpointFile { path: req.path.clone(), bytes: info.len }
+            }
+        }
+    }
+    std.json.encode(files)
+}
+
+priv fn checkpoint_width(dtype: str) -> u64 {
+    if dtype == "BOOL" || dtype == "U8" || dtype == "I8" || dtype == "F8_E4M3"
+        || dtype == "F8_E5M2" || dtype == "F8_E8M0" { return 1 }
+    if dtype == "I16" || dtype == "U16" || dtype == "F16" || dtype == "BF16" { return 2 }
+    if dtype == "I32" || dtype == "U32" || dtype == "F32" { return 4 }
+    if dtype == "I64" || dtype == "U64" || dtype == "F64" { return 8 }
+    0
+}
+
+priv fn checkpoint_integer(item: std.json.Cursor) -> Option<u64> {
+    let n = item.as_f64() ?? { return .None }
+    if !std.f64.is_finite(n) || n < 0.0 || n > CHECKPOINT_SAFE.to_f64() { return .None }
+    let value = n.to_u64()
+    if value.to_f64() != n { return .None }
+    .Some(value)
+}
+
+// Read dimensions directly from the bounded header. Empty shapes are
+// scalars. A zero dimension consumes zero payload bytes.
+priv fn checkpoint_span(tensor: std.json.Cursor, limit: u64) -> Option<CheckpointSpan> {
+    let row = tensor
+    let width = 0u64
+    let count = 1u64
+    let shaped = false
+    let placed = false
+    let start = 0u64
+    let end = 0u64
+    loop {
+        let field = (row.next_field() ?? { return .None }) ?? { break }
+        if field.key_eq("dtype") {
+            if width != 0 { return .None }
+            width = checkpoint_width(field.value.as_str() ?? { return .None })
+            if width == 0 { return .None }
+        } else if field.key_eq("shape") {
+            if shaped { return .None }
+            shaped = true
+            let dims = field.value
+            loop {
+                let item = (dims.next_elem() ?? { return .None }) ?? { break }
+                let n = checkpoint_integer(item) ?? { return .None }
+                if n != 0 && count > CHECKPOINT_SAFE / n { return .None }
+                count *= n
+            }
+        } else if field.key_eq("data_offsets") {
+            if placed { return .None }
+            placed = true
+            let pair = field.value
+            let a = (pair.next_elem() ?? { return .None }) ?? { return .None }
+            start = checkpoint_integer(a) ?? { return .None }
+            let b = (pair.next_elem() ?? { return .None }) ?? { return .None }
+            end = checkpoint_integer(b) ?? { return .None }
+            if (pair.next_elem() ?? { return .None }).is_some() { return .None }
+        }
+    }
+    if !placed || !shaped || width == 0 || start > end || end > limit
+        || count > limit / width || count * width != end - start { return .None }
+    .Some(CheckpointSpan { start: start, end: end })
+}
+
+priv fn checkpoint_header(bytes: [u8], payload: u64) -> bool {
+    if payload == 0 || !json_one_document(bytes) { return false }
+    let fields = std.json.Cursor.new(bytes)
+    let spans: Vec<CheckpointSpan> = []
+    let seen: Set<str> = Set.new()
+    loop {
+        let field = (fields.next_field() ?? { return false }) ?? { break }
+        let name = field.key_str() ?? { return false }
+        if seen.contains(name) { return false }
+        let metadata = name == "__metadata__"
+        seen.insert(move name)
+        if metadata { continue }
+        let span = checkpoint_span(field.value, payload) ?? { return false }
+        spans.push(move span)
+    }
+    spans.sort_by { a, b => if a.start == b.start { a.end.cmp(b.end) } else { a.start.cmp(b.start) } }
+    let offset = 0u64
+    for span in spans {
+        if span.start != offset { return false }
+        offset = span.end
+    }
+    offset == payload
+}
+
+priv fn checkpoint_read(fd: std.os.Fd, info: std.sys.Stat, mut digest: std.crypto.Sha256, verify: bool)
+    -> u64 needs { std.sys.Fs } {
+    if info.len < 11 || (std.sys.Fs.stat_fd(fd) ?? { return 0 }) != info { return 0 }
+    let data = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, 0, 8, mut data) ?? 0) != 8 { return 0 }
+    let size = std.bytes.load_u64_le(data, 0)
+    if size < 2 || size > 67108864 || size >= info.len - 8 { return 0 }
+    if verify { digest.update(data) }
+    data.clear()
+    if (std.sys.Fs.read_at(fd, 8, size, mut data) ?? 0) != size { return 0 }
+    if !checkpoint_header(data, info.len - size - 8) { return 0 }
+    if verify { digest.update(data) }
+    size + 8
+}
+
+priv fn checkpoint_stable(fd: std.os.Fd, path: str, info: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat_fd(fd) ?? { return false }) == info && migration_stage_safe(path)
+        && (std.sys.Fs.lstat(path) ?? { return false }) == info
+}
+
+priv fn checkpoint_check(req: CheckpointRequest) -> bool needs { std.sys.Fs } {
+    let path = checkpoint_locate(req) ?? { return false }
+    let info = std.sys.Fs.lstat(path) ?? { return false }
+    if info.kind != .File || info.len > CHECKPOINT_SAFE { return false }
+    if req.action == "select" { return true }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? { return false }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let digest = std.crypto.Sha256.new()
+    checkpoint_read(fd, info, mut digest, false) != 0 && checkpoint_stable(fd, path, info)
+}
+
+// Each acknowledgement is a cancellation point. The last one follows
+// the host's progress callback and receipt stat, before the identity check.
+priv fn checkpoint_ack(bytes: u64, total: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_session_reply("[$bytes,$total]")?
+    let reply = read_session_request()? ?? { return false }
+    reply == "{\"next\":true}\n"
+}
+
+priv fn checkpoint_verify(req: CheckpointRequest) -> str needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let changed = failure("conflict", "The generation checkpoint changed while it was being verified. Retry verification.")
+    if req.action != "verify" || !file_task_target(req.directory, std.path.host_flavor()) { return "null" }
+    let path = checkpoint_locate(req) ?? { return "null" }
+    let info = std.sys.Fs.lstat(path) ?? { return "null" }
+    if info.kind != .File || info.len > CHECKPOINT_SAFE { return "null" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? { return "null" }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let digest = std.crypto.Sha256.new()
+    let offset = checkpoint_read(fd, info, mut digest, true)
+    if offset == 0 { return "null" }
+    if !checkpoint_stable(fd, path, info) || !checkpoint_ack(0, info.len)? { return changed }
+    let data = std.bytes.Bytes.new()
+    let reported = 0u64
+    while offset < info.len {
+        data.clear()
+        let got = std.sys.Fs.read_at(fd, offset, std.num.min(info.len - offset, 1048576u64), mut data) ?? 0
+        if got == 0 { return changed }
+        digest.update(data)
+        offset += got
+        if offset == info.len || offset - reported >= 8388608 {
+            if !checkpoint_ack(offset, info.len)? { return changed }
+            reported = offset
+        }
+    }
+    if !checkpoint_stable(fd, path, info) { return changed }
+    std.json.encode(std.enc.hex_32(digest.finish()))
+}
+
+priv fn serve_checkpoint_verify() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let line = read_session_request()? ?? { return 0 }
+    let req = std.json.decode<CheckpointRequest>(line) ?? { return 2 }
+    write_session_reply(checkpoint_verify(req)?)?
+    0
+}
+
+priv fn checkpoint_command(input: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let bad = failure("request", "Invalid checkpoint request.")
+    let req = std.json.decode<CheckpointRequest>(input) ?? { return bad }
+    if !file_task_target(req.directory, std.path.host_flavor()) { return bad }
+    if req.action == "inventory" { return checkpoint_inventory(req) }
+    if req.action == "select" || req.action == "validate" { return std.json.encode(checkpoint_check(req)) }
+    bad
+}

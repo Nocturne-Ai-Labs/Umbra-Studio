@@ -1,0 +1,62 @@
+namespace umbra
+
+// Preserve opaque metadata. Replace all occurrences of a field so
+// duplicate JSON keys cannot override a validated value.
+priv fn json_replace_field(mut obj: std.json.Value, key: str, move value: std.json.Value) {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    if obj is .Object { keys: old_keys, values: old_values } {
+        for i in 0..old_keys.len() {
+            if old_keys.get(i) == key { continue }
+            keys.push(old_keys.get(i).clone())
+            values.push(old_values.get(i).clone())
+        }
+    }
+    keys.push(key.clone())
+    values.push(move value)
+    obj = .Object { keys: move keys, values: move values }
+}
+
+// ECMAScript trim includes FEFF and excludes NEL. Path equality must not
+// become more permissive simply because the response came from ComfyUI.
+priv fn js_trim(text: str) -> str {
+    let start = text.len()
+    let end = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        if ch.c == 133 || (ch.c != 65279 && !std.text.is_whitespace(ch.c)) {
+            if start == text.len() { start = at }
+            end = at + ch.len
+        }
+        at += ch.len
+    }
+    if end == 0 { return "" }
+    text[start..end].clone()
+}
+
+// A lone JSON UTF-16 escape would decode to a replacement character.
+// Never resolve a different filesystem path because of that substitution.
+// Run only on syntactically valid fields and skip escaped backslashes.
+priv fn json_surrogate(raw: str, i: u64) -> u64 {
+    if i + 6 > raw.len() || raw.byte(i) != 92 || raw.byte(i + 1) != 117 { return 0 }
+    let d = raw.byte(i + 2)
+    if d != 68 && d != 100 { return 0 }
+    let group = raw.byte(i + 3)
+    if group == 56 || group == 57 || group == 65 || group == 66 || group == 97 || group == 98 { return 1 }
+    if group >= 67 && group <= 70 || group >= 99 && group <= 102 { return 2 }
+    0
+}
+
+priv fn json_valid_unicode(raw: str) -> bool {
+    if !raw.contains("\\uD") && !raw.contains("\\ud") { return true }
+    let i = 0u64
+    while i < raw.len() {
+        if raw.byte(i) != 92 { i += 1; continue }
+        let part = json_surrogate(raw, i)
+        if part == 0 { i += 2; continue }
+        if part == 2 || json_surrogate(raw, i + 6) != 2 { return false }
+        i += 12
+    }
+    true
+}

@@ -1,0 +1,99 @@
+namespace umbra
+
+// Each slot is pending (0), in flight (1), terminal (2), a tombstone
+// (3), or missing from the controller (4). A running worker can retain
+// additional slots before it has published its controller state.
+@derive(std.Json)
+priv struct EditGroup {
+    known: bool
+    working: bool
+    slots: u64
+    states: Vec<u64>
+    indices: Vec<u64> = []
+    selected: Vec<u64> = []
+    populated: Vec<bool> = []
+}
+
+@derive(std.Json)
+priv struct EditBatch { replace: bool, groups: Vec<EditGroup> }
+
+@derive(std.Json)
+priv struct GroupMutation {
+    remove: Vec<u64> = []
+    finished: bool = false
+    locked: Vec<u64> = []
+    holes: Vec<u64> = []
+    keep: Vec<u64> = []
+}
+
+priv fn live_remove_group(group: EditGroup) -> GroupMutation {
+    let plan = GroupMutation {}
+    let seen: Set<u64> = Set.new()
+    for index in group.selected {
+        if seen.contains(index) { continue }
+        seen.insert(index)
+        let status = if index < group.states.len() { group.states[index] } else { 4 }
+        if status == 0 || (status == 4 && index < group.slots) { plan.remove.push(index) }
+    }
+    plan.remove.sort_by { a, b => a.cmp(b) }
+    plan.finished = group.known || !group.working
+    for i in 0..group.states.len() {
+        if group.states[i] == 1 || (group.states[i] == 0 && !seen.contains(i)) {
+            plan.finished = false
+            break
+        }
+    }
+    move plan
+}
+
+priv fn live_replace_group(group: EditGroup) -> Option<GroupMutation> {
+    if group.states.len() != group.indices.len() || !group.known { return .None }
+    let ordered: Vec<u64> = []
+    for i in 0..group.states.len() { ordered.push(i) }
+    ordered.sort_by { a, b => group.indices[a].cmp(group.indices[b]) }
+    let width: u64 = 0
+    for i in 0..ordered.len() {
+        let row = ordered[i]
+        if group.states[row] > 3 { return .None }
+        if i > 0 && group.indices[row] == group.indices[ordered[i - 1]] { return .None }
+        if group.states[row] != 0 { width = i + 1 }
+    }
+    // Keep holes in the locked prefix so outstanding submission callbacks
+    // can still address their original slots after replacement.
+    let plan = GroupMutation {}
+    for i in 0..width {
+        let row = ordered[i]
+        plan.locked.push(row)
+        if group.states[row] == 0 { plan.holes.push(i) }
+    }
+    for i in 0..group.populated.len() {
+        if group.populated[i] { plan.keep.push(i) }
+    }
+    .Some(move plan)
+}
+
+priv fn live_edit_command(input: str) -> str {
+    let batch = std.json.decode<EditBatch>(input) ?? { return failure("request", "Invalid queue edit.") }
+    let plans: Vec<GroupMutation> = []
+    for group in batch.groups {
+        for status in group.states {
+            if status > 4 { return failure("request", "Invalid prompt state.") }
+        }
+        if batch.replace {
+            let plan = live_replace_group(group) ?? { return failure("request", "Invalid source queue slots.") }
+            plans.push(move plan)
+        } else {
+            plans.push(live_remove_group(group))
+        }
+    }
+    std.json.encode(plans)
+}
+
+test "live edits preserve worker-only positions and stable callback slots" {
+    let item = EditGroup { known: true, working: true, slots: 5, states: [0,0,1,2], indices: [1,3,2,0], selected: [7,3,4,0,2,0,1], populated: [false,true,true] }
+    let rem = live_remove_group(item)
+    assert !rem.finished && rem.remove.len() == 3 && rem.remove[2] == 4
+    let edit = live_replace_group(item) ?? GroupMutation {}
+    assert edit.locked.len() == 3 && edit.locked[2] == 2 && edit.holes[0] == 1
+    assert edit.keep.len() == 2 && edit.keep[0] == 1
+}

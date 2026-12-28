@@ -1,0 +1,273 @@
+namespace rules
+
+// Catalog states carry up to three first-occurrence groups of three flags.
+// Emit at most three distinct findings, ordered by observation then by
+// graph, runtime and resource priority within that observation.
+priv fn review_pipeline(state: u32) -> u32 {
+    let groups = state / 16
+    let seen = 0u32
+    let result = 0u32
+    let place = 1u32
+    while groups != 0 {
+        let mask = 1u32
+        for i in 0..3 {
+            if groups & mask != 0 && seen & mask == 0 {
+                result += place * (12 + i.to_u32())
+                place *= 16
+                seen |= mask
+            }
+            mask *= 2
+        }
+        groups /= 8
+    }
+    result
+}
+
+// A negative result is a catalog/owner hold. Invalid class catalogs
+// suppress class reports, never the independent file checks for "all".
+// Each input word becomes an ordered, nibble-packed finding list.
+@export("managedReviewPage")
+pub fn managed_review_page(mut page: [u32], step: u32, checks: u32, header: u32) -> i32 {
+    if page.len() > 512 || header > 3 || step == 0 || step > 6 { return 0 }
+    if step == 1 { return if header == 0 { -15 } else { 1 } }
+    if step == 5 {
+        let code = managed_finding(6, checks, header, 0, 0)
+        return if code == 0 { 1 } else { -code.to_i32() }
+    }
+    if step == 6 { return -16 }
+    let error = managed_finding(if step == 2 { 0 } else { 3 }, checks, header % 2, header / 2, 0)
+    if error == 5 { return -5 }
+    for value in mut page {
+        let fact = value
+        if step == 2 {
+            if fact > 3 { return 0 }
+            value = if fact >= 2 { managed_finding(2, checks, fact % 2, 0, 0) }
+                else if error != 0 { 0 } else { managed_finding(1, checks, fact, 0, 0) }
+        } else if step == 3 {
+            if fact >= 8192 { return 0 }
+            value = if fact == 0 { managed_finding(4, 0, 0, 0, 0) } else { review_pipeline(fact) }
+        } else {
+            if fact > 7 { return 0 }
+            value = managed_finding(5, checks, fact % 2, (fact / 2) % 2, fact / 4)
+        }
+    }
+    if error != 0 { -1 } else { 1 }
+}
+
+// Expand the ordered repair flow to an atomic journal instruction. The low
+// nibble is the next step. Preserve prior evidence only from the initial
+// successful observation. No result authorizes an install after consent loss.
+@export("managedRepairJournal")
+pub fn managed_repair_journal(done: u32, action: u32, consent: u32, node: u32,
+    present: u32, recorded: u32) -> u32 {
+    let event = managed_repair_flow(done, action, consent)
+    if event == 10 || event == 11 || event == 12 { return event }
+    let flags = event
+    if done == 1 && present != 0 && action >= 3 && action <= 5 {
+        flags += if node != 0 { 16 } else { 32 }
+    }
+    if event == 7 || event == 9 {
+        if recorded == 0 { flags += 64 }
+        if event == 9 { flags += 128 }
+    }
+    if event == 3 && action == 4 { flags += 256 }
+    if event == 3 || event == 8 || event == 9 { flags += 512 }
+    flags
+}
+
+// Mode 0 takes a module slot table followed by (selection facts, slot)
+// pairs. Assign one probe to each eligible module, even when its first
+// declaration is inactive. Each eligible row retains its own reason.
+// Mode 1 turns [feature flags, node count, package count, ...task slots]
+// into the ordered inspection and follow-up checks for every feature.
+// Mode 2 projects all package observations for a completed feature.
+@export("managedObservationPlan")
+pub fn managed_observation_plan(mut words: [u32], mode: u32, slots: u32) -> u32 {
+    let start = slots.to_u64()
+    if start > words.len() || words.len() > 8192 { return 0 }
+    if mode == 0 {
+        if (words.len() - start) % 2 != 0 { return 0 }
+        for i in 0..start { words[i] = 0 }
+        let cursor = start
+        let next = 1u32
+        while cursor < words.len() {
+            let flags = words[cursor]
+            let slot = words[cursor + 1].to_u64()
+            if slot >= start || flags > 7 { return 0 }
+            let active = managed_evidence(0, flags % 2, (flags / 2) % 2, flags / 4, 0)
+            if active != 0 && words[slot] == 0 {
+                words[slot] = next
+                next += 1
+            }
+            words[cursor] = if active == 0 { 0 } else { words[slot] }
+            cursor += 2
+        }
+        return next
+    }
+    if mode == 1 {
+        let cursor = 0u64
+        while cursor < words.len() {
+            if cursor + 3 > words.len() { return 0 }
+            let flags = words[cursor]
+            let nodes = words[cursor + 1]
+            let packages = words[cursor + 2]
+            if flags > 15 || nodes > 64 || packages > 16 { return 0 }
+            let total = nodes + packages
+            if cursor + 3 + total.to_u64() > words.len() { return 0 }
+            words[cursor] = managed_evidence(2, flags % 2, (flags / 2) % 2, (flags / 4) % 2, flags / 8)
+            cursor += 3
+            for i in 0..total.to_u64() {
+                words[cursor + i] = managed_schedule(2, total, i.to_u32(), nodes)
+            }
+            cursor += total.to_u64()
+        }
+        return 1
+    }
+    if mode != 2 { return 0 }
+    for value in mut words {
+        let flags = value
+        if flags > 6 || flags % 4 == 3 { return 0 }
+        value = managed_evidence(1, flags % 4, flags / 4, 0, 0)
+    }
+    1
+}
+
+// One Aho-Corasick index per node declaration. The header contains the
+// terminal positions of its registrations followed by its required
+// classes. A 256-bucket root handles ASCII in one lookup. Each trie node
+// has a symbol, sibling, first child, failure link and last asset seen.
+// Terminal positions are shared for duplicate names, but class coverage
+// and extension registration are distinct facts.
+priv fn asset_edge(index: [u32], head: u64, parent: u64, symbol: u32) -> u64 {
+    let cell = if parent == 0 { head + (symbol % 256).to_u64() } else { parent + 2 }
+    let node = index[cell].to_u64()
+    while node != 0 {
+        if index[node] == symbol { return node }
+        node = index[node + 1].to_u64()
+    }
+    0
+}
+
+priv fn asset_transition(index: [u32], head: u64, parent: u64, symbol: u32) -> u64 {
+    let candidate = parent
+    while true {
+        let child = asset_edge(index, head, candidate, symbol)
+        if child != 0 || candidate == 0 { return child }
+        candidate = index[candidate + 3].to_u64()
+    }
+    0
+}
+
+// Space for one node and one temporary breadth-first queue entry per
+// UTF-16 code unit. Labels from the validated manifest cannot contain NUL.
+@export("managedAssetIndex")
+pub fn managed_asset_index(mut index: [u32], labels: [u16], names: u32) -> u32 {
+    let head = names.to_u64()
+    if names == 0 || names > 320 || labels.len() > 51520 ||
+        index.len() != head + 256 + 6 * labels.len() { return 0 }
+    let start = head + 256
+    let queue = start + 5 * labels.len()
+    for i in 0..start { index[i] = 0 }
+    let used = start
+    let terminal = 0u64
+    let parent = 0u64
+    let end = queue
+    for i in 0..labels.len() {
+        let symbol = labels[i].to_u32()
+        if symbol == 0 {
+            if parent == 0 || terminal >= head { return 0 }
+            index[terminal] = parent.to_u32()
+            terminal += 1
+            parent = 0
+            continue
+        }
+        let child = asset_edge(index, head, parent, symbol)
+        if child == 0 {
+            let cell = if parent == 0 { head + (symbol % 256).to_u64() } else { parent + 2 }
+            child = used
+            used += 5
+            index[child] = symbol
+            index[child + 1] = index[cell]
+            index[child + 2] = 0
+            index[child + 3] = 0
+            index[child + 4] = 0
+            index[cell] = child.to_u32()
+            if parent == 0 {
+                index[end] = child.to_u32()
+                end += 1
+            }
+        }
+        parent = child
+    }
+    if terminal != head || parent != 0 { return 0 }
+    let next = queue
+    while next < end {
+        let node = index[next].to_u64()
+        next += 1
+        let child = index[node + 2].to_u64()
+        while child != 0 {
+            let fallback = asset_transition(index, head, index[node + 3].to_u64(), index[child])
+            index[child + 3] = fallback.to_u32()
+            index[end] = child.to_u32()
+            end += 1
+            child = index[child + 1].to_u64()
+        }
+    }
+    used.to_u32()
+}
+
+priv fn asset_registration(text: [u16], at: u64, key: str) -> bool {
+    if !boot_path(text[at..text.len()], key, true) { return false }
+    let after = at + key.len()
+    while after < text.len() && migration_trim(text[after]) { after += 1 }
+    after < text.len() && text[after] == 40
+}
+
+// Only the compiled portion from managedAssetIndex is supplied here.
+// Every asset gets its own stamp. A class match counts only in an asset
+// with a registerNodeType call. Neither the call nor the class name can
+// leak into the next file. Preserve JS word boundaries and whitespace.
+@export("managedAssetScan")
+pub fn managed_asset_scan(mut index: [u32], text: [u16], names: u32, assets: u32, ordinal: u32) -> u32 {
+    let head = names.to_u64()
+    if ordinal >= assets || assets > names || names > 320 ||
+        index.len() < head + 256 || text.len() > 2000000 { return 0 }
+    let stamp = ordinal + 1
+    let extension = false
+    let classes = false
+    let state = 0u64
+    for i in 0..text.len() {
+        let ch = text[i]
+        if ch == 114 && (i == 0 || !terminal_word(text[i-1])) {
+            if !extension { extension = asset_registration(text, i, "registerExtension") }
+            if !classes { classes = asset_registration(text, i, "registerNodeType") }
+        }
+        state = asset_transition(index, head, state, ch.to_u32())
+        let match_node = state
+        while match_node != 0 && index[match_node + 4] != stamp {
+            index[match_node + 4] = stamp
+            match_node = index[match_node + 3].to_u64()
+        }
+    }
+    if classes {
+        for i in assets.to_u64()..head {
+            let target = index[i].to_u64()
+            if target != 0 && index[target + 4] == stamp { index[i] = 0 }
+        }
+    }
+    if extension && index[index[ordinal.to_u64()].to_u64() + 4] == stamp { 2 } else { 1 }
+}
+
+test "Managed followup preserves ordered holds, duplicate eligibility and stale consent" {
+    let rows: Vec<u32> = [0, 0, 79, 0]
+    assert managed_review_page(mut rows, 3, 255, 3) == 1
+    assert rows[0] == 6 && rows[2] == 14
+    let facts: Vec<u32> = [0,0, 1,0, 7,1, 7,1, 7,0]
+    assert managed_observation_plan(mut facts, 0, 2) == 3
+    assert facts[2] == 0 && facts[4] == 1 && facts[6] == 1 && facts[8] == 2
+    assert managed_repair_journal(1, 3, 0, 1, 1, 0) == 10
+    assert managed_repair_journal(1, 3, 1, 1, 1, 0) == 9 + 16 + 64 + 128 + 512
+    let checks: Vec<u32> = [0,2]
+    assert managed_review_page(mut checks, 2, 203, 0) == -1
+    assert checks[0] == 0 && checks[1] == 4
+}

@@ -1,0 +1,196 @@
+namespace rules
+
+// Launcher switches and tab values are case-sensitive. The host passes
+// only the option name, never a token, user path or command line.
+priv fn setup_option_name(value: [u16], key: str) -> bool {
+    if value.len() != key.len() { return false }
+    for i in 0..value.len() {
+        if value[i].to_u32() != key.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+@export("updateOption")
+pub fn update_option(value: [u16], tab: u32) -> u32 {
+    if tab != 0 {
+        if setup_option_name(value,"tools") { return 1 }
+        if setup_option_name(value,"models") { return 2 }
+        if setup_option_name(value,"updates") { return 3 }
+        return 0
+    }
+    if setup_option_name(value,"--root") { return 1 }
+    if setup_option_name(value,"--source") { return 2 }
+    if setup_option_name(value,"--port") { return 3 }
+    if setup_option_name(value,"--token") { return 4 }
+    if setup_option_name(value,"--server-pid") { return 5 }
+    if setup_option_name(value,"--launcher-pid") { return 6 }
+    if setup_option_name(value,"--app-port") { return 7 }
+    if setup_option_name(value,"--app-host") { return 8 }
+    if setup_option_name(value,"--tab") { return 9 }
+    if setup_option_name(value,"--no-open") { return 10 }
+    if setup_option_name(value,"--no-reuse") { return 11 }
+    if setup_option_name(value,"--request") { return 12 }
+    0
+}
+
+priv fn setup_port(value: f64) -> bool {
+    value >= 1.0 && value <= 65535.0 && std.f64.floor(value) == value
+}
+
+// Only Setup accepts zero for automatic port selection. Preserve the main
+// app's parseInt/default semantics separately from the Setup listener.
+@export("updateLaunch")
+pub fn update_launch(kind: u32, value: f64) -> f64 {
+    if kind == 0 { return if value == 0.0 || setup_port(value) { value } else { 8214.0 } }
+    if kind == 1 {
+        if !std.f64.is_finite(value) || value == 0.0 { return 8212.0 }
+        return if value < 1.0 { 1.0 } else { value }
+    }
+    if kind == 2 && value > 0.0 && std.f64.is_finite(value) { return value }
+    0.0
+}
+
+// A cached session must pass disk checks before probing its PID or port.
+// Only a live, authenticated session for this installation can be closed.
+// Even a matching version needs new assets if either fingerprint changed.
+@export("updateSession")
+pub fn update_session(phase: u32, a: u32, b: u32, c: u32, d: u32, pid: f64, port: f64) -> u32 {
+    if phase == 0 {
+        if a == 0 || b == 0 || !(pid > 0.0 && pid <= 2147483647.0 && std.f64.floor(pid) == pid) { return 0 }
+        return if setup_port(port) { 1 } else { 0 }
+    }
+    if phase == 1 { return if a != 0 && b != 0 && c != 0 { 1 } else { 0 } }
+    if phase == 2 {
+        if a != 0 && b != 0 && c != 0 && d == 0 { return 1 }
+        return 2
+    }
+    0
+}
+
+// Observe the child again after every asynchronous response. A successful
+// health reply is insufficient if the detached worker exited in flight.
+@export("updateReadiness")
+pub fn update_readiness(elapsed: f64, limit: f64, error: u32, exited: u32, ready: u32, polled: u32) -> i32 {
+    if error != 0 { return -1 }
+    if exited != 0 { return -2 }
+    if ready != 0 { return 0 }
+    if !(elapsed < limit) { return -3 }
+    let cap = if polled == 0 { 1000.0 } else { 150.0 }
+    std.num.clamp(std.f64.floor(limit-elapsed),1.0,cap).to_i32()
+}
+
+@export("updateInterval")
+pub fn update_interval(kind: u32, configured: f64) -> f64 {
+    if kind == 3 { return 8000.0 }
+    if kind == 4 || kind == 5 { return 3000.0 }
+    if kind == 6 { return 20000.0 }
+    if kind == 7 { return 150000.0 }
+    if !std.f64.is_finite(configured) || configured == 0.0 {
+        if kind == 0 { return 12000.0 }
+        if kind == 1 { return 30000.0 }
+        return 250.0
+    }
+    let minimum = if kind == 2 { 10.0 } else { 1.0 }
+    if configured < minimum { minimum } else { configured }
+}
+
+// Phases 0/1 concern absent or stale markers, never authority to signal.
+// Phases 2/3 use only freshly matched process start identities.
+@export("updateStopped")
+pub fn update_stopped(phase: u32, alive: u32, expired: u32) -> i32 {
+    if alive == 0 { return 0 }
+    if phase == 0 { return -1 }
+    if phase == 1 { return -2 }
+    if expired == 0 { return 1 }
+    if phase == 2 { 2 } else { -3 }
+}
+
+// Progress cadence, recovery of an interrupted state, and worker completion.
+// Preserve failed-state diagnostics even when the external exit code is bad.
+@export("updateCheckpoint")
+pub fn update_checkpoint(kind: u32, a: u32, b: u32, c: u32, x: f64, y: f64, z: f64) -> i32 {
+    if kind == 0 { return if x < 150.0 && y < z { 0 } else { 1 } }
+    if kind == 1 {
+        if a != 0 && std.f64.is_finite(x) && std.f64.is_finite(y) && x <= y { return 1 }
+        return if b != 0 && c == 0 { 2 } else { 0 }
+    }
+    if kind == 2 {
+        if a != 0 { return -1 }
+        if b == 0 { return -2 }
+        return if c != 0 { 1 } else { -3 }
+    }
+    if kind == 3 { return if b != 0 && c != 0 { 1 } else { 0 } }
+    0
+}
+
+// Each completed action is acknowledged before moving on. A failed partial
+// swap is recovered in-place by applyPayload. Once the completion record is
+// durable, failures removing the backup or cleanup marker are warnings only.
+@export("updateTransaction")
+pub fn update_transaction(done: u32, failed: u32, swapped: u32, keep: u32) -> u32 {
+    if failed != 0 { return if swapped != 0 && done != 9 { 9 } else { 10 } }
+    if done < 6 { return done+1 }
+    if done == 6 && keep == 0 { return 7 }
+    if done == 6 || done == 7 { return 8 }
+    0
+}
+
+// Host resolves paths and rejects redirected workspace ancestors. Merely
+// matching a request filename never grants permission to swap an app root.
+@export("updateRequest")
+pub fn update_request(schema: u32, request: u32, parent: u32, owned: u32, inside: u32) -> u32 {
+    if schema != 0 && request != 0 && parent != 0 && owned != 0 && inside == 0 { 1 } else { 0 }
+}
+
+// 0 begin update, 1 after release lookup, 2 relaunch, 3 close. Revalidate
+// operation conflicts and version evidence after asynchronous discovery.
+@export("updateControl")
+pub fn update_control(kind: u32, busy: u32, launch: u32, setup: u32, valid: u32, newer: u32, reopen: u32) -> u32 {
+    if kind == 0 {
+        if reopen != 0 { return 1 }
+        if busy != 0 || launch != 0 || setup != 0 { return 2 }
+        return 0
+    }
+    if kind == 1 {
+        if valid == 0 { return 3 }
+        if newer == 0 { return 4 }
+        if setup != 0 { return 5 }
+        return if reopen != 0 { 1 } else { 0 }
+    }
+    if kind == 2 {
+        if busy != 0 || setup != 0 { return 6 }
+        if launch != 0 { return 7 }
+        return if valid == 0 { 8 } else { 0 }
+    }
+    if kind == 3 && busy == 0 && setup == 0 && launch == 0 { return 0 }
+    9
+}
+
+// 0 inspect, 1 ready, 2 retry after a verified exit, 3 uncertain.
+// Probe ownership before each fresh attempt; never retry an uncertain PID.
+@export("updateRetry")
+pub fn update_retry(attempt: u32, owner: u32, result: u32) -> i32 {
+    if attempt == 0 { return 3 }
+    if owner == 1 { return 1 }
+    if owner != 2 { return -1 }
+    if result == 0 { return 2 }
+    if result == 1 { return 0 }
+    if result != 2 { return -2 }
+    if attempt >= 3 { return -3 }
+    attempt.to_i32()*5000
+}
+
+test "updater leases, publication boundary and launch retry are fail closed" {
+    assert update_session(0,1,1,0,0,1.0,0.0) == 0
+    assert update_session(2,1,1,1,1,0.0,0.0) == 2
+    assert update_readiness(1.0,100.0,0,1,1,1) == -2
+    assert update_stopped(2,1,1) == 2
+    assert update_stopped(3,1,1) == -3
+    assert update_transaction(4,1,1,0) == 9
+    assert update_transaction(9,1,1,0) == 10
+    assert update_transaction(6,0,1,1) == 8
+    assert update_control(1,0,0,0,1,0,1) == 4
+    assert update_retry(1,2,3) == -2
+    assert update_retry(2,2,2) == 10000
+    assert update_retry(3,2,2) == -3
+}

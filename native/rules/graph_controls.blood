@@ -1,0 +1,87 @@
+namespace rules
+
+// Imported graph overrides are not the bounded UI preference. Preserve
+// an explicit layer depth, including values larger than the slider range.
+@export("graphClipDepth")
+pub fn graph_clip_depth(value: f64) -> f64 {
+    if !std.f64.is_finite(value) { return 1.0 }
+    std.num.max(1.0, std.f64.floor(std.f64.abs(value)))
+}
+
+// Operation 1 configures a layer. Layer -1 changes a ComfyUI CLIP, so
+// depth one instead removes the stage (2). A disabled model stage (3)
+// is removed even when no consumer reads its image.
+@export("graphControl")
+pub fn graph_control(name: [u8], mode: u32, depth: f64, exact: u32, disabled: u32) -> u32 {
+    if mode == 0 && token(name, "CLIPSetLastLayer") { return if depth > 1.0 { 1 } else { 2 } }
+    if mode == 1 && exact != 0 && disabled != 0 && token(name, "UmbraImageUpscale") { return 3 }
+    if mode == 2 && token(name, "minimax_h3_model") { return 4 }
+    0
+}
+
+// One stage is a transaction. Validate its source and every consumer
+// before committing any graph writes. Return the first unsupported slot
+// index + 5 for diagnostics, 3 on success, 4 to synthesize GetImageSize.
+@export("graphLinks")
+pub fn graph_links(mut slots: [f64], operation: u32, connected: u32, self_link: u32) -> u32 {
+    if operation == 2 {
+        if connected == 0 { return 1 }
+        for output in mut slots { output = 0.0 }
+        return 3
+    }
+    if operation != 3 || connected == 0 || self_link != 0 { return 2 }
+    let size = false
+    for i in 0..slots.len() {
+        let output = slots[i]
+        if output == 0.0 {
+            slots[i] = 1.0
+        } else if output == 1.0 || output == 2.0 {
+            size = true
+            slots[i] = output + 1.0
+        } else if output == 3.0 {
+            slots[i] = 4.0
+        } else {
+            return 5 + i.to_u32()
+        }
+    }
+    if size { 4 } else { 3 }
+}
+
+// Selected names are normalized by the video timeline. Compare catalog
+// entries with equal UTF-16 length directly. Backslash is a separator,
+// but case, whitespace, non-BMP code units and directory names matter.
+// Zero means no match. A named match returns its one-based row.
+@export("h3CatalogMatch")
+pub fn h3_catalog_match(offered: [u16], wanted: [u16]) -> u32 {
+    let width = offered.len()
+    if width == 0 { return 1 }
+    for row in 0..wanted.len() / width {
+        let offset = row * width
+        let equal = for i in 0..width {
+            let unit = if offered[i] == 92 { 47u16 } else { offered[i] }
+            if unit != wanted[offset + i] { break false }
+        } else { true }
+        if equal { return row.to_u32() + 1 }
+    }
+    0
+}
+
+test "graph controls preserve layer precision and atomic slot order" {
+    assert graph_clip_depth(-42.9) == 42.0
+    assert graph_clip_depth(0.5) == 1.0
+    let outputs: Vec<f64> = [1.0, 2.0, 3.0, -0.0]
+    assert graph_links(mut outputs, 3, 1, 0) == 4
+    assert outputs[0] == 2.0 && outputs[1] == 3.0 && outputs[2] == 4.0 && outputs[3] == 1.0
+    assert graph_links(mut outputs, 3, 1, 0) == 7
+    assert graph_links(mut outputs, 3, 1, 1) == 2
+    assert graph_links(mut outputs, 2, 0, 0) == 1
+    assert graph_links(mut outputs, 2, 1, 0) == 3
+}
+
+test "graph controls H3 catalog compares exact normalized names" {
+    let selected: Vec<u16> = [65, 47, 66, 97, 47, 66]
+    let seen: Vec<u16> = [97, 92, 66]
+    assert h3_catalog_match(seen, selected) == 2
+    seen[2] = 98
+    assert h3_catalog_match(seen, selected) == 0
+}

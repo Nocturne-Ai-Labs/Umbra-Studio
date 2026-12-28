@@ -1,13 +1,16 @@
-import { rename, rm, mkdir, stat, writeFile, readFile, readdir, cp } from 'fs/promises';
-import { join, basename, dirname, resolve, relative, sep, isAbsolute } from 'path';
-import { existsSync } from 'fs';
-import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { mkdir, stat, rmdir, lstat } from 'fs/promises';
+import { join, basename, dirname, resolve, relative, sep } from 'path';
+import { isInsidePhysicalRoot } from '../CanonicalCandidate';
+import { runtimeDrive, runtimeSpelling } from '../native/RuntimePaths';
+import { recycleTarget } from '../native/SystemRecycle';
+import { moveFileExclusive, moveTreeExclusive } from '../FsTransferCopy';
+import { generationRules } from '../native/GenerationRules';
+import { runBlood } from '../native/BloodSession';
 import type { FsWorkerService } from '../FsWorkerService';
-import { resolveAllowedExistingGalleryPath } from '../GalleryPathAccess';
-// import { db } from '../db';
+import {
+  createGalleryPathAuthorizer, currentGalleryPathPolicy, resolveAllowedExistingGalleryPath, resolveAllowedGalleryPath,
+} from '../GalleryPathAccess';
 
-// Inline helpers
 function json(data: any, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -20,28 +23,20 @@ async function mapWithConcurrency<T, R>(
   concurrency: number,
   worker: (item: T, index: number) => Promise<R>
 ): Promise<R[]> {
-  if (items.length === 0) return [];
-  const limit = Math.max(1, Math.min(concurrency, items.length));
   const results = new Array<R>(items.length);
-  let nextIndex = 0;
-
-  const runWorker = async () => {
-    while (true) {
-      const currentIndex = nextIndex;
-      if (currentIndex >= items.length) return;
-      nextIndex += 1;
-      results[currentIndex] = await worker(items[currentIndex], currentIndex);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
     }
-  };
-
-  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  }));
   return results;
 }
 
 interface RouteContext {
   ROOT_DIR: string;
   USER_DIR: string;
-  PROJECT_ROOT?: string;
   corsHeaders: Record<string, string>;
   thumbnailService?: any;
   fsWorkerService?: FsWorkerService;
@@ -54,6 +49,7 @@ interface RouteContext {
 }
 
 interface TrashMetadata {
+  revision: string;
   items: Array<{
     id: string;
     originalPath: string;
@@ -73,128 +69,109 @@ type TrashListItem = TrashMetadata['items'][number] & {
   modifiedMs?: number;
 };
 
-function getTrashDir(context: RouteContext) {
-  // Use configured Trash location, while API path remains virtual User/Trash.
-  const trashDir = resolve(typeof context.getTrashDir === 'function'
-    ? context.getTrashDir()
-    : join(context.ROOT_DIR, 'User', 'Trash'));
-  const error = validateTrashStorageDirectory(context, trashDir);
-  if (error) throw new Error(error);
-  return trashDir;
+function configuredTrash(context: RouteContext) {
+  return resolve(context.getTrashDir?.() ?? join(context.ROOT_DIR, 'User', 'Trash'));
 }
 
-export function validateTrashStorageDirectory(
-  context: Pick<RouteContext, 'ROOT_DIR' | 'USER_DIR'>,
-  storageDir: string,
-): string | null {
-  const trashDir = resolve(storageDir);
-  const physicalTrash = resolveAllowedExistingGalleryPath(trashDir, [trashDir]);
-  const physicalRoot = resolveAllowedExistingGalleryPath(context.ROOT_DIR, [context.ROOT_DIR]);
-  const physicalUser = resolveAllowedExistingGalleryPath(context.USER_DIR, [context.USER_DIR]);
-  const contains = (parent: string, child: string) => {
-    const rel = relative(parent, child);
-    return !rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
+async function trashAccess(context: RouteContext) {
+  if (currentGalleryPathPolicy()) throw new Error('Path escapes configured roots');
+  const storage = configuredTrash(context);
+  const [directory, root, user] = await trashStoragePaths(context, storage);
+  const error = invalidStorage(directory, root, user);
+  if (error || !directory || !root || !user) throw new Error(error || 'Invalid Trash directory.');
+  const extras = context.resolvePath ? context.getExternalRoots?.() ?? [] : [];
+  const authorize = await createGalleryPathAuthorizer([root, directory, ...extras]);
+  const inTrash = await createGalleryPathAuthorizer([directory]);
+  return { storage, directory, protected: [root, user], authorize, inTrash };
+}
+
+type TrashAccess = Awaited<ReturnType<typeof trashAccess>>;
+type WorkspacePath = { relativePath: string; fullPath: string; physical: string };
+
+type StorageContext = Pick<RouteContext, 'ROOT_DIR' | 'USER_DIR'>;
+
+function trashStoragePaths(context: StorageContext, storage: string) {
+  return Promise.all([storage, context.ROOT_DIR, context.USER_DIR].map(path =>
+    resolveAllowedExistingGalleryPath(path, [path])));
+}
+
+export async function validateTrashStorageDirectory(context: StorageContext, storageDir: string): Promise<string | null> {
+  const [directory, root, user] = await trashStoragePaths(context, resolve(storageDir));
+  return invalidStorage(directory, root, user);
+}
+
+// A slow storage probe can be overtaken by another save. Guard every
+// section in the original payload, including imports that can also replace
+// the theme or prompter. No setting values or filesystem grants are cached.
+export function createTrashSettingsGuard() {
+  let app = 0, prompter = 0, theme = 0;
+  return {
+    capture(sections: number) {
+      const a = app, p = prompter, t = theme;
+      return () => app === a && (!(sections & 2) || prompter === p) && (!(sections & 4) || theme === t);
+    },
+    published(changes: { appSettings?: unknown; powerPrompterSettings?: unknown; themeSettings?: unknown }) {
+      if (changes.appSettings) app++;
+      if (changes.powerPrompterSettings) prompter++;
+      if (Object.hasOwn(changes, 'themeSettings')) theme++;
+    },
   };
+}
+
+function invalidStorage(physicalTrash: string | null, physicalRoot: string | null, physicalUser: string | null) {
   if (!physicalTrash || !physicalRoot || !physicalUser
     || dirname(physicalTrash) === physicalTrash
-    || contains(physicalTrash, physicalRoot) || contains(physicalTrash, physicalUser)) {
+    || isInsidePhysicalRoot(physicalTrash, physicalRoot) || isInsidePhysicalRoot(physicalTrash, physicalUser)) {
     return 'Trash storage path cannot be the app root, User directory, or an ancestor';
   }
   return null;
 }
 
-function getConfigDir(context: RouteContext) {
-  return join(context.ROOT_DIR, 'User', 'Config');
+function trashStorage<T>(context: RouteContext, request: {
+  action: 'read' | 'revision' | 'guard' | 'restore' | 'schedule' | 'reschedule';
+  stamp?: string;
+  keys?: string[];
+  requested?: string[];
+  date?: string;
+  paths?: string[];
+  expected?: string;
+  now?: string;
+  days?: number;
+  legacy?: string[];
+}) {
+  return runBlood<T>('trash-storage', { directory: trashConfig(context), ...request });
 }
 
-function getMetadataPath(context: RouteContext) {
-  return join(getConfigDir(context), 'trash-metadata.json');
+function trashConfig(context: RouteContext) {
+  return normalizeRelPath(resolve(context.ROOT_DIR, 'User', 'Config'));
 }
 
-async function ensureTrashDir(trashDir: string, context?: RouteContext) {
-  if (existsSync(trashDir)) return;
-  if (context?.fsWorkerService) {
-    await context.fsWorkerService.mkdir({ fullPath: trashDir });
-    return;
-  }
-  await mkdir(trashDir, { recursive: true });
+function trashTransaction<T>(
+  action: 'reserve' | 'stage' | 'undo' | 'inventory' | 'preflight' | 'purge' | 'select' | 'finish' | 'expire',
+  context: RouteContext, access: TrashAccess, request: object,
+) {
+  return runBlood<T>('trash-transaction', {
+    action, directory: access.directory, protected: access.protected, config: trashConfig(context), ...request,
+  }, action === 'purge' ? { lane: 'purge', timeoutMs: 30 * 60_000 } : { timeoutMs: 120_000 });
 }
 
-async function ensureConfigDir(context: RouteContext) {
-  const configDir = getConfigDir(context);
-  if (existsSync(configDir)) return;
-  if (context.fsWorkerService) {
-    await context.fsWorkerService.mkdir({ fullPath: configDir });
-    return;
-  }
-  await mkdir(configDir, { recursive: true });
+function loadMetadata(context: RouteContext) {
+  return trashStorage<TrashMetadata>(context, { action: 'read' });
 }
 
-function sanitizeMetadata(data: any): TrashMetadata {
-  const rawItems = Array.isArray(data?.items) ? data.items : [];
-  const items: TrashMetadata['items'] = rawItems
-    .map((item: any) => {
-      const id = String(item?.id || '').trim();
-      const originalPath = normalizeRelPath(item?.originalPath || '');
-      const trashPath = normalizeRelPath(item?.trashPath || '');
-      const name = String(item?.name || '').trim();
-      const deletedAt = String(item?.deletedAt || '').trim();
-      const expiresAt = String(item?.expiresAt || '').trim();
-      const size = Number.isFinite(Number(item?.size)) ? Number(item.size) : 0;
-      const rawType = String(item?.type || '').toLowerCase();
-      const type: 'image' | 'video' | 'folder' =
-        rawType === 'video' ? 'video' : rawType === 'folder' ? 'folder' : 'image';
-
-      if (!id || !originalPath || !isTrashItemPath(trashPath) || !name || !deletedAt || !expiresAt) return null;
-      return { id, originalPath, trashPath, name, type, size, deletedAt, expiresAt };
-    })
-    .filter((item: TrashMetadata['items'][number] | null): item is TrashMetadata['items'][number] => !!item);
-
-  return { items };
-}
-
-async function loadMetadata(context: RouteContext): Promise<TrashMetadata> {
-  const metadataFile = getMetadataPath(context);
-  if (!existsSync(metadataFile)) return { items: [] };
-  try {
-    let data: string;
-    if (context.fsWorkerService) {
-      const result = await context.fsWorkerService.read({ fullPath: metadataFile });
-      data = Buffer.from(String((result as any).contentBase64 || ''), 'base64').toString('utf-8');
-    } else {
-      data = await readFile(metadataFile, 'utf-8');
-    }
-    const parsed = JSON.parse(data);
-    if (!parsed || !Array.isArray(parsed.items)) throw new Error('Trash metadata has an invalid items list.');
-    return sanitizeMetadata(parsed);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { items: [] };
-    throw error;
-  }
-}
-
-async function saveMetadata(context: RouteContext, metadata: TrashMetadata) {
-  await ensureConfigDir(context);
-  const content = JSON.stringify(sanitizeMetadata(metadata), null, 2);
-  const metadataPath = getMetadataPath(context);
-  const temporaryPath = `${metadataPath}.${randomUUID()}.tmp`;
-  try {
-    if (context.fsWorkerService) {
-      await context.fsWorkerService.write({ fullPath: temporaryPath, content, encoding: 'utf8' });
-    } else {
-      await writeFile(temporaryPath, content, { flag: 'wx' });
-    }
-    await rename(temporaryPath, metadataPath);
-  } finally {
-    await rm(temporaryPath, { force: true }).catch(() => undefined);
-  }
+async function ensureTrashDir(trashDir: string, context: RouteContext) {
+  const exists = await stat(trashDir).then(info => info.isDirectory(), (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  });
+  if (!exists) await createTransferDirectory(trashDir, context.fsWorkerService, 'Cannot create Trash folder');
 }
 
 // File moves and metadata commits must share the same lock, including cleanup.
 const trashTransactions = new Map<string, Promise<void>>();
 
 function withTrashTransaction<T>(context: RouteContext, operation: () => Promise<T>): Promise<T> {
-  const key = normalizeFsPathForLock(getMetadataPath(context));
+  const key = normalizeFsPathForLock(context.ROOT_DIR);
   const previous = trashTransactions.get(key) || Promise.resolve();
   const result = previous.then(operation);
   const settled = result.then(() => undefined, () => undefined);
@@ -206,52 +183,56 @@ function withTrashTransaction<T>(context: RouteContext, operation: () => Promise
 }
 
 type TrashRoute = (req: Request, url: URL, context: RouteContext) => Promise<Response>;
-function serializedTrashRoute(route: TrashRoute): TrashRoute {
-  return (req, url, context) => withTrashTransaction(context, () => route(req, url, context));
-}
+const routeIds = { list: 0, retention: 1, stage: 2, restore: 3, empty: 4, permanent: 5, direct: 6, system: 7 } as const;
+type TrashInput = { paths?: unknown; items?: unknown; days?: unknown; autoDeleteDays?: unknown; trashAutoDeleteDays?: unknown };
+type TrashOperation = (context: RouteContext, input: TrashInput, paths: string[]) => Promise<Response>;
 
-export const listTrash = serializedTrashRoute(listTrashUnlocked);
-export const updateTrashRetention = serializedTrashRoute(updateTrashRetentionUnlocked);
-export const deleteToTrash = serializedTrashRoute(deleteToTrashUnlocked);
-export const restoreFromTrash = serializedTrashRoute(restoreFromTrashUnlocked);
-export const emptyTrash = serializedTrashRoute(emptyTrashUnlocked);
-export const permanentlyDelete = serializedTrashRoute(permanentlyDeleteUnlocked);
-export const permanentlyDeleteDirect = serializedTrashRoute(permanentlyDeleteDirectUnlocked);
-export const deleteToSystemTrash = serializedTrashRoute(deleteToSystemTrashUnlocked);
-
-async function mergeMetadataItems(
-  context: RouteContext,
-  options: {
-    add?: TrashMetadata['items'];
-    removeTrashPaths?: Set<string>;
-  },
-): Promise<void> {
-  const latest = await loadMetadata(context);
-  const merged = new Map<string, TrashMetadata['items'][number]>();
-
-  for (const item of latest.items) {
-    merged.set(normalizeRelPath(item.trashPath), item);
-  }
-
-  if (Array.isArray(options.add) && options.add.length > 0) {
-    for (const item of options.add) {
-      merged.set(normalizeRelPath(item.trashPath), item);
+// A client still uploading JSON cannot own the workspace lock. Once an
+// operation starts, finish recording its results even if the client leaves.
+function trashRoute(name: keyof typeof routeIds, operation: TrashOperation): TrashRoute {
+  const route = routeIds[name];
+  return async (req, _url, context) => {
+    const { trashRequest } = generationRules();
+    const state = (phase: number, count = 0) => trashRequest(route, phase, +!!req?.signal?.aborted, count);
+    const canceled = () => new Response(null, { status: 499, headers: context.corsHeaders });
+    const start = state(0);
+    if (start === 499) return canceled();
+    let body: TrashInput = {};
+    if (start === 1) {
+      try { body = await req.json() as TrashInput ?? {}; }
+      catch { return state(1) === 499 ? canceled() : json({ error: 'Invalid JSON body' }, 400, context.corsHeaders); }
     }
-  }
-
-  if (options.removeTrashPaths && options.removeTrashPaths.size > 0) {
-    const removeBases = Array.from(options.removeTrashPaths);
-    for (const key of Array.from(merged.keys())) {
-      if (removeBases.some((base) => key === base || key.startsWith(`${base}/`))) {
-        merged.delete(key);
+    const paths = Array.isArray(body.paths) ? body.paths.filter((path): path is string => typeof path === 'string') : [];
+    const decision = state(1, paths.length);
+    if (decision === 499) return canceled();
+    if (decision === 400) return json({ error: 'Paths array required' }, 400, context.corsHeaders);
+    return withTrashTransaction(context, async () => {
+      if (state(2) === 499) return canceled();
+      try { return await operation(context, body, paths); }
+      catch (error) {
+        const message = error instanceof Error ? error.message : 'Trash operation failed';
+        const status = name === 'permanent' && message.toLowerCase().includes('path') ? 400 : 500;
+        console.error('[Trash]', name, error);
+        return json({ error: message }, status, context.corsHeaders);
       }
-    }
-  }
-
-  await saveMetadata(context, { items: Array.from(merged.values()) });
+    });
+  };
 }
 
-const normalizeRelPath = (p: string): string => String(p || '').replace(/\\/g, '/');
+export const listTrash = trashRoute('list', listTrashUnlocked);
+export const updateTrashRetention = trashRoute('retention', updateTrashRetentionUnlocked);
+export const deleteToTrash = trashRoute('stage', deleteToTrashUnlocked);
+export const restoreFromTrash = trashRoute('restore', restoreFromTrashUnlocked);
+export const emptyTrash = removalRoute('empty');
+export const permanentlyDelete = removalRoute('permanent');
+export const permanentlyDeleteDirect = removalRoute('direct');
+export const deleteToSystemTrash = removalRoute('system');
+
+function verifyRevision(context: RouteContext, expected: string, stamp?: string) {
+  return trashStorage<string>(context, { action: 'guard', expected, stamp });
+}
+
+const normalizeRelPath = (p: string) => runtimeSpelling(String(p || ''), 'slashes');
 const TRASH_ROOT = 'User/Trash';
 const inFlightTrashDeletes = new Set<string>();
 
@@ -262,1021 +243,656 @@ function getLocalDateStamp(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-function isAbsolutePathInput(input: string): boolean {
-  return input.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(input);
-}
-
 function normalizeFsPathForLock(fullPath: string): string {
-  const normalized = resolve(fullPath).replace(/\\/g, '/');
+  const normalized = normalizeRelPath(resolve(fullPath));
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function resolveWorkspacePath(input: string, context: RouteContext): { relativePath: string; fullPath: string } {
+async function resolveWorkspacePath(
+  input: string, context: RouteContext, access: TrashAccess,
+): Promise<WorkspacePath> {
   const raw = String(input || '');
   if (!raw) throw new Error('Path is required');
-  if (raw.includes('\0')) throw new Error('Invalid path');
-
-  // Prefer UmbraServer's resolver when available so external roots are supported
-  // with the same allowlist/security model used by /api/fs routes.
-  if (typeof context.resolvePath === 'function') {
+  if (raw.includes('\0') || /[\uD800-\uDFFF]/u.test(raw)) throw new Error('Invalid path');
+  let fullPath: string;
+  let relativePath: string;
+  if (context.resolvePath) {
     const resolved = context.resolvePath(raw);
     if (!resolved) throw new Error('Invalid path');
-    const fullPath = resolve(resolved.fullPath);
-    const allowedRoots = [context.ROOT_DIR, getTrashDir(context), ...(context.getExternalRoots?.() || [])];
-    if (!resolveAllowedExistingGalleryPath(fullPath, allowedRoots)) {
-      throw new Error('Path escapes configured roots');
-    }
-    const canonicalRelative = normalizeRelPath(resolved.relativePath || '');
-    if (!canonicalRelative || canonicalRelative === '.') {
-      throw new Error('Path cannot target workspace root');
-    }
-    return {
-      relativePath: canonicalRelative,
-      fullPath,
-    };
+    fullPath = resolve(resolved.fullPath);
+    relativePath = normalizeRelPath(resolved.relativePath);
+  } else {
+    if (runtimeDrive(raw, raw.startsWith('/')) === 1) throw new Error('Absolute paths are not allowed');
+    const root = resolve(context.ROOT_DIR);
+    fullPath = resolve(root, normalizeRelPath(raw).replace(/^\/+/, ''));
+    if (fullPath !== root && !fullPath.startsWith(root + sep)) throw new Error('Path escapes workspace');
+    relativePath = normalizeRelPath(relative(root, fullPath));
   }
-
-  if (isAbsolutePathInput(raw)) throw new Error('Absolute paths are not allowed');
-
-  const normalized = normalizeRelPath(raw).replace(/^\/+/, '');
-  const root = resolve(context.ROOT_DIR);
-  const fullPath = resolve(root, normalized);
-  if (fullPath !== root && !fullPath.startsWith(`${root}${sep}`)) {
-    throw new Error('Path escapes workspace');
-  }
-  if (!resolveAllowedExistingGalleryPath(fullPath, [root, getTrashDir(context)])) {
-    throw new Error('Path escapes configured roots');
-  }
-  const canonicalRelative = normalizeRelPath(relative(root, fullPath));
-  if (!canonicalRelative || canonicalRelative === '.') {
-    throw new Error('Path cannot target workspace root');
-  }
-
-  return {
-    relativePath: canonicalRelative,
-    fullPath,
-  };
+  if (!relativePath || relativePath === '.') throw new Error('Path cannot target workspace root');
+  const physical = await access.authorize(fullPath);
+  if (!physical) throw new Error('Path escapes configured roots');
+  return { relativePath, fullPath, physical };
 }
 
-function isTrashPath(path: string): boolean {
-  const normalized = normalizeRelPath(path);
-  return normalized === TRASH_ROOT || normalized.startsWith(`${TRASH_ROOT}/`);
+type RecycleMode = 'stage' | 'permanent' | 'empty' | 'direct' | 'system' | 'expire';
+type RecycleItem = {
+  index: number; requestedPath: string; path: string; fullPath: string; physical: string; stamp: string;
+};
+type RecycleFailure = { index: number; path: string; error: string };
+type Selection = {
+  items: RecycleItem[]; rejected: RecycleFailure[]; revision: string; indexed: boolean; manifest: string; attempts: number[];
+};
+
+async function planRecycle(mode: RecycleMode, paths: string[], access: TrashAccess, context: RouteContext, expected?: string, due?: number[]) {
+  const items = await mapWithConcurrency(paths, 12, async (input, index) => {
+    const requestedPath = mode === 'empty' ? TRASH_ROOT + '/' + input : input;
+    try {
+      if (mode === 'empty') {
+        if (!validTrashLeaf(input)) throw new Error('Invalid Trash entry.');
+        const fullPath = join(access.directory, input);
+        const physical = await access.inTrash(fullPath);
+        if (!physical) throw new Error('Invalid Trash entry.');
+        return { index, requestedPath, fullPath, physical, path: requestedPath };
+      }
+      const { relativePath: path, fullPath, physical } = await resolveWorkspacePath(input, context, access);
+      return { index, requestedPath, fullPath, physical, path };
+    } catch (error) {
+      // The transport accepts only Unicode scalar values. Do not normalize a
+      // denied input into a different, potentially valid filesystem path.
+      return { index, requestedPath: requestedPath.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'), path: '', fullPath: '', physical: '',
+        error: mode !== 'stage' && error instanceof Error ? error.message : 'Invalid path' };
+    }
+  });
+  return trashTransaction<Selection>('select', context, access, {
+    mode, items, expected, due, worker: mode !== 'system' && !!context.fsWorkerService,
+  });
 }
 
 function isTrashItemPath(path: string): boolean {
   return normalizeRelPath(path).startsWith(`${TRASH_ROOT}/`);
 }
 
-function inferOriginalPath(
-  trashPath: string,
-  explicitOriginalPath: string | undefined,
-  metadata: TrashMetadata,
-): string | null {
-  const target = normalizeRelPath(trashPath);
-  const explicit = explicitOriginalPath ? normalizeRelPath(explicitOriginalPath) : '';
-  if (!target) return explicit || null;
-
-  const direct = metadata.items.find((item) => normalizeRelPath(item.trashPath) === target);
-  if (direct) return direct.originalPath;
-
-  let best: TrashMetadata['items'][number] | null = null;
-  for (const item of metadata.items) {
-    const base = normalizeRelPath(item.trashPath);
-    if (target.startsWith(`${base}/`) || target === base) {
-      if (!best || base.length > normalizeRelPath(best.trashPath).length) {
-        best = item;
-      }
-    }
-  }
-
-  if (best) {
-    const base = normalizeRelPath(best.trashPath);
-    const suffix = target.slice(base.length).replace(/^\/+/, '');
-    if (!suffix) return best.originalPath;
-    return `${normalizeRelPath(best.originalPath).replace(/\/+$/, '')}/${suffix}`;
-  }
-
-  return explicit || null;
+function validTrashLeaf(leaf: string) {
+  return !!leaf && leaf !== '.' && leaf !== '..' && basename(leaf) === leaf && !/[\\/\0]/.test(leaf);
 }
 
-function buildFallbackRestorePath(trashRelativePath: string): string {
-  const fallbackName = basename(normalizeRelPath(trashRelativePath)) || `restored-${Date.now()}`;
-  return normalizeRelPath(join('User', 'Recovered', getLocalDateStamp(new Date()), fallbackName));
+async function createTransferDirectory(fullPath: string, worker: FsWorkerService | undefined, failure: string) {
+  if (!worker) return mkdir(fullPath, { recursive: true });
+  const result = await worker.mkdir({ fullPath });
+  if (result?.success === false) throw new Error(result.error || failure);
 }
 
-async function findAvailableRestorePath(fullOriginalPath: string, reservedPaths?: Set<string>): Promise<string> {
-  const parent = dirname(fullOriginalPath);
-  const filename = basename(fullOriginalPath);
-  const dot = filename.lastIndexOf('.');
-  const hasExt = dot > 0;
-  const stem = hasExt ? filename.slice(0, dot) : filename;
-  const ext = hasExt ? filename.slice(dot) : '';
-
-  let i = 1;
-  let candidate = fullOriginalPath;
-  while (existsSync(candidate) || reservedPaths?.has(normalizeFsPathForLock(candidate))) {
-    candidate = join(parent, `${stem} (restored ${i})${ext}`);
-    i += 1;
+async function ensureDailyTrashFolder(trashDir: string, dateStamp: string, context: RouteContext) {
+  const leaf = await runBlood<string>('trash-actions', { action: 'daily', directory: trashDir, name: dateStamp, folder: true });
+  if (!validTrashLeaf(leaf)) throw new Error('Invalid Trash destination.');
+  const fullPath = join(trashDir, leaf);
+  await createTransferDirectory(fullPath, context.fsWorkerService, 'Cannot create Trash folder');
+  const snapshot = await lstat(fullPath, { bigint: true });
+  if (!snapshot.isDirectory() || !await resolveAllowedGalleryPath(fullPath, [trashDir])) {
+    throw new Error('Invalid Trash folder.');
   }
-  reservedPaths?.add(normalizeFsPathForLock(candidate));
-  return candidate;
+  const current = async () => {
+    const now = await lstat(fullPath, { bigint: true }).catch(() => null);
+    return !!now?.isDirectory() && snapshot.dev === now.dev && snapshot.ino === now.ino;
+  };
+  return { leaf, fullPath, current };
 }
 
-function findAvailableTrashFilename(trashDir: string, originalName: string, isDirectory: boolean): string {
-  const normalizedName = String(originalName || '').trim();
-  const safeName = normalizedName || 'untitled';
-  const baseExt = isDirectory ? '' : (safeName.lastIndexOf('.') > 0 ? safeName.slice(safeName.lastIndexOf('.')) : '');
-  const baseStem = isDirectory ? safeName : (baseExt ? safeName.slice(0, -baseExt.length) : safeName);
+type DailyFolder = Awaited<ReturnType<typeof ensureDailyTrashFolder>>;
 
-  let candidate = safeName;
-  let i = 1;
-  while (existsSync(join(trashDir, candidate))) {
-    candidate = `${baseStem} (deleted ${i})${baseExt}`;
-    i += 1;
-  }
-  return candidate;
-}
+type TrashSchedule = TrashMetadata & { due: number[] };
+type LegacyDates = { revision: string; legacy: string[] };
 
-async function ensureDailyTrashFolder(trashDir: string, dateStamp: string, context?: RouteContext): Promise<string> {
-  const cleanDateStamp = /^\d{4}-\d{2}-\d{2}$/.test(dateStamp) ? dateStamp : getLocalDateStamp(new Date());
-  const preferred = join(trashDir, cleanDateStamp);
+function trashSchedule(context: RouteContext): Promise<TrashSchedule>;
+function trashSchedule(context: RouteContext, days: number): Promise<{ updated: number }>;
+async function trashSchedule(context: RouteContext, days?: number) {
+  const now = new Date();
+  const action = days === undefined ? 'schedule' : 'reschedule';
+  const request = { action, now: now.toISOString(), days } as const;
+  type Result = TrashSchedule | { updated: number };
+  const plan = await trashStorage<Result | LegacyDates>(context, request);
+  if (!('legacy' in plan)) return plan;
 
-  if (!existsSync(preferred)) {
-    if (context?.fsWorkerService) {
-      await context.fsWorkerService.mkdir({ fullPath: preferred });
-    } else {
-      await mkdir(preferred, { recursive: true });
-    }
-    return cleanDateStamp;
-  }
-
-  try {
-    const existingStats = await stat(preferred);
-    if (existingStats.isDirectory()) return cleanDateStamp;
-  } catch {
-    // Fall through to conflict-safe folder naming below.
-  }
-
-  const fallbackName = findAvailableTrashFilename(trashDir, cleanDateStamp, true);
-  if (context?.fsWorkerService) {
-    await context.fsWorkerService.mkdir({ fullPath: join(trashDir, fallbackName) });
-  } else {
-    await mkdir(join(trashDir, fallbackName), { recursive: true });
-  }
-  return fallbackName;
-}
-
-export async function movePathSafely(
-  sourcePath: string,
-  targetPath: string,
-  isDirectory: boolean,
-  operations = { rename, cp, rm },
-): Promise<void> {
-  try {
-    await operations.rename(sourcePath, targetPath);
-    return;
-  } catch (err: any) {
-    const code = String(err?.code || '');
-    if (code !== 'EXDEV') throw err;
-  }
-
-  // Preserve the destination on failure: it may predate this copy, or contain
-  // the only complete copy if removing the source failed partway through.
-  await operations.cp(sourcePath, targetPath, {
-    recursive: isDirectory,
-    force: false,
-    errorOnExist: true,
+  // Only noncanonical timestamps require the host Date parser. Keep one
+  // clock across both calls and reject answers for a superseded manifest.
+  const { trashLegacyDate } = generationRules();
+  const legacy = plan.legacy.map(date => {
+    const result = trashLegacyDate(new Date(date).getTime(), now.getTime(), days ?? 0);
+    return days === undefined ? String(result) : new Date(result).toISOString();
   });
-  await operations.rm(sourcePath, { recursive: true, force: true });
+  return trashStorage<Result>(context, { ...request, expected: plan.revision, legacy });
 }
 
 // Only expire tracked items. Unindexed files may belong to an interrupted move.
 async function cleanupTrash(context: RouteContext) {
   try {
-    const metadata = await loadMetadata(context);
-    const now = new Date();
-    let changed = false;
-
-    // Step 1: Remove expired items from metadata
-    const activeItems = [];
-    for (const item of metadata.items) {
-      if (item.expiresAt && new Date(item.expiresAt) < now) {
-        try {
-          const { relativePath, fullPath } = resolveWorkspacePath(item.trashPath, context);
-          if (isTrashItemPath(relativePath) && existsSync(fullPath)) {
-            try {
-              await sendPathToSystemTrash(fullPath, context);
-              console.log(`[Trash] Auto-expired to OS Trash: ${item.name}`);
-            } catch (trashErr) {
-              console.warn('[Trash] OS trash failed during expiry cleanup, falling back to direct delete:', trashErr);
-              if (context.fsWorkerService) {
-                const deletion = await context.fsWorkerService.delete({
-                  items: [{ path: normalizeRelPath(item.trashPath), fullPath }],
-                  force: true,
-                });
-                const result = (deletion as { results?: Array<{ success?: boolean; error?: string }> }).results?.[0];
-                if (!result?.success) throw new Error(result?.error || 'Expired trash item could not be deleted.');
-              } else {
-                await rm(fullPath, { recursive: true, force: true });
-              }
-              console.log(`[Trash] Auto-expired via fallback delete: ${item.name}`);
-            }
-          }
-        } catch (error) {
-          console.warn('[Trash] Retaining expired item after cleanup failed:', error);
-          activeItems.push(item);
-          continue;
-        }
-        changed = true;
-      } else {
-        activeItems.push(item);
+    const metadata = await trashSchedule(context);
+    const { due } = metadata;
+    if (!due.length) return { items: metadata.items };
+    const access = await trashAccess(context);
+    const { items, revision, manifest, attempts } = await planRecycle(
+      'expire', due.map(i => metadata.items[i].trashPath), access, context, metadata.revision, due);
+    if (!items.length) return { items: metadata.items };
+    const paths: string[] = [];
+    for (const index of attempts) {
+      const item = items[index];
+      // Other instances may extend retention during a slow OS recycle.
+      const ready = await trashTransaction<boolean>('preflight', context, access, {
+        mode: 'expire', items: [item], expected: revision, manifest,
+      });
+      if (ready !== true) continue;
+      try {
+        await sendPathToSystemTrash(item, context);
+        paths.push(item.path);
+      } catch (error) {
+        console.warn('[Trash] Retaining unconfirmed expired item:', error);
       }
     }
-
-    if (changed) {
-      metadata.items = activeItems;
-      await saveMetadata(context, metadata);
-    }
-    return { items: activeItems };
+    const expired = new Set(await trashTransaction<number[]>('expire', context, access, {
+      mode: 'expire', items, expected: revision, paths,
+    }));
+    return { items: metadata.items.filter((_, index) => !expired.has(index)) };
   } catch (e) {
     console.error('[Trash] Cleanup failed:', e);
-    return { items: [] };
+    return null;
   }
 }
 
 export async function runTrashCleanup(context: RouteContext) {
-  return withTrashTransaction(context, () => cleanupTrash(context));
+  return withTrashTransaction(context, async () => (await cleanupTrash(context)) ?? { items: [] });
 }
 
-export async function enrichTrashListItem(
-  item: TrashMetadata['items'][number],
-  context: RouteContext,
-): Promise<TrashListItem> {
-  if (item.type === 'folder') return item;
+type TrashMedia = { index: number; size: number; createdMs: number; modifiedMs: number; revision: string };
 
-  try {
-    const resolved = resolveWorkspacePath(item.trashPath, context);
-    const stats = await stat(resolved.fullPath);
-    if (!stats.isFile()) return item;
-
-    const revision = `m${Math.max(0, Math.floor(stats.mtimeMs))}-s${Math.max(0, Math.floor(stats.size))}`;
-    const encodedPath = encodeURIComponent(item.trashPath);
-    return {
-      ...item,
-      size: stats.size,
-      createdMs: stats.birthtimeMs || stats.ctimeMs || stats.mtimeMs,
-      modifiedMs: stats.mtimeMs,
-      url: `/api/fs/image?path=${encodedPath}&rev=${encodeURIComponent(revision)}`,
-      thumbnailUrl: `/api/fs/thumbnail?path=${encodedPath}&size=small&q=70&rev=${encodeURIComponent(revision)}`,
-    };
-  } catch {
-    // Cleanup owns stale-entry removal. Keep the metadata item usable if the
-    // file changes between cleanup and this stat.
-    return item;
-  }
-}
-
-async function listTrashUnlocked(_req: Request, _url: URL, context: RouteContext) {
-  try {
-    // Auto-cleanup before listing
-    await cleanupTrash(context);
-
-    const metadata = await loadMetadata(context);
-    const items = await mapWithConcurrency(
-      metadata.items,
-      24,
-      (item) => enrichTrashListItem(item, context),
-    );
-    return json({ items }, 200, context.corsHeaders);
-  } catch (error: any) {
-    console.error('[Trash] List error:', error);
-    return json({ error: error.message }, 500, context.corsHeaders);
-  }
-}
-
-async function updateTrashRetentionUnlocked(req: Request, _url: URL, context: RouteContext) {
-  let body: any;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, context.corsHeaders);
-  }
-
-  const rawDays = Number(body?.days ?? body?.autoDeleteDays ?? body?.trashAutoDeleteDays);
-  if (!Number.isFinite(rawDays) || rawDays <= 0) {
-    return json({ error: 'days must be a positive number' }, 400, context.corsHeaders);
-  }
-  const days = Math.max(1, Math.min(Math.floor(rawDays), 3650));
-  const msPerDay = 24 * 60 * 60 * 1000;
-
-  try {
-    const metadata = await loadMetadata(context);
-    const nowMs = Date.now();
-    let updated = 0;
-
-    for (const item of metadata.items) {
-      const deletedAtMs = Number(new Date(item.deletedAt).getTime());
-      const baseMs = Number.isFinite(deletedAtMs) && deletedAtMs > 0 ? deletedAtMs : nowMs;
-      item.expiresAt = new Date(baseMs + (days * msPerDay)).toISOString();
-      updated += 1;
-    }
-
-    await saveMetadata(context, metadata);
-    const cleaned = await cleanupTrash(context);
-    return json(
-      {
-        success: true,
-        days,
-        updated,
-        remaining: Array.isArray(cleaned.items) ? cleaned.items.length : metadata.items.length,
-      },
-      200,
-      context.corsHeaders,
-    );
-  } catch (error: any) {
-    console.error('[Trash] Retention update error:', error);
-    return json({ error: error?.message || 'Failed to update trash retention' }, 500, context.corsHeaders);
-  }
-}
-
-async function deleteToTrashUnlocked(req: Request, _url: URL, context: RouteContext) {
-  let body: any;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, context.corsHeaders);
-  }
-
-  const rawInputPaths: string[] = Array.isArray(body?.paths) ? body.paths.filter((p: unknown): p is string => typeof p === 'string') : [];
-  const inputPaths = Array.from(new Set(rawInputPaths.map((path) => String(path || '').trim()).filter(Boolean)));
-  const rawAutoDeleteDays = Number(body?.autoDeleteDays);
-  const autoDeleteDays = Number.isFinite(rawAutoDeleteDays) && rawAutoDeleteDays > 0
-    ? Math.min(Math.floor(rawAutoDeleteDays), 3650)
-    : 30;
-
-  try {
-    if (inputPaths.length === 0) {
-      return json({ success: true, count: 0, items: [] }, 200, context.corsHeaders);
-    }
-
-    const trashDir = getTrashDir(context);
-    await ensureTrashDir(trashDir, context);
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + (autoDeleteDays || 30) * 24 * 60 * 60 * 1000);
-    const dateFolderName = await ensureDailyTrashFolder(trashDir, getLocalDateStamp(now), context);
-    const dateFolderDir = join(trashDir, dateFolderName);
-    const dateFolderRelativePath = normalizeRelPath(join(TRASH_ROOT, dateFolderName));
-
-    const validItems: any[] = [];
-    const failedItems: Array<{ path: string; error: string }> = [];
-    const cacheClearPaths: string[] = [];
-    const moveCandidates: Array<{
-      inputPath: string;
-      originalPath: string;
-      relativePath: string;
-      lockKey: string;
-      filename: string;
-    }> = [];
-    for (const inputPath of inputPaths) {
+async function enrichTrashList(items: TrashMetadata['items'], context: RouteContext): Promise<TrashListItem[]> {
+  if (!items.length) return [];
+  // Authorize the physical root once for this read. Each virtual path must
+  // still pass the request's Gallery policy and resolve inside this Trash.
+  const { inTrash: authorize } = await trashAccess(context);
+  const result: TrashListItem[] = items.slice();
+  for (let start = 0; start < items.length; start += 256) {
+    const paths = await mapWithConcurrency(items.slice(start, start + 256), 24, async item => {
+      if (item.type === 'folder') return '';
       try {
-        let resolvedOriginal: { relativePath: string; fullPath: string };
-        try {
-          resolvedOriginal = resolveWorkspacePath(inputPath, context);
-        } catch {
-          failedItems.push({ path: inputPath, error: 'Invalid path' });
-          continue;
-        }
-
-        if (isTrashPath(resolvedOriginal.relativePath)) {
-          failedItems.push({ path: inputPath, error: 'Path is already in Trash' });
-          continue;
-        }
-
-        const originalPath = resolvedOriginal.fullPath;
-        if (!existsSync(originalPath)) {
-          failedItems.push({ path: inputPath, error: 'Path does not exist' });
-          continue;
-        }
-
-        const deleteLockKey = normalizeFsPathForLock(originalPath);
-        if (inFlightTrashDeletes.has(deleteLockKey)) {
-          failedItems.push({ path: inputPath, error: 'Path is already being deleted' });
-          continue;
-        }
-
-        inFlightTrashDeletes.add(deleteLockKey);
-        moveCandidates.push({
-          inputPath,
-          originalPath,
-          relativePath: normalizeRelPath(resolvedOriginal.relativePath),
-          lockKey: deleteLockKey,
-          filename: basename(originalPath),
-        });
-      } catch (err) {
-        console.warn('[Trash] Skipping failed delete path:', inputPath, err);
-        failedItems.push({
-          path: inputPath,
-          error: err instanceof Error ? err.message : 'Unknown trash delete error',
-        });
-      }
-    }
-
-    try {
-      if (moveCandidates.length > 0 && context.fsWorkerService) {
-        const execution = await context.fsWorkerService.move({
-          items: moveCandidates.map((candidate) => ({
-            sourcePath: candidate.relativePath,
-            sourceFullPath: candidate.originalPath,
-          })),
-          destination: dateFolderRelativePath,
-          destinationFullPath: dateFolderDir,
-          transferMode: 'default',
-        });
-        const resultByPath = new Map<string, any>(
-          (((execution as any).results || []) as any[]).map((entry) => [String(entry.path || ''), entry]),
-        );
-
-        for (const candidate of moveCandidates) {
-          const entry = resultByPath.get(candidate.relativePath);
-          if (!entry?.success) {
-            failedItems.push({ path: candidate.inputPath, error: entry?.error || 'Failed to move to Trash' });
-            continue;
-          }
-          cacheClearPaths.push(candidate.originalPath);
-          const trashFilename = basename(String(entry.newPath || candidate.filename));
-          let itemType: 'folder' | 'video' | 'image' = 'image';
-          if (entry.isDirectory) {
-            itemType = 'folder';
-          } else if (candidate.filename.match(/\.(mp4|webm|mov|avi|mkv|m4v|flv|wmv)$/i)) {
-            itemType = 'video';
-          }
-          validItems.push({
-            id: `trash-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-            originalPath: candidate.relativePath,
-            requestedPath: candidate.inputPath,
-            trashPath: normalizeRelPath(join(dateFolderRelativePath, trashFilename)),
-            name: candidate.filename,
-            type: itemType,
-            size: Number(entry.size || 0),
-            deletedAt: now.toISOString(),
-            expiresAt: expiresAt.toISOString(),
-          });
-        }
-      } else {
-        for (const candidate of moveCandidates) {
-          try {
-            const originalStats = await stat(candidate.originalPath);
-            let moved = false;
-            let trashFilename = '';
-            let trashPath = '';
-            let moveError = '';
-            for (let attempt = 0; attempt < 8; attempt++) {
-              trashFilename = findAvailableTrashFilename(dateFolderDir, candidate.filename, originalStats.isDirectory());
-              trashPath = join(dateFolderDir, trashFilename);
-              try {
-                await movePathSafely(candidate.originalPath, trashPath, originalStats.isDirectory());
-                moved = true;
-                break;
-              } catch (err: any) {
-                if (!existsSync(candidate.originalPath)) break;
-                const code = String(err?.code || '');
-                if (code === 'EEXIST' || code === 'ENOTEMPTY') continue;
-                moveError = err?.message || 'Failed to move to Trash';
-                break;
-              }
-            }
-            if (!moved) {
-              failedItems.push({ path: candidate.inputPath, error: moveError || 'Failed to move to Trash' });
-              continue;
-            }
-            cacheClearPaths.push(candidate.originalPath);
-            const stats = await stat(trashPath).catch(() => originalStats);
-            let itemType: 'folder' | 'video' | 'image' = 'image';
-            if (stats.isDirectory()) itemType = 'folder';
-            else if (candidate.filename.match(/\.(mp4|webm|mov|avi|mkv|m4v|flv|wmv)$/i)) itemType = 'video';
-            validItems.push({
-              id: `trash-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-              originalPath: candidate.relativePath,
-              requestedPath: candidate.inputPath,
-              trashPath: normalizeRelPath(join(dateFolderRelativePath, trashFilename)),
-              name: candidate.filename,
-              type: itemType,
-              size: stats.size,
-              deletedAt: now.toISOString(),
-              expiresAt: expiresAt.toISOString(),
-            });
-          } catch (err: any) {
-            failedItems.push({ path: candidate.inputPath, error: err?.message || 'Failed to move to Trash' });
-          }
-        }
-      }
-    } finally {
-      for (const candidate of moveCandidates) {
-        inFlightTrashDeletes.delete(candidate.lockKey);
-      }
-    }
-
-    if (validItems.length === 0) {
-      try {
-        const remainingEntries = await readdir(dateFolderDir);
-        if (remainingEntries.length === 0) {
-          if (context.fsWorkerService) {
-            await context.fsWorkerService.delete({
-              items: [{ path: normalizeRelPath(dateFolderRelativePath), fullPath: dateFolderDir }],
-              force: true,
-            });
-          } else {
-            await rm(dateFolderDir, { recursive: true, force: true });
-          }
-        }
-      } catch {
-        // ignore cleanup issues for empty date folder
-      }
-    }
-
-    let metadataWarning: string | null = null;
-    if (cacheClearPaths.length > 0 && context.thumbnailService) {
-      void context.thumbnailService.clearCacheForPaths(cacheClearPaths).catch((error) => {
-        console.warn('[Trash] Thumbnail cache clear warning after delete:', error);
-      });
-    }
-    if (validItems.length > 0) {
-      try {
-        await mergeMetadataItems(context, { add: validItems });
-      } catch (err: any) {
-        metadataWarning = err?.message || 'Trash metadata could not be saved';
-        console.warn('[Trash] Metadata save warning after delete:', metadataWarning);
-      }
-    }
-
-    return json(
-      {
-        success: failedItems.length === 0,
-        count: validItems.length,
-        items: validItems.map((item) => ({
-          trashPath: item.trashPath,
-          originalPath: item.originalPath,
-          requestedPath: item.requestedPath,
-          name: item.name,
-        })),
-        failed: failedItems,
-        warning: metadataWarning || undefined,
-      },
-      200,
-      context.corsHeaders,
-    );
-  } catch (error: any) {
-    console.error('[Trash] Delete error:', error);
-    return json({ error: error.message }, 500, context.corsHeaders);
-  }
-}
-
-async function restoreFromTrashUnlocked(req: Request, _url: URL, context: RouteContext) {
-  let body: any;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, context.corsHeaders);
-  }
-  const items = (() => {
-    if (!Array.isArray(body?.items)) return [];
-    const deduped = new Map<string, { trashPath: string; originalPath?: string }>();
-    for (const item of body.items) {
-      const rawTrashPath = typeof item?.trashPath === 'string' ? item.trashPath.trim() : '';
-      if (!rawTrashPath) continue;
-      const normalizedTrashPath = normalizeRelPath(rawTrashPath);
-      if (deduped.has(normalizedTrashPath)) continue;
-      deduped.set(normalizedTrashPath, {
-        trashPath: normalizedTrashPath,
-        originalPath: typeof item?.originalPath === 'string' && item.originalPath.trim()
-          ? item.originalPath.trim()
-          : undefined,
-      });
-    }
-    return Array.from(deduped.values());
-  })();
-
-  try {
-    if (items.length === 0) {
-      return json({ error: 'Items array required' }, 400, context.corsHeaders);
-    }
-
-    const metadata = await loadMetadata(context);
-    const removedTrashPaths = new Set<string>();
-    const reservedRestorePaths = new Set<string>();
-
-    const restored: Array<{
-      trashPath: string;
-      originalPath: string;
-      restoredPath: string;
-      type: 'file' | 'folder';
-      fallback?: boolean;
-    }> = [];
-    const failed: Array<{ trashPath: string; error: string }> = [];
-    const restoreCandidates: Array<{
-      trashPath: string;
-      originalPath: string;
-      resolvedTrashPath: { relativePath: string; fullPath: string };
-      resolvedOriginal: { relativePath: string; fullPath: string };
-      fullRestorePath: string;
-      restoredPath: string;
-      restoredIsDirectory: boolean;
-      usedFallbackPath: boolean;
-    }> = [];
-
-    for (const { trashPath, originalPath } of items) {
-      try {
-        let resolvedTrashPath: { relativePath: string; fullPath: string };
-        try {
-          resolvedTrashPath = resolveWorkspacePath(trashPath, context);
-        } catch {
-          failed.push({ trashPath, error: 'Invalid trash path' });
-          continue;
-        }
-
-        if (!isTrashPath(resolvedTrashPath.relativePath)) {
-          failed.push({ trashPath, error: 'Path is not in Trash' });
-          continue;
-        }
-        if (!isTrashItemPath(resolvedTrashPath.relativePath)) {
-          failed.push({ trashPath, error: 'Trash storage root cannot be restored' });
-          continue;
-        }
-        if (!existsSync(resolvedTrashPath.fullPath)) {
-          failed.push({ trashPath, error: 'Trash item does not exist' });
-          continue;
-        }
-
-        const inferredOriginalPath = inferOriginalPath(resolvedTrashPath.relativePath, originalPath, metadata);
-        const fallbackOriginalPath = buildFallbackRestorePath(resolvedTrashPath.relativePath);
-
-        let resolvedOriginal: { relativePath: string; fullPath: string } | null = null;
-        let usedFallbackPath = false;
-        const candidateOriginalPaths = [inferredOriginalPath, fallbackOriginalPath];
-        for (let idx = 0; idx < candidateOriginalPaths.length; idx += 1) {
-          const candidatePath = candidateOriginalPaths[idx];
-          if (!candidatePath) continue;
-          try {
-            const resolvedCandidate = resolveWorkspacePath(candidatePath, context);
-            if (isTrashPath(resolvedCandidate.relativePath)) continue;
-            resolvedOriginal = resolvedCandidate;
-            usedFallbackPath = idx > 0;
-            break;
-          } catch {
-            // Try next candidate
-          }
-        }
-        if (!resolvedOriginal) {
-          failed.push({ trashPath, error: 'Invalid restore target path' });
-          continue;
-        }
-
-        const restoredStats = await stat(resolvedTrashPath.fullPath);
-        const restoredIsDirectory = restoredStats.isDirectory();
-        const fullRestorePath = await findAvailableRestorePath(resolvedOriginal.fullPath, reservedRestorePaths);
-        const restoredPath = normalizeRelPath(resolveWorkspacePath(
-          context.resolvePath ? fullRestorePath : relative(context.ROOT_DIR, fullRestorePath),
-          context,
-        ).relativePath);
-        restoreCandidates.push({
-          trashPath,
-          originalPath: originalPath || '',
-          resolvedTrashPath,
-          resolvedOriginal,
-          fullRestorePath,
-          restoredPath,
-          restoredIsDirectory,
-          usedFallbackPath,
-        });
-      } catch (err: any) {
-        failed.push({ trashPath, error: err?.message || 'Restore failed' });
-      }
-    }
-
-    const cacheClearPaths: string[] = [];
-    if (restoreCandidates.length > 0 && context.fsWorkerService) {
-      const parentDirs = Array.from(new Set(restoreCandidates.map((candidate) => dirname(candidate.fullRestorePath))));
-      await mapWithConcurrency(parentDirs, 8, async (fullPath) => {
-        await context.fsWorkerService!.mkdir({ fullPath });
-      });
-      const execution = await context.fsWorkerService.move({
-        items: restoreCandidates.map((candidate) => ({
-          sourcePath: normalizeRelPath(candidate.resolvedTrashPath.relativePath),
-          sourceFullPath: candidate.resolvedTrashPath.fullPath,
-          targetFullPath: candidate.fullRestorePath,
-        })),
-        destination: '',
-        destinationFullPath: context.ROOT_DIR,
-        transferMode: 'default',
-      });
-      const resultByPath = new Map<string, { success?: unknown; error?: unknown } | null>();
-      if (Array.isArray(execution.results)) {
-        for (const entry of execution.results) {
-          if (!entry || typeof entry.path !== 'string') continue;
-          const path = normalizeRelPath(entry.path);
-          resultByPath.set(path, resultByPath.has(path) ? null : entry);
-        }
-      }
-      for (const candidate of restoreCandidates) {
-        const trashRelativePath = normalizeRelPath(candidate.resolvedTrashPath.relativePath);
-        const result = resultByPath.get(trashRelativePath);
-        if (result?.success !== true) {
-          failed.push({ trashPath: candidate.trashPath, error: String(result?.error || 'Restore was not confirmed. Refresh Trash before retrying.') });
-          continue;
-        }
-        cacheClearPaths.push(candidate.resolvedTrashPath.fullPath);
-        removedTrashPaths.add(trashRelativePath);
-        restored.push({
-          trashPath: trashRelativePath,
-          originalPath: normalizeRelPath(candidate.resolvedOriginal.relativePath),
-          restoredPath: candidate.restoredPath,
-          type: candidate.restoredIsDirectory ? 'folder' : 'file',
-          fallback: candidate.usedFallbackPath,
-        });
-      }
-    } else if (restoreCandidates.length > 0) {
-      await mapWithConcurrency(restoreCandidates, 4, async (candidate) => {
-        try {
-          await mkdir(dirname(candidate.fullRestorePath), { recursive: true });
-          await movePathSafely(candidate.resolvedTrashPath.fullPath, candidate.fullRestorePath, candidate.restoredIsDirectory);
-          cacheClearPaths.push(candidate.resolvedTrashPath.fullPath);
-          const trashRelativePath = normalizeRelPath(candidate.resolvedTrashPath.relativePath);
-          removedTrashPaths.add(trashRelativePath);
-          restored.push({
-            trashPath: trashRelativePath,
-            originalPath: normalizeRelPath(candidate.resolvedOriginal.relativePath),
-            restoredPath: candidate.restoredPath,
-            type: candidate.restoredIsDirectory ? 'folder' : 'file',
-            fallback: candidate.usedFallbackPath,
-          });
-        } catch (err: any) {
-          failed.push({ trashPath: candidate.trashPath, error: err?.message || 'Restore failed' });
-        }
-      });
-    }
-
-    if (cacheClearPaths.length > 0 && context.thumbnailService) {
-      void context.thumbnailService.clearCacheForPaths(cacheClearPaths).catch((error) => {
-        console.warn('[Trash] Thumbnail cache clear warning after restore:', error);
-      });
-    }
-
-    let metadataWarning: string | null = null;
-    if (removedTrashPaths.size > 0) {
-      try {
-        await mergeMetadataItems(context, { removeTrashPaths: removedTrashPaths });
-      } catch (err: any) {
-        metadataWarning = err?.message || 'Trash metadata could not be saved';
-        console.warn('[Trash] Metadata save warning after restore:', metadataWarning);
-      }
-    }
-    return json(
-      {
-        success: failed.length === 0,
-        restored,
-        failed,
-        warning: metadataWarning || undefined,
-      },
-      200,
-      context.corsHeaders,
-    );
-  } catch (error: any) {
-    console.error('[Trash] Restore error:', error);
-    return json({ error: error.message }, 500, context.corsHeaders);
-  }
-}
-
-async function emptyTrashUnlocked(_req: Request, _url: URL, context: RouteContext) {
-  try {
-    const trashDir = getTrashDir(context);
-    const removedTrashPaths = new Set<string>();
-    const failed: Array<{ path: string; error: string }> = [];
-
-    // Delete ALL files and folders in the Trash directory (not just tracked items)
-    // This handles orphaned files that may not be in metadata
-    if (existsSync(trashDir)) {
-      // The source checkout keeps this marker in User/Trash. It is not a
-      // recoverable trash item and should survive an empty operation.
-      const entries = (await readdir(trashDir, { withFileTypes: true }))
-        .filter((entry) => entry.name !== '.gitkeep' || !entry.isFile());
-      const fullEntries = entries.map((entry) => ({
-        path: normalizeRelPath(join(TRASH_ROOT, entry.name)),
-        fullPath: join(trashDir, entry.name),
-      }));
-
-      if (context.fsWorkerService) {
-        const execution = await context.fsWorkerService.delete({ items: fullEntries, force: true });
-        const results = new Map<string, { success?: boolean; error?: string }>(
-          (((execution as any).results || []) as any[]).map((entry) => [String(entry.path), entry]),
-        );
-        for (const item of fullEntries) {
-          const entry = results.get(item.path);
-          if (entry?.success) {
-            removedTrashPaths.add(item.path);
-            if (context.thumbnailService) await context.thumbnailService.clearCache(item.fullPath);
-          } else {
-            failed.push({ path: item.path, error: entry?.error || 'Trash item could not be deleted.' });
-          }
-        }
-      } else {
-        await mapWithConcurrency(entries, 8, async (entry) => {
-            const fullPath = join(trashDir, entry.name);
-            try {
-              await rm(fullPath, { recursive: true, force: true });
-              removedTrashPaths.add(normalizeRelPath(join(TRASH_ROOT, entry.name)));
-              if (context.thumbnailService) await context.thumbnailService.clearCache(fullPath);
-              console.log(`[Trash] Deleted: ${fullPath}`);
-            } catch (err) {
-              failed.push({ path: normalizeRelPath(join(TRASH_ROOT, entry.name)), error: err instanceof Error ? err.message : 'Trash item could not be deleted.' });
-              console.error(`[Trash] Failed to delete ${fullPath}:`, err);
-            }
-          });
-      }
-    }
-
-    if (failed.length > 0) {
-      await mergeMetadataItems(context, { removeTrashPaths: removedTrashPaths });
-      return json({ success: false, error: 'Some trash items could not be deleted.', failed, deletedPaths: [...removedTrashPaths] }, 200, context.corsHeaders);
-    }
-    await saveMetadata(context, { items: [] });
-    return json({ success: true }, 200, context.corsHeaders);
-  } catch (error: any) {
-    console.error('[Trash] Empty error:', error);
-    return json({ error: error.message }, 500, context.corsHeaders);
-  }
-}
-
-async function permanentlyDeleteUnlocked(req: Request, _url: URL, context: RouteContext) {
-  let body: any;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, context.corsHeaders);
-  }
-  const paths: string[] = Array.isArray(body?.paths) ? body.paths.filter((p: unknown): p is string => typeof p === 'string') : [];
-
-  try {
-    if (paths.length === 0) {
-      return json({ error: 'Paths array required' }, 400, context.corsHeaders);
-    }
-
-    const resolvedPaths = Array.from(new Set(paths)).map((trashPath) => resolveWorkspacePath(trashPath, context));
-    if (resolvedPaths.some((p) => !isTrashItemPath(p.relativePath))) {
-      return json({ error: 'Only items inside User/Trash are allowed' }, 400, context.corsHeaders);
-    }
-
-    let results: Array<{ path: string; success: boolean; error?: string }>;
-
-    if (context.fsWorkerService) {
-      const execution = await context.fsWorkerService.delete({
-        items: resolvedPaths.map(({ relativePath, fullPath }) => ({ path: normalizeRelPath(relativePath), fullPath })),
-        force: true,
-      });
-      const reported = new Map<string, { success?: unknown; error?: unknown }>();
-      if (Array.isArray(execution.results)) {
-        for (const entry of execution.results) {
-          if (entry && typeof entry.path === 'string') reported.set(entry.path, entry);
-        }
-      }
-      results = resolvedPaths.map(({ relativePath }) => {
-        const path = normalizeRelPath(relativePath);
-        const entry = reported.get(path);
-        return { path, success: entry?.success === true, error: entry?.success === true ? undefined : String(entry?.error || 'Deletion was not confirmed.') };
-      });
-    } else {
-      results = await mapWithConcurrency(resolvedPaths, 8, async ({ relativePath, fullPath }) => {
-        const path = normalizeRelPath(relativePath);
-        try {
-          await rm(fullPath, { recursive: true, force: true });
-          return { path, success: true };
-        } catch (error) {
-          return { path, success: false, error: error instanceof Error ? error.message : 'Permanent delete failed' };
-        }
-      });
-    }
-    const pathSet = new Set(results.filter((entry) => entry.success).map((entry) => entry.path));
-    for (const item of resolvedPaths) {
-      if (pathSet.has(normalizeRelPath(item.relativePath)) && context.thumbnailService) {
-        await context.thumbnailService.clearCache(item.fullPath).catch((error: unknown) => console.warn('[Trash] Thumbnail cleanup failed:', error));
-      }
-    }
-
-    let metadataWarning: string | null = null;
-    try {
-      await mergeMetadataItems(context, { removeTrashPaths: pathSet });
-    } catch (err: any) {
-      metadataWarning = err?.message || 'Trash metadata could not be saved';
-      console.warn('[Trash] Metadata save warning after permanent delete:', metadataWarning);
-    }
-    return json(
-      {
-        success: results.every((entry) => entry.success),
-        deleted: pathSet.size,
-        results,
-        warning: metadataWarning || undefined,
-      },
-      200,
-      context.corsHeaders,
-    );
-  } catch (error: any) {
-    console.error('[Trash] Permanent delete error:', error);
-    const message = error instanceof Error ? error.message : 'Permanent delete failed';
-    const status = String(message).toLowerCase().includes('path') ? 400 : 500;
-    return json({ error: message }, status, context.corsHeaders);
-  }
-}
-
-async function runDetachedCommand(args: string[], timeoutMs = 30_000): Promise<boolean> {
-  if (!args[0]) return false;
-
-  return await new Promise<boolean>((resolveCommand) => {
-    let settled = false;
-    const proc = spawn(args[0], args.slice(1), {
-      detached: false,
-      stdio: 'ignore',
-      windowsHide: true,
+        const source = context.resolvePath
+          ? context.resolvePath(item.trashPath)
+          : { fullPath: resolve(context.ROOT_DIR, item.trashPath), relativePath: item.trashPath };
+        if (!source || !isTrashItemPath(source.relativePath)) return '';
+        return (await authorize(source.fullPath)) ?? '';
+      } catch { return ''; }
     });
+    if (!paths.some(Boolean)) continue;
+    const media = await runBlood<TrashMedia[]>('trash-inventory', { action: 'media', paths });
+    for (const { index, size, createdMs, modifiedMs, revision } of media) {
+      const item = items[start + index];
+      const path = encodeURIComponent(item.trashPath);
+      result[start + index] = {
+        ...item, size, createdMs, modifiedMs,
+        url: `/api/fs/image?path=${path}&rev=${revision}`,
+        thumbnailUrl: `/api/fs/thumbnail?path=${path}&size=small&q=70&rev=${revision}`,
+      };
+    }
+  }
+  return result;
+}
 
-    const settle = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      resolveCommand(ok);
+async function listTrashUnlocked(context: RouteContext) {
+  // Reuse the cleaned snapshot. If cleanup lost a revision race or failed,
+  // reload the current manifest so the listing never appears empty on error.
+  const metadata = (await cleanupTrash(context)) ?? (await loadMetadata(context));
+  const items = await enrichTrashList(metadata.items, context);
+  return json({ items }, 200, context.corsHeaders);
+}
+
+function trashDayInput(value: unknown) {
+  // JSON objects can shadow toString and make Number(value) throw.
+  try { return Number(value); } catch { return NaN; }
+}
+
+async function updateTrashRetentionUnlocked(context: RouteContext, body: TrashInput) {
+  const raw = trashDayInput(body.days ?? body.autoDeleteDays ?? body.trashAutoDeleteDays);
+  const days = generationRules().trashDays(raw, 1);
+  if (!days) return json({ error: 'days must be a positive number' }, 400, context.corsHeaders);
+
+  const { updated } = await trashSchedule(context, days);
+  const cleaned = await cleanupTrash(context);
+  return json({
+    success: true, days, updated, remaining: cleaned?.items.length ?? updated,
+  }, 200, context.corsHeaders);
+}
+
+type TrashSlot = { leaf: string; error: string };
+type StagedItems = {
+  items: { trashPath: string; originalPath: string; requestedPath: string; name: string }[];
+  failed: { path: string; error: string }[];
+  indices: number[];
+  warning: string;
+};
+
+async function clearTrashPreviews(context: RouteContext, paths: string[]) {
+  if (!paths.length || !context.thumbnailService) return;
+  try { await context.thumbnailService.clearCacheForPaths(paths); }
+  catch (error) { console.warn('[Trash] Thumbnail cache clear warning after move:', error); }
+}
+
+// Local fallback only. Capture source identities before asking Blood to
+// recheck their original stamps and reserve all names in selection order.
+// A conflicting entry created after the reservation is never overwritten.
+async function moveLocalTrash(
+  items: RecycleItem[], access: TrashAccess, context: RouteContext, folder: DailyFolder,
+) {
+  const { trashTransfer } = generationRules();
+  const { leaf: day, fullPath: directory } = folder;
+  const replies = [];
+  for (let start = 0; start < items.length; start += 256) {
+    const batch = items.slice(start, start + 256);
+    const snapshots = await mapWithConcurrency(batch, 12, item =>
+      lstat(item.fullPath, { bigint: true }).catch(() => null));
+    const reserve = async (pending: RecycleItem[]) => {
+      const slots = await trashTransaction<TrashSlot[]>('reserve', context, access, {
+        mode: 'stage', day, items: pending,
+      });
+      if (slots.length !== pending.length) throw new Error('Incomplete Trash name reservation.');
+      return slots;
     };
-
-    const timeout = setTimeout(() => {
+    let slots = await reserve(batch);
+    for (const [i, item] of batch.entries()) {
+      const { path, fullPath } = item;
       try {
-        proc.kill('SIGKILL');
-      } catch {
-        // Best-effort cleanup; the command is already considered failed.
+        const source = snapshots[i];
+        for (let attempt = 0; ; attempt++) {
+          const { leaf, error } = slots[i];
+          if (error) throw new Error(error);
+          if (!source) throw new Error('Path changed before deletion. Refresh before retrying.');
+          if (!validTrashLeaf(leaf)) throw new Error('Invalid Trash destination.');
+          const newPath = join(directory, leaf);
+          // A bulk reservation can outlive an earlier directory copy.
+          // Recheck ctime on pickup as well as the descriptor identity,
+          // mode, length and mtime checked by the exclusive mover.
+          const [current, authorized, picked] = await Promise.all([
+            folder.current(), access.authorize(fullPath), lstat(fullPath, { bigint: true }).catch(() => null),
+          ]);
+          const samePath = authorized && !relative(authorized, item.physical);
+          const observed = +current | (+!!samePath << 1) | (+!!picked << 2) | (+(picked?.ctimeNs === source.ctimeNs) << 3);
+          if (!trashTransfer(2, 0, observed)) {
+            throw new Error('Path changed before deletion. Refresh before retrying.');
+          }
+          try {
+            if (source.isFile()) await moveFileExclusive(fullPath, newPath, undefined, undefined, source);
+            else await moveTreeExclusive(fullPath, newPath, undefined, undefined, source);
+            replies.push({ path, success: true, newPath, isDirectory: source.isDirectory(), size: Number(source.size) });
+            break;
+          } catch (error: any) {
+            if (!trashTransfer(1, attempt, +['EEXIST', 'ENOTEMPTY'].includes(error?.code))) throw error;
+            slots = slots.slice(0, i).concat(await reserve(batch.slice(i)));
+          }
+        }
+      } catch (error: any) {
+        replies.push({ path, success: false, error: error?.message || 'Failed to move to Trash' });
       }
-      settle(false);
-    }, timeoutMs);
-    timeout.unref();
+    }
+  }
+  return replies;
+}
 
-    proc.once('error', () => settle(false));
-    proc.once('exit', (code) => settle(code === 0));
+async function deleteToTrashUnlocked(context: RouteContext, body: TrashInput, paths: string[]) {
+  const { trashDays } = generationRules();
+  const rawInputPaths = paths.filter(path => !/[\uD800-\uDFFF]/u.test(path));
+  const autoDeleteDays = trashDays(trashDayInput(body.autoDeleteDays), 0);
+
+  const inputPaths = await runBlood<string[]>('trash-actions', { action: 'paths', paths: rawInputPaths });
+  if (inputPaths.length === 0) {
+    return json({ success: true, count: 0, items: [] }, 200, context.corsHeaders);
+  }
+
+  const access = await trashAccess(context);
+  const revision = await trashStorage<string>(context, { action: 'revision' });
+  await ensureTrashDir(access.storage, context);
+  const now = new Date();
+  const folder = await ensureDailyTrashFolder(access.directory, getLocalDateStamp(now), context);
+  const { leaf: dateFolderName, fullPath: dateFolderDir } = folder;
+  const dateFolderRelativePath = normalizeRelPath(join(TRASH_ROOT, dateFolderName));
+
+  const work: RecycleItem[] = [];
+  const acquired: string[] = [];
+  const selection = await planRecycle('stage', inputPaths, access, context);
+  let result: StagedItems = { items: [], failed: [], indices: [], warning: '' };
+  try {
+    // Different workspaces can share an external root. Claim the native
+    // selection synchronously across requests before yielding to the mover.
+    for (const source of selection.items) {
+      const lockKey = normalizeFsPathForLock(source.fullPath);
+      if (inFlightTrashDeletes.has(lockKey)) {
+        selection.rejected.push({ index: source.index, path: source.requestedPath, error: 'Path is already being deleted' });
+        continue;
+      }
+      inFlightTrashDeletes.add(lockKey);
+      acquired.push(lockKey);
+      work.push(source);
+    }
+    if (work.length) {
+      if (!await folder.current()) throw new Error('Trash folder changed. Refresh Trash before retrying.');
+      const replies = context.fsWorkerService
+        ? (await context.fsWorkerService.move({
+          items: work.map(item => ({
+            sourcePath: item.path, sourceFullPath: item.fullPath, sourceStamp: item.stamp,
+          })),
+          destination: dateFolderRelativePath, destinationFullPath: dateFolderDir, transferMode: 'default',
+        }))?.results
+        : await moveLocalTrash(work, access, context, folder);
+      // Check the published entries and commit the manifest from the same
+      // native snapshot. Do not replay transfers on a metadata conflict.
+      result = await trashTransaction<StagedItems>('stage', context, access, {
+        mode: 'stage', day: dateFolderName, now: now.toISOString(), days: autoDeleteDays, expected: revision,
+        paths: work.map(item => item.requestedPath), items: work,
+        ids: work.map(() => `trash-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`),
+        replies: Array.isArray(replies) && await folder.current() ? replies : [],
+      });
+    }
+  } finally {
+    for (const lockKey of acquired) inFlightTrashDeletes.delete(lockKey);
+  }
+  if (!result.items.length && await folder.current()) {
+    // A nonempty or replaced directory must never be recursively removed.
+    await rmdir(dateFolderDir).catch(() => {});
+  }
+  const failed = selection.rejected.sort((a, b) => a.index - b.index).map(({ path, error }) => ({ path, error }));
+  void clearTrashPreviews(context, result.indices.map(index => work[index].fullPath));
+  if (result.warning) console.warn('[Trash] Metadata save warning after delete:', result.warning);
+  return json({
+    success: !failed.length && !result.failed.length, count: result.items.length,
+    items: result.items, failed: failed.concat(result.failed), warning: result.warning || undefined,
+  }, 200, context.corsHeaders);
+}
+
+type RecoveryPath = WorkspacePath & { entry: string };
+type RecoveryOption = RecoveryPath & { fallback: boolean };
+type RecoveryRow = {
+  option: number;
+  kind: 'file' | 'folder' | 'link';
+  leaf: string;
+  stamp: string;
+  bytes: string;
+  error: string;
+};
+type RestoreCandidate = {
+  trashPath: string;
+  source: RecoveryPath;
+  original: RecoveryOption;
+  target: string;
+  restoredPath: string;
+  folder: boolean;
+  kind: RecoveryRow['kind'];
+  stamp: string;
+  bytes: string;
+};
+type RecoveryDispatch = {
+  ready: number[];
+  errors: string[];
+  moves: { sourcePath: string; sourceFullPath: string; sourceStamp: string; targetFullPath: string }[];
+  restoreExact: boolean;
+};
+
+// Authorize the final leaf and its parent independently when a linked root
+// or leaf was resolved. Moves operate on the directory entry, never its referent.
+async function recoveryPath(input: string, context: RouteContext, access: TrashAccess): Promise<RecoveryPath> {
+  const path = await resolveWorkspacePath(input, context, access);
+  if (!relative(path.fullPath, path.physical)) return { ...path, entry: path.fullPath };
+  const parent = await access.authorize(dirname(path.fullPath));
+  if (!parent) throw new Error('Path escapes configured roots');
+  return { ...path, entry: join(parent, basename(path.fullPath)) };
+}
+
+async function planRestore(
+  items: Array<{ trashPath: string; originalPath: string }>, failures: Map<string, string>,
+  context: RouteContext, access: TrashAccess,
+) {
+  const sources = await mapWithConcurrency(items, 12, item => recoveryPath(item.trashPath, context, access).catch(() => null));
+  type Choice = { index: number; error: string; targets: Array<{ path: string; fallback: boolean }> };
+  const { choices, revision } = await trashStorage<{ choices: Choice[]; revision: string }>(context, {
+    action: 'restore',
+    paths: sources.map(source => source?.relativePath ?? ''),
+    keys: sources.map(source => source ? normalizeFsPathForLock(source.entry) : ''),
+    requested: items.map(item => item.originalPath),
+    date: getLocalDateStamp(new Date()),
   });
+  // Keep permission checks bounded and independent while preserving ordering
+  // for the single native collision table shared across the entire request.
+  const selections = await mapWithConcurrency(choices, 12, async ({ index, error, targets }) => {
+    const { trashPath } = items[index];
+    const source = sources[index];
+    if (error || !source) {
+      failures.set(trashPath, error || 'Invalid trash path');
+      return null;
+    }
+    const options: RecoveryOption[] = [];
+    for (const { path, fallback } of targets) {
+      const original = await recoveryPath(path, context, access).catch(() => null);
+      if (original) {
+        options.push({ ...original, fallback });
+        break;
+      }
+    }
+    return { trashPath, source, options, alternate: targets[1] };
+  });
+  const valid = selections.filter(item => item !== null);
+  // Most originals are usable. Resolve the recovery folder only after the
+  // native path policy rules out the original or authorization denied it.
+  const primary = valid.filter(({ options, alternate }) => alternate && options[0]?.fallback === false);
+  const project = ({ relativePath, physical, entry }: RecoveryOption) => ({ relativePath, physical, entry });
+  for (let start = 0; start < primary.length; start += 256) {
+    const batch = primary.slice(start, start + 256);
+    const needed = await runBlood<number[]>('trash-recovery', {
+      action: 'fallback', directory: access.directory, originals: batch.map(item => project(item.options[0])),
+    });
+    await mapWithConcurrency(needed, 12, async index => {
+      const { alternate, options } = batch[index];
+      const path = await recoveryPath(alternate.path, context, access).catch(() => null);
+      if (path) options.push({ ...path, fallback: alternate.fallback });
+    });
+  }
+  const rows = valid.length ? await runBlood<RecoveryRow[]>('trash-recovery', {
+    action: 'plan', directory: access.directory,
+    items: valid.map(({ source, options }) => ({
+      path: source.relativePath, source: source.entry,
+      options: options.map(project),
+    })),
+  }, { timeoutMs: 120_000 }) : [];
+  if (!Array.isArray(rows) || rows.length !== valid.length) throw new Error('Invalid Trash restore plan');
+  const planned = await mapWithConcurrency(valid, 12, async ({ trashPath, source, options }, i) => {
+    try {
+      const { option, leaf, error, kind, stamp, bytes } = rows[i];
+      if (error) throw new Error(error);
+      const original = options[option];
+      if (!original || !stamp || !leaf || leaf === '.' || leaf === '..' || /[\\/\0]/.test(leaf)
+        || !['file', 'folder', 'link'].includes(kind)) throw new Error('Invalid Trash restore plan');
+      const logical = join(dirname(original.fullPath), leaf);
+      const target = join(dirname(original.entry), leaf);
+      const authorized = await recoveryPath(context.resolvePath ? logical : relative(context.ROOT_DIR, logical), context, access);
+      if (relative(logical, authorized.fullPath) || relative(target, authorized.entry)
+        || relative(target, authorized.physical) || authorized.relativePath === TRASH_ROOT || isTrashItemPath(authorized.relativePath)) {
+        throw new Error('Invalid restore target path');
+      }
+      const folder = kind === 'link' ? (await stat(source.entry)).isDirectory() : kind === 'folder';
+      return { trashPath, source, original, target, restoredPath: authorized.relativePath, folder, kind, stamp, bytes };
+    } catch (error) {
+      failures.set(trashPath, error instanceof Error ? error.message : 'Restore failed');
+      return null;
+    }
+  });
+  return { revision, candidates: planned.filter(item => item !== null) };
 }
 
-function escapePowerShellSingleQuoted(value: string): string {
-  return value.replace(/'/g, "''");
+async function executeRestore(
+  candidates: RestoreCandidate[], context: RouteContext, directory: string, revision: string,
+) {
+  if (!candidates.length) return { errors: [] as string[], replies: [] as unknown[], worker: false };
+  const worker = context.fsWorkerService;
+  const manifest = await verifyRevision(context, revision);
+  const parents = [...new Set(candidates.map(candidate => dirname(candidate.target)))];
+  const blocked = new Map<string, string>();
+  await mapWithConcurrency(parents, 8, async fullPath => {
+    try {
+      await createTransferDirectory(fullPath, worker, 'Cannot create restore folder');
+    } catch (error) {
+      blocked.set(fullPath, error instanceof Error && error.message || 'Cannot create restore folder');
+    }
+  });
+  // Capture local descriptors before checking the reservation. Exclusive
+  // moves compare those same identities again at open and publication.
+  const snapshots = worker ? [] : await mapWithConcurrency(candidates, 12, item =>
+    lstat(item.source.entry, { bigint: true }).catch(() => null));
+  // Bound JSON frames after the global reservation. Finish checking every
+  // batch and the manifest before releasing any moves to the worker.
+  const plan: RecoveryDispatch = { ready: [], errors: [], moves: [], restoreExact: false };
+  for (let start = 0; start < candidates.length; start += 256) {
+    const items = candidates.slice(start, start + 256).map(({ source, target, stamp, bytes, kind }) => ({
+      path: source.relativePath, source: source.entry, target, stamp, bytes, kind, error: blocked.get(dirname(target)) || '',
+    }));
+    const batch = await runBlood<RecoveryDispatch>('trash-recovery', {
+      action: 'dispatch', directory, items, worker: !!worker,
+    }, { timeoutMs: 120_000 });
+    if (batch.errors.length !== items.length || batch.errors.some(error => typeof error !== 'string')
+      || (worker && batch.moves.length !== batch.ready.length)) throw new Error('Invalid Trash restore confirmation');
+    plan.ready.push(...batch.ready.map(i => start + i));
+    plan.errors.push(...batch.errors);
+    plan.moves.push(...batch.moves);
+    plan.restoreExact ||= batch.restoreExact;
+  }
+  const { ready, errors, moves, restoreExact } = plan;
+  if (!ready.length) return { errors, replies: [], worker: false };
+  await verifyRevision(context, revision, manifest);
+  if (worker) {
+    const execution = await worker.move({
+      items: moves, destination: '', destinationFullPath: context.ROOT_DIR, transferMode: 'default', restoreExact,
+    });
+    return { errors, replies: Array.isArray(execution?.results) ? execution.results : [], worker: true };
+  } else {
+    await mapWithConcurrency(ready, 4, async i => {
+      try {
+        const { source, target, kind } = candidates[i];
+        const observed = snapshots[i];
+        if (!observed) throw new Error('Trash item changed during restore. Refresh before retrying.');
+        if (kind === 'file') await moveFileExclusive(source.entry, target, undefined, undefined, observed);
+        else await moveTreeExclusive(source.entry, target, undefined, undefined, observed);
+      } catch (error) { errors[i] = error instanceof Error && error.message || 'Restore failed'; }
+    });
+  }
+  return { errors, replies: [], worker: false };
 }
 
-function escapeAppleScriptString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+async function restoreFromTrashUnlocked(context: RouteContext, body: TrashInput) {
+  // Project just the two strings. Unpaired UTF-16 and arbitrary malformed
+  // fields must not break the JSON transport for unrelated valid requests.
+  const field = (value: unknown) => typeof value === 'string' && !/[\uD800-\uDFFF]/u.test(value) ? value : '';
+  const items = await runBlood<Array<{ trashPath: string; originalPath: string }>>('trash-actions', {
+    action: 'requests',
+    items: Array.isArray(body?.items) ? body.items.map((item: any) => ({
+      trashPath: field(item?.trashPath), originalPath: field(item?.originalPath),
+    })) : [],
+  });
+  if (items.length === 0) {
+    return json({ error: 'Items array required' }, 400, context.corsHeaders);
+  }
+
+  const failures = new Map<string, string>();
+  const access = await trashAccess(context);
+  const { revision, candidates } = await planRestore(items, failures, context, access);
+  const { errors, worker, replies } = await executeRestore(candidates, context, access.directory, revision);
+  const { restored, failed, indices, warning } = await trashTransaction<{
+    restored: { trashPath: string; originalPath: string; restoredPath: string; type: 'file' | 'folder'; fallback: boolean }[];
+    failed: { trashPath: string; error: string }[];
+    indices: number[];
+    warning: string;
+  }>('undo', context, access, {
+    expected: revision, worker, replies, paths: items.map(item => item.trashPath),
+    failures: Array.from(failures, ([trashPath, error]) => ({ trashPath, error })),
+    undo: candidates.map(({ trashPath, source, original, target, restoredPath, folder, stamp, bytes, kind }, i) => ({
+      requested: trashPath, originalPath: original.relativePath, fallback: original.fallback, restoredPath, folder,
+      item: { path: source.relativePath, source: source.entry, target, stamp, bytes, kind, error: errors[i], success: !errors[i] },
+    })),
+  });
+  void clearTrashPreviews(context, indices.map(index => candidates[index].source.fullPath));
+  if (warning) console.warn('[Trash] Metadata save warning after restore:', warning);
+  return json({ success: !failed.length, restored, failed, warning: warning || undefined }, 200, context.corsHeaders);
 }
 
-async function sendPathToSystemTrash(fullPath: string, context: RouteContext): Promise<void> {
-  if (context.fsWorkerService) {
-    await context.fsWorkerService.systemTrash({ fullPath });
-    return;
+type RemoveMode = 'direct' | 'system' | 'permanent' | 'empty';
+
+async function removeSelection(mode: RemoveMode, requested: string[], context: RouteContext) {
+  const access = await trashAccess(context);
+  // Pin the index before enumerating a directory or launching any worker.
+  // Ordinary removals outside Trash remain usable if the manifest is damaged.
+  const { trashRemoval } = generationRules();
+  const route = routeIds[mode];
+  const source = trashRemoval(route, 0, 0, 0, 0);
+  const { paths, revision } = source === 1
+    ? await trashTransaction<{ paths: string[]; revision: string }>('inventory', context, access, { mode })
+    : source === 2
+      ? { revision: await trashStorage<string>(context, { action: 'revision' }), paths: [...new Set(requested)] }
+      : { revision: undefined, paths: requested };
+  const { items, attempts, rejected, indexed, revision: expected, manifest: stamp } = await planRecycle(mode, paths, access, context, revision);
+  const dispatch = trashRemoval(route, 1, items.length, rejected.length, +!!context.fsWorkerService);
+  if (dispatch === 400) return json({ error: rejected[0].error }, 400, context.corsHeaders);
+  const ready = attempts.map(index => items[index]);
+  let replies: unknown[] = [];
+  const outcomes: string[] = [];
+  if (dispatch === 1 && context.fsWorkerService) {
+    if (indexed && ready.length) await verifyRevision(context, expected, stamp);
+    const execution = ready.length ? await context.fsWorkerService.delete({
+      items: ready.map(({ path, fullPath, stamp }) => ({ path, fullPath, stamp })),
+      force: true,
+    }) : null;
+    if (Array.isArray(execution?.results)) replies = execution.results;
+  } else {
+    // Verify one OS dispatch group or purge one bounded local batch. An
+    // uncertain response affects only its group. Never replay that operation.
+    for (let start = 0; start < ready.length; start += dispatch) {
+      const work = ready.slice(start, start + dispatch);
+      try {
+        const action = mode === 'system' ? 'preflight' : 'purge';
+        const errors = await trashTransaction<string[]>(action, context, access, {
+          mode, items: work, expected, manifest: stamp,
+        });
+        if (errors.length !== work.length) throw new Error('Incomplete Trash confirmation');
+        if (mode === 'system') {
+          // The OS adapter verifies the exact source stamp again before
+          // starting a utility. An ambiguous recycle is never a permanent delete.
+          await Promise.all(work.map(async (item, index) => {
+            if (errors[index]) return;
+            try { await sendPathToSystemTrash(item, context); }
+            catch (error) { errors[index] = error instanceof Error && error.message || 'Deletion failed'; }
+          }));
+        }
+        outcomes.push(...errors);
+      } catch (error) {
+        const message = error instanceof Error && error.message || 'Deletion was not confirmed.';
+        outcomes.push(...work.map(() => message));
+      }
+    }
   }
 
-  if (process.platform === 'win32') {
-    const targetLiteral = escapePowerShellSingleQuoted(fullPath);
-    const psScript = [
-      '$ErrorActionPreference = "Stop";',
-      'Add-Type -AssemblyName Microsoft.VisualBasic;',
-      '$target = \'' + targetLiteral + '\';',
-      '$ui = [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs;',
-      '$recycle = [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin;',
-      'if (Test-Path -LiteralPath $target -PathType Container) {',
-      '  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($target, $ui, $recycle);',
-      '} else {',
-      '  [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($target, $ui, $recycle);',
-      '}',
-    ].join(' ');
-
-    const ok = await runDetachedCommand(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', psScript]);
-    if (!ok) throw new Error('Windows Recycle Bin operation failed');
-    return;
+  const { body, indices, warning } = await trashTransaction<{ body: object; indices: number[]; warning: string }>(
+    'finish', context, access, {
+      mode, worker: dispatch === 1, replies, expected, rejected, errors: outcomes,
+      items,
+    });
+  const warnings = new Set<string>();
+  if (warning) warnings.add(warning);
+  if (context.thumbnailService) {
+    await mapWithConcurrency(indices, 8, i => clearDeletedThumbnailCache(items[i].fullPath, context, warnings));
   }
+  return json({ ...body, warning: [...warnings].join(' ') || undefined }, 200, context.corsHeaders);
+}
 
-  if (process.platform === 'darwin') {
-    const escaped = escapeAppleScriptString(fullPath);
-    const ok = await runDetachedCommand([
-      'osascript',
-      '-e',
-      `tell application "Finder" to delete POSIX file "${escaped}"`,
-    ]);
-    if (!ok) throw new Error('macOS Trash operation failed');
-    return;
-  }
+function removalRoute(mode: RemoveMode): TrashRoute {
+  return trashRoute(mode, (context, _body, paths) => removeSelection(mode, paths, context));
+}
 
-  const linuxFallbackCommands: string[][] = [
-    ['gio', 'trash', fullPath],
-    ['trash-put', fullPath],
-    ['gvfs-trash', fullPath],
-    ['kioclient5', 'move', fullPath, 'trash:/'],
-    ['kioclient', 'move', fullPath, 'trash:/'],
-  ];
-
-  for (const args of linuxFallbackCommands) {
-    if (await runDetachedCommand(args)) return;
-  }
-
-  throw new Error('No supported Linux trash command found (gio/trash-put/gvfs-trash/kioclient)');
+async function sendPathToSystemTrash({ fullPath, stamp }: RecycleItem, context: RouteContext) {
+  if (!context.fsWorkerService) return recycleTarget({ fullPath, stamp });
+  const result = await context.fsWorkerService.systemTrash({ fullPath, stamp });
+  if (result?.success !== true) throw new Error(result?.error || 'System trash was not confirmed.');
 }
 
 async function clearDeletedThumbnailCache(fullPath: string, context: RouteContext, warnings: Set<string>): Promise<void> {
@@ -1285,166 +901,5 @@ async function clearDeletedThumbnailCache(fullPath: string, context: RouteContex
   } catch (error) {
     warnings.add('Deletion completed, but thumbnail cache cleanup failed. Refresh Gallery; do not repeat the deletion.');
     console.warn('[Trash] Thumbnail cleanup warning after deletion:', error);
-  }
-}
-
-async function permanentlyDeleteDirectUnlocked(req: Request, _url: URL, context: RouteContext) {
-  let body: any;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, context.corsHeaders);
-  }
-  const paths: string[] = Array.isArray(body?.paths) ? body.paths.filter((p: unknown): p is string => typeof p === 'string') : [];
-
-  if (paths.length === 0) {
-    return json({ error: 'Paths array required' }, 400, context.corsHeaders);
-  }
-
-  try {
-    const removedTrashBases: string[] = [];
-    const cleanupWarnings = new Set<string>();
-    const resolvedItems = paths.map((inputPath) => {
-      let resolved: { relativePath: string; fullPath: string };
-      try {
-        resolved = resolveWorkspacePath(inputPath, context);
-      } catch (err: any) {
-        return { inputPath, error: err?.message || 'Invalid path' } as any;
-      }
-      if (isTrashPath(resolved.relativePath) && !isTrashItemPath(resolved.relativePath)) {
-        return { inputPath, error: 'Trash storage root cannot be deleted' } as any;
-      }
-      return { inputPath, resolved };
-    });
-    const invalidResults = resolvedItems
-      .filter((item: any) => item.error)
-      .map((item: any) => ({ path: item.inputPath, success: false, error: item.error }));
-    const validResolved = resolvedItems.filter((item: any) => item.resolved).map((item: any) => ({
-      ...item.resolved as { relativePath: string; fullPath: string },
-      requestedPath: item.inputPath as string,
-    }));
-    let results: any[] = invalidResults;
-    if (context.fsWorkerService && validResolved.length > 0) {
-      const execution = await context.fsWorkerService.delete({
-        items: validResolved.map(({ relativePath, fullPath }) => ({ path: normalizeRelPath(relativePath), fullPath })),
-        force: true,
-      });
-      const reported = new Map<string, { success?: unknown; error?: unknown }>();
-      if (Array.isArray(execution.results)) {
-        for (const entry of execution.results) {
-          if (entry && typeof entry.path === 'string') reported.set(entry.path, entry);
-        }
-      }
-      for (const item of validResolved) {
-        const path = normalizeRelPath(item.relativePath);
-        const entry = reported.get(path);
-        const success = entry?.success === true;
-        results.push({ path, requestedPath: item.requestedPath, success, error: success ? undefined : String(entry?.error || 'Deletion was not confirmed.') });
-        if (success) {
-          if (isTrashPath(path)) removedTrashBases.push(path);
-          await clearDeletedThumbnailCache(item.fullPath, context, cleanupWarnings);
-        }
-      }
-    } else if (validResolved.length > 0) {
-      const fallbackResults = await mapWithConcurrency(validResolved, 8, async (resolved) => {
-        const normalizedPath = normalizeRelPath(resolved.relativePath);
-        if (!existsSync(resolved.fullPath)) {
-          return { path: normalizedPath, requestedPath: resolved.requestedPath, success: false, error: 'Path does not exist' };
-        }
-        try {
-          await rm(resolved.fullPath, { recursive: true, force: true });
-          if (isTrashPath(normalizedPath)) removedTrashBases.push(normalizedPath);
-          await clearDeletedThumbnailCache(resolved.fullPath, context, cleanupWarnings);
-          return { path: normalizedPath, requestedPath: resolved.requestedPath, success: true };
-        } catch (err: any) {
-          return { path: normalizedPath, requestedPath: resolved.requestedPath, success: false, error: err?.message || 'Permanent delete failed' };
-        }
-      });
-      results = results.concat(fallbackResults);
-    }
-
-    let metadataWarning: string | null = null;
-    if (removedTrashBases.length > 0) {
-      try {
-        await mergeMetadataItems(context, { removeTrashPaths: new Set(removedTrashBases) });
-      } catch (err: any) {
-        metadataWarning = err?.message || 'Trash metadata could not be saved';
-        console.warn('[Trash] Metadata save warning after direct delete:', metadataWarning);
-      }
-    }
-
-    return json(
-      {
-        success: results.length > 0 && results.every((entry) => entry.success === true),
-        deleted: results.filter((entry) => entry.success === true).length,
-        results,
-        warning: [metadataWarning, ...cleanupWarnings].filter(Boolean).join(' ') || undefined,
-      },
-      200,
-      context.corsHeaders,
-    );
-  } catch (error: any) {
-    console.error('[Trash] Permanent direct delete error:', error);
-    return json({ error: error?.message || 'Permanent delete failed' }, 500, context.corsHeaders);
-  }
-}
-
-async function deleteToSystemTrashUnlocked(req: Request, _url: URL, context: RouteContext) {
-  let body: any;
-  try {
-    body = await req.json();
-  } catch {
-    return json({ error: 'Invalid JSON body' }, 400, context.corsHeaders);
-  }
-  const paths: string[] = Array.isArray(body?.paths) ? body.paths.filter((p: unknown): p is string => typeof p === 'string') : [];
-
-  if (paths.length === 0) {
-    return json({ error: 'Paths array required' }, 400, context.corsHeaders);
-  }
-
-  try {
-    const cleanupWarnings = new Set<string>();
-    const removedTrashPaths = new Set<string>();
-    const results = await mapWithConcurrency(paths, 3, async (p) => {
-      let resolved: { relativePath: string; fullPath: string };
-      try {
-        resolved = resolveWorkspacePath(p, context);
-      } catch (err: any) {
-        return { path: p, success: false, error: err?.message || 'Invalid path' };
-      }
-
-      if (isTrashPath(resolved.relativePath) && !isTrashItemPath(resolved.relativePath)) {
-        return { path: p, success: false, error: 'Trash storage root cannot be deleted' };
-      }
-
-      const fullPath = resolved.fullPath;
-
-      if (!existsSync(fullPath)) return { path: p, success: false, error: 'File not found' };
-
-      try {
-        await sendPathToSystemTrash(fullPath, context);
-        if (isTrashPath(resolved.relativePath)) removedTrashPaths.add(resolved.relativePath);
-
-        await clearDeletedThumbnailCache(fullPath, context, cleanupWarnings);
-
-        return { path: p, success: true };
-      } catch (err: any) {
-        console.error(`Failed to trash ${fullPath}:`, err);
-        return { path: p, success: false, error: err.message };
-      }
-    });
-
-    if (removedTrashPaths.size > 0) {
-      try {
-        await mergeMetadataItems(context, { removeTrashPaths: removedTrashPaths });
-      } catch (error) {
-        cleanupWarnings.add(error instanceof Error ? error.message : 'Trash metadata could not be saved');
-        console.warn('[Trash] Metadata save warning after system trash:', error);
-      }
-    }
-    return json({ success: results.every((entry) => entry.success === true), results, warning: [...cleanupWarnings].join(' ') || undefined }, 200, context.corsHeaders);
-  } catch (err: any) {
-    console.error('[Trash] System trash error:', err);
-    return json({ error: err.message }, 500, context.corsHeaders);
   }
 }

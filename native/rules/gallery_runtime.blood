@@ -1,0 +1,122 @@
+namespace rules
+
+// 1 = GET, 2 = POST. Only read endpoints have local bridge aliases.
+// A continuation from Studio's filesystem worker must go back to Studio.
+@export("galleryRoute")
+pub fn gallery_route(name: [u8], method: u32, alias: u32, continuation: u32) -> u32 {
+    if method == 1 {
+        if token(name, "tree-changes") { return 1 }
+        if token(name, "tree") { return 2 }
+        if token(name, "list-progressive") { return if alias != 0 && continuation != 0 { 0 } else { 3 } }
+        if token(name, "folder-summary") { return 4 }
+        if token(name, "search") { return 5 }
+        if token(name, "metadata-search") { return 6 }
+        if token(name, "thumbnail") { return 7 }
+        if token(name, "image") { return 8 }
+        if token(name, "metadata") { return 9 }
+    }
+    if method == 2 && alias == 0 {
+        if token(name, "mkdir") { return 10 }
+        if token(name, "empty-folders/preview") { return 11 }
+        if token(name, "empty-folders/delete") { return 12 }
+        if token(name, "reorder") { return 13 }
+        if token(name, "tags/add") { return 14 }
+        if token(name, "tags/set") { return 15 }
+    }
+    0
+}
+
+// Standalone Gallery accepts more formats than the automatic resizer,
+// and exposes animated GIFs separately from still images.
+@export("galleryFormat")
+pub fn gallery_format(key: [u8]) -> u32 {
+    let kind = gallery_token(key)
+    if kind == 14 { return 2 }
+    if kind == 15 || token(key, ".wmv") || token(key, ".flv") { return 3 }
+    let still = media_option(key)
+    if still == 1 || still == 2 || token(key, ".jxl") || token(key, ".svg") || token(key, ".apng") { return 1 }
+    if token(key, "contain") { return 4 }
+    if token(key, "filmstrip") { return 5 }
+    0
+}
+
+// Output nodes can report a temp preview alongside the absolute path
+// of a saved asset. The host checks platform separators and preview roots.
+@export("activitySource")
+pub fn activity_source(kind: u32, path: u32, filename: u32, saved: u32) -> u32 {
+    if kind == 1 { return if path != 0 && saved != 0 { 1 } else { 0 } }
+    if kind != 0 { return 0 }
+    if path != 0 { 1 } else if filename != 0 { 2 } else { 0 }
+}
+
+test "temporary output publications require a saved path" {
+    assert activity_source(1,1,0,1) == 1 && activity_source(2,1,1,1) == 0
+}
+
+fn gallery_cache_limit(cache: u32) -> u32 {
+    if cache == 2 { 768 } else if cache == 3 { 500 } else if cache == 4 { 64 } else { 1024 }
+}
+
+// Returns stale (1) or over capacity (2). These are separate checks:
+// capacity drives LRU eviction while freshness applies only to a lookup.
+@export("galleryCacheState")
+pub fn gallery_cache_state(cache: u32, age: f64, current: u32, count: f64, bytes: f64) -> u32 {
+    if cache == 0 && (current == 0 || age > 30000.0) { return 1 }
+    if cache == 1 && age > 120000.0 { return 1 }
+    if cache == 2 && (current == 0 || age > 300000.0) { return 1 }
+    if cache == 3 && bytes > 268435456.0 { return 2 }
+    let limit = gallery_cache_limit(cache).to_f64()
+    if count > limit { 2 } else { 0 }
+}
+
+// First page only. The root has its own slot even on an empty page.
+// Child summaries occupy bits 8-15 and thumbnails occupy bits 0-7.
+@export("galleryWarmPage")
+pub fn gallery_warm_page(cursor: f64, folders: u32, media: u32) -> u32 {
+    if cursor != 0.0 { return 0 }
+    65536 + std.num.min(folders, 48) * 256 + std.num.min(media, 8)
+}
+
+// A shallow background summary grants no access to external/cloud media.
+// Recheck foreground pressure between every pair of warmed files.
+@export("galleryWarmAccess")
+pub fn gallery_warm_access(managed: u32, opened: f64, now: f64, gallery: u32, strip: u32) -> u32 {
+    if gallery != 0 || strip != 0 { return 0 }
+    if managed == 0 && opened < now - 900000.0 { return 0 }
+    1
+}
+
+@export("galleryWarmExpiry")
+pub fn gallery_warm_expiry(permanent: u32, now: f64) -> f64 {
+    if permanent != 0 { 0.0 } else { now + 300000.0 }
+}
+
+// Each authorization batch is at most 16 entries. Preserve SQL order,
+// retaining only as many live rows as are still visible. A fractional
+// limit accepts the next whole row just like the paginated host API.
+@export("galleryMetadataStep")
+pub fn gallery_metadata_step(live: u32, count: f64, limit: f64) -> u32 {
+    let selected: u32 = 0
+    let used = count
+    let bit: u32 = 1
+    for _ in 0..16 {
+        if !(used < limit) || bit > live { break }
+        if live & bit != 0 {
+            selected += bit
+            used += 1.0
+        }
+        bit *= 2
+    }
+    selected
+}
+
+test "Standalone Gallery cache, warmup and matching boundaries" {
+    assert gallery_cache_state(0, 30000.0, 1, 1024.0, 0.0) == 0
+    assert gallery_cache_state(2, 1.0, 0, 1.0, 0.0) == 1
+    assert gallery_cache_state(3, 0.0, 1, 100.0, 268435457.0) == 2
+    assert gallery_warm_page(0.0, 50, 10) == 77832
+    assert gallery_warm_page(5.0, 50, 10) == 0
+    assert gallery_warm_access(0, 1.0, 900002.0, 0, 0) == 0
+    assert gallery_warm_access(1, 0.0, 900002.0, 0, 1) == 0
+    assert gallery_metadata_step(65529, 1.0, 2.5) == 9
+}

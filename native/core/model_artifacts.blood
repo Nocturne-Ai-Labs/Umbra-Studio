@@ -1,0 +1,389 @@
+namespace umbra
+
+// Read-only observations. The server still checks both roots and the worker
+// remains responsible for exclusive publication of each item.
+@derive(std.Json)
+priv struct ModelCompanion { oldPath: str, revision: str }
+
+@derive(std.Json)
+priv struct ModelBundle { path: str, artifacts: Vec<ModelCompanion> }
+
+@derive(std.Json)
+priv struct ModelBundlePlan { sourceFullPath: str, targetFullPath: str, sourceStamp: str }
+
+@derive(std.Json)
+priv struct ModelImageKey { id: str, url: u64 }
+
+@derive(std.Json)
+priv struct ModelPreviewSet {
+    primary: i64
+    nested: i64
+    direct: i64
+    fallback: i64
+    version: Vec<i64>
+    model: Vec<i64>
+    versions: Vec<i64>
+}
+
+@derive(std.Json)
+priv struct ModelVariant {
+    files: Vec<Vec<str>>
+    parent: str = ""
+    model: str = ""
+    page: str = ""
+    revision: str = ""
+}
+
+@derive(std.Json)
+priv struct ModelArtifactInput {
+    action: str
+    identity: str = ""
+    saved: str = ""
+    phase: str = ""
+    status: str = ""
+    hasPartial: bool = false
+    hasTarget: bool = false
+    linked: bool = false
+    published: bool = false
+    owned: bool = false
+    committed: bool = false
+    aborted: bool = false
+    timedOut: bool = false
+    path: str = ""
+    directory: str = ""
+    bundles: Vec<ModelBundle> = []
+    search: std.json.Value = .Null
+    hashes: Vec<str> = []
+    by: str = ""
+    versions: Vec<ModelVariant> = []
+    preview: Option<ModelPreviewSet> = .None
+    images: Vec<ModelImageKey> = []
+    candidates: Vec<ModelImageKey> = []
+}
+
+priv fn artifact_leaf(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains("\0") || name.contains("/") { return false }
+    std.path.host_flavor() != .Windows || (!name.contains("\\") && !name.contains(":"))
+}
+
+priv fn artifact_extension(name: str, owner: str) -> str {
+    let suffix = std.text.strip_prefix(name, "$owner.umbra-model-thumb.") ?? { return "" }
+    let ext = std.text.ascii_lower_str(suffix)
+    for allowed in ["jpg","jpeg","png","webp","gif","bmp","avif","tif","tiff","heic","heif","jxl",
+        "mp4","webm","mov","mpg","mpeg","ogg","ogv","bin"] {
+        if ext == allowed { return suffix.clone() }
+    }
+    ""
+}
+
+priv fn artifact_bundles(req: ModelArtifactInput) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = req.directory
+    if root.contains("\0") || !std.path.OsPath.from_str(root).is_absolute() || !portable_directory_safe(root) {
+        return failure("forbidden", "Invalid model transfer destination")
+    }
+    let hidden = std.path.join_in(std.path.host_flavor(), root, ".umbra")
+    let reserved: Set<str> = Set.new()
+    let plans: Vec<ModelBundlePlan> = []
+    let invalid = failure("request", "Invalid model artifact name")
+    let flavor = std.path.host_flavor()
+    let seen = Set.new<str>()
+    let changed = failure("conflict", "Model artifact changed before transfer")
+    for row in req.bundles {
+        if !file_task_target(row.path, flavor) { return invalid }
+        let parent = std.path.parent_in(flavor, row.path) ?? { return invalid }
+        let source_hidden = std.path.join_in(flavor, parent, ".umbra")
+        let name = std.path.file_name_in(flavor, row.path) ?? { return invalid }
+        if !artifact_leaf(name) { return invalid }
+        let source = std.sys.Fs.lstat(row.path) ?? { return changed }
+        if source.kind != .File && source.kind != .Dir && source.kind != .Symlink { return changed }
+        if source.kind != .File && !row.artifacts.is_empty() { return invalid }
+        let suffixes = Vec.new<str>()
+        let modern = Vec.new<bool>()
+        let stamps = Vec.new<str>()
+        let unique = Set.new<str>()
+        for companion in row.artifacts {
+            let path = companion.oldPath
+            if !file_task_target(path, flavor) { return invalid }
+            let dir = std.path.parent_in(flavor, path) ?? { return invalid }
+            let nested = transfer_batch_key(dir) == transfer_batch_key(source_hidden)
+            if !nested && transfer_batch_key(dir) != transfer_batch_key(parent) {
+                return failure("request", "Invalid model artifact parent")
+            }
+            let leaf = std.path.file_name_in(flavor, path) ?? { return invalid }
+            if !artifact_leaf(leaf) || !leaf.starts_with(name) { return invalid }
+            let suffix = leaf[name.len()..leaf.len()].clone()
+            if suffix != ".umbra-model.json" && !(nested && suffix == ".umbra-model-inspection.txt")
+                && artifact_extension(leaf, name).is_empty() { return invalid }
+            if nested && (!portable_directory_safe(hidden) || (std.sys.Fs.lstat(source_hidden) ?? { return changed }).kind != .Dir) {
+                return failure("forbidden", "Model artifact folder is not a regular directory")
+            }
+            let key = transfer_key("$nested$suffix")
+            if unique.contains(key) { return invalid }
+            unique.insert(move key)
+            let info = std.sys.Fs.lstat(path) ?? { return changed }
+            if !reconcile_revision_matches(info, companion.revision) { return changed }
+            stamps.push(recycle_stamp(info))
+            modern.push(nested)
+            suffixes.push(move suffix)
+        }
+        let source_key = transfer_batch_key(row.path)
+        if seen.contains(source_key) { continue }
+        let dot = std.text.rfind(name, ".") ?? name.len()
+        if dot == 0 || source.kind == .Dir { dot = name.len() }
+        let stem = name[0..dot].clone()
+        let ext = name[dot..name.len()].clone()
+        let n = 0u64
+        loop {
+            let leaf = if n == 0 { "$stem$ext" } else { "$stem ($n)$ext" }
+            n += 1
+            let path = std.path.join_in(std.path.host_flavor(), root, leaf)
+            if reserved.contains(transfer_key(path)) || download_occupied(path)? { continue }
+            let keys: Vec<str> = [transfer_key(path)]
+            let targets = Vec.new<str>()
+            for i in 0..suffixes.len() {
+                let target = "$leaf${suffixes[i]}"
+                let file = if modern[i] { std.path.join_in(std.path.host_flavor(), hidden, target) }
+                    else { std.path.join_in(std.path.host_flavor(), root, target) }
+                let key = transfer_key(file)
+                if reserved.contains(key) || download_occupied(file)? { break }
+                keys.push(move key)
+                targets.push(move file)
+            }
+            if targets.len() < suffixes.len() { continue }
+            for key in keys { reserved.insert(key.clone()) }
+            seen.insert(move source_key)
+            plans.push(ModelBundlePlan { sourceFullPath: row.path.clone(), targetFullPath: move path,
+                sourceStamp: recycle_stamp(source) })
+            for i in 0..targets.len() {
+                let companion = row.artifacts[i].oldPath
+                let id = transfer_batch_key(companion)
+                if seen.contains(id) { continue }
+                seen.insert(move id)
+                plans.push(ModelBundlePlan { sourceFullPath: companion.clone(), targetFullPath: targets[i].clone(),
+                    sourceStamp: stamps[i].clone() })
+            }
+            break
+        }
+    }
+    std.json.encode(plans)
+}
+
+// Keep provider item order but choose the matching file within each version.
+// More than one matching variant is ambiguous, so skip that version.
+@derive(std.Json)
+priv struct ModelVersionHit { item: u64, file: u64, modelPageUrl: str }
+
+priv fn artifact_match(req: ModelArtifactInput) -> str {
+    let wanted = sidecar_hashes(req.hashes)
+    for i in 0..req.versions.len() {
+        let id = req.versions[i]
+        let files = id.files
+        let found = files.len()
+        for j in 0..files.len() {
+            let matches = for hash in files[j] {
+                if wanted.contains(sidecar_hash(hash)) { break true }
+            } else { false }
+            if !matches { continue }
+            if found != files.len() { found = files.len(); break }
+            found = j
+        }
+        if found == files.len() { continue }
+        // Preserve provider order. A conflicting owner on the first
+        // unambiguous hit rejects recovery, even if later items match.
+        if req.by == "hash" {
+            if id.parent.is_empty() || id.parent != id.model { return "null" }
+        } else if !id.parent.is_empty() && !id.model.is_empty() && id.parent != id.model { return "null" }
+        let url = ""
+        if !id.page.is_empty() {
+            url = "https://civitai.com/models/${id.page}"
+            if !id.revision.is_empty() { url.push("?modelVersionId=${id.revision}") }
+        }
+        return std.json.encode(ModelVersionHit { item: i, file: found, modelPageUrl: move url })
+    }
+    "null"
+}
+
+// Zero means absent, -1 is present but unusable. Signed image URLs and
+// associated private metadata need not cross the planner pipe.
+priv fn artifact_preview(c: ModelPreviewSet, download: bool) -> i64 {
+    if download {
+        for slot in [c.primary, c.nested] { if slot > 0 { return slot } }
+        for slot in c.version { if slot > 0 { return slot }; if slot < 0 { break } }
+        for slot in c.model { if slot > 0 { return slot }; if slot < 0 { break } }
+    } else {
+        if c.direct > 0 { return c.direct }
+        if c.direct == 0 && c.fallback > 0 { return c.fallback }
+        for slot in c.version { if slot > 0 { return slot } }
+        for slot in c.versions { if slot > 0 { return slot } }
+    }
+    0
+}
+
+priv fn artifact_images(req: ModelArtifactInput) -> str {
+    let by_id: Map<str,u64> = Map.new()
+    let by_url: Map<u64,u64> = Map.new()
+    let count = req.candidates.len()
+    for i in 0..count {
+        let row = req.candidates[i]
+        if !row.id.is_empty() {
+            let value = if by_id.contains(row.id) { count } else { i }
+            by_id.insert(row.id.clone(), value)
+        }
+        if row.url > 0 {
+            let value = if by_url.contains(row.url) { count } else { i }
+            by_url.insert(row.url, value)
+        }
+    }
+    let result: Vec<Option<u64>> = []
+    for row in req.images {
+        // Exact ids outrank recycled URLs. A URL alone is safe only if
+        // unique and there is no conflicting id.
+        let index = by_id.get(row.id) ?? (by_url.get(row.url) ?? count)
+        if index < count {
+            let id = req.candidates[index].id
+            if id.is_empty() || row.id.is_empty() || id == row.id { result.push(.Some(index)); continue }
+        }
+        result.push(.None)
+    }
+    std.json.encode(result)
+}
+
+priv fn artifact_query(raw: std.json.Value) -> str {
+    let allowed: Vec<str> = ["Checkpoint", "TextualInversion", "Hypernetwork", "AestheticGradient", "LORA", "LoCon", "DoRA",
+        "Controlnet", "Poses", "VAE", "Upscaler", "MotionModule", "Wildcards", "Workflows", "Other"]
+    let kinds: Vec<str> = []
+    for field in trash_field(raw, "types").split(",") {
+        let kind = trash_name(field)
+        if allowed.contains(kind) { kinds.push(move kind) }
+    }
+    let types = std.text.join(kinds, ",")
+    let sort = trash_name(trash_field(raw, "sort"))
+    if sort.is_empty() { sort = "Highest Rated" }
+    if sort != "Highest Rated" && sort != "Most Downloaded" && sort != "Newest" && sort != "Most Comments" { sort = "" }
+    let period = trash_name(trash_field(raw, "period"))
+    if period != "Year" && period != "Month" && period != "Week" && period != "Day" { period = "" }
+    let first: Vec<Vec<str>> = []
+    for key in ["query","baseModels","favorites","hidden","limit","page","nsfw","username","tag"] {
+        let value = trash_field(raw, key)
+        if !value.is_empty() { first.push([key.clone(),move value]) }
+    }
+    if !types.is_empty() { first.push(["types",types.clone()]) }
+    if !sort.is_empty() { first.push(["sort",sort.clone()]) }
+    if !period.is_empty() { first.push(["period",period.clone()]) }
+    let limit = trash_field(raw, "limit")
+    let page = trash_field(raw, "page")
+    if limit.is_empty() { first.push(["limit","50"]) }
+    if page.is_empty() { first.push(["page","1"]) }
+    limit = trash_name(limit)
+    page = trash_name(page)
+    if limit.is_empty() { limit = "50" }
+    if page.is_empty() { page = "1" }
+    let query = trash_name(trash_field(raw, "query"))
+    let models = trash_name(trash_field(raw, "baseModels"))
+    let attempts: Vec<Vec<Vec<str>>> = []
+    let seen: Set<str> = Set.new()
+    seen.insert(std.json.encode(first))
+    attempts.push(move first)
+    for i in 0..6 {
+        let next: Vec<Vec<str>> = [["limit",limit.clone()],["page",page.clone()]]
+        if i < 3 && !query.is_empty() { next.push(["query",query.clone()]) }
+        if i == 0 && !sort.is_empty() { next.push(["sort",sort.clone()]) }
+        if i == 1 && !period.is_empty() { next.push(["period",period.clone()]) }
+        if i < 5 && !types.is_empty() { next.push(["types",types.clone()]) }
+        if i < 4 && !models.is_empty() { next.push(["baseModels",models.clone()]) }
+        let key = std.json.encode(next)
+        if seen.contains(key) { continue }
+        seen.insert(move key)
+        attempts.push(move next)
+    }
+    std.json.encode(attempts)
+}
+
+// File handles, stat identity checks, stream ownership and deletion stay
+// with the journal holder. These decisions can never authorize a new fetch.
+priv fn artifact_recovery(req: ModelArtifactInput) -> str {
+    if req.phase == "published" {
+        if !req.hasPartial || !req.published { return failure("conflict", "Published model changed or is missing; check the destination") }
+        return "\"published\""
+    }
+    if req.phase == "ready" && req.linked { return "\"published\"" }
+    if req.phase == "copying" && req.hasTarget {
+        if !req.owned { return failure("conflict", "Unverified destination retained; inspect it before retrying") }
+        return "\"compare\""
+    }
+    if req.phase != "downloading" && req.phase != "ready" && req.phase != "copying" {
+        return failure("request", "Invalid download recovery phase.")
+    }
+    if req.status == "queued" || req.status == "downloading" { return "\"interrupted\"" }
+    "\"cleanup\""
+}
+
+priv fn artifact_outcome(req: ModelArtifactInput) -> str {
+    if req.committed { return r#"{"status":"completed","progress":100}"# }
+    if req.timedOut { return r#"{"status":"failed","message":"Model download stalled: no network data for two minutes."}"# }
+    if req.aborted { return r#"{"status":"cancelled","message":"Cancelled"}"# }
+    r#"{"status":"failed"}"#
+}
+
+// The host authorizes the model root. Follow no leaf links, and only
+// return a digest if the same revision is still installed at the path.
+priv fn artifact_hash(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.contains("\0") || !std.path.OsPath.from_str(path).is_absolute() {
+        return failure("request", "Invalid model path.")
+    }
+    let changed = failure("conflict", "Model changed while hashing.")
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File { return failure("forbidden", "Expected a regular model file.") }
+    let digest = stable_file_digest(path, info)?
+    if digest.is_empty() { return changed }
+    std.json.encode(digest)
+}
+
+priv fn model_artifacts_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<ModelArtifactInput>(input) ?? { return failure("request", "Invalid model artifact request.") }
+    if req.action == "hash" { return artifact_hash(req.path) ?? failure("io", "Cannot read model file.") }
+    if req.action == "transfer" { return artifact_bundles(req) ?? failure("io", "Cannot inspect the model transfer destination.") }
+    if req.action == "search" { return artifact_query(req.search) }
+    if req.action == "match" { return artifact_match(req) }
+    if req.action == "images" { return artifact_images(req) }
+    if req.action == "download" || req.action == "repair" {
+        let .Some(c) = req.preview else { return failure("request", "Missing model preview candidates.") }
+        return std.json.encode(artifact_preview(c, req.action == "download"))
+    }
+    if req.action == "recover" { return artifact_recovery(req) }
+    if req.action == "outcome" { return artifact_outcome(req) }
+    if req.action == "replay" {
+        if req.identity.len() != 64 || req.identity != req.saved {
+            return failure("conflict", "Download job ID already belongs to another or unverifiable request")
+        }
+        return "true"
+    }
+    failure("request", "Unknown model artifact action.")
+}
+
+test "model artifact ownership preserves extension and rejects neighboring files" {
+    assert artifact_extension("a.pt.umbra-model-thumb.PnG", "a.pt") == "PnG"
+    assert artifact_extension("a.pt.x.umbra-model-thumb.png", "a.pt") == ""
+    assert artifact_extension("a.pt.umbra-model-thumb.png.txt", "a.pt") == ""
+}
+
+test "model artifact lookup selects the matching variant and skips ambiguous items" {
+    let req = ModelArtifactInput { action: "match", by: "name", hashes: ["Abc12345"], versions: [
+        ModelVariant { files: [["abc12345"],["abc12345"]] },
+        ModelVariant { files: [[],["abc12345"]], page: "10", revision: "7" },
+    ] }
+    assert artifact_match(req) == r#"{"item":1,"file":1,"modelPageUrl":"https://civitai.com/models/10?modelVersionId=7"}"#
+    req.by = "hash"
+    assert artifact_match(req) == "null"
+}
+
+test "model artifact recovery requires durable identity and gives publication priority" {
+    let req = ModelArtifactInput { action: "recover", phase: "published", status: "downloading", committed: true, aborted: true }
+    assert artifact_recovery(req).contains("missing")
+    assert artifact_outcome(req).contains("completed")
+    req.phase = "copying"
+    req.hasTarget = true
+    assert artifact_recovery(req).contains("retained")
+    req.owned = true
+    assert artifact_recovery(req) == "\"compare\""
+}

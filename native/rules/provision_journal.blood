@@ -1,0 +1,152 @@
+namespace rules
+
+// Operation IDs match provision_path. The two evidence bits compare
+// observed source and target with the entry held by the transaction.
+// Each forward mutation has a different action from the reverse one:
+// only a forward move may append another inverse to the journal.
+@export("provisionJournal")
+pub fn provision_journal(op: u32, done: u32, source: u32, target: u32, evidence: u32) -> i32 {
+    if source > 2 || target > 2 { return -2 }
+    if op == 8 {
+        // Before archive (3) no protected entry may remain behind.
+        // Check the candidate (4) and the published checkout (0) too.
+        // Prefer the original data, otherwise preserve the staged template,
+        // including the observation that neither entry existed.
+        if done != 0 && done != 3 && done != 4 { return -2 }
+        if done == 3 && source != 0 { return -2 }
+        let selected = if evidence & 4 != 0 { 1u32 } else { 2u32 }
+        return if evidence & selected != 0 { 6 } else { -2 }
+    }
+    if op == 0 || op > 6 { return -2 }
+    if done <= 1 {
+        let decision = provision_path(op, source, target, 1)
+        if decision == 5 { return -1 }
+        if evidence != 3 || decision == 4 { return -2 }
+        if done == 0 {
+            if decision == 0 { return 0 }
+            if op == 3 { return 7 }
+            return 1
+        }
+        // Recheck after pinning parents. The source can no longer be
+        // optional and a pre-existing directory cannot become ours.
+        if decision == 1 {
+            if op == 1 || op == 2 { return 2 }
+            if op == 5 { return 5 }
+        }
+        if op == 4 && decision == 2 { return 3 }
+        if op == 6 && decision == 3 { return 4 }
+        return -2
+    }
+    // A successful syscall alone does not retire an undo. Verify the
+    // vacated source as well as the identity at the destination.
+    if done == 2 || done == 5 {
+        if (done == 2 && op != 1 && op != 2) || (done == 5 && op != 5) { return -2 }
+        if source == 0 && target != 0 && evidence & 2 != 0 { return 6 }
+    }
+    if done == 3 && op == 4 && source == 2 && target == 0 { return 6 }
+    if done == 4 && op == 6 && source == 0 && target == 0 { return 6 }
+    -2
+}
+
+// Setup API actions select a fixed argv record. An untrusted reference
+// is the only variable argument. It is admitted only for a Comfy switch.
+priv fn maintenance_reference(text: [u16]) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text[i]
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if i == 0 { return false }
+        if c == 46 {
+            if text[i-1] == 46 { return false }
+        } else if c != 95 && c != 47 && c != 45 { return false }
+    }
+    true
+}
+
+@export("maintenanceArgs")
+pub fn maintenance_args(tool: u32, action: u32, reference: [u16]) -> i32 {
+    if tool == 0 || tool > 3 { return -1 }
+    if action == 1 { return tool.to_i32() }
+    if action == 2 { return (tool+3).to_i32() }
+    if tool == 3 { return -2 }
+    if action == 3 { return (tool+6).to_i32() }
+    if action == 4 { return (tool+8).to_i32() }
+    if tool == 1 {
+        if action >= 5 && action <= 9 { return (action+6).to_i32() }
+        if action == 10 && maintenance_reference(reference) { return 16 }
+    }
+    -3
+}
+
+// A refused connection is necessary but not sufficient. In particular
+// a timed-out probe must never grant permission to replace a runtime.
+@export("maintenanceShutdown")
+pub fn maintenance_shutdown(stage: u32, windows: u32, observation: u32, port: u32) -> i32 {
+    if stage == 0 {
+        // URL parser reports scheme bit 2 and a fixed loopback host ID.
+        if observation < 5 || observation > 7 || port == 0 || port > 65535 { return -1 }
+        return 1
+    }
+    if stage == 1 {
+        if observation != 1 { return -2 }
+        return if windows != 0 { 2 } else { 3 }
+    }
+    if stage == 2 && observation == 1 { return 4 }
+    // Asynchronous process inspection may outlive the chosen endpoint
+    // or installation. Require both observations to remain current.
+    if stage == 3 { return if observation == 7 { 0 } else { -5 } }
+    -3
+}
+
+// Only the short Windows result crosses this boundary. On Linux scan
+// one process listing with the shared linear-time substring matcher in
+// literal mode. Keep the trailing path separator to exclude sibling tools.
+@export("maintenanceProcess")
+pub fn maintenance_process(windows: u32, mut units: [u16], width: u32, mut prefix: [u32]) -> i32 {
+    if windows != 0 {
+        if boot_path(units, "active") { return -4 }
+        return if boot_path(units, "stopped") { 0 } else { -3 }
+    }
+    let n = width.to_u64()
+    if n == 0 || n > units.len() || n > prefix.len() || units[n-1] != 47 { return -3 }
+    for i in 0..units.len() {
+        if units[i] == 92 { units[i] = 47 }
+        if i < n && (units[i] == 10 || units[i] == 13) { return -3 }
+    }
+    if gallery_discovery_match(units, width, 0, mut prefix) == 1 { -4 } else { 0 }
+}
+
+test "provision journal preflight and complete inverse" {
+    assert provision_journal(2, 0, 0, 1, 3) == 0
+    assert provision_journal(3, 0, 2, 2, 3) == 7
+    assert provision_journal(2, 1, 0, 0, 3) == -2
+    assert provision_journal(1, 1, 2, 0, 3) == 2
+    assert provision_journal(1, 2, 0, 2, 2) == 6
+    assert provision_journal(1, 2, 1, 2, 2) == -2
+    assert provision_journal(5, 1, 2, 1, 3) == -1
+    assert provision_journal(5, 1, 2, 0, 3) == 5
+    assert provision_journal(5, 5, 0, 2, 0) == -2
+    assert provision_journal(6, 1, 2, 0, 2) == -2
+    assert provision_journal(6, 4, 2, 0, 3) == -2
+    assert provision_journal(8, 3, 2, 2, 5) == -2
+    assert provision_journal(8, 4, 0, 2, 5) == 6
+    assert provision_journal(8, 0, 0, 2, 6) == -2
+    assert provision_journal(8, 0, 0, 2, 2) == 6
+}
+
+test "maintenance authorization and process boundaries" {
+    let ref: Vec<u16> = [118, 49, 46, 48]
+    let dots: Vec<u16> = [118, 46, 46, 49]
+    assert maintenance_args(1, 10, ref) == 16
+    assert maintenance_args(1, 10, dots) == -3
+    assert maintenance_args(3, 4, ref) == -2
+    assert maintenance_shutdown(0, 1, 4, 80) == -1
+    assert maintenance_shutdown(1, 0, 0, 0) == -2
+    assert maintenance_shutdown(1, 0, 1, 0) == 3
+    assert maintenance_shutdown(3, 0, 2, 0) == -5
+    assert maintenance_shutdown(3, 0, 3, 0) == -5
+    assert maintenance_shutdown(3, 0, 7, 0) == 0
+    let rows: Vec<u16> = [47, 120, 47, 92, 120, 92, 121]
+    let table: Vec<u32> = [0, 0, 0]
+    assert maintenance_process(0, mut rows, 3, mut table) == -4
+}

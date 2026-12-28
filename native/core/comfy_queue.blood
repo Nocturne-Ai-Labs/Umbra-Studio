@@ -1,0 +1,213 @@
+namespace umbra
+
+// The host owns sockets and cancellation. Blood interprets authoritative HTTP data.
+@derive(std.Json)
+priv struct ComfyQueueRequest {
+    action: str
+    prompt: str = ""
+    body: str = ""
+    elapsed: u64 = 0
+    healthyAt: u64 = 0
+    heartbeatAt: u64 = 0
+    limit: u64 = 21600000
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct ComfyObservation {
+    state: str
+    heartbeat: bool = false
+    healthyAt: u64 = 0
+    heartbeatAt: u64 = 0
+    delay: u64 = 0
+    detail: str = ""
+    outputs: Vec<std.json.Value> = []
+}
+
+priv fn comfy_scalar(v: std.json.Value) -> str {
+    if v.is_null() || v.is_object() || v.is_array() { return "" }
+    std.text.trim(v.as_str() ?? std.json.encode(v))
+}
+
+priv fn comfy_prop(row: std.json.Value, keys: Vec<str>) -> str {
+    for key in keys {
+        let v = row.get(key) ?? { continue }
+        if v.is_null() || v.as_bool() == .Some(false) || v.as_f64() == .Some(0.0)
+            || v.as_str_view() == .Some("") { continue }
+        return comfy_scalar(v)
+    }
+    ""
+}
+
+priv fn comfy_task_id(row: std.json.Value) -> str {
+    if row.is_array() {
+        let v = row.at(1) ?? .Null
+        if !v.is_null() { return comfy_scalar(v) }
+        for i in 3..5 {
+            let item = row.at(i) ?? { continue }
+            let field = item.get("prompt_id") ?? { continue }
+            if !field.is_null() { return comfy_scalar(field) }
+        }
+    } else {
+        for name in ["prompt_id", "promptId", "id"] {
+            let v = row.get(name) ?? { continue }
+            if !v.is_null() { return comfy_scalar(v) }
+        }
+    }
+    ""
+}
+
+priv fn comfy_present(body: std.json.Value, prompt: str) -> Option<bool> {
+    let seen = false
+    for name in ["queue_running", "queue_pending"] {
+        let .Some(rows) = body.get_view(name) else { return .None }
+        if !rows.is_array() { return .None }
+        for i in 0..rows.len() {
+            let row = rows.at(i) ?? { return .None }
+            let id = comfy_task_id(row)
+            if id.is_empty() { return .None }
+            if id == prompt { seen = true }
+        }
+    }
+    .Some(seen)
+}
+
+priv fn comfy_drain(req: ComfyQueueRequest, body: std.json.Value) -> ComfyObservation {
+    let reply = ComfyObservation { state: "wait", healthyAt: req.healthyAt, heartbeatAt: req.heartbeatAt }
+    if comfy_present(body, req.prompt) is .Some(active) {
+        reply.healthyAt = req.elapsed
+        if !active { reply.state = "drained"; return move reply }
+    } else if req.elapsed >= req.healthyAt && req.elapsed - req.healthyAt >= 120000 {
+        reply.state = "hold"
+        let error = if req.error.is_empty() { "ComfyUI returned an invalid queue response." } else { req.error }
+        reply.detail = "ComfyUI queue remained unavailable for two minutes: $error"
+        return move reply
+    }
+    if req.elapsed >= req.limit {
+        reply.state = "hold"
+        reply.detail = "Timed out waiting for ComfyUI prompt ${req.prompt} to leave the queue."
+    } else if req.elapsed >= req.heartbeatAt {
+        reply.heartbeat = true
+        reply.heartbeatAt = req.elapsed + 30000
+    }
+    move reply
+}
+
+priv fn comfy_error(status: std.json.Value) -> str {
+    let .Some(messages) = status.get_view("messages") else { return "" }
+    if !messages.is_array() { return "" }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let row = messages.at(i) ?? { continue }
+        let name = row.at(0) ?? { continue }
+        if name.as_str_view() != .Some("execution_error") { continue }
+        let detail = row.at(1) ?? .Null
+        let message = comfy_prop(detail, ["exception_message", "error"])
+        if message.is_empty() { message = "ComfyUI workflow execution failed." }
+        let node = comfy_prop(detail, ["node_type"])
+        if node.is_empty() { return move message }
+        let id = comfy_prop(detail, ["node_id"])
+        if id.is_empty() { return "$node: $message" }
+        return "$node ($id): $message"
+    }
+    ""
+}
+
+// Object.entries enumerates canonical unsigned array indices first, then
+// other properties in insertion order. This order determines outputIndex.
+@derive(Copy)
+priv struct OutputNode { index: u64, rank: u64 }
+priv fn comfy_node_rank(key: str) -> u64 {
+    let last = 4294967295u64
+    let index = std.num.parse_u64(key) ?? { return last }
+    if index >= last || "$index" != key { return last }
+    index
+}
+
+priv fn comfy_node_outputs(node: str, fields: std.json.Value, mut out: Vec<std.json.Value>) {
+    for key in ["images", "gifs", "videos", "animated", "audio", "audios", "files"] {
+        let .Some(items) = fields.get_view(key) else { continue }
+        if !items.is_array() { continue }
+        for i in 0..items.len() {
+            let item = items.at(i) ?? { continue }
+            if !item.is_object() { continue }
+            let name = comfy_prop(item, ["filename", "name"])
+            let path = comfy_prop(item, ["fullpath", "fullPath", "path"])
+            if name.is_empty() && path.is_empty() { continue }
+            json_replace_field(mut item, "filename", .Str { value: move name })
+            json_replace_field(mut item, "fullpath", .Str { value: move path })
+            json_replace_field(mut item, "nodeId", .Str { value: node.clone() })
+            json_replace_field(mut item, "mediaKind", .Str { value: key.clone() })
+            out.push(move item)
+        }
+    }
+}
+
+priv fn comfy_outputs(record: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(outputs) = record.get_view("outputs") else { return move out }
+    if outputs is .Object { keys, values } {
+        let order: Vec<OutputNode> = []
+        for i in 0..keys.len() {
+            order.push(OutputNode { index: i, rank: comfy_node_rank(keys.get(i)) })
+        }
+        order.sort_by { a, b => if a.rank == b.rank { a.index.cmp(b.index) } else { a.rank.cmp(b.rank) } }
+        for entry in order {
+            comfy_node_outputs(keys.get(entry.index), values.get(entry.index), mut out)
+        }
+    } else if outputs.is_array() {
+        for i in 0..outputs.len() {
+            let item = outputs.at(i) ?? { continue }
+            comfy_node_outputs("$i", item, mut out)
+        }
+    }
+    move out
+}
+
+priv fn comfy_history(req: ComfyQueueRequest, body: std.json.Value) -> ComfyObservation {
+    let outputs_only = req.action == "outputs"
+    let reply = ComfyObservation { state: "wait", detail: req.error.clone(), delay: if outputs_only { 450 } else { 300 } }
+    let record = body.get(req.prompt) ?? .Null
+    for name in ["history", "data"] {
+        if !record.is_null() { break }
+        let .Some(container) = body.get_view(name) else { continue }
+        record = container.get(req.prompt) ?? .Null
+    }
+    if outputs_only {
+        reply.outputs = if record.is_null() { comfy_outputs(body) } else { comfy_outputs(record) }
+        if !reply.outputs.is_empty() { reply.state = "complete"; reply.detail = ""; return move reply }
+    } else if record.get_view("status") is .Some(status) {
+        let message = comfy_error(status)
+        let state = std.text.ascii_lower_str(comfy_prop(status, ["status_str"]))
+        if !message.is_empty() || state == "error" {
+            reply.state = "failed"
+            reply.detail = if message.is_empty() { "ComfyUI workflow execution failed." } else { move message }
+            return move reply
+        }
+        let flag = status.get("completed") ?? .Null
+        if flag.as_bool() == .Some(true) || state == "success" || state == "completed" {
+            reply.state = "complete"
+            reply.detail = ""
+            reply.outputs = comfy_outputs(record)
+            return move reply
+        }
+    }
+    if req.elapsed >= (if outputs_only { 7000 } else { 10000 }) {
+        reply.state = "missing"
+        if !outputs_only {
+            let extra = if req.error.is_empty() { "" } else { " ${req.error}" }
+            reply.detail = "ComfyUI did not publish a completed history record for prompt ${req.prompt}.$extra"
+        }
+    }
+    move reply
+}
+
+priv fn comfy_queue_command(input: str) -> str {
+    let req = std.json.decode<ComfyQueueRequest>(input) ?? { return failure("request", "Invalid Comfy queue request.") }
+    if req.prompt.is_empty() { return failure("request", "Missing Comfy prompt ID.") }
+    let body = std.json.decode<std.json.Value>(req.body) ?? .Null
+    if req.action == "drain" { return std.json.encode(comfy_drain(req, body)) }
+    if req.action == "history" || req.action == "outputs" { return std.json.encode(comfy_history(req, body)) }
+    failure("request", "Unknown Comfy queue operation.")
+}

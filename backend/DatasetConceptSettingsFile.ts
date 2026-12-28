@@ -1,49 +1,13 @@
-import * as fs from 'node:fs/promises';
+import { runBlood } from './native/BloodSession';
 
-export const MAX_DATASET_CONCEPT_SETTINGS_BYTES = 256 * 1024;
 export const MAX_DATASET_CONCEPT_SETTINGS_REQUEST_BYTES = 1024 * 1024;
 
-export class DatasetConceptSettingsFileError extends Error {
-  readonly status = 409;
-  constructor(message: string) {
-    super(message);
-    this.name = 'DatasetConceptSettingsFileError';
-  }
+// The HTTP route resolves and authorizes the concept folder. Blood reads
+// the fixed leaf, normalizes options and checks the previous revision.
+export function readDatasetConceptSettings(directory: string, folder: string) {
+  return runBlood<Record<string, unknown>>('concept', { directory, folder }, { lane: 'concept-read' });
 }
 
-export class DatasetConceptSettingsTooLargeError extends Error {
-  readonly status = 413;
-  constructor() {
-    super('Concept settings exceed the 256 KiB limit.');
-    this.name = 'DatasetConceptSettingsTooLargeError';
-  }
-}
-
-export async function readDatasetConceptSettingsText(path: string): Promise<string | null> {
-  const stat = await fs.lstat(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
-  if (!stat) return null;
-  if (!stat.isFile()) throw new DatasetConceptSettingsFileError('Concept settings are not a regular file.');
-  if (stat.size > MAX_DATASET_CONCEPT_SETTINGS_BYTES) {
-    throw new DatasetConceptSettingsFileError('Saved concept settings exceed the 256 KiB limit. Repair the settings file before retrying.');
-  }
-  const text = await fs.readFile(path, 'utf8').catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
-  if (text === null) return null;
-  if (Buffer.byteLength(text, 'utf8') > MAX_DATASET_CONCEPT_SETTINGS_BYTES) {
-    throw new DatasetConceptSettingsFileError('Saved concept settings exceed the 256 KiB limit. Repair the settings file before retrying.');
-  }
-  return text;
-}
-
-export function serializeDatasetConceptSettings(settings: Record<string, unknown>): string {
-  const text = `${JSON.stringify(settings, null, 2)}\n`;
-  if (Buffer.byteLength(text, 'utf8') > MAX_DATASET_CONCEPT_SETTINGS_BYTES) {
-    throw new DatasetConceptSettingsTooLargeError();
-  }
-  return text;
+export function writeDatasetConceptSettings(directory: string, folder: string, settings: Record<string, unknown>) {
+  return runBlood<Record<string, unknown>>('concept', { directory, folder, settings, write: true }, { lane: 'concept-write' });
 }

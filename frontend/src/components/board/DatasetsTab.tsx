@@ -156,6 +156,7 @@ export function DatasetsTab() {
   const repairLocks = useRef(new Set<string>());
   const conceptKey = JSON.stringify([selectedDataset, selectedConcept]);
   const activeConcept = useRef(conceptKey);
+  const captionChannel = useRef<BroadcastChannel | null>(null);
   const imageLoadSequence = useRef(0);
   const imageScrollRef = useRef<HTMLDivElement | null>(null);
   activeConcept.current = conceptKey;
@@ -167,11 +168,9 @@ export function DatasetsTab() {
     repairLocks.current.add(key);
     setRepairingImages(previous => new Set(previous).add(key));
     try {
-      const revision = await redownloadDatasetImage(selectedDataset, selectedConcept, image.filename);
-      if (activeConcept.current === conceptKey) {
-        setImages(previous => previous.map(item => item.filename === image.filename ? { ...item, revision } : item));
-        setFocusedImage(previous => previous?.filename === image.filename ? { ...previous, revision } : previous);
-      }
+      await redownloadDatasetImage(selectedDataset, selectedConcept, image.filename);
+      if (activeConcept.current === conceptKey) await loadImages(true);
+      captionChannel.current?.postMessage({ conceptKey });
       showToast('Original image restored. Captions kept.', 'success');
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Image re-download failed.', 'error');
@@ -555,10 +554,10 @@ export function DatasetsTab() {
     triggerTags,
   ]);
 
-  const loadImages = async (): Promise<DatasetImage[] | null> => {
+  const loadImages = async (background = false): Promise<DatasetImage[] | null> => {
     if (!selectedDataset || !selectedConcept || activeConcept.current !== conceptKey) return null;
     const sequence = ++imageLoadSequence.current;
-    setIsLoadingImages(true);
+    if (!background) setIsLoadingImages(true);
     setImageLoadError(false);
     try {
       const imgs = await getConceptImages(selectedDataset, selectedConcept);
@@ -680,17 +679,38 @@ export function DatasetsTab() {
     setMoveToConcept('');
   };
 
-  const handleSaveCaption = async (imageName: string, caption: string): Promise<boolean> => {
-    if (!selectedDataset || !selectedConcept) return false;
-    const success = await saveCaption(selectedDataset, selectedConcept, imageName, caption);
-    if (success && activeConcept.current === conceptKey) {
-      // Update local state
-      setImages(prev => prev.map(img =>
-        img.filename === imageName ? { ...img, caption } : img
-      ));
-      setFocusedImage(previous => previous?.filename === imageName ? { ...previous, caption } : previous);
+  useEffect(() => {
+    if (!selectedDataset || !selectedConcept || typeof BroadcastChannel === 'undefined') return;
+    let channel: BroadcastChannel;
+    try { channel = new BroadcastChannel('umbra-caption-changed'); }
+    catch { return; } // Cross-tab refresh is optional. The server still checks every revision.
+    captionChannel.current = channel;
+    channel.onmessage = event => {
+      if (event.data?.conceptKey === conceptKey) void loadImages(true);
+    };
+    return () => {
+      captionChannel.current = null;
+      channel.close();
+    };
+  }, [conceptKey, selectedDataset, selectedConcept]);
+
+  const handleSaveCaption = async (imageName: string, caption: string, revision: string) => {
+    if (!selectedDataset || !selectedConcept) throw new Error('Open the original concept before saving.');
+    try {
+      const saved = await saveCaption(selectedDataset, selectedConcept, imageName, caption, revision);
+      if (activeConcept.current === conceptKey) {
+        // A listing started before this write may still be in flight.
+        imageLoadSequence.current++;
+        setIsLoadingImages(false);
+        setImages(previous => previous.map(image => image.filename === imageName ? { ...image, ...saved } : image));
+        setFocusedImage(previous => previous?.filename === imageName ? { ...previous, ...saved } : previous);
+      }
+      captionChannel.current?.postMessage({ conceptKey });
+      return saved;
+    } catch (error) {
+      if ((error as { status?: number }).status === 409 && activeConcept.current === conceptKey) await loadImages(true);
+      throw error;
     }
-    return success;
   };
 
   useEffect(() => {
@@ -776,32 +796,9 @@ export function DatasetsTab() {
       }
       if (activeConcept.current !== conceptKey) return;
 
-      const captionByName = new Map(
-        (payload?.results || [])
-          .filter((entry) => entry.success && typeof entry.caption === 'string')
-          .map((entry) => [entry.filename, entry.caption || ''])
-      );
-      if (autoTag) {
-        await loadImages();
-      } else if (captionByName.size > 0) {
-        setImages(prev => prev.map(img => (
-          captionByName.has(img.filename)
-            ? {
-              ...img,
-              caption: captionByName.get(img.filename) || '',
-            }
-            : img
-        )));
-        setFocusedImage(prev => prev && captionByName.has(prev.filename)
-          ? {
-            ...prev,
-            caption: captionByName.get(prev.filename) || '',
-          }
-          : prev
-        );
-      } else {
-        await loadImages();
-      }
+      // Bulk edits also change revision tokens. Read the committed files.
+      await loadImages(true);
+      captionChannel.current?.postMessage({ conceptKey });
 
       setTagProgress(previous => previous ? { ...previous, completed: (payload?.updated || 0) + (payload?.failed || 0), failed: payload?.failed || 0, phase: payload?.failed ? 'Finished with errors' : 'Complete', filename: '' } : previous);
       const updated = payload?.updated || 0;

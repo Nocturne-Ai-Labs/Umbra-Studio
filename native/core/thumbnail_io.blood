@@ -1,0 +1,144 @@
+namespace umbra
+
+// The codec host supplies the exact v2 key and, for writes, the raw preview.
+// A cache entry is optional. Oversized previews can still be served directly.
+priv const THUMBNAIL_BODY_LIMIT: u64 = 67108864
+priv const THUMBNAIL_HEADER_LIMIT: u64 = 262144
+
+@derive(std.Json)
+priv struct ThumbnailIo {
+    action: str
+    directory: str
+    key: str
+}
+
+priv struct ThumbnailRoot {
+    directory: str = ""
+    id: Option<std.sys.FileId> = .None
+}
+
+// The same root handles many small previews. Check every ancestor on first
+// access and whenever its directory identity changes. A no-follow stat of
+// the root itself is still mandatory on every transfer.
+priv fn thumbnail_directory(mut anchor: ThumbnailRoot, directory: str, create: bool) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if anchor.id is .Some(_) && anchor.directory == directory {
+        if (try std.sys.Fs.lstat(directory)) is .Ok(current) {
+            if current.kind == .Dir && current.file_id() == anchor.id { return .Some(current) }
+        }
+    }
+    if !thumbnail_root(directory) || !portable_directory_safe(directory) { return .None }
+    if create && !(std.sys.Fs.exists(directory) ?? false) {
+        if !(portable_directory(directory) ?? false) { return .None }
+    }
+    let root = std.sys.Fs.lstat(directory) ?? { return .None }
+    if root.kind != .Dir { return .None }
+    anchor = ThumbnailRoot { directory: directory.clone(), id: root.file_id() }
+    .Some(root)
+}
+
+// UMBTHM01 is shared with earlier Studio releases. Hash the key and bytes
+// together so even an intact record misfiled under another recipe is a miss.
+priv fn thumbnail_digest(key: str, data: [u8]) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    hash.update(key)
+    hash.update("\0")
+    hash.update(data)
+    hash.finish()
+}
+
+priv fn thumbnail_header(key: str, data: [u8]) -> std.bytes.Bytes {
+    let header = std.bytes.Bytes.with_capacity(40)
+    header.push_str("UMBTHM01")
+    header.push_bytes(thumbnail_digest(key, data))
+    move header
+}
+
+priv fn thumbnail_matches(key: str, stored: [u8]) -> bool {
+    if stored.len() <= 40 || stored.len() > THUMBNAIL_BODY_LIMIT + 40 { return false }
+    if !std.bytes.eq(stored[0..8], b"UMBTHM01") { return false }
+    std.bytes.eq(stored[8..40], thumbnail_digest(key, stored[40..stored.len()]))
+}
+
+// Write the fixed header and the payload separately to avoid a second
+// whole-media allocation. Commit closes before rename and rolls back on
+// failure. Regenerable previews do not require an fsync.
+priv fn thumbnail_publish(root: std.sys.Stat, directory: str, path: str, key: str, data: [u8]) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !portable_leaf(path) { return false }
+    let header = thumbnail_header(key, data)
+    let stage = std.sys.AtomicFile.create(path, 384u32)?
+    {
+        errdefer { std.sys.AtomicFile.abort(move stage) }
+        std.sys.AtomicFile.write_all(stage, header.view_of())?
+        std.sys.AtomicFile.write_all(stage, data)?
+        let parent = std.sys.Fs.lstat(directory)?
+        if parent.kind != .Dir || parent.file_id() != root.file_id() || !portable_leaf(path) {
+            std.sys.AtomicFile.abort(move stage)
+            return false
+        }
+    }
+    std.sys.AtomicFile.commit(move stage)?
+    true
+}
+
+priv fn thumbnail_io_reply(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let prefix = std.bytes.Bytes.with_capacity(5)
+    prefix.push_u32_le(bytes.len().to_u32())
+    if bytes.len() == 1 { prefix.push_byte(bytes[0]) }
+    std.sys.Stdio.write_out_no_sigpipe(prefix.view_of())?
+    if bytes.len() > 1 { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+}
+
+priv fn thumbnail_io(mut anchor: ThumbnailRoot, header: [u8], data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let req = std.json.decode_bytes<ThumbnailIo>(header) ?? { return thumbnail_io_reply("")? }
+    let key = req.key
+    let name = "$key.cache"
+    let publish = req.action == "publish" && !data.is_empty()
+    if !thumbnail_owned(name) || (!publish && (req.action != "read" || !data.is_empty())) {
+        return thumbnail_io_reply("")?
+    }
+    let root = thumbnail_directory(mut anchor, req.directory, publish) ?? { return thumbnail_io_reply("")? }
+    let path = std.path.join(req.directory, name)
+    if !publish {
+        let stored = std.sys.Fs.read_regular_bounded_nofollow(path, THUMBNAIL_BODY_LIMIT + 40) ?? {
+            return thumbnail_io_reply("")?
+        }
+        if thumbnail_matches(key, stored) {
+            return thumbnail_io_reply(stored.view_of()[40..stored.len()])?
+        }
+    } else if thumbnail_publish(root, req.directory, path, key, data) ?? false {
+        return thumbnail_io_reply("1")?
+    }
+    thumbnail_io_reply("")?
+}
+
+// One outstanding request per lane. Two LE lengths precede a small JSON
+// header and arbitrary media bytes. Neither direction scans for delimiters.
+priv fn serve_thumbnail_io() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let anchor = ThumbnailRoot {}
+    loop {
+        let frame = std.bytes.Bytes.new()
+        while frame.len() < 8 {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return if frame.is_empty() { 0 } else { 2 } }
+        }
+        let header = std.bytes.load_u32_le(frame.view_of(), 0).to_u64()
+        let body = std.bytes.load_u32_le(frame.view_of(), 4).to_u64()
+        if header == 0 || header > THUMBNAIL_HEADER_LIMIT || body > THUMBNAIL_BODY_LIMIT { return 2 }
+        let end = 8 + header + body
+        if frame.len() < end { frame.reserve(end - frame.len()) }
+        while frame.len() < end {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return 2 }
+        }
+        if frame.len() != end { return 2 }
+        thumbnail_io(mut anchor, frame.view_of()[8..8 + header], frame.view_of()[8 + header..end])?
+    }
+}
+
+test "thumbnail disk record is bound to one recipe and rejects partial payloads" {
+    let stored = thumbnail_header("a", "\0\n.\n")
+    stored.push_str("\0\n.\n")
+    assert thumbnail_matches("a", stored.view_of())
+    assert !thumbnail_matches("b", stored.view_of())
+    assert !thumbnail_matches("a", stored.view_of()[0..43])
+    assert !thumbnail_matches("a", stored.view_of()[0..40])
+}

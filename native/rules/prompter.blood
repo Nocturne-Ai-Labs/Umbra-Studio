@@ -1,0 +1,94 @@
+namespace rules
+
+// The web socket handler cannot yield between deciding the owner and
+// delivering a command. Keep all decisions in-process. Requests never
+// fall through into the Comfy reply path for a different connection role.
+@export("prompterKind")
+pub fn prompter_kind(name: [u8]) -> u32 {
+    if token(name, "ping") { return 1 }
+    if token(name, "register") { return 2 }
+    if token(name, "bridge_catalog_request") { return 3 }
+    if token(name, "bridge_state") { return 4 }
+    if token(name, "queue_upload_start") { return 5 }
+    if token(name, "queue_upload_chunk") || token(name, "queue_upload_end") || token(name, "queue_upload_abort") { return 6 }
+    if token(name, "document_request") { return 7 }
+    if token(name, "document_open") { return 8 }
+    if token(name, "document_update") { return 9 }
+    if token(name, "document_save") { return 10 }
+    if token(name, "prompter_sync") { return 11 }
+    if token(name, "queue_request") { return 12 }
+    if token(name, "batch_start") { return 13 }
+    if token(name, "queue_batch_request") { return 14 }
+    if token(name, "queue_pause") || token(name, "queue_resume") || token(name, "queue_cancel")
+        || token(name, "queue_clear_future") || token(name, "queue_interrupt_active") { return 15 }
+    if token(name, "queue_delay_update") || token(name, "queue_reorder") || token(name, "queue_prompt_remove") { return 16 }
+    if token(name, "lora_catalog_request") { return 17 }
+    if token(name, "lora_info_request") { return 18 }
+    if token(name, "model_catalog_request") { return 19 }
+    if token(name, "model_info_request") { return 20 }
+    0
+}
+
+@export("prompterRole")
+pub fn prompter_role(role: [u8]) -> u32 {
+    if token(role, "powerprompter") { return 1 }
+    if token(role, "comfy_bridge") { return 2 }
+    0
+}
+
+@export("prompterRoute")
+pub fn prompter_route(kind: u32, client: i32, bridge: i32, remote: i32, requested: u32, batch: i32) -> u32 {
+    if kind == 1 { return 1 }
+    if kind == 2 { return if remote != 0 && requested == 2 { 21 } else { 2 } }
+    if kind == 3 { return if client != 0 { 22 } else { 3 } }
+    if kind == 0 || kind == 4 {
+        if bridge == 0 || remote != 0 { return 0 }
+        return if kind == 0 { 23 } else { 4 }
+    }
+    if client == 0 || kind > 20 { return 0 }
+    if kind == 5 && batch == 0 { return 6 }
+    kind
+}
+
+// Invalid identifiers leave the current upload intact. Once a valid new
+// envelope is accepted, its predecessor is retired even on a size failure.
+pub fn upload_envelope(supported: i32, request: u32, transfer: u32, bytes: f64) -> u32 {
+    if supported == 0 || request == 0 || request > 256 || transfer == 0 || transfer > 128 { return 0 }
+    if !std.f64.is_finite(bytes) || bytes <= 0.0 || bytes > 134217728.0 || std.f64.floor(bytes) != bytes { return 1 }
+    2
+}
+
+// String lengths are UTF-16 units on the wire. Count those as a lower
+// bound alongside the incremental UTF-8 count in queue_upload.
+pub fn upload_chunk(ordered: i32, units: u32, received: u32, expected: u32, chunks: u32) -> u32 {
+    if ordered == 0 || units == 0 || units > 262144 { return 1 }
+    if received > expected || units > expected - received || chunks >= 8192 { return 2 }
+    0
+}
+
+pub fn upload_finish(complete: i32, bytes: u32, expected: u32, same_type: i32, same_id: i32) -> u32 {
+    if complete == 0 { return 1 }
+    if bytes != expected { return 2 }
+    if same_type == 0 || same_id == 0 { return 3 }
+    0
+}
+
+test "socket ownership and host-only bridge" {
+    assert(prompter_route(2, 1, 0, 1, 2, 0) == 21)
+    assert(prompter_route(4, 1, 0, 0, 0, 0) == 0)
+    assert(prompter_route(15, 0, 1, 0, 0, 0) == 0)
+    assert(prompter_route(0, 0, 1, 0, 0, 0) == 23)
+    assert(prompter_route(0, 0, 1, 1, 0, 0) == 0)
+    assert(prompter_route(5, 1, 0, 1, 0, 1) == 5)
+}
+
+test "upload envelopes and final frame checks" {
+    assert(upload_envelope(1, 256, 128, 134217728.0) == 2)
+    assert(upload_envelope(1, 257, 128, 1.0) == 0)
+    assert(upload_envelope(1, 256, 128, 134217729.0) == 1)
+    assert(upload_chunk(1, 262144, 0, 262144, 8191) == 0)
+    assert(upload_chunk(1, 1, 0, 1, 8192) == 2)
+    assert(upload_chunk(1, 1, 1, 1, 0) == 2)
+    assert(upload_finish(1, 7, 8, 1, 1) == 2)
+    assert(upload_finish(1, 8, 8, 1, 0) == 3)
+}

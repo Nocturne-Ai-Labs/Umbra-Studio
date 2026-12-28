@@ -1,0 +1,348 @@
+namespace umbra
+
+// Only the topology crosses the session boundary. The host keeps the actual
+// workflow, including unrecognized inputs, prompt text and exact seed values.
+// The node and input lists are in ECMAScript property enumeration order.
+@derive(std.Json)
+priv struct PaintLink { id: str, slot: f64 = 0.0 }
+
+@derive(std.Json)
+priv struct PaintInput { field: str, link: Option<PaintLink> = .None }
+
+@derive(std.Json)
+priv struct PaintNode {
+    id: str
+    kind: str = ""
+    role: str = ""
+    slot: f64 = 0.0
+    inputs: Vec<PaintInput> = []
+}
+
+@derive(std.Json)
+priv struct PaintRequest {
+    action: str
+    nodes: Vec<PaintNode>
+    numbers: Vec<f64> = []
+    other: Vec<str> = []
+    layout: bool = false
+    edit: bool = false
+    maskedOnly: bool = false
+    soft: bool = false
+    tiled: bool = false
+    tileSize: f64 = 512.0
+    overlap: f64 = 64.0
+    grow: f64 = 0.0
+    feather: f64 = 0.0
+    denoise: f64 = 0.8
+    preservation: f64 = 0.5
+    contrast: f64 = 2.0
+    influence: f64 = 0.0
+}
+
+priv struct PaintIndex {
+    ids: Map<str, u64>
+    roles: Map<str, u64>
+}
+
+priv fn paint_index(nodes: Vec<PaintNode>) -> Option<PaintIndex> {
+    let index = PaintIndex { ids: Map.new(), roles: Map.new() }
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if index.ids.contains(node.id) { return .None }
+        index.ids.insert(node.id.clone(), i)
+        if !node.role.is_empty() && !index.roles.contains(node.role) { index.roles.insert(node.role.clone(), i) }
+    }
+    .Some(move index)
+}
+
+priv fn paint_slot(value: f64) -> f64 {
+    std.num.clamp(std.f64.floor(value), 0.0, 9007199254740991.0)
+}
+
+priv fn paint_link(node: PaintNode, field: str, index: PaintIndex) -> Option<PaintLink> {
+    for item in node.inputs {
+        if item.field != field { continue }
+        let .Some(link) = item.link else { return .None }
+        if !index.ids.contains(link.id) { return .None }
+        return .Some(PaintLink { id: link.id.clone(), slot: paint_slot(link.slot) })
+    }
+    .None
+}
+
+priv fn paint_field(node: PaintNode, preferred: Vec<str>) -> str {
+    for field in preferred {
+        for item in node.inputs {
+            if item.field == field { return field.clone() }
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct PaintBindings {
+    model: PaintLink
+    vae: PaintLink
+    positive: PaintLink
+    negative: PaintLink
+    clip: Option<PaintLink>
+}
+
+@derive(std.Json)
+priv struct PaintPlan { bindings: PaintBindings, retained: Vec<str> }
+
+priv fn paint_sampler(name: str) -> bool {
+    name == "UmbraKSamplerHiResFix" || name == "UmbraKSampler" || name == "UmbraKSamplerNormal"
+        || name == "KSampler" || name == "KSamplerAdvanced"
+}
+
+// Preserve the first matching decoder, preferring the sampler's own VAE.
+// CLIP precedence is independent of where the sampler appears in the graph.
+priv fn paint_bindings(nodes: Vec<PaintNode>, index: PaintIndex, sampler: PaintNode) -> Option<PaintBindings> {
+    let model = paint_link(sampler, "model", index) ?? { return .None }
+    let positive = paint_link(sampler, "positive", index) ?? { return .None }
+    let negative = paint_link(sampler, "negative", index) ?? { return .None }
+    let vae = paint_link(sampler, "vae", index)
+    if vae.is_none() {
+        for node in nodes {
+            if node.kind != "VAEDecode" { continue }
+            let samples = paint_link(node, "samples", index) ?? { continue }
+            if samples.id != sampler.id { continue }
+            vae = paint_link(node, "vae", index)
+            break
+        }
+    }
+    let decoder = vae ?? { return .None }
+    let clip: Option<PaintLink> = .None
+    let anima = false
+    for node in nodes {
+        if node.kind == "UmbraA1111LoraSyntax" {
+            clip = .Some(PaintLink { id: node.id.clone(), slot: 1.0 })
+            break
+        }
+        if !anima && (node.kind == "Anima38BV2Prompt" || node.kind == "UmbraAnima38BV2RetainedPrompt") {
+            let link = paint_link(node, "native_clip", index) ?? { continue }
+            clip = .Some(move link)
+            anima = true
+        } else if clip.is_none() && node.kind.starts_with("CLIPTextEncode") {
+            clip = paint_link(node, "clip", index)
+        }
+    }
+    .Some(PaintBindings { model: move model, vae: move decoder, positive: move positive, negative: move negative, clip: move clip })
+}
+
+// Reverse the pushes to match recursive depth-first traversal. An explicit
+// stack handles cyclic and very deep custom graphs without exhausting the stack.
+priv fn paint_closure(nodes: Vec<PaintNode>, index: PaintIndex, bindings: PaintBindings) -> Vec<str> {
+    let pending: Vec<u64> = []
+    if bindings.clip is .Some(link) { pending.push(index.ids.get(link.id) ?? nodes.len()) }
+    pending.push(index.ids.get(bindings.negative.id) ?? nodes.len())
+    pending.push(index.ids.get(bindings.positive.id) ?? nodes.len())
+    pending.push(index.ids.get(bindings.vae.id) ?? nodes.len())
+    pending.push(index.ids.get(bindings.model.id) ?? nodes.len())
+    let retained: Vec<str> = []
+    let seen: Set<u64> = Set.new()
+    while !pending.is_empty() {
+        let i = pending.pop() ?? { break }
+        if i >= nodes.len() || seen.contains(i) { continue }
+        seen.insert(i)
+        let node = nodes[i]
+        retained.push(node.id.clone())
+        for j in 0..node.inputs.len() {
+            let .Some(link) = node.inputs[node.inputs.len() - 1 - j].link else { continue }
+            let target = index.ids.get(link.id) ?? { continue }
+            if !seen.contains(target) { pending.push(target) }
+        }
+    }
+    move retained
+}
+
+priv fn paint_classic(nodes: Vec<PaintNode>, index: PaintIndex) -> str {
+    let sampler = nodes.len()
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.kind == "UmbraPowerPrompter" {
+            let bindings = PaintBindings {
+                model: PaintLink { id: node.id.clone() }, clip: .Some(PaintLink { id: node.id.clone(), slot: 1.0 }),
+                vae: PaintLink { id: node.id.clone(), slot: 2.0 }, positive: PaintLink { id: node.id.clone(), slot: 3.0 },
+                negative: PaintLink { id: node.id.clone(), slot: 4.0 }
+            }
+            let retained = paint_closure(nodes, index, bindings)
+            return std.json.encode(PaintPlan { bindings: move bindings, retained: move retained })
+        }
+        if sampler == nodes.len() && paint_sampler(node.kind) { sampler = i }
+    }
+    if sampler == nodes.len() {
+        return failure("request", "The selected locked pipeline does not expose a sampler binding for inpainting.")
+    }
+    let bindings = paint_bindings(nodes, index, nodes[sampler]) ?? {
+        return failure("request", "The selected locked pipeline is missing model, VAE, or conditioning bindings required by inpainting.")
+    }
+    let retained = paint_closure(nodes, index, bindings)
+    std.json.encode(PaintPlan { bindings: move bindings, retained: move retained })
+}
+
+@derive(std.Json)
+priv struct PaintRole { role: str, id: str }
+
+@derive(std.Json)
+priv struct PaintEdit { roles: Vec<PaintRole>, sourceField: str, maskField: str }
+
+priv fn paint_edit(req: PaintRequest, index: PaintIndex) -> str {
+    let layout = index.roles.get("edit_layout_prompt") ?? req.nodes.len()
+    if req.layout && (layout == req.nodes.len() || req.nodes[layout].kind != "Flux3LayoutPrompt") {
+        return failure("request", "The selected edit workflow does not support FLUX3 layout boxes.")
+    }
+    let source = index.roles.get("inpaint_source") ?? { return failure("request", "The native edit workflow is missing the required inpaint_source role.") }
+    let mask = index.roles.get("inpaint_mask") ?? { return failure("request", "The native edit workflow is missing the required inpaint_mask role.") }
+    let fields: Vec<str> = ["image", "source_image", "mask_image", "filename"]
+    let source_field = paint_field(req.nodes[source], fields)
+    let mask_field = paint_field(req.nodes[mask], fields)
+    if source_field.is_empty() { return failure("request", "The native inpaint_source node does not expose an image input.") }
+    if mask_field.is_empty() { return failure("request", "The native inpaint_mask node does not expose an image input.") }
+    let roles: Vec<PaintRole> = []
+    for i in 0..req.nodes.len() {
+        let node = req.nodes[i]
+        if (index.roles.get(node.role) ?? req.nodes.len()) == i {
+            roles.push(PaintRole { role: node.role.clone(), id: node.id.clone() })
+        }
+    }
+    std.json.encode(PaintEdit { roles: move roles, sourceField: move source_field, maskField: move mask_field })
+}
+
+@derive(std.Json)
+priv struct PaintWrite { id: str, field: str, value: f64 = 0.0, useSeed: bool = false }
+
+@derive(std.Json)
+priv struct PaintTile { id: str, kind: str, field: str, tileSize: f64, overlap: f64 }
+
+@derive(std.Json)
+priv struct PaintCompositeInputs {
+    mask: std.json.Value
+    @std.Json(omit_empty) destination: Option<std.json.Value> = .None
+    @std.Json(omit_empty) source: Option<std.json.Value> = .None
+    @std.Json(omit_empty) x: Option<u64> = .None
+    @std.Json(omit_empty) y: Option<u64> = .None
+    @std.Json(omit_empty) resize_source: Option<bool> = .None
+    @std.Json(omit_empty) original: Option<std.json.Value> = .None
+    @std.Json(omit_empty) generated: Option<std.json.Value> = .None
+    @std.Json(omit_empty) preservation: Option<f64> = .None
+    @std.Json(omit_empty) transition_contrast: Option<f64> = .None
+    @std.Json(omit_empty) mask_influence: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct PaintTitle { title: str }
+
+@derive(std.Json)
+priv struct PaintComposite { class_type: str, inputs: PaintCompositeInputs, _meta: PaintTitle }
+
+@derive(std.Json)
+priv struct PaintRoute { id: str, field: str, inserted: str, node: PaintComposite }
+
+@derive(std.Json)
+priv struct PaintFinish { writes: Vec<PaintWrite> = [], tiles: Vec<PaintTile> = [], routes: Vec<PaintRoute> = [] }
+
+priv fn paint_pair(id: str, slot: f64) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(.Str { value: id.clone() })
+    items.push(std.json.Value.from_u64(paint_slot(slot).to_u64()))
+    .List { items: move items }
+}
+
+priv fn paint_composite(req: PaintRequest, source: PaintNode, mask: PaintNode, generated: PaintLink) -> PaintComposite {
+    let inputs = PaintCompositeInputs { mask: paint_pair(mask.id, mask.slot) }
+    if req.soft {
+        inputs.original = .Some(paint_pair(source.id, source.slot))
+        inputs.generated = .Some(paint_pair(generated.id, generated.slot))
+        inputs.preservation = .Some(std.num.clamp(req.preservation, 0.0, 1.0))
+        inputs.transition_contrast = .Some(std.num.clamp(req.contrast, 0.25, 8.0))
+        inputs.mask_influence = .Some(std.num.clamp(req.influence, 0.0, 1.0))
+        return PaintComposite { class_type: "UmbraSoftInpaintComposite", inputs: move inputs,
+            _meta: PaintTitle { title: "MOSS Soft Inpaint Mask Preservation" } }
+    }
+    inputs.destination = .Some(paint_pair(source.id, source.slot))
+    inputs.source = .Some(paint_pair(generated.id, generated.slot))
+    inputs.x = .Some(0)
+    inputs.y = .Some(0)
+    inputs.resize_source = .Some(true)
+    PaintComposite { class_type: "ImageCompositeMasked", inputs: move inputs,
+        _meta: PaintTitle { title: "Final Native Inpaint Mask Preservation" } }
+}
+
+priv fn paint_rounded(value: f64, low: f64, high: f64) -> f64 {
+    std.num.clamp(std.f64.floor(value + 0.5), low, high)
+}
+
+priv fn paint_tile(mut tiles: Vec<PaintTile>, id: str, name: str, requested: f64, padding: f64) {
+    let kind = std.text.trim(name)
+    if kind != "VAEEncode" && kind != "VAEDecode" { return }
+    let size = paint_rounded(requested, 128.0, 2048.0)
+    let overlap = paint_rounded(padding, 0.0, std.num.min(256.0, size - 1.0))
+    tiles.push(PaintTile { id: id.clone(), kind: if kind == "VAEEncode" { "VAEEncodeTiled" } else { "VAEDecodeTiled" },
+        field: if kind == "VAEEncode" { "pixels" } else { "samples" }, tileSize: size, overlap: overlap })
+}
+
+priv fn paint_finish(req: PaintRequest, index: PaintIndex) -> str {
+    let plan = PaintFinish {}
+    let missing = req.nodes.len()
+    let processor = index.roles.get("inpaint_mask_processor") ?? missing
+    let sampler = index.roles.get("inpaint_sampler") ?? missing
+    let declared = index.roles.contains("inpaint_output")
+    let outputs: Vec<u64> = []
+    for i in 0..req.nodes.len() {
+        let node = req.nodes[i]
+        if req.tiled { paint_tile(mut plan.tiles, node.id, node.kind, req.tileSize, req.overlap) }
+        if !req.edit { continue }
+        if i == processor || i == sampler {
+            for item in node.inputs {
+                let key = item.field
+                let use_seed = false
+                let value = 0.0
+                if i == processor && (key == "grow" || key == "dilate") { value = paint_rounded(req.grow, 0.0, 2048.0) }
+                else if i == processor && (key == "blur" || key == "feather") { value = paint_rounded(req.feather, 0.0, 2048.0) }
+                else if i == sampler && (key == "denoise" || key == "denoise_strength") { value = std.num.clamp(req.denoise, 0.01, 1.0) }
+                else if i == sampler && (key == "seed" || key == "noise_seed") { use_seed = true }
+                else { continue }
+                plan.writes.push(PaintWrite { id: node.id.clone(), field: key.clone(), value: value, useSeed: use_seed })
+            }
+        }
+        if node.role == "inpaint_output" || !declared && (node.kind == "UmbraLabSaveImage"
+            || node.kind == "SaveImage" || node.kind == "PreviewImage") { outputs.push(i) }
+    }
+    if !req.edit { return std.json.encode(plan) }
+    if outputs.is_empty() { return failure("request", "The native edit workflow does not expose an inpaint_output or image output node.") }
+    if req.maskedOnly { return std.json.encode(plan) }
+    let source = index.roles.get("inpaint_source") ?? { return failure("request", "Missing native edit source.") }
+    let mask = if processor != missing { processor } else {
+        index.roles.get("inpaint_mask") ?? { return failure("request", "Missing native edit mask.") }
+    }
+    let allocator = brush_builder(req.other, req.numbers)
+    for node in req.nodes { allocator.used.insert(node.id.clone()) }
+    for i in outputs {
+        let node = req.nodes[i]
+        let field = paint_field(node, ["images", "image"])
+        if field.is_empty() { continue }
+        let generated = paint_link(node, field, index) ?? { continue }
+        plan.routes.push(PaintRoute { id: node.id.clone(), field: move field, inserted: brush_reserve(mut allocator),
+            node: paint_composite(req, req.nodes[source], req.nodes[mask], generated) })
+    }
+    std.json.encode(plan)
+}
+
+priv fn inpaint_graph_command(input: str) -> str {
+    let invalid = failure("request", "Invalid Inpaint graph.")
+    let req = std.json.decode<PaintRequest>(input) ?? { return invalid }
+    for node in mut req.nodes { node.role = std.text.ascii_lower_str(std.text.trim(node.role)) }
+    let index = paint_index(req.nodes) ?? { return invalid }
+    if req.action == "classic" { return paint_classic(req.nodes, index) }
+    if req.action == "edit" { return paint_edit(req, index) }
+    if req.action == "finish" { return paint_finish(req, index) }
+    invalid
+}
+
+test "Inpaint follows the sampler decoder and keeps dependency order across cycles" {
+    let graph = r#"{"action":"classic","nodes":[{"id":"src","inputs":[{"field":"loop","link":{"id":"src"}}]},{"id":"vae"},{"id":"sampler","kind":"KSampler","inputs":[{"field":"model","link":{"id":"src"}},{"field":"positive","link":{"id":"src","slot":1}},{"field":"negative","link":{"id":"src","slot":2}}]},{"id":"out","kind":"VAEDecode","inputs":[{"field":"samples","link":{"id":"sampler"}},{"field":"vae","link":{"id":"vae"}}]}]}"#
+    let plan = std.json.decode<PaintPlan>(inpaint_graph_command(graph))?
+    assert plan.retained.len() == 2 && plan.retained[0] == "src" && plan.retained[1] == "vae"
+    assert plan.bindings.clip.is_none() && plan.bindings.negative.slot == 2.0
+}

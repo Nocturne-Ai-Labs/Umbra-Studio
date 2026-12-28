@@ -22,6 +22,12 @@ on:
       - 'scripts/prepare-media-runtime.ts'
       - 'scripts/media-build-cache.ts'
       - 'shared/bundledMediaRuntime.ts'
+      - 'native/**'
+      - 'scripts/build-blood.*'
+      - 'scripts/blood_sdk.py'
+      - 'scripts/package-blood.mjs'
+      - 'shared/bloodRuntime.mjs'
+      - 'scripts/validate-release-archives.py'
     tags:
       - 'v*'
 
@@ -34,6 +40,14 @@ jobs:
       UMBRA_MEDIA_CACHE_ROOT: ${{ github.workspace }}/.bun-tmp/media-build-cache
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check Windows core toolchain
+        shell: pwsh
+        run: |
+          Get-Command clang.exe, lld-link.exe, wasm-ld.exe -ErrorAction Stop
+          clang.exe --version
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: canary
@@ -87,12 +101,18 @@ jobs:
           UMBRA_WEBAPP_CLEAN_RELEASE: '1'
           UMBRA_BUNDLE_DATA_FORGE_MODELS: '0'
         run: bun run webapp:update-folder:no-bump
+      - name: Exercise Windows core staging and updater rollback
+        run: bun run test:packaging
       - name: Archive Windows BAT package
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $batPackageRoot = "release/windows-bat/Umbra Studio"
           function Assert-CommonPackage([string] $packageRoot) {
+            if (Test-Path "$packageRoot/public") { throw 'Unexpected top-level public directory' }
+            if (!(Test-Path "$packageRoot/resources/app/public/index.html")) { throw 'Packaged frontend is missing' }
+            if (!(Test-Path "$packageRoot/resources/app/native/bin/umbra-core.exe")) { throw 'Studio core is missing' }
+            if (!(Test-Path "$packageRoot/resources/app/native/bin/umbra-rules.wasm")) { throw 'Studio generation rules are missing' }
             if (!(Test-Path "$packageRoot/resources/app/defaults/DataForge/model-manifest.json")) { throw 'Data Forge model manifest is missing' }
             if (!(Test-Path "$packageRoot/resources/app/defaults/UmbraUI/model-manifest.json")) { throw 'Umbra UI model manifest is missing' }
             if (!(Test-Path "$packageRoot/resources/app/defaults/UmbraUI/model-requirements-manifest.json")) { throw 'Model requirements manifest is missing' }
@@ -139,6 +159,18 @@ jobs:
       UMBRA_MEDIA_CACHE_ROOT: ${{ github.workspace }}/.bun-tmp/media-build-cache
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Select Clang 16 or newer for the Linux core
+        run: |
+          compiler="$(command -v clang-20 || command -v clang-19 || command -v clang-18 || command -v clang-17 || command -v clang-16 || command -v clang)"
+          "$compiler" --version
+          test "$("$compiler" -dumpversion | cut -d. -f1)" -ge 16
+          echo "BLOOD_CC=$compiler" >> "$GITHUB_ENV"
+          linker="$(command -v wasm-ld || command -v wasm-ld-20 || command -v wasm-ld-19 || command -v wasm-ld-18 || command -v wasm-ld-17 || command -v wasm-ld-16)"
+          "$linker" --version
+          echo "BLOOD_WASM_LD=$linker" >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: canary
@@ -176,10 +208,16 @@ jobs:
           UMBRA_BUNDLE_DATA_FORGE_MODELS: '0'
           UMBRA_BUNDLED_BUN_VERSION: canary
         run: bun run linux:update-folder:no-bump
+      - name: Exercise Linux core staging and updater rollback
+        run: bun run test:packaging
       - name: Archive Linux package
         run: |
           version="$(node -p "require('./package.json').version")"
           package_root="release/linux/Umbra Studio"
+          test ! -e "${package_root}/public"
+          test -f "${package_root}/resources/app/public/index.html"
+          test -x "${package_root}/resources/app/native/bin/umbra-core"
+          test -s "${package_root}/resources/app/native/bin/umbra-rules.wasm"
           test -f "${package_root}/resources/app/defaults/DataForge/model-manifest.json"
           test -f "${package_root}/resources/app/defaults/UmbraUI/model-manifest.json"
           test -f "${package_root}/resources/app/defaults/UmbraUI/model-requirements-manifest.json"
@@ -249,18 +287,30 @@ jobs:
             echo "Release notes for ${tag} were not found in CHANGELOG.md" >&2
             exit 1
           fi
-          awk '
-            BEGIN {
-              mobile="**Umbra Remote mobile is supported in Beta. Further usability and device-compatibility improvements are ongoing.**"
-              canvas="**Canvas is experimental on desktop and tablet and is not ready for feedback. Phone Remote does not expose Canvas. Background removal runs exclusively on CPU and was checked on illustrated fixtures with soft alpha and request-scoped cancellation. Photographic subjects, fresh GPU generation, physical touch interaction, and complete localization remain unqualified.**"
-              video="**Video generation is in beta and is not ready for feedback. MiniMax H3 is somewhat usable; other video models remain experimental and less reliable.**"
-              print mobile "\n\n" canvas "\n\n" video "\n"
-            }
-            { sub(/\r$/, "") }
-            $0 != mobile && $0 != canvas && $0 != video { print }
-          ' release-notes.md > release-notes-warnings.md
-          mv release-notes-warnings.md release-notes.md
-          gh release create "${tag}" \
-            "artifacts/Umbra-Studio-v${version}-Windows-x64-BAT.zip" \
-            "artifacts/Umbra-Studio-v${version}-Linux-x64.zip" \
-            --verify-tag --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md --title "Umbra Studio ${tag}"
+          title="Umbra Studio ${tag}"
+          windows="artifacts/Umbra-Studio-v${version}-Windows-x64-BAT.zip"
+          linux="artifacts/Umbra-Studio-v${version}-Linux-x64.zip"
+          if [ "$version" = "0.92.0-Blood-Rewrite" ]; then
+            # Keep both downloads out of older clients' in-place update lists.
+            label="$(node -p "require('./package.json').buildLabel")"
+            test "$label" = "0.92.000-Blood_Rewrite"
+            grep -q 'requires a fresh install' release-notes.md
+            title="Umbra Studio ${label} — Fresh install required"
+            mv "$windows" "artifacts/Umbra-Studio-v${label}-Windows-x64-BAT-Fresh-Install.zip"
+            mv "$linux" "artifacts/Umbra-Studio-v${label}-Linux-x64-Fresh-Install.zip"
+            windows="artifacts/Umbra-Studio-v${label}-Windows-x64-BAT-Fresh-Install.zip"
+            linux="artifacts/Umbra-Studio-v${label}-Linux-x64-Fresh-Install.zip"
+          else
+            awk '
+              BEGIN {
+                mobile="**Umbra Remote mobile is supported in Beta. Further usability and device-compatibility improvements are ongoing.**"
+                canvas="**Canvas is experimental on desktop and tablet and is not ready for feedback. Phone Remote does not expose Canvas. Background removal runs exclusively on CPU and was checked on illustrated fixtures with soft alpha and request-scoped cancellation. Photographic subjects, fresh GPU generation, physical touch interaction, and complete localization remain unqualified.**"
+                video="**Video generation is in beta and is not ready for feedback. MiniMax H3 is somewhat usable; other video models remain experimental and less reliable.**"
+                print mobile "\n\n" canvas "\n\n" video "\n"
+              }
+              { sub(/\r$/, "") }
+              $0 != mobile && $0 != canvas && $0 != video { print }
+            ' release-notes.md > release-notes-warnings.md
+            mv release-notes-warnings.md release-notes.md
+          fi
+          gh release create "${tag}" "$windows" "$linux" --verify-tag --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md --title "$title"

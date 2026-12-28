@@ -1,0 +1,164 @@
+namespace umbra
+
+// One reserved lane per transaction. JSON control frames alternate with
+// exactly-sized raw slices. Never scan image data for line endings.
+@derive(std.Json)
+priv struct CanvasPublication {
+    action: str
+    path: str
+    temporary: str
+    size: u64 = 0
+    workspace: bool = false
+    backup: bool = false
+    observe: bool = false
+}
+
+priv fn canvas_receive(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let offset = 0u64
+    let data = std.bytes.Bytes.new()
+    let digest = std.crypto.Sha256.new()
+    while offset < size {
+        write_session_reply("$offset")?
+        let count = std.num.min(1048576u64, size - offset)
+        data.clear()
+        while data.len() < count {
+            if std.sys.Stdio.read_in(mut data)? == 0 { return "" }
+        }
+        if data.len() != count { return "" }
+        digest.update(data)
+        std.sys.Fs.write_all(fd, data.view_of())?
+        offset += count
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    std.enc.hex_32(digest.finish())
+}
+
+priv fn canvas_sync_dir(parent: str) needs { std.sys.Fs } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? ()
+}
+
+// EOF at the backup boundary leaves both files for startup recovery.
+// Only explicit cancellation requests immediate rollback.
+priv fn canvas_replace(req: CanvasPublication, parent: str, current: str, ready: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, PreferenceGuard } fails { std.sys.IoError } {
+    let path = req.path
+    let temp = req.temporary
+    let changed = failure("conflict", "Canvas destination or staging file changed during publication.")
+    if !migration_stage_safe(path) || (worker_destination(temp) ?? "") != ready || ready.is_empty()
+        || (worker_destination(path) ?? { return changed }) != current { return changed }
+    if current.is_empty() {
+        if req.backup && !req.workspace { return failure("io", "Cannot preserve the current Canvas file.") }
+        if PreferenceGuard.create(temp, path) != 1 { return changed }
+        canvas_sync_dir(parent)
+        return "true"
+    }
+    if !req.backup && (try std.sys.Fs.rename(temp, path)) is .Ok(_) {
+        canvas_sync_dir(parent)
+        return "true"
+    }
+    let stamp = std.sys.Clock.wall().ns.to_u64() / 1000000
+    let nonce = std.enc.hex_32(std.hash.blake3(temp))[0..8].clone()
+    let backup = if req.workspace { "$path.umbra-canvas-backup-$stamp" } else { "$path.umbra-atomic-backup-$stamp-$nonce" }
+    if (worker_destination(path) ?? "") != current || PreferenceGuard.create(path, backup) != 1 { return changed }
+    canvas_sync_dir(parent)
+    let preserved = worker_destination(backup) ?? { return changed }
+    let publish = true
+    if req.observe {
+        write_session_reply(std.json.encode(backup))?
+        let answer = read_session_request()? ?? { return changed }
+        publish = answer == "{\"publish\":true}\n"
+    }
+    if !migration_stage_safe(path) || (worker_destination(backup) ?? "") != preserved || preserved.is_empty() { return changed }
+    if !publish || (worker_destination(temp) ?? "") != ready || PreferenceGuard.create(temp, path) != 1 {
+        let _restored = PreferenceGuard.create(backup, path)
+        canvas_sync_dir(parent)
+        return if publish { changed } else { "false" }
+    }
+    canvas_sync_dir(parent)
+    if (worker_destination(backup) ?? "") == preserved { std.sys.Fs.remove(backup) ?? () }
+    canvas_sync_dir(parent)
+    "true"
+}
+
+priv fn canvas_publication(req: CanvasPublication)
+    -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, PreferenceGuard } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid Canvas asset path.")
+    let changed = failure("conflict", "Canvas staging file changed before publication.")
+    let path = req.path
+    let temp = req.temporary
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? { return invalid }
+    if !file_task_safe(path) || !file_task_safe(temp) || (std.path.parent_in(flavor, temp) ?? "") != parent { return invalid }
+    let stage = req.action == "stage"
+    if stage != (path == temp) { return invalid }
+    let current = worker_destination(path) ?? { return invalid }
+    if req.action == "replace" {
+        return canvas_replace(req, parent, current, worker_destination(temp) ?? "")?
+    }
+    let thumbnail = req.action == "thumbnail"
+    let leaf = std.path.file_name_in(flavor, path) ?? { return invalid }
+    let base = ""
+    let id = ""
+    if !stage {
+        if thumbnail {
+            if !req.workspace || leaf != "thumbnail.png" || req.size > WORKSPACE_LIMIT { return invalid }
+        } else if req.action != "asset" || !workspace_image(leaf) { return invalid }
+        let root = if thumbnail { parent.clone() } else { std.path.parent_in(flavor, parent) ?? { return invalid } }
+        base = std.path.parent_in(flavor, root) ?? { return invalid }
+        id = std.path.file_name_in(flavor, root) ?? { return invalid }
+        let normalized = if std.os.windows() { base.replace("\\", "/") } else { base.clone() }
+        if req.workspace {
+            if !workspace_id(id) || !normalized.ends_with("/UmbraUI/CanvasProjects") { return invalid }
+        } else if !inpaint_id(id) || !normalized.ends_with("/UmbraUI/InpaintProjects") { return invalid }
+        if !thumbnail && (std.path.file_name_in(flavor, parent) ?? "") != "assets" { return invalid }
+        if req.size == 0 || !portable_directory(parent)? { return invalid }
+        if !thumbnail && !current.is_empty() && std.sys.Fs.lstat(path)?.len == req.size { return "true" }
+    }
+    if req.size > 268435456 || !temp.ends_with(".tmp") { return invalid }
+    if (try std.sys.Fs.lstat(temp)) is .Ok(_) { return "\"exists\"" }
+    let directory = dataset_zip_directory(parent) ?? { return invalid }
+    let fd = std.sys.Fs.open(temp, .CreateNew)?
+    let initial = std.sys.Fs.stat_fd(fd) ?? { std.sys.Fs.close_quiet(move fd); return changed }
+    let preserve = false
+    defer {
+        if !preserve && migration_stage_safe(temp) && (try std.sys.Fs.lstat(temp)) is .Ok(left)
+            && left.nlink == 1 && migration_same_object(left, initial) { std.sys.Fs.remove(temp) ?? () }
+    }
+    let received = try canvas_receive(fd, req.size)
+    let flushed = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close(move fd)?
+    let hash = received?
+    let info = flushed?
+    if hash.is_empty() || info.len != req.size || info.nlink != 1 || !migration_same_object(initial, info)
+        || (dataset_zip_directory(parent) ?? "") != directory || !migration_stage_safe(temp) { return changed }
+    let closed = std.sys.Fs.lstat(temp)?
+    if !migration_same_object(info, closed) || closed.len != info.len || closed.nlink != 1 { return changed }
+    if stage {
+        write_session_reply("\"staged\"")?
+        preserve = true
+        let answer = read_session_request()? ?? { return changed }
+        preserve = answer == "{\"publish\":true}\n"
+        return std.json.encode(preserve)
+    }
+    if !thumbnail {
+        let dot = std.text.rfind(leaf, ".") ?? { return invalid }
+        let suffix = hash[0..20].clone()
+        if !leaf[0..dot].ends_with("-$suffix") { return failure("conflict", "Canvas asset changed during save.") }
+    }
+    // Acquire only for publication, never while waiting for a multipart
+    // source. Recheck the exact closed file after any wait.
+    let guard = canvas_lock(base, id) ?? { return failure("busy", "Canvas project storage is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    let ready = worker_destination(temp) ?? { return changed }
+    if (dataset_zip_directory(parent) ?? "") != directory || std.sys.Fs.lstat(temp)? != closed { return changed }
+    canvas_replace(req, parent, current, ready)?
+}
+
+priv fn serve_canvas_publication() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, PreferenceGuard } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<CanvasPublication>(line) ?? { return 2 }
+        let result = canvas_publication(req) ?? failure("io", "Canvas file publication failed.")
+        write_session_reply(result)?
+    }
+}

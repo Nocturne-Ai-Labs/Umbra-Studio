@@ -1,201 +1,119 @@
+import { runBlood, withFileStream } from './native/BloodSession';
+import { streamCopy } from './native/CopyStream';
+import { sameEntry, FileCheck } from './native/FileWorker';
 import * as fs from 'node:fs/promises';
 import type { BigIntStats } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 
 export type CopyProgress = (bytes: number, total: number, path: string) => void;
-type TransferSnapshot = { path: string; stat: BigIntStats; children?: string[]; copied?: CopiedPath };
-type CopiedPath = { path: string; stat: BigIntStats; preserveChanges?: boolean };
+type OnFile = (path: string) => Promise<void> | void;
 
-async function removeOwnedCopy(entry: CopiedPath): Promise<void> {
-  const current = await fs.lstat(entry.path, { bigint: true }).catch(() => null);
-  if (!current || current.dev !== entry.stat.dev || current.ino !== entry.stat.ino) return;
-  if (entry.preserveChanges && (current.size !== entry.stat.size || current.mtimeNs !== entry.stat.mtimeNs)) return;
-  if (current.isDirectory() && !current.isSymbolicLink()) {
-    // Never recursively erase a destination: another process may have added files.
-    await fs.rmdir(entry.path).catch(() => undefined);
-  } else {
-    await fs.unlink(entry.path).catch(() => undefined);
+// Keep the identity observed before progress callbacks, retries and opening a
+// descriptor. A later file at the same path is not part of this operation.
+function requireSameSource(current: BigIntStats, expected?: BigIntStats) {
+  if (expected && !sameEntry(current, expected, FileCheck.Open)) {
+    throw new Error('Source changed during transfer; original retained');
   }
 }
 
 // Own the destination exclusively; never replace a file created by another job.
-export async function copyFileExclusive(source: string, target: string, onProgress?: CopyProgress, onCreated?: (stat: BigIntStats) => void | Promise<void>) {
-  const input = await fs.open(source, 'r');
-  let output: Awaited<ReturnType<typeof fs.open>> | undefined;
-  let complete = false;
-  let owned: CopiedPath | undefined;
-  try {
-    const before = await input.stat({ bigint: true });
-    output = await fs.open(target, 'wx');
-    owned = { path: target, stat: await output.stat({ bigint: true }) };
-    await onCreated?.(owned.stat);
-    const buffer = Buffer.allocUnsafe(1024 * 1024);
-    let copied = 0;
-    let lastReport = 0;
-    onProgress?.(0, Number(before.size), source);
-    while (true) {
-      const { bytesRead } = await input.read(buffer, 0, buffer.length, null);
-      if (!bytesRead) break;
-      let written = 0;
-      while (written < bytesRead) {
-        const result = await output.write(buffer, written, bytesRead - written, null);
-        if (!result.bytesWritten) throw new Error('Destination stopped accepting data');
-        written += result.bytesWritten;
+export async function copyFileExclusive(source: string, target: string, onProgress?: CopyProgress, onCreated?: (stat: BigIntStats) => void | Promise<void>, expected?: BigIntStats) {
+  const before = await (expected ? fs.lstat : fs.stat)(source, { bigint: true });
+  requireSameSource(before, expected);
+  return streamCopy(source, target, before, !!expected, onProgress, onCreated);
+}
+
+type TreeFrame = true | { exists: true } | { missing: true } | { start: string; total: string }
+  | { link: string; target: string } | { file: string } | { commit: true } | { bytes: string } | { ready: unknown } | { verifying: true };
+
+function portableStamp(stat: BigIntStats) {
+  return { kind: stat.isFile() ? 'file' : stat.isDirectory() ? 'folder' : 'link',
+    device: String(stat.dev), inode: String(stat.ino), bytes: String(stat.size), modified: String(stat.mtimeNs) };
+}
+
+export type TransferStamp = {
+  kind: string; device: string; inode: string; high: string; mode: string; bytes: string; modified: string;
+};
+type TransferSource = BigIntStats | TransferStamp;
+
+function isTransferStamp(value?: TransferSource): value is TransferStamp {
+  return !!value && 'kind' in value;
+}
+
+async function transferTree(source: string, target: string, moving: boolean, progress?: CopyProgress,
+  fileDone?: OnFile, expected?: TransferSource, beforeCommit?: (copied?: boolean) => void) {
+  // Planned rows carry Blood's full identity through open, including the
+  // upper half of a Windows file index. Standalone callers supply Bun stats.
+  let stamp: ReturnType<typeof portableStamp>;
+  if (isTransferStamp(expected)) stamp = expected;
+  else {
+    const stat = await fs.lstat(source, { bigint: true });
+    requireSameSource(stat, expected);
+    stamp = portableStamp(stat);
+  }
+  return withFileStream('transfer-tree', async lane => {
+    const send = (body: object) => runBlood<TreeFrame>('transfer-tree', body, { lane, timeoutMs: 300_000 });
+    let frame = await send({
+      source: resolve(source), target: resolve(target), moving, progress: !!progress, watch: !!fileDone,
+      expected: stamp,
+    });
+    let path = source, total = 0;
+    while (frame !== true) {
+      if ('exists' in frame || 'missing' in frame) {
+        const code = 'exists' in frame ? 'EEXIST' : 'ENOENT';
+        throw Object.assign(new Error(code + ': cannot create ' + target), { code, path: target });
       }
-      copied += bytesRead;
-      if (Date.now() - lastReport >= 150) {
-        onProgress?.(copied, Number(before.size), source);
-        lastReport = Date.now();
-      }
+      if ('start' in frame) {
+        path = frame.start;
+        total = Number(frame.total);
+        progress?.(0, total, path);
+      } else if ('bytes' in frame) progress?.(Number(frame.bytes), total, path);
+      else if ('ready' in frame) progress?.(total, total, path);
+      else if ('file' in frame) await fileDone?.(frame.file);
+      else if ('commit' in frame) beforeCommit?.(true);
+      else if ('link' in frame && process.platform === 'win32') {
+        const link = await fs.readlink(frame.link);
+        const linked = await fs.stat(frame.link).catch(error => {
+          if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+          throw error;
+        });
+        await fs.symlink(link, frame.target, linked?.isDirectory() ? isAbsolute(link) ? 'junction' : 'dir' : undefined);
+      } else if (!('verifying' in frame)) throw new Error('Unexpected folder transfer event');
+      frame = await send({ next: true });
     }
-    const after = await input.stat({ bigint: true });
-    // A producer may atomically replace the source path while this open handle
-    // still reads the old file. Do not publish a copy of a no-longer-current file.
-    const currentSource = await fs.stat(source, { bigint: true }).catch(() => null);
-    if (BigInt(copied) !== before.size || after.size !== before.size || after.mtimeNs !== before.mtimeNs
-      || !currentSource || currentSource.dev !== before.dev || currentSource.ino !== before.ino
-      || currentSource.size !== before.size || currentSource.mtimeNs !== before.mtimeNs) {
-      throw new Error('Source changed during transfer; original retained');
-    }
-    await output.utimes(before.atime, before.mtime);
-    await output.sync();
-    const copiedStat = await output.stat({ bigint: true });
-    onProgress?.(copied, Number(before.size), source);
-    complete = true;
-    return copiedStat;
-  } finally {
-    try { await input.close(); }
-    finally {
-      if (output) {
-        try { await output.close(); }
-        finally { if (!complete && owned) await removeOwnedCopy(owned); }
-      }
-    }
-  }
-}
-
-export async function copyTreeExclusive(source: string, target: string, onProgress?: CopyProgress, onFileDone?: (path: string) => Promise<void> | void, snapshot?: TransferSnapshot[]): Promise<void> {
-  const sourceInfo = await fs.lstat(source);
-  if (sourceInfo.isDirectory() && !sourceInfo.isSymbolicLink()) {
-    const sourceReal = await fs.realpath(source);
-    const targetReal = join(await fs.realpath(dirname(target)), basename(target));
-    const inside = relative(sourceReal, targetReal);
-    if (!inside || (!isAbsolute(inside) && inside !== '..' && !inside.startsWith(`..${sep}`))) {
-      throw new Error('Cannot copy a folder into itself, including through a linked directory');
-    }
-  }
-  const owned: CopiedPath[] = [];
-  try { await copyTree(source, target, owned, onProgress, onFileDone, snapshot); }
-  catch (error) {
-    for (const entry of owned.reverse()) await removeOwnedCopy(entry);
-    throw error;
-  }
-}
-
-async function copyTree(source: string, target: string, owned: CopiedPath[], onProgress?: CopyProgress, onFileDone?: (path: string) => Promise<void> | void, snapshot?: TransferSnapshot[]): Promise<void> {
-  const stats = await fs.lstat(source, { bigint: true });
-  onProgress?.(0, stats.isFile() ? Number(stats.size) : 0, source);
-  const entrySnapshot: TransferSnapshot = { path: source, stat: stats };
-  snapshot?.push(entrySnapshot);
-  if (stats.isSymbolicLink()) {
-    const link = await fs.readlink(source);
-    let type: 'file' | 'dir' | 'junction' | undefined;
-    if (process.platform === 'win32') {
-      const linked = await fs.stat(source).catch((error) => {
-        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
-        throw error;
-      });
-      if (linked?.isDirectory()) type = isAbsolute(link) ? 'junction' : 'dir';
-    }
-    await fs.symlink(link, target, type);
-    entrySnapshot.copied = { path: target, stat: await fs.lstat(target, { bigint: true }) };
-    owned.push(entrySnapshot.copied);
-    await onFileDone?.(target);
-    return;
-  }
-  if (!stats.isDirectory()) {
-    const copied = await copyFileExclusive(source, target, onProgress);
-    entrySnapshot.copied = { path: target, stat: copied, preserveChanges: true };
-    owned.push(entrySnapshot.copied);
-    await onFileDone?.(target);
-    return;
-  }
-  await fs.mkdir(target);
-  entrySnapshot.copied = { path: target, stat: await fs.lstat(target, { bigint: true }) };
-  owned.push(entrySnapshot.copied);
-  const entries = await fs.readdir(source);
-  entrySnapshot.children = entries;
-  for (const entry of entries) {
-    await copyTree(join(source, entry), join(target, entry), owned, onProgress, onFileDone, snapshot);
-  }
-}
-
-async function verifyCopiedDestination(entry: TransferSnapshot): Promise<void> {
-  const copied = entry.copied;
-  const current = copied ? await fs.lstat(copied.path, { bigint: true }).catch(() => null) : null;
-  if (!copied || !current || current.ino !== copied.stat.ino || current.dev !== copied.stat.dev
-    || (!copied.stat.isDirectory() && (current.size !== copied.stat.size || current.mtimeNs !== copied.stat.mtimeNs))) {
-    throw new Error('Destination changed during transfer; remaining source retained');
-  }
-}
-
-export async function moveTreeExclusive(source: string, target: string, onProgress?: CopyProgress, onFileDone?: (path: string) => Promise<void> | void): Promise<void> {
-  const snapshot: TransferSnapshot[] = [];
-  await copyTreeExclusive(source, target, onProgress, onFileDone, snapshot);
-  // Verify both trees before removing anything. Never recursively delete a
-  // live source tree: rmdir must reject files arriving after this snapshot.
-  for (const entry of snapshot) {
-    const current = await fs.lstat(entry.path, { bigint: true });
-    if (entry.children) {
-      const names = new Set(await fs.readdir(entry.path));
-      if (names.size !== entry.children.length || entry.children.some(name => !names.has(name))) {
-        throw new Error('Source changed during transfer; source and copied destination retained');
-      }
-    }
-    if (current.ino !== entry.stat.ino || current.dev !== entry.stat.dev
-      || current.size !== entry.stat.size || current.mtimeNs !== entry.stat.mtimeNs) {
-      throw new Error('Source changed during transfer; source and copied destination retained');
-    }
-    await verifyCopiedDestination(entry);
-  }
-  for (const entry of [...snapshot].reverse()) {
-    const directory = entry.stat.isDirectory() && !entry.stat.isSymbolicLink();
-    const current = await fs.lstat(entry.path, { bigint: true });
-    if (current.ino !== entry.stat.ino || current.dev !== entry.stat.dev
-      || (!directory && (current.size !== entry.stat.size || current.mtimeNs !== entry.stat.mtimeNs))) {
-      throw new Error('Source changed during transfer; remaining source and copied destination retained');
-    }
-    await verifyCopiedDestination(entry);
-    if (directory) await fs.rmdir(entry.path);
-    else await fs.unlink(entry.path);
-  }
-}
-
-export async function moveFileExclusive(
-  source: string,
-  target: string,
-  onProgress?: CopyProgress,
-  retry: (label: string, operation: () => Promise<void>) => Promise<void> = async (_label, operation) => operation(),
-): Promise<void> {
-  const before = await fs.lstat(source, { bigint: true });
-  if (!before.isFile()) throw new Error('Media source changed before move; original retained');
-  onProgress?.(0, Number(before.size), source);
-  try {
-    // Hard-link publication is exclusive and preserves same-volume move speed.
-    await retry('link-move', () => fs.link(source, target));
-  } catch (error: any) {
-    if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS', 'EMLINK'].includes(error?.code)) throw error;
-    await moveTreeExclusive(source, target, onProgress);
-    return;
-  }
-  // On unlink failure keep both paths rather than risk erasing the only copy.
-  await retry('unlink-move', async () => {
-    const current = await fs.lstat(source, { bigint: true });
-    const published = await fs.lstat(target, { bigint: true });
-    if (current.ino !== before.ino || current.dev !== before.dev
-      || published.ino !== before.ino || published.dev !== before.dev) {
-      throw new Error('Source or destination changed during move; files retained');
-    }
-    await fs.unlink(source);
   });
+}
+
+export function copyTreeExclusive(source: string, target: string, progress?: CopyProgress, fileDone?: OnFile, expected?: TransferSource) {
+  return transferTree(source, target, false, progress, fileDone, expected);
+}
+
+export function moveTreeExclusive(source: string, target: string, progress?: CopyProgress, fileDone?: OnFile, expected?: TransferSource, beforeCommit?: (copied?: boolean) => void) {
+  return transferTree(source, target, true, progress, fileDone, expected, beforeCommit);
+}
+
+type Retry = <T>(label: string, operation: () => Promise<T>) => Promise<T>;
+
+export async function moveEntryExclusive(source: string, target: string, progress: CopyProgress | undefined,
+  retry: Retry, before: TransferSource, beforeCommit?: (copied?: boolean) => void) {
+  const expected = isTransferStamp(before) ? before : portableStamp(before);
+  const item = { sourcePath: source, sourceFullPath: resolve(source), targetFullPath: resolve(target) };
+  if (expected.kind === 'file') progress?.(0, Number(expected.bytes), source);
+  const result = await retry('rename', async () => {
+    beforeCommit?.();
+    const status = await runBlood<string>('transfer-batch', { mode: 'publish', items: [item], expected });
+    if (status === 'exists') throw Object.assign(new Error('Destination already exists; original retained'), { code: 'EEXIST', path: target });
+    if (status === 'busy') throw Object.assign(new Error('Cannot move this path; original retained'), { code: 'EBUSY' });
+    if (status !== 'copy' && status !== 'moved') throw new Error('Move was not confirmed. Check both paths before retrying.');
+    return status;
+  });
+  if (result === 'copy') await moveTreeExclusive(source, target, progress, undefined, before, beforeCommit);
+}
+
+export async function moveFileExclusive(source: string, target: string, progress?: CopyProgress,
+  retry: Retry = (_label, operation) => operation(), expected?: BigIntStats, beforeCommit?: (copied?: boolean) => void) {
+  const before = await fs.lstat(source, { bigint: true });
+  requireSameSource(before, expected);
+  if (!before.isFile()) throw new Error('Media source changed before move; original retained');
+  return moveEntryExclusive(source, target, progress, retry, before, beforeCommit);
 }

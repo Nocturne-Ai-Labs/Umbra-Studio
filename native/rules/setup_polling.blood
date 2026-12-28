@@ -1,0 +1,43 @@
+namespace rules
+
+// Setup and the update panel share one detached source snapshot. A status
+// poll may use an unchanged stat vector briefly. Session reuse (health)
+// requires a full scan. No cached result is used for a mutation.
+@export("updateSourceProbe")
+pub fn update_source_probe(phase: u32, facts: u32, elapsed: f64) -> u32 {
+    // 0 ready, 1 join, 2 inspect, 3 reuse, 4 digest, 5 retry,
+    // 6 remember a match, 7 remember a mismatch, 8 reopen without caching.
+    if phase == 0 {
+        // fingerprint, pending, full requested, pending is full
+        if facts & 1 == 0 { return 0 }
+        if facts & 2 != 0 && (facts & 4 == 0 || facts & 8 != 0) { return 1 }
+        return 2
+    }
+    if phase == 1 {
+        // unchanged vector, full requested. Force periodic byte comparison
+        // even on filesystems with coarse timestamps or reused identities.
+        if facts & 3 == 1 && elapsed >= 0.0 && elapsed < 5000.0 { return 3 }
+        return 4
+    }
+    if phase == 2 {
+        // Stable across the read, second attempt, fingerprint match.
+        if facts & 1 != 0 { return if facts & 4 != 0 { 6 } else { 7 } }
+        if facts & 2 == 0 { return 5 }
+    }
+    8
+}
+
+test "setup polls share work but never downgrade authoritative checks" {
+    assert update_source_probe(0,0,0.0) == 0
+    assert update_source_probe(0,3,0.0) == 1
+    assert update_source_probe(0,7,0.0) == 2
+    assert update_source_probe(0,15,0.0) == 1
+    assert update_source_probe(1,1,4999.0) == 3
+    assert update_source_probe(1,1,5000.0) == 4
+    assert update_source_probe(1,1,-1.0) == 4
+    assert update_source_probe(1,3,1.0) == 4
+    assert update_source_probe(2,4,0.0) == 5
+    assert update_source_probe(2,5,0.0) == 6
+    assert update_source_probe(2,3,0.0) == 7
+    assert update_source_probe(2,6,0.0) == 8
+}

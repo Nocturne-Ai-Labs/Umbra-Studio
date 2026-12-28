@@ -1,0 +1,144 @@
+namespace umbra
+
+// Trash metadata is display-only. The worker supplies the metadata filename
+// and virtual prefix. No path taken from a record is ever opened or resolved.
+@derive(std.Json)
+priv struct TrashDisplay {
+    displayName: str
+    originalPath: str
+    deletedAt: str
+    expiresAt: str
+}
+
+priv struct TrashRecord {
+    name: str
+    original: str
+    deleted: str
+    expires: str
+    inherited: u64
+}
+
+priv struct TrashIndex {
+    rows: Vec<TrashRecord>
+    paths: Map<str, u64>
+}
+
+priv fn trash_string(item: std.json.Value, key: str) -> str {
+    let .Some(value) = item.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+// Preserve ECMAScript trim, including non-breaking spaces and the BOM.
+priv fn trash_name(raw: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let ch = std.text.decode_char(raw, at)
+        if (ch.c != 133 && std.text.is_whitespace(ch.c)) || ch.c == 65279 {
+            if start == at { start += ch.len }
+        } else { end = at + ch.len }
+        at += ch.len
+    }
+    if start >= end { return "" }
+    raw[start..end].clone()
+}
+
+// Match the worker's platform basename rules before normalizing the public path.
+priv fn trash_basename(input: str, windows: bool) -> str {
+    let value = if windows { std.text.replace(input, "\\", "/") } else { input.clone() }
+    let prefix: u64 = 0
+    if windows && value.len() >= 2 && value.byte(1) == 58 {
+        let c = value.byte(0)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { prefix = 2 }
+    }
+    let end = value.len()
+    while end > prefix && value.byte(end - 1) == 47 { end -= 1 }
+    let start = end
+    while start > prefix && value.byte(start - 1) != 47 { start -= 1 }
+    value[start..end].clone()
+}
+
+priv fn trash_load(mut index: TrashIndex, metadata: str, windows: bool) needs { std.sys.Fs } {
+    if metadata.is_empty() { return }
+    // A missing or damaged manifest must not hide files from the listing.
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(metadata, 67108864) ?? { return }
+    let document = std.json.decode_bytes<std.json.Value>(bytes) ?? { return }
+    let .Some(data) = document.get_view("items") else { return }
+    if data is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let path = std.text.replace(trash_string(item, "trashPath"), "\\", "/")
+            if path.is_empty() { continue }
+            let name = trash_name(trash_string(item, "name"))
+            let original = trash_string(item, "originalPath")
+            if name.is_empty() { name = trash_basename(original, windows) }
+            if name.is_empty() { name = trash_basename(path, windows) }
+            // Direct matches use the last record, descendants inherit
+            // from the first record at the closest matching prefix.
+            let id = index.rows.len()
+            let first = id
+            if (try index.paths.get(path)) is .Ok(prev) { first = index.rows[prev].inherited }
+            index.paths.insert(move path, id)
+            index.rows.push(TrashRecord {
+                name: move name, original: std.text.replace(original, "\\", "/"),
+                deleted: trash_string(item, "deletedAt"), expires: trash_string(item, "expiresAt"), inherited: first
+            })
+        }
+    }
+}
+
+priv fn trash_legacy(leaf: str) -> str {
+    let prefix = std.text.find(leaf, "_") ?? { return leaf.clone() }
+    if prefix == 0 || prefix + 1 == leaf.len() { return leaf.clone() }
+    for i in 0..prefix {
+        if leaf.byte(i) < 48 || leaf.byte(i) > 57 { return leaf.clone() }
+    }
+    let start = prefix + 1
+    for c in leaf.chars() {
+        if c == 10 || c == 13 || c == 8232 || c == 8233 { return leaf.clone() }
+    }
+    if leaf.len() > start + 7 && leaf.byte(start + 6) == 95 {
+        let valid = true
+        for i in start..start + 6 {
+            let c = leaf.byte(i)
+            if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) { valid = false }
+        }
+        if valid { start += 7 }
+    }
+    leaf[start..leaf.len()].clone()
+}
+
+priv fn trash_display(index: TrashIndex, target: str, relative: str, leaf: str, root: bool, windows: bool) -> TrashDisplay {
+    let path = std.text.replace(std.path.join(target, relative), "\\", "/")
+    // Probe only whole parent components, nearest first. Prefixes are virtual
+    // paths and remain case sensitive on Windows as well as Linux.
+    let end = path.len()
+    while end > 0 {
+        if (try index.paths.get(path[0..end])) is .Ok(found) {
+            let direct = end == path.len()
+            let id = if direct { found } else { index.rows[found].inherited }
+            let row = index.rows[id]
+            let name = row.name.clone()
+            let original = row.original.clone()
+            if !direct {
+                let start = end
+                while start < path.len() && path.byte(start) == 47 { start += 1 }
+                if start < path.len() {
+                    let suffix = path[start..path.len()].clone()
+                    let n = original.len()
+                    while n > 0 && original.byte(n - 1) == 47 { n -= 1 }
+                    let base = original[0..n].clone()
+                    original = if n == 0 { suffix.clone() } else { "$base/$suffix" }
+                    name = trash_basename(suffix, windows)
+                }
+            }
+            if name.is_empty() { name = leaf.clone() }
+            return TrashDisplay { displayName: move name, originalPath: move original,
+                deletedAt: row.deleted.clone(), expiresAt: row.expires.clone() }
+        }
+        end = std.text.rfind(path[0..end], "/") ?? { break }
+    }
+    TrashDisplay { displayName: if root { trash_legacy(leaf) } else { leaf.clone() },
+        originalPath: "", deletedAt: "", expiresAt: "" }
+}

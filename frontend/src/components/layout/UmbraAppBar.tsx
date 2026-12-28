@@ -60,6 +60,7 @@ import { governorShouldRun, governorTryAcquire } from '@/lib/loadGovernor';
 import { UmbraRemoteSidebarSection } from './UmbraRemoteSidebarSection';
 import { LocalServersSidebarSection } from './LocalServersSidebarSection';
 import { DroppableNavItem } from './DroppableNavItem';
+import { aiToolkit, useTrainerStatus } from '@/lib/trainerStatus';
 import { TrainingProgressStatus } from './TrainingProgressStatus';
 import {
   applyUmbraRemoteMode,
@@ -224,7 +225,8 @@ export const UmbraAppBar = () => {
   ));
   const [phoneComfyMenuDragging, setPhoneComfyMenuDragging] = React.useState(false);
   const [checkingConnection, setCheckingConnection] = React.useState<NeuralHubTool | null>(null);
-  const [aiToolkitStatus, setAIToolkitStatus] = React.useState<NeuralHubAIToolkitStatus>(EMPTY_AI_TOOLKIT_STATUS);
+  const aiSample = useTrainerStatus(aiToolkit, 15000, 3000);
+  const aiToolkitStatus = aiSample.value ?? EMPTY_AI_TOOLKIT_STATUS;
   const [aiToolkitStatusLoading, setAIToolkitStatusLoading] = React.useState(false);
 
   // Backend operation loading states
@@ -534,11 +536,7 @@ export const UmbraAppBar = () => {
   const refreshAIToolkitStatus = React.useCallback(async (notify = false) => {
     if (notify) setAIToolkitStatusLoading(true);
     try {
-      const response = await fetch('/api/data-forge/ai-toolkit/status', { cache: 'no-store' });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(payload?.error || `AI-Toolkit status request failed (${response.status})`);
-      const next = { ...EMPTY_AI_TOOLKIT_STATUS, ...(payload || {}) } as NeuralHubAIToolkitStatus;
-      setAIToolkitStatus(next);
+      const next = await (notify ? aiToolkit.refresh() : aiToolkit.afterAction());
       if (notify) {
         const message = next.healthy
           ? 'AI-Toolkit is connected'
@@ -592,19 +590,6 @@ export const UmbraAppBar = () => {
       clearInterval(timer);
     };
   }, [refreshToolUpdates]);
-
-  React.useEffect(() => {
-    const cancelInitialRefresh = runAfterBootIdle(() => {
-      void refreshAIToolkitStatus();
-    }, 3000);
-    const timer = window.setInterval(() => {
-      void refreshAIToolkitStatus();
-    }, 15000);
-    return () => {
-      cancelInitialRefresh();
-      window.clearInterval(timer);
-    };
-  }, [refreshAIToolkitStatus]);
 
   React.useEffect(() => {
     let cancelled = false;

@@ -1,0 +1,155 @@
+namespace umbra
+
+// Input contains only installer identities and facts. A decision refers back
+// to the host's reviewed table by index, never by a command or a path.
+@derive(std.Json)
+priv struct SetupInstaller {
+    name: str
+    required: bool
+    nvidiaOnly: bool
+}
+
+@derive(std.Json)
+priv struct SetupNodeFamily {
+    id: str
+    nodes: Vec<str>
+    profiles: Vec<str>
+    workflows: bool
+    optional: bool
+    optIn: bool
+    installed: bool
+    activated: bool
+}
+
+@derive(std.Json, Copy)
+priv struct SetupInstallerDecision {
+    index: u64
+    skipGpu: bool
+    selected: bool
+    required: bool
+}
+
+@derive(std.Json)
+priv struct SetupNodePlan {
+    nodes: Vec<SetupInstallerDecision> = []
+    undeclared: Vec<str> = []
+    iris: bool = false
+}
+
+@derive(std.Json)
+priv struct SetupDistribution { name: str, version: str }
+
+@derive(std.Json)
+priv struct SetupPolicy {
+    operation: str
+    targeted: bool = false
+    gpu: bool = false
+    enabled: Vec<str> = []
+    profiles: Vec<str> = []
+    families: Vec<SetupNodeFamily> = []
+    installers: Vec<SetupInstaller> = []
+    action: str = ""
+    platform: str = ""
+    packages: Vec<SetupDistribution> = []
+    optional: Vec<str> = []
+    torchRequiresTriton: bool = false
+}
+
+priv fn setup_node_installers(req: SetupPolicy) -> SetupNodePlan {
+    let required: Set<str> = Set.new()
+    let order: Vec<str> = []
+    let enabled: Set<str> = Set.new()
+    for name in req.enabled { enabled.insert(name.clone()) }
+    // All mandatory workflow declarations are checked even on a targeted retry.
+    for family in req.families {
+        if family.workflows && !family.optional {
+            for name in family.nodes { setup_add_unique(mut order, mut required, name) }
+        }
+    }
+    if !req.targeted {
+        for family in req.families {
+            let iris = family.id.starts_with("iris-3b") && (family.activated || (for profile in family.profiles {
+                if req.profiles.contains(profile) { break true }
+            } else { false }))
+            if iris || (family.workflows && !family.optional) || (family.optIn && family.installed) {
+                for name in family.nodes {
+                    enabled.insert(name.clone())
+                    if iris { setup_add_unique(mut order, mut required, name) }
+                }
+            }
+        }
+    }
+    let result = SetupNodePlan { iris: enabled.contains("ComfyUI-Iris") }
+    let declared: Set<str> = Set.new()
+    for i in 0..req.installers.len() {
+        let node = req.installers[i]
+        declared.insert(node.name.clone())
+        if req.targeted && !enabled.contains(node.name) { continue }
+        result.nodes.push(SetupInstallerDecision { index: i,
+            skipGpu: node.nvidiaOnly && !req.gpu, selected: node.required || enabled.contains(node.name),
+            required: req.targeted || node.required || required.contains(node.name) })
+    }
+    for name in order { if !declared.contains(name) { result.undeclared.push(name.clone()) } }
+    move result
+}
+
+priv fn setup_release_package(req: SetupPolicy, name: str) -> bool {
+    if req.action == "torch" {
+        return name == "torch" || name == "torchvision" || name == "torchaudio" || name == "triton" || name.starts_with("nvidia-")
+    }
+    if req.action != "sage" { return false }
+    name == "sageattention" || name == (if req.platform == "win32" { "triton-windows" } else { "triton" })
+}
+
+// A decision may select an operator for an existing distribution or block
+// an optional entry by index. Package names, versions and reviewed recipes
+// never come from a native response.
+@derive(std.Json)
+priv struct SetupConstraints { modes: Vec<str> = [], block: Vec<u64> = [] }
+
+priv fn setup_constraints(req: SetupPolicy) -> SetupConstraints {
+    let result = SetupConstraints {}
+    let installed: Set<str> = Set.new()
+    let held: Set<str> = Set.new()
+    for name in req.optional { held.insert(name.clone()) }
+    for item in req.packages {
+        installed.insert(item.name.clone())
+        let requested = setup_release_package(req, item.name)
+        if req.action == "sage" && requested { result.modes.push("omit") }
+        else if requested { result.modes.push("release") }
+        else if req.action != "repair" || held.contains(item.name) || item.version.contains("+") {
+            result.modes.push("freeze")
+        } else { result.modes.push("minimum") }
+    }
+    for i in 0..req.optional.len() {
+        let name = req.optional[i]
+        if installed.contains(name) || setup_release_package(req, name) { continue }
+        // A fresh Linux CUDA install may need Triton before metadata exists.
+        if name == "triton" && req.platform == "linux" && (!installed.contains("torch") || req.torchRequiresTriton) { continue }
+        result.block.push(i)
+    }
+    move result
+}
+
+priv fn setup_policy_command(input: str) -> str {
+    let invalid = failure("request", "Invalid managed setup policy evidence.")
+    let req = std.json.decode<SetupPolicy>(input) ?? { return invalid }
+    if req.operation == "nodes" { return std.json.encode(setup_node_installers(req)) }
+    if req.operation == "constraints" {
+        if req.action != "repair" && req.action != "torch" && req.action != "sage" { return invalid }
+        return std.json.encode(setup_constraints(req))
+    }
+    invalid
+}
+
+test "Targeted repair isolates names while retaining the mandatory installer check" {
+    let req = SetupPolicy { operation: "nodes", targeted: true, enabled: ["Opt"],
+        families: [SetupNodeFamily { id: "family", nodes: ["Required"], profiles: [], workflows: true,
+            optional: false, optIn: false, installed: false, activated: false }],
+        installers: [SetupInstaller { name: "Other", required: true, nvidiaOnly: false },
+            SetupInstaller { name: "Opt", required: false, nvidiaOnly: true }] }
+    let result = setup_node_installers(req)
+    assert result.nodes.len() == 1 && result.nodes[0].index == 1
+    assert result.nodes[0].required && result.nodes[0].skipGpu
+    assert result.undeclared.len() == 1 && result.undeclared[0] == "Required"
+}

@@ -85,11 +85,6 @@ export function ordinaryNodePipArgs(requirementsPath: string, platform: string =
   return ['-m', 'pip', 'install', ...(platform === 'win32' ? ['--prefer-binary', '--only-binary=stringzilla'] : []), '-r', requirementsPath];
 }
 
-export function ordinaryNodeRequirementsMarker(content: string, platform: string = process.platform): string {
-  // Expire pre-guard Windows evidence without changing Linux or the reviewed DaSiWa recipe.
-  return Bun.hash(platform === 'win32' ? `${content}\numbra-windows-stringzilla-wheel-v2` : content).toString();
-}
-
 export function ordinaryNodeRequirementsReceipt(requirementsPath: string, platform: string = process.platform, constraint = process.env.PIP_CONSTRAINT || '', buildConstraint = process.env.PIP_BUILD_CONSTRAINT || ''): string {
   const inputs = inspectLocalRequirements(requirementsPath);
   // Pip accepts whitespace-separated constraint paths; managed Setup passes one file URL.

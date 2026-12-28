@@ -1,0 +1,205 @@
+namespace umbra
+
+// Only this small per-prompt clock travels between HTTP observations.
+@derive(std.Json)
+priv struct ServiceClock {
+    healthyAt: u64 = 0
+    queueAt: Option<u64> = .None
+    missingAt: Option<u64> = .None
+    lastError: str = ""
+}
+
+@derive(std.Json)
+priv struct ServiceHistoryRequest {
+    phase: str
+    label: str
+    prompt: str
+    elapsed: u64
+    clock: ServiceClock = ServiceClock {}
+    body: str = ""
+    problem: str = ""
+    canceled: bool = false
+    pollMs: u64 = 800
+    queueMs: u64 = 2400
+    graceMs: u64 = 15000
+}
+
+@derive(std.Json)
+priv struct ServiceOutput {
+    filename: str
+    subfolder: str
+    type: str
+    fullpath: str
+}
+
+@derive(std.Json)
+priv struct ServiceHistoryReply {
+    action: str = "wait"
+    clock: ServiceClock
+    deadline: u64 = 21600000
+    delay: u64 = 0
+    detail: str = ""
+    code: str = ""
+    outputs: Vec<ServiceOutput> = []
+}
+
+priv fn service_failure_label(label: str) -> str {
+    if label == "control preprocessor" { return "Control preprocessing failed." }
+    if label == "layer upscale" { return "Layer upscale failed." }
+    if label == "background removal" { return "Background removal failed." }
+    "ComfyUI $label execution failed."
+}
+
+// Inpaint omits IDs and upscale includes the ID even if the failing node
+// did not report a class name. Both use the last execution error.
+priv fn service_execution_error(status: std.json.Value, upscale: bool) -> str {
+    let .Some(messages) = status.get_view("messages") else { return "" }
+    if !messages.is_array() { return "" }
+    let count = messages.len()
+    while count > 0 {
+        count -= 1
+        let row = messages.at(count) ?? { continue }
+        let name = row.at(0) ?? { continue }
+        if name.as_str_view() != .Some("execution_error") { continue }
+        let detail = row.at(1) ?? .Null
+        let node = comfy_prop(detail, ["node_type"])
+        let id = comfy_prop(detail, ["node_id"])
+        let message = comfy_prop(detail, ["exception_message", "error"])
+        if message.is_empty() { message = service_failure_label(if upscale { "upscale" } else { "inpaint" }) }
+        if upscale && !id.is_empty() {
+            if node.is_empty() { return "node $id: $message" }
+            return "$node · node $id: $message"
+        }
+        if node.is_empty() { return move message }
+        return "$node: $message"
+    }
+    ""
+}
+
+priv fn service_outputs(record: std.json.Value) -> Vec<ServiceOutput> {
+    let files: Vec<ServiceOutput> = []
+    // The shared collector applies JS numeric node ordering and path aliases.
+    // These services accept only images and files, in that order.
+    let outputs = comfy_outputs(record)
+    for item in outputs {
+        let kind = comfy_prop(item, ["mediaKind"])
+        if kind != "images" && kind != "files" { continue }
+        let category = comfy_prop(item, ["type"])
+        files.push(ServiceOutput {
+            filename: comfy_prop(item, ["filename"]),
+            subfolder: comfy_prop(item, ["subfolder"]),
+            type: if category.is_empty() { "output" } else { move category },
+            fullpath: comfy_prop(item, ["fullpath"]),
+        })
+    }
+    move files
+}
+
+priv fn service_record(req: ServiceHistoryRequest, record: std.json.Value, mut reply: ServiceHistoryReply) -> bool {
+    reply.clock.healthyAt = req.elapsed
+    reply.clock.missingAt = .None
+    let .Some(status) = record.get_view("status") else { return true }
+    let state = std.text.ascii_lower_str(comfy_prop(status, ["status_str"]))
+    let problem = service_execution_error(status, req.label == "upscale")
+    let flag = status.get("completed") ?? .Null
+    // Execution failures settle the prompt. The owner may now clean staged
+    // inputs before reporting the per-item failure.
+    if !problem.is_empty() || state == "error" {
+        reply.action = "settled"
+        reply.detail = if problem.is_empty() { service_failure_label(req.label) } else { move problem }
+    } else if state == "success" || state == "completed" || flag.as_bool() == .Some(true) {
+        reply.action = "settled"
+        reply.outputs = service_outputs(record)
+    }
+    true
+}
+
+priv fn service_history(req: ServiceHistoryRequest, body: std.json.Value, mut reply: ServiceHistoryReply) -> bool {
+    if !body.is_object() { return false }
+    let invalid = false
+    if body.get_view(req.prompt) is .Some(found) {
+        if found.is_object() { return service_record(req, found, mut reply) }
+        invalid = true
+    }
+    for key in ["history", "data"] {
+        let .Some(wrapper) = body.get_view(key) else { continue }
+        if !wrapper.is_object() { invalid = true; continue }
+        if wrapper.get_view(req.prompt) is .Some(found) {
+            if found.is_object() { return service_record(req, found, mut reply) }
+            invalid = true
+        }
+    }
+    // Never treat an unkeyed record or error envelope as proof of absence.
+    if invalid || body.get_view("status") is .Some(_) || body.get_view("outputs") is .Some(_)
+        || body.get_view("error") is .Some(_) || body.get_view("errors") is .Some(_) { return false }
+    if req.phase == "confirm" {
+        reply.action = "missing"
+        if req.label == "upscale" {
+            reply.code = "UPSCALE_PROMPT_MISSING"
+            reply.detail = if req.canceled { "Upscale canceled; ComfyUI no longer has the active prompt." }
+                else { "ComfyUI no longer reports this upscale in its queue or history. Retry the image." }
+        } else {
+            reply.detail = "ComfyUI no longer reports ${req.label} prompt ${req.prompt} in history or its active queue."
+        }
+    }
+    true
+}
+
+priv fn service_queue(req: ServiceHistoryRequest, body: std.json.Value, mut reply: ServiceHistoryReply) {
+    let .Some(present) = comfy_present(body, req.prompt) else {
+        reply.clock.missingAt = .None
+        reply.clock.lastError = if req.problem.is_empty() { "Invalid ComfyUI queue response." } else { req.problem.clone() }
+        return
+    }
+    reply.clock.healthyAt = req.elapsed
+    if present { reply.clock.missingAt = .None; return }
+    let upscale = req.label == "upscale"
+    let now = if upscale { req.elapsed } else { reply.clock.queueAt ?? req.elapsed }
+    let grace = if upscale { 30000u64 } else { req.graceMs }
+    if reply.clock.missingAt is .Some(since) {
+        if now >= since && now - since >= grace { reply.action = "confirm" }
+    } else { reply.clock.missingAt = .Some(now) }
+}
+
+priv fn service_history_command(input: str) -> str {
+    let req = std.json.decode<ServiceHistoryRequest>(input) ?? { return failure("request", "Invalid service history observation.") }
+    let upscale = req.label == "upscale"
+    if req.prompt.is_empty() || (!upscale && req.label != "inpaint" && req.label != "control preprocessor"
+        && req.label != "layer upscale" && req.label != "background removal") { return failure("request", "Invalid service prompt.") }
+    let reply = ServiceHistoryReply { clock: req.clock.clone() }
+    if req.phase == "deadline" {
+        if req.elapsed < reply.deadline { return failure("request", "Service deadline not reached.") }
+        let suffix = if req.clock.lastError.is_empty() { "" } else { " ${req.clock.lastError}" }
+        reply.action = "timeout"
+        reply.detail = "Timed out waiting for ComfyUI ${req.label} ${req.prompt}.$suffix"
+        return std.json.encode(reply)
+    }
+    let body: std.json.Value = if req.problem.is_empty() { std.json.decode<std.json.Value>(req.body) ?? .Null } else { .Null }
+    if req.phase == "queue" {
+        service_queue(req, body, mut reply)
+    } else if req.phase == "history" || req.phase == "confirm" {
+        let valid = service_history(req, body, mut reply)
+        if !valid {
+            reply.clock.missingAt = .None
+            reply.clock.lastError = if req.problem.is_empty() { "Invalid ComfyUI history response." } else { req.problem.clone() }
+        }
+        if req.phase == "history" && reply.action == "wait" && (!upscale || valid) {
+            let interval = if upscale { 5000u64 } else { req.queueMs }
+            let due = if reply.clock.queueAt is .Some(last) { req.elapsed >= last && req.elapsed - last >= interval } else { true }
+            if due { reply.action = "queue"; reply.clock.queueAt = .Some(req.elapsed) }
+        }
+    } else { return failure("request", "Unknown service history phase.") }
+    if reply.action == "wait" {
+        if req.elapsed >= reply.clock.healthyAt && req.elapsed - reply.clock.healthyAt >= 120000 {
+            reply.action = "outage"
+            let error = reply.clock.lastError
+            if upscale {
+                reply.detail = "ComfyUI remained unavailable while waiting for the upscale. Retry when it is connected. $error"
+            } else {
+                let extra = if error.is_empty() { "" } else { " $error" }
+                reply.detail = "ComfyUI remained unavailable for two minutes while waiting for ${req.label}.$extra"
+            }
+        } else { reply.delay = if upscale { 1000 } else { req.pollMs } }
+    }
+    std.json.encode(reply)
+}

@@ -1,0 +1,321 @@
+namespace umbra
+
+// The host projects shared-UI aliases and retains exact strings, resource
+// values and JS numbers. Selection is by index in JS property order.
+@derive(std.Json)
+priv struct PcMetadata {
+    family: str
+    declared: bool
+    media: str
+    video: str
+    mode: str
+}
+
+@derive(std.Json)
+priv struct PcCandidate {
+    feature: str
+    family: str
+    inherit: bool
+    sources: Vec<str>
+    adapter: str
+    instruction: bool
+    priority: str
+    defaults: bool
+    names: Vec<str>
+}
+
+@derive(std.Json)
+priv struct PcGraph {
+    metadata: Vec<PcMetadata>
+    declarations: Vec<PcCandidate>
+    resources: Vec<ResourceNode> = []
+}
+
+@derive(std.Json)
+priv struct PcName { source: str, index: u64 }
+
+@derive(std.Json)
+priv struct PcEntry {
+    index: u64
+    sources: Vec<str>
+    adapter: str
+    instruction: bool
+    defaults: bool
+    names: Vec<PcName>
+}
+
+@derive(std.Json)
+priv struct PcProfile {
+    family: Option<u64> = .None
+    media: str = "image"
+    video: str = ""
+    mode: str = ""
+    pipelines: Vec<PcEntry> = []
+    ports: Vec<ResourceItem> = []
+}
+
+// Primary model declarations are narrower than resource kinds. In
+// particular, model_only is a resource alias but not a pipeline source.
+priv fn pc_source(raw: str) -> str {
+    if raw == "checkpoint" || raw == "checkpoints" || raw == "ckpt" { return "checkpoint" }
+    if raw == "diffuser" || raw == "diffusers" { return "diffusers" }
+    if raw == "diffusion_model" || raw == "diffusion_models" { return "diffusion_model" }
+    if raw == "unets" || raw == "unet" { return "unet" }
+    if raw == "gguf" { return "gguf" }
+    ""
+}
+
+priv fn pc_profile(graph: PcGraph) -> PcProfile {
+    let result = PcProfile { ports: workflow_resource_items(graph.resources) }
+    let fallback = ""
+    for i in 0..graph.metadata.len() {
+        let meta = graph.metadata[i]
+        if meta.declared && result.family.is_none() {
+            result.family = .Some(i)
+            fallback = meta.family.clone()
+        }
+        if result.media == "video" || meta.media != "video" { continue }
+        result.media = "video"
+        result.video = if meta.video == "ltx23" || meta.video == "ltx25" || meta.video == "minimax_h3" {
+            meta.video.clone()
+        } else { "wan22" }
+        if meta.mode == "text_to_video" || meta.mode == "image_to_video"
+            || meta.mode == "reference_to_video" || meta.mode == "video_to_video" { result.mode = meta.mode.clone() }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..graph.declarations.len() {
+        let candidate = graph.declarations[i]
+        let family = if candidate.inherit { fallback.clone() } else { candidate.family.clone() }
+        if family.is_empty() || candidate.feature.is_empty() { continue }
+        let adapter = ""
+        if candidate.feature == "inpainting" {
+            adapter = candidate.adapter.clone()
+            if adapter != "classic_conditioning" && adapter != "qwen_image_controlnet"
+                && adapter != "flux_fill" && adapter != "native_edit" { continue }
+        }
+        let sources: Vec<str> = []
+        let joined = ""
+        for raw in candidate.sources {
+            let source = pc_source(raw)
+            if source.is_empty() { continue }
+            let duplicate = for present in sources { if source == present { break true } } else { false }
+            if duplicate { continue }
+            if !joined.is_empty() { joined.push(",") }
+            joined.push(source)
+            sources.push(move source)
+        }
+        if sources.is_empty() { continue }
+        let key = "${candidate.feature}:$family:$joined:$adapter:${candidate.priority}"
+        if seen.contains(key) { continue }
+        seen.insert(move key)
+        // Every valid name is applied in order. Later aliases overwrite
+        // earlier values without changing the key's insertion order.
+        let names: Vec<PcName> = []
+        for j in 0..candidate.names.len() {
+            let source = pc_source(candidate.names[j])
+            if !source.is_empty() { names.push(PcName { source: move source, index: j }) }
+        }
+        result.pipelines.push(PcEntry {
+            index: i, sources: move sources, instruction: adapter == "native_edit" && candidate.instruction,
+            adapter: move adapter, defaults: candidate.defaults || !names.is_empty(), names: move names
+        })
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct PcCompile {
+    media: str
+    owner: str
+    requested: str
+    selected: str = ""
+    origin: str = ""
+    subfolder: bool = false
+    seedMode: str = ""
+    restricted: bool = false
+    clipSkip: str = ""
+    stagedImage: bool = false
+    stagedVideo: bool = false
+    present: bool = false
+    family: str = ""
+    mode: str = ""
+    imageInpaint: bool = false
+    format: str = ""
+    codec: str = ""
+    omni: bool = false
+    retake: bool = false
+    mainTrack: bool = false
+    segment: bool = false
+}
+
+@derive(std.Json)
+priv struct PcRoute {
+    outputMode: str
+    layoutMode: str
+    imageMode: str
+    pinned: bool
+    task: str
+    issue: str
+    clipSkip: bool
+    freeze: bool
+    video: bool
+    h3: bool
+    inpaint: bool
+    ui: bool
+    container: str
+    codec: str
+}
+
+priv fn pc_mode(req: PcCompile) -> str {
+    if req.family == "minimax_h3" && req.imageInpaint { return "inpainting" }
+    for mode in ["txt2img", "img2img", "ref2img", "img2vid", "ref2vid", "txt2vid", "vid2vid", "inpainting", "pose", "extras"] {
+        if req.requested == mode { return mode.clone() }
+    }
+    if req.media != "video" { return "txt2img" }
+    if req.mode == "video_to_video" { return "vid2vid" }
+    if req.mode == "reference_to_video" { return "ref2vid" }
+    if req.mode == "image_to_video" { return "img2vid" }
+    "txt2vid"
+}
+
+priv fn pc_route(req: PcCompile, omni: bool) -> PcRoute {
+    let mode = pc_mode(req)
+    let layout = if req.selected.is_empty() { mode.clone() } else { req.selected.clone() }
+    let ui = req.owner == "umbra_ui"
+    let video = req.media == "video" && req.present
+    let h3 = video && req.family == "minimax_h3"
+    let issue = ""
+    if omni {
+        if !req.present || req.family != "ltx23" || !req.omni {
+            issue = "Enable DaSiWa OmniForge in the LTX-2.3 video workspace before using this pipeline."
+        } else if req.mode != "text_to_video" && req.mode != "image_to_video" {
+            issue = "Use the LTX OmniForge timeline for image/text guidance. This pipeline does not accept legacy VID2VID or reference modes."
+        } else if req.mode == "image_to_video" && !req.retake && (!req.mainTrack || !req.segment) {
+            issue = "Add an image to the LTX OmniForge main timeline before using Image to Video, or select Text to Video."
+        }
+    } else if ui {
+        if mode == "img2img" && !req.stagedImage {
+            issue = "IMG2IMG source image was not staged in ComfyUI. Choose the image again."
+        } else if mode == "ref2img" && !req.stagedImage {
+            issue = "Reference2IMG reference image was not staged in ComfyUI. Choose the image again."
+        } else if mode == "vid2vid" && !req.stagedVideo {
+            issue = "VID2VID source video was not staged in ComfyUI. Choose the source video again."
+        }
+    }
+    PcRoute {
+        outputMode: mode.clone(), imageMode: if ui { mode.clone() } else { "" },
+        task: if mode == "ref2img" || mode == "img2img" { mode.clone() } else { "txt2img" },
+        pinned: (req.origin == "power_prompter" && layout == "txt2img")
+            || (ui && (mode == "txt2img" || mode == "img2img" || mode == "ref2img")),
+        layoutMode: move layout, issue: move issue, clipSkip: !req.restricted || req.clipSkip == "adjustable",
+        freeze: req.seedMode != "different" && req.subfolder, video: video, h3: h3, ui: ui,
+        inpaint: h3 && req.imageInpaint,
+        container: if req.format == "mp4" { "MP4" } else { "Auto" },
+        codec: if req.codec == "h264" { "H.264" } else { "Auto" }
+    }
+}
+
+@derive(std.Json)
+priv struct PcControl {
+    uploaded: bool
+    supported: bool
+    controlType: str
+    processorResolution: f64 = 512.0
+    lowThreshold: f64 = 100.0
+    highThreshold: f64 = 200.0
+    detectBody: str = "true"
+    detectFace: str = "true"
+    detectHands: str = "true"
+    maxFaces: f64 = 10.0
+    minimumConfidence: f64 = 0.5
+    scoreThreshold: f64 = 0.1
+    distanceThreshold: f64 = 0.1
+    normalStrength: f64 = 6.283185307179586
+    backgroundThreshold: f64 = 0.1
+    safeMode: str = "true"
+    processorSeed: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct PcControlSettings {
+    controlType: str
+    processorResolution: u64
+    lowThreshold: u64
+    highThreshold: u64
+    detectBody: bool
+    detectFace: bool
+    detectHands: bool
+    maxFaces: u64
+    minimumConfidence: f64
+    scoreThreshold: f64
+    distanceThreshold: f64
+    normalStrength: f64
+    backgroundThreshold: f64
+    safeMode: bool
+    processorSeed: u64
+}
+
+@derive(std.Json)
+priv struct PcIssue { issue: str }
+
+priv fn pc_round(value: f64, low: f64, high: f64) -> u64 {
+    let bounded = std.num.clamp(value, low, high)
+    // Adding 0.5 to a large odd integral seed can round up to an even
+    // integer. Compare only the fractional remainder.
+    let floor = std.f64.floor(bounded)
+    if bounded - floor >= 0.5 { floor.to_u64() + 1 } else { floor.to_u64() }
+}
+
+priv fn pc_control(req: PcControl) -> str {
+    if !req.uploaded { return std.json.encode(PcIssue { issue: "Choose a control image to preprocess." }) }
+    if !req.supported { return std.json.encode(PcIssue { issue: "The control source is not a supported image." }) }
+    let valid = for name in ["raw", "canny", "depth", "pose", "lineart", "lineart_anime", "softedge", "scribble",
+        "face_mesh", "mlsd", "normal_map", "pidi", "content_shuffle"] {
+        if name == req.controlType { break true }
+    } else { false }
+    if !valid {
+        let label = if req.controlType.is_empty() { "(empty)" } else { req.controlType.clone() }
+        return std.json.encode(PcIssue { issue: "Unknown control preprocessor: $label." })
+    }
+    std.json.encode(PcControlSettings {
+        controlType: req.controlType.clone(), processorResolution: pc_round(req.processorResolution, 64.0, 4096.0),
+        lowThreshold: pc_round(req.lowThreshold, 0.0, 255.0), highThreshold: pc_round(req.highThreshold, 0.0, 255.0),
+        detectBody: req.detectBody != "false", detectFace: req.detectFace != "false", detectHands: req.detectHands != "false",
+        maxFaces: pc_round(req.maxFaces, 1.0, 50.0), minimumConfidence: std.num.clamp(req.minimumConfidence, 0.1, 1.0),
+        scoreThreshold: std.num.clamp(req.scoreThreshold, 0.01, 2.0), distanceThreshold: std.num.clamp(req.distanceThreshold, 0.01, 20.0),
+        normalStrength: std.num.clamp(req.normalStrength, 0.0, 15.707963267948966),
+        backgroundThreshold: std.num.clamp(req.backgroundThreshold, 0.0, 1.0),
+        safeMode: req.safeMode != "false", processorSeed: pc_round(req.processorSeed, 0.0, 9007199254740991.0)
+    })
+}
+
+@derive(std.Json)
+priv struct PcAction { action: str }
+
+priv fn pipeline_compile_command(input: str) -> str {
+    let invalid = failure("request", "Invalid pipeline compilation request.")
+    let op = std.json.decode<PcAction>(input) ?? { return invalid }
+    if op.action == "describe" {
+        let graph = std.json.decode<PcGraph>(input) ?? { return invalid }
+        return std.json.encode(pc_profile(graph))
+    }
+    if op.action == "compile" || op.action == "omni" {
+        let req = std.json.decode<PcCompile>(input) ?? { return invalid }
+        return std.json.encode(pc_route(req, op.action == "omni"))
+    }
+    if op.action == "control" {
+        let req = std.json.decode<PcControl>(input) ?? { return invalid }
+        return pc_control(req)
+    }
+    invalid
+}
+
+test "pipeline selection keeps declared sources distinct and preserves large seeds" {
+    assert pc_source("model_only").is_empty()
+    assert pc_source("diffusion_models") == "diffusion_model"
+    assert pc_round(9007199254740991.0, 0.0, 9007199254740991.0) == 9007199254740991
+    let req = PcCompile { media: "video", owner: "umbra_ui", requested: "ref2img" }
+    let route = pc_route(req, false)
+    assert route.pinned && route.task == "ref2img" && !route.issue.is_empty()
+    assert !pc_route(req, true).issue.is_empty()
+}

@@ -1,0 +1,126 @@
+namespace umbra
+
+// Indices refer to the original, potentially sparse prompt array. Text,
+// generation controls and editor state never need to enter this operation.
+@derive(std.Json)
+priv struct SnapshotRow {
+    keep: bool
+    request: str = ""
+    set: Option<f64> = .None
+    seed: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SnapshotGroup {
+    request: str
+    indices: Vec<u64> = []
+    start: Option<u64> = .None
+    set: Option<f64> = .None
+    mode: str = ""
+}
+
+@derive(std.Json)
+priv struct SnapshotInput {
+    active: f64
+    ceiling: u64
+    mode: str
+    rows: Vec<SnapshotRow>
+    groups: Vec<SnapshotGroup>
+}
+
+@derive(std.Json)
+priv struct SnapshotGroupPlan {
+    source: u64
+    start: u64
+    indices: Vec<u64>
+    bucket: Option<u64>
+    active: Option<u64>
+    mode: str
+}
+
+@derive(std.Json)
+priv struct SnapshotPlan {
+    active: u64
+    mode: str
+    sources: Vec<u64> = []
+    sets: Vec<u64> = []
+    seeds: Vec<str> = []
+    buckets: Vec<Vec<u64>> = []
+    groups: Vec<SnapshotGroupPlan> = []
+}
+
+priv fn snapshot_set(value: f64, ceiling: u64) -> u64 {
+    std.num.clamp(std.f64.floor(value), 1.0, ceiling.to_f64()).to_u64()
+}
+
+priv fn snapshot_mode(mode: str) -> str {
+    let normalized = std.text.ascii_lower_str(mode)
+    if normalized == "selected" || normalized == "variants" { move normalized } else { "prompt" }
+}
+
+priv fn snapshot_plan_command(input: str) -> str {
+    let req = std.json.decode<SnapshotInput>(input) ?? { return failure("request", "Invalid saved prompt group.") }
+    if req.ceiling == 0 { return failure("request", "Invalid queue set count.") }
+    let plan = SnapshotPlan { active: snapshot_set(req.active, req.ceiling), mode: snapshot_mode(req.mode) }
+    let compact: Vec<u64> = []
+    let buckets: Map<str, u64> = Map.new()
+    let missing = req.rows.len()
+    for i in 0..req.rows.len() {
+        let row = req.rows[i]
+        if !row.keep { compact.push(missing); continue }
+        let target = plan.sources.len()
+        let set = if row.set is .Some(n) { snapshot_set(n, req.ceiling) } else { plan.active }
+        compact.push(target)
+        plan.sources.push(i)
+        plan.sets.push(set)
+        plan.seeds.push(row.seed.clone() ?? "$set:$target")
+        if !req.groups.is_empty() && !row.request.is_empty() {
+            let bucket = buckets.get(row.request) ?? plan.buckets.len()
+            if bucket == plan.buckets.len() {
+                buckets.insert(row.request.clone(), bucket)
+                plan.buckets.push([])
+            }
+            plan.buckets[bucket].push(target)
+        }
+    }
+    // Each explicit list keeps its own insertion order. Repeated legacy
+    // groups with no usable indices share a single fallback index.
+    for i in 0..req.groups.len() {
+        let group = req.groups[i]
+        if group.request.is_empty() { continue }
+        let indices: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+        for source in group.indices {
+            if source >= missing { continue }
+            let target = compact[source]
+            if target == missing || seen.contains(target) { continue }
+            seen.insert(target)
+            indices.push(target)
+        }
+        let bucket: Option<u64> = .None
+        let start: u64 = 0
+        if indices.is_empty() {
+            let found = buckets.get(group.request) ?? { continue }
+            bucket = .Some(found)
+            start = plan.buckets[found][0]
+        } else { start = indices[0] }
+        if group.start is .Some(source) {
+            if source < missing && compact[source] != missing { start = compact[source] }
+        }
+        let active: Option<u64> = .None
+        if group.set is .Some(n) { active = .Some(snapshot_set(n, req.ceiling)) }
+        plan.groups.push(SnapshotGroupPlan {
+            source: i, start: start, indices: move indices, bucket: bucket, active: active,
+            mode: if group.mode.is_empty() { "" } else { snapshot_mode(group.mode) }
+        })
+    }
+    std.json.encode(plan)
+}
+
+test "sparse queue rows keep explicit order and share fallback groups" {
+    let input = r#"{"active":1,"ceiling":10,"mode":"variants","rows":[{"keep":false},{"keep":true,"request":"x"},{"keep":true,"request":"x","set":40}],"groups":[{"request":"x","indices":[2,0,2,1]},{"request":"x"},{"request":"x","indices":[0]},{"request":"empty"}]}"#
+    let plan = std.json.decode<SnapshotPlan>(snapshot_plan_command(input))?
+    assert plan.groups.len() == 3 && plan.buckets.len() == 1
+    assert plan.groups[0].start == 1 && plan.groups[0].indices.len() == 2
+    assert plan.groups[1].bucket == plan.groups[2].bucket && plan.seeds[1] == "10:1"
+}

@@ -1,0 +1,439 @@
+namespace umbra
+
+// The host supplies platform path resolution and JS lexical conversions so
+// legacy numeric prefixes and Unicode case conversion stay byte-compatible.
+// Flag syntax, precedence, bounds, defaults and the output target live here.
+@derive(std.Json)
+priv struct CliLexeme {
+    text: str
+    lower: str
+    absolute: str
+    integer: Option<f64> = .None
+    decimal: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct CliToken { whole: CliLexeme, assigned: Option<CliLexeme> = .None }
+
+@derive(std.Json)
+priv struct CliSettings {
+    characterTagsCsv: str
+    characterSource: str = "danbooru"
+    controlFile: str = ""
+    appendCopyright: bool = true
+    concurrency: f64 = 4.0
+    delayMs: f64 = 0.0
+    limit: f64 = 100.0
+    maxAttributes: f64 = 24.0
+    minCharacterPosts: f64 = 51.0
+    minFrequency: f64 = 0.12
+    minTagPosts: f64 = 201.0
+    outFile: str
+    outputLanguage: str = "canonical"
+    pageConcurrency: f64 = 2.0
+    postFilter: str = "solo"
+    postSample: f64 = 100.0
+    removeUnderscores: bool = false
+    seriesPostSample: f64 = 200.0
+    seriesTag: str = ""
+    tag: str = ""
+    tagCategory: str = "0"
+    mode: str = "character-attributes"
+    corpusPath: str = ""
+    ratePercent: f64 = 100.0
+    resumeExisting: bool = false
+    help: bool = false
+    interactive: bool = false
+}
+
+@derive(std.Json)
+priv struct CliArgs { argv: Vec<CliToken>, paths: Vec<str>, prompt: bool = false }
+
+priv fn cli_category(value: str) -> str {
+    if value == "all" { return "all" }
+    if value == "general" { return "0" }
+    if value == "artist" { return "1" }
+    if value == "copyright" { return "3" }
+    if value == "character" { return "4" }
+    if value == "meta" { return "5" }
+    if value.is_empty() { return "" }
+    for i in 0..value.len() {
+        if value.byte(i) < 48 || value.byte(i) > 57 { return "" }
+    }
+    let id = std.num.parse_u64(value) ?? { return "" }
+    if id > 5 { return "" }
+    std.json.encode(id)
+}
+
+priv fn cli_assign(mut settings: CliSettings, flag: str, value: CliLexeme, prompt: bool) -> str {
+    let name = value.lower
+    if flag == "--mode" {
+        if !cp_one(name, "character-attributes tags combined") { return "--mode must be \"character-attributes\", \"tags\" or \"combined\"." }
+        settings.mode = name.clone()
+    } else if flag == "--corpus-path" { settings.corpusPath = value.absolute.clone() }
+    else if flag == "--character-tags-csv" {
+        settings.characterTagsCsv = value.absolute.clone()
+        settings.characterSource = "csv"
+    } else if flag == "--out-file" { settings.outFile = value.absolute.clone() }
+    else if flag == "--control-file" { settings.controlFile = value.absolute.clone() }
+    else if flag == "--post-filter" { settings.postFilter = value.text.clone() }
+    else if flag == "--output-language" {
+        if value.text.is_empty() || name == "canonical" { settings.outputLanguage = "canonical" }
+        else if cp_one(name,"ja japanese") { settings.outputLanguage = "ja" }
+        else if cp_one(name,"zh-cn zh chinese") { settings.outputLanguage = "zh-CN" }
+        else { return "--output-language must be canonical, ja, or zh-CN." }
+    } else if flag == "--tag-category" {
+        let category = if prompt && value.text == "a" { "all" } else { cli_category(name) }
+        if category.is_empty() { return "--tag-category must be a Danbooru category number from 0-5." }
+        if category == "2" { return "--tag-category must be all, 0 general, 1 artist, 3 copyright, 4 character, or 5 meta." }
+        settings.tagCategory = move category
+    } else if flag == "--character-source" {
+        if !cp_one(name,"danbooru csv series") { return "--character-source must be \"danbooru\", \"csv\", or \"series\"." }
+        settings.characterSource = name.clone()
+    } else if flag == "--tag" {
+        if prompt && name.is_empty() { return "Character tag is required." }
+        settings.tag = std.text.replace(name," ","_")
+        settings.characterSource = "single"
+        settings.limit = 1.0
+    } else if flag == "--series" || flag == "--copyright" {
+        if prompt && name.is_empty() { return "Series/copyright tag is required." }
+        settings.seriesTag = std.text.replace(name," ","_")
+        settings.characterSource = "series"
+    } else if flag == "--min-frequency" {
+        let parsed = value.decimal ?? -1.0
+        if parsed < 0.0 || parsed > 1.0 { return "--min-frequency must be between 0 and 1." }
+        settings.minFrequency = if parsed == 0.0 && name.starts_with("-") { -0.0 } else { parsed }
+    } else {
+        let allow_all = flag == "--limit" || flag == "--series-post-sample"
+        let zero = cp_one(flag,"--min-character-posts --min-tag-posts --delay-ms")
+        let parsed = value.integer ?? -1.0
+        // Zero is the wire sentinel for 'all' only on the two limit fields.
+        if allow_all && name == "all" { parsed = 0.0 }
+        else if zero && parsed < 0.0 { return "$flag must be 0 or a positive integer." }
+        else if !zero && parsed < 1.0 {
+            if allow_all { return "--limit must be a positive integer." }
+            return "$flag must be a positive integer."
+        }
+        if zero && parsed == 0.0 && name.starts_with("-") { parsed = -0.0 }
+        if flag == "--limit" { settings.limit = parsed }
+        else if flag == "--series-post-sample" { settings.seriesPostSample = parsed }
+        else if flag == "--post-sample" { settings.postSample = std.num.min(200.0,parsed) }
+        else if flag == "--rate-percent" { settings.ratePercent = std.num.clamp(parsed,10.0,100.0) }
+        else if flag == "--max-attributes" { settings.maxAttributes = parsed }
+        else if flag == "--min-character-posts" { settings.minCharacterPosts = parsed }
+        else if flag == "--min-tag-posts" { settings.minTagPosts = parsed }
+        else if flag == "--delay-ms" { settings.delayMs = parsed }
+        else if flag == "--concurrency" { settings.concurrency = parsed }
+        else if flag == "--page-concurrency" { settings.pageConcurrency = parsed }
+    }
+    ""
+}
+
+priv fn cli_parse(input: str) -> str {
+    let req = std.json.decode<CliArgs>(input) ?? { return failure("request", "Invalid character CLI arguments.") }
+    if req.paths.len() != 4 { return failure("request", "Missing CLI output defaults.") }
+    let settings = CliSettings { characterTagsCsv: req.paths[0].clone(), outFile: req.paths[1].clone() }
+    let i: u64 = 0
+    while i < req.argv.len() {
+        let token = req.argv[i]
+        let arg = token.whole.text
+        i += 1
+        if arg == "--resume-existing" { settings.resumeExisting = true }
+        else if arg == "--help" || arg == "-h" { settings.help = true }
+        else if arg == "--interactive" || arg == "-i" { settings.interactive = true }
+        else if arg == "--remove-underscores" { settings.removeUnderscores = true }
+        else if arg == "--no-append-copyright" { settings.appendCopyright = false }
+        else if arg == "--all" { settings.limit = 0.0 }
+        else if arg == "--tags" {
+            settings.mode = "tags"
+            if settings.outFile == req.paths[1] { settings.outFile = req.paths[2].clone() }
+        } else {
+            let end = std.text.find(arg,"=") ?? arg.len()
+            let flag = arg[0..end].clone()
+            let inline = end != arg.len()
+            let supported = cp_one(flag,"--mode --output-language --tag-category --character-source --character-tags-csv --out-file --control-file --limit --post-sample --max-attributes --min-character-posts --min-tag-posts --min-frequency --delay-ms --concurrency --page-concurrency --post-filter --series --copyright --series-post-sample --tag")
+                || (!inline && (flag == "--rate-percent" || flag == "--corpus-path"))
+            if !supported || (!inline && (i >= req.argv.len() || req.argv[i].whole.text.is_empty())) {
+                return failure("request", "Unknown option: $arg")
+            }
+            let problem = if inline {
+                let assigned = token.assigned ?? { return failure("request","Missing CLI argument.") }
+                cli_assign(mut settings, flag, assigned, req.prompt)
+            } else {
+                i += 1
+                cli_assign(mut settings, flag, req.argv[i - 1].whole, req.prompt)
+            }
+            if !problem.is_empty() { return failure("request",problem) }
+            if flag == "--mode" && settings.mode == "tags" && settings.outFile == req.paths[1] {
+                settings.outFile = req.paths[2].clone()
+            }
+        }
+    }
+    if settings.mode == "combined" && settings.outFile == req.paths[1] { settings.outFile = req.paths[3].clone() }
+    std.json.encode(settings)
+}
+
+@derive(std.Json)
+priv struct CliAction { action: str }
+
+priv fn character_cli_command(input: str) -> str {
+    let req = std.json.decode<CliAction>(input) ?? { return failure("request","Invalid CLI input.") }
+    if req.action == "parse" { return cli_parse(input) }
+    if req.action == "answer" { return cli_answer(input) }
+    if req.action == "plan" { return cli_plan(input) }
+    if req.action == "references" { return cli_references(input) }
+    if req.action == "jobs" { return cli_jobs(input) }
+    if req.action == "series" { return cli_series(input) }
+    if req.action == "retry" { return cli_retry(input) }
+    failure("request","Unknown character CLI operation.")
+}
+
+@derive(std.Json,Copy)
+priv struct CliPreset { postSample: u64, maxAttributes: u64, minFrequency: f64 }
+
+@derive(std.Json)
+priv struct CliAnswer {
+    value: str
+    confirmed: bool
+    enabled: bool
+    language: str
+    mode: str
+    source: str
+    preset: CliPreset
+}
+
+@derive(std.Json)
+priv struct CliQuestion { value: str }
+
+priv fn cli_answer(input: str) -> str {
+    let req = std.json.decode<CliQuestion>(input) ?? { return failure("request", "Missing CLI choice.") }
+    let value = csv_trim(req.value.clone())
+    let lower = std.text.ascii_lower_str(value)
+    let choice = CliAnswer {
+        confirmed: lower == "yes" || lower == "y" || lower.is_empty()
+        enabled: cp_one(lower,"yes y true 1")
+        language: if value == "2" { "ja" } else if value == "3" { "zh-CN" } else { "canonical" }
+        mode: if value == "2" { "tags" } else { "character-attributes" }
+        source: if value == "2" { "single" } else if value == "3" { "csv" } else if value == "4" { "series" } else { "danbooru" }
+        preset: if value == "2" { CliPreset { postSample:160, maxAttributes:10, minFrequency:0.18 } }
+            else if value == "3" { CliPreset { postSample:80, maxAttributes:32, minFrequency:0.08 } }
+            else { CliPreset { postSample:100, maxAttributes:24, minFrequency:0.12 } }
+        value: move value
+    }
+    std.json.encode(choice)
+}
+
+@derive(std.Json)
+priv struct CliCategory { id: u64, name: str, minimum: f64 }
+
+@derive(std.Json)
+priv struct CliPlan {
+    categories: Vec<CliCategory> = []
+    colors: Vec<str> = []
+    filter: str = ""
+    fallback: str = ""
+    source: str
+}
+
+@derive(std.Json)
+priv struct CliSelection {
+    mode: str
+    source: str
+    category: str
+    minTagPosts: Option<f64> = .None
+    minCharacterPosts: f64
+    postFilter: str
+}
+
+priv fn cli_plan(input: str) -> str {
+    let req = std.json.decode<CliSelection>(input) ?? { return failure("request","Missing CLI selection.") }
+    let combined = req.mode == "combined"
+    let plan = CliPlan {
+        source: if combined || req.mode == "tags" { req.mode.clone() } else { req.source.clone() }
+        colors: ["#2f80ed","#eb5757","#828282","#9b51e0","#27ae60","#f2c94c"]
+    }
+    let names = ["general","artist","unknown","copyright","character","meta"]
+    for id in 0..names.len() {
+        if combined {
+            if id != 1 && id != 3 && id != 4 { continue }
+        } else if id == 2 || (req.category != "all" && req.category != std.json.encode(id)) { continue }
+        let normal = if id == 0 { 150.0 } else if id == 1 { 100.0 } else { 10.0 }
+        let minimum = if combined && id == 4 { req.minCharacterPosts } else { req.minTagPosts ?? normal }
+        plan.categories.push(CliCategory { id: id, name: names[id].clone(), minimum: minimum })
+    }
+    let raw = csv_trim(req.postFilter.clone())
+    if std.text.ascii_lower_str(raw) != "none" {
+        for part in raw.split(",") {
+            let item = csv_trim(part.clone())
+            if item.is_empty() { continue }
+            if !plan.filter.is_empty() { plan.filter.push(" ") }
+            plan.filter.push(item)
+        }
+    }
+    // For solo/general requests a second query without solo is permitted
+    // only when the normal query returned no samples at all.
+    let solo = false
+    let general = false
+    let i: u64 = 0
+    while i < plan.filter.len() {
+        let start = i
+        while i < plan.filter.len() {
+            let ch = std.text.decode_char(plan.filter,i)
+            if csv_space(ch.c) { break }
+            i += ch.len
+        }
+        let word = plan.filter[start..i].clone()
+        if i < plan.filter.len() { i += std.text.decode_char(plan.filter,i).len }
+        if word.is_empty() { continue }
+        if word == "solo" { solo = true; continue }
+        if cp_one(std.text.ascii_lower_str(word),"rating:g rating:general") { general = true }
+        if !plan.fallback.is_empty() { plan.fallback.push(" ") }
+        plan.fallback.push(word)
+    }
+    if !solo || !general { plan.fallback = "" }
+    std.json.encode(plan)
+}
+
+@derive(std.Json)
+priv struct CliReference { name: str, posts: Option<f64> = .None, seen: bool = false }
+
+@derive(std.Json)
+priv struct CliReferences {
+    csv: bool
+    initial: bool = false
+    count: u64
+    limit: f64
+    minimum: f64 = 0.0
+    rows: Vec<CliReference>
+}
+
+priv fn cli_references(input: str) -> str {
+    let req = std.json.decode<CliReferences>(input) ?? { return failure("request","Invalid CLI references.") }
+    let indices = Vec.new<u64>()
+    let seen = Set.new<str>()
+    for i in 0..req.rows.len() {
+        if req.limit > 0.0 && (req.count + indices.len()).to_f64() >= req.limit { break }
+        let row = req.rows[i]
+        if row.name.is_empty() { continue }
+        if req.csv {
+            if (req.initial && i == 0 && row.name == "tag") || row.seen || seen.contains(row.name) { continue }
+            seen.insert(row.name.clone())
+        } else if (row.posts ?? req.minimum) < req.minimum { continue }
+        indices.push(i)
+    }
+    std.json.encode(indices)
+}
+
+@derive(std.Json,Copy)
+priv struct CliPages {
+    series: bool
+    page: u64
+    count: u64
+    limit: f64
+    concurrency: f64 = 1.0
+}
+
+@derive(std.Json,Copy)
+priv struct CliJob { page: u64, limit: u64 }
+
+priv fn cli_jobs(input: str) -> str {
+    let req = std.json.decode<CliPages>(input) ?? { return failure("request","Invalid CLI page request.") }
+    let jobs = Vec.new<CliJob>()
+    let cap: u64 = if req.series { 200 } else { 1000 }
+    let seen = req.count
+    // Bound a single plan even for an accidentally enormous CLI value.
+    while jobs.len().to_f64() < req.concurrency && jobs.len() < 4096 {
+        if req.limit > 0.0 && seen.to_f64() >= req.limit { break }
+        let size = if req.limit == 0.0 { cap } else { std.num.min(cap.to_f64(),req.limit - seen.to_f64()).to_u64() }
+        if size == 0 { break }
+        let page = req.page + jobs.len()
+        jobs.push(CliJob { page: page, limit: size })
+        seen += size
+        if !req.series { break }
+    }
+    std.json.encode(jobs)
+}
+
+@derive(std.Json)
+priv struct CliSeriesPage { page: u64, limit: u64, posts: Vec<Vec<str>> }
+
+@derive(std.Json)
+priv struct CliSeriesRow { tag: str, postCount: u64, firstSeen: u64 }
+
+@derive(std.Json)
+priv struct CliSeriesGroup {
+    count: u64
+    limit: f64
+    size: u64
+    prior: Vec<CliSeriesRow>
+    pages: Vec<CliSeriesPage>
+}
+
+@derive(std.Json,Copy)
+priv struct CliTrace { page: u64, seen: u64, size: u64 }
+
+@derive(std.Json)
+priv struct CliSeriesResult {
+    count: u64
+    stop: bool = false
+    traces: Vec<CliTrace> = []
+    rows: Vec<CliSeriesRow> = []
+}
+
+// Import only prior counters for characters mentioned on this page window.
+// Repeated appearances in one post count once. Equal first-seen positions
+// are subsequently resolved by the shared catalog ranking operation.
+priv fn cli_series(input: str) -> str {
+    let req = std.json.decode<CliSeriesGroup>(input) ?? { return failure("request","Invalid CLI series pages.") }
+    let result = CliSeriesResult { count: req.count }
+    let indices = Map.new<str,u64>()
+    let size = req.size
+    for row in req.prior {
+        indices.insert(row.tag.clone(),result.rows.len())
+        result.rows.push(row.clone())
+    }
+    let order = Vec.new<u64>()
+    for i in 0..req.pages.len() { order.push(i) }
+    order.sort_by { a,b => req.pages[a].page.cmp(req.pages[b].page) }
+    for index in order {
+        let page = req.pages[index]
+        if page.posts.is_empty() { result.stop = true; break }
+        for post in page.posts {
+            if req.limit > 0.0 && result.count.to_f64() >= req.limit { break }
+            result.count += 1
+            let seen = Set.new<str>()
+            for tag in post {
+                if tag.is_empty() || seen.contains(tag) { continue }
+                seen.insert(tag.clone())
+                let i = indices.get(tag) ?? result.rows.len()
+                if i < result.rows.len() { result.rows[i].postCount += 1 }
+                else {
+                    indices.insert(tag.clone(),result.rows.len())
+                    result.rows.push(CliSeriesRow { tag:tag.clone(), postCount:1, firstSeen:result.count })
+                    size += 1
+                }
+            }
+        }
+        result.traces.push(CliTrace { page:page.page, seen:result.count, size:size })
+        if page.posts.len() < page.limit || (req.limit > 0.0 && result.count.to_f64() >= req.limit) { result.stop = true; break }
+    }
+    std.json.encode(result)
+}
+
+@derive(std.Json,Copy)
+priv struct CliErrorResponse { status: u64, attempt: u64, after: Option<f64> = .None }
+
+@derive(std.Json,Copy)
+priv struct CliRetry { waitMs: f64 = 0.0, maxAttempts: u64 = 10 }
+
+priv fn cli_retry(input: str) -> str {
+    let req = std.json.decode<CliErrorResponse>(input) ?? { return failure("request","Invalid CLI retry response.") }
+    let result = CliRetry {}
+    if (req.status == 429 || req.status >= 500) && req.attempt < result.maxAttempts {
+        let after = req.after ?? 0.0
+        result.waitMs = if after > 0.0 { after * 1000.0 }
+            else if req.status == 429 { std.num.min(60000.0,5000.0*req.attempt.to_f64()) }
+            else { std.num.min(20000.0,1000.0*req.attempt.to_f64()) }
+    }
+    std.json.encode(result)
+}

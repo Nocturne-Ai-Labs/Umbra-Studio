@@ -1,0 +1,161 @@
+namespace umbra
+
+// The host resolves Studio aliases and checks configured roots. Derive each
+// directory from the authorized source, never from a separate path hint.
+@derive(std.Json)
+priv struct RenameInput { key: str, name: str, source: str, allowed: bool, denied: bool, directory: str = "" }
+
+@derive(std.Json)
+priv struct RenameRequest { items: Vec<RenameInput>, start: u64 = 0, reserved: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct RenameDecision { leaf: str = "", target: str = "", error: str = "" }
+
+priv struct RenameState { occupied: Set<str>, released: Set<str>, next: Map<str, u64> }
+
+priv fn rename_leaf_valid(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\")
+        && !name.contains("\0") && !(std.os.windows() && name.contains(":"))
+}
+
+priv fn rename_directory(source: str) -> str {
+    if source.contains("\\") || !file_task_target(source, std.path.host_flavor()) { return "" }
+    let split = std.text.rfind(source, "/") ?? { return "" }
+    source[0..split + 1].clone()
+}
+
+priv fn rename_suffix(n: u64) -> str {
+    if n < 10 { return "_000$n" }
+    if n < 100 { return "_00$n" }
+    if n < 1000 { return "_0$n" }
+    "_$n"
+}
+
+// Earlier items can advance the cursor past another row's source. Only
+// that row's own canonical numbered target may bypass occupancy.
+priv fn rename_self(source: str, prefix: str, extension: str, next: u64) -> bool {
+    if next <= 1 || source.len() < prefix.len() + 5 + extension.len()
+        || !source.starts_with("${prefix}_") || !source.ends_with(extension) { return false }
+    let digits = source[prefix.len() + 1..source.len() - extension.len()]
+    let n = std.num.parse_u64(digits) ?? { return false }
+    n > 0 && n < next && source == "$prefix${rename_suffix(n)}$extension"
+}
+
+priv fn rename_free(path: str, mut state: RenameState) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state.occupied.contains(path) { return false }
+    if state.released.contains(path) {
+        state.occupied.insert(path.clone())
+        return true
+    }
+    // Broken links also occupy their names. Only ENOENT permits a reservation.
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => false,
+        .Err(error) => {
+            if !(error.kind is .NotFound) { fail error }
+            state.occupied.insert(path.clone())
+            true
+        },
+    }
+}
+
+// Absolute source keys remain reserved for the entire batch. For relative
+// client keys the previous handler discovered a newly free absolute name on
+// its next lstat. Anticipate that release here. The host probes again before
+// publication and replans if a failed or denied operation left it occupied.
+priv fn rename_release(item: RenameInput, leaf: str, mut state: RenameState) {
+    if state.occupied.contains(item.source) || item.source == "${item.directory}$leaf" { return }
+    state.released.insert(item.source.clone())
+    // Reopen a skipped numbered slot without restarting unrelated series.
+    let name = item.source[item.directory.len()..item.source.len()]
+    let split = std.text.rfind(name, ".") ?? name.len()
+    if split == 0 { split = name.len() }
+    let stem = name[0..split]
+    let sep = std.text.rfind(stem, "_") ?? { return }
+    if sep == 0 || sep + 5 > stem.len() { return }
+    let number = std.num.parse_u64(stem[sep + 1..stem.len()]) ?? { return }
+    if number == 0 || stem[sep..stem.len()] != rename_suffix(number) { return }
+    let desired = "${item.directory}${stem[0..sep]}${name[split..name.len()]}"
+    if (state.next.get(desired) ?? 1) > number { state.next.insert(move desired, number) }
+}
+
+priv fn rename_target(item: RenameInput, force: bool, mut state: RenameState) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let desired = "${item.directory}${item.name}"
+    if !force && (item.source == desired || rename_free(desired, mut state)?) { return item.name.clone() }
+    // Match extname for hidden files, multiple dots and trailing periods.
+    let split = std.text.rfind(item.name, ".") ?? item.name.len()
+    if split == 0 { split = item.name.len() }
+    let base = item.name[0..split].clone()
+    let extension = item.name[split..item.name.len()].clone()
+    let prefix = "${item.directory}$base"
+    let n = state.next.get(desired) ?? 1
+    if rename_self(item.source, prefix, extension, n) {
+        return item.source[item.directory.len()..item.source.len()].clone()
+    }
+    loop {
+        let leaf = "$base${rename_suffix(n)}$extension"
+        let candidate = "${item.directory}$leaf"
+        n += 1
+        if candidate != item.source && !rename_free(candidate, mut state)? { continue }
+        state.next.insert(move desired, n)
+        return move leaf
+    }
+}
+
+priv fn rename_plan_command(input: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<RenameRequest>(input) ?? { return failure("request", "Invalid rename plan.") }
+    if req.start > req.items.len() { return failure("request", "Invalid rename cursor.") }
+    let counts = Map.new<str, u64>()
+    let state = RenameState { occupied: Set.new(), released: Set.new(), next: Map.new() }
+    for path in req.reserved { state.occupied.insert(path.clone()) }
+    for i in 0..req.items.len() {
+        let directory = rename_directory(req.items[i].source)
+        req.items[i].directory = move directory
+        let item = req.items[i]
+        if !item.key.is_empty() { state.occupied.insert(item.key.clone()) }
+        // Count before deduplication, including rows denied by physical policy
+        // after lexical validation. Multiple requests force numbering from 1.
+        if !item.allowed || item.directory.is_empty() || !rename_leaf_valid(item.name) { continue }
+        let target = "${item.directory}${item.name}"
+        let count = counts.get(target) ?? 0
+        counts.insert(move target, count + 1)
+    }
+    let seen = Set.new<str>()
+    let rows = Vec.new<RenameDecision>()
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        let missing = item.key.is_empty() || item.name.is_empty()
+        let duplicate = seen.contains(item.key)
+        if !missing { seen.insert(item.key.clone()) }
+        if i < req.start { continue }
+        let row = RenameDecision {}
+        if missing { row.error = "Missing parameters" }
+        else if duplicate { row.error = "Duplicate source path in batch" }
+        else if !rename_leaf_valid(item.name) { row.error = "Invalid folder or file name" }
+        else if item.source.is_empty() { row.error = "Invalid path" }
+        else if item.denied || !item.allowed { row.error = "Access denied" }
+        else if item.directory.is_empty() || !file_task_target("${item.directory}${item.name}", std.path.host_flavor()) {
+            row.error = "Invalid rename target"
+        } else {
+            let force = (counts.get("${item.directory}${item.name}") ?? 0) > 1
+            match try rename_target(item, force, mut state) {
+                .Ok(leaf) => {
+                    rename_release(item, leaf, mut state)
+                    row.target = "${item.directory}$leaf"
+                    row.leaf = move leaf
+                },
+                .Err(error) => { row.error = error.kind.message() },
+            }
+        }
+        rows.push(move row)
+    }
+    std.json.encode(rows)
+}
+
+test "rename suffix width grows and skipped sources retain their own sequence" {
+    assert rename_suffix(1) == "_0001"
+    assert rename_suffix(10000) == "_10000"
+    assert rename_self("/a.b_0001.jpg", "/a.b", ".jpg", 4)
+    assert !rename_self("/a.b_001.jpg", "/a.b", ".jpg", 4)
+    assert !rename_self("/a.b東京.jpg", "/a.b", ".jpg", 4)
+    assert !rename_self("/a.b_0004.jpg", "/a.b", ".jpg", 4)
+}

@@ -1,0 +1,105 @@
+namespace rules
+
+// Only the public Studio aliases are eligible. In particular, mkdir and
+// reorder are local worker operations. Tags stay with the Studio authorizer.
+@export("galleryRelayRoute")
+pub fn gallery_relay_route(name: [u8], method: u32) -> u32 {
+    let route = gallery_route(name, method, 0, 0)
+    if method == 1 {
+        if token(name, "search-suggestions") { return 16 }
+        if token(name, "tags/summary") { return 17 }
+        return route
+    }
+    if method == 2 {
+        if token(name, "tags/remove") { return 18 }
+        if route == 11 || route == 12 || route == 14 || route == 15 { return route }
+    }
+    0
+}
+
+// Reuse the snapshot, watch and failure vocabulary of gallery_proxy_action.
+// Added outcomes: 12 probe listener, 13 unavailable POST, 14 schedule recovery.
+// A stale response cannot reset or penalize a replacement listener.
+// Stages: authorized, probed, started, GET response, GET failure, recovery
+// probe. Result is the probe or startup verdict, HTTP status, or timeout bit.
+@export("galleryRelayStep")
+pub fn gallery_relay_step(stage: u32, plan: u32, post: u32, aborted: u32, stopped: u32,
+    current: u32, alive: u32, suppressed: u32, remaining: f64, result: u32, failures: u32) -> u32 {
+    if aborted != 0 { return 1 }
+    if stage == 0 && post == 0 {
+        let admission = gallery_proxy_action(plan, 0, 0, 0, 0, 0, 0, 0)
+        if admission != 0 { return admission }
+    }
+    if stage == 5 {
+        if current != 0 && stopped == 0 && alive == 0 && result == 0 && failures >= 3 { return 14 }
+        return 0
+    }
+    if stopped != 0 || (stage == 1 && result == 0 && suppressed != 0) {
+        if post != 0 { return 5 }
+        return gallery_proxy_action(plan, 1, 0, 1, 0, 0, 0, 0)
+    }
+    if current == 0 {
+        if post != 0 { return 13 }
+        return gallery_proxy_action(plan, 4, 0, 0, 0, 0, 0, 0) % 16
+    }
+    if stage == 3 { return gallery_proxy_action(plan, 3, 0, 0, 0, result, 0, 0) }
+    if stage == 4 { return gallery_proxy_action(plan, 4, 0, 0, 0, 0, result, failures) }
+    if stage == 2 && result == 0 {
+        if post != 0 { return 13 }
+        return gallery_proxy_action(plan, 4, 0, 0, 0, 0, 0, failures)
+    }
+    // During backoff don't spend up to 20 seconds trying to start a worker
+    // just to fall back. A stopped listener still has its own error contract.
+    if post == 0 && remaining > 0.0 && remaining <= gallery_bridge_time(2, 0.0) {
+        if stage != 0 || suppressed == 0 || alive != 0 {
+            return gallery_proxy_action(plan, 2, 0, 0, 1, 0, 0, 0)
+        }
+    }
+    if stage == 0 && alive == 0 { return 12 }
+    if stage == 1 && result == 0 { return 3 }
+    0
+}
+
+// Reuse an authorization promise only for the exact non-scoped roots
+// within its TTL. A backwards clock jump also expires the entry. Response
+// cache directives supplied by the media handler always survive forwarding.
+@export("galleryRelayCache")
+pub fn gallery_relay_cache(mode: u32, present: u32, scoped: u32, value: f64) -> u32 {
+    if mode == 0 {
+        if scoped != 0 { return 2 }
+        if present != 0 && value > 0.0 && value <= gallery_bridge_time(3, 0.0) { return 1 }
+        return 0
+    }
+    if mode == 1 {
+        if present != 0 { return 0 }
+        return if scoped != 0 || value >= 400.0 { 1 } else { 0 }
+    }
+    if mode == 2 && (value < 0.0 || value >= gallery_bridge_time(4, 0.0)) { return 1 }
+    0
+}
+
+// A lifecycle update is independent of the tools sampler. Reject an older
+// sampler that was waiting for other backends, even for the same child.
+// A direct readiness poll may re-probe a new listener once, never adopt an
+// old success or schedule self-heal on behalf of a superseded process.
+@export("galleryRelaySample")
+pub fn gallery_relay_sample(mode: u32, current: u32, retry: u32, issued: f64, committed: f64) -> u32 {
+    if mode == 0 {
+        if current != 0 { return 1 }
+        if retry != 0 { return 2 }
+        return 0
+    }
+    if current != 0 && issued > committed { 1 } else { 0 }
+}
+
+test "Gallery relay authority, backoff and status freshness" {
+    assert gallery_relay_step(0, 96008, 0, 0, 0, 1, 0, 0, 2000.0, 0, 0) == 4
+    assert gallery_relay_step(0, 96000, 0, 0, 0, 1, 0, 0, 2001.0, 0, 0) == 12
+    assert gallery_relay_step(2, 0, 1, 0, 0, 1, 0, 0, 0.0, 0, 0) == 13
+    assert gallery_relay_step(3, 96000, 0, 0, 0, 0, 0, 0, 0.0, 200, 0) == 11
+    assert gallery_relay_step(5, 96000, 0, 0, 0, 1, 0, 0, 0.0, 0, 3) == 14
+    assert gallery_relay_cache(0, 1, 0, 5001.0) == 0
+    assert gallery_relay_cache(1, 1, 0, 404.0) == 0
+    assert gallery_relay_sample(1, 1, 0, 3.0, 4.0) == 0
+    assert gallery_relay_sample(0, 0, 1, 0.0, 0.0) == 2
+}

@@ -1,0 +1,200 @@
+namespace umbra
+
+// Plan a thumbnail without opening the source or spawning a codec. The
+// owning surface authorizes it and supplies its exact mediaFileRevision,
+// including the host's inode and timestamp representation.
+@derive(std.Json)
+priv struct PreviewAdjustments {
+    exposure: f64 = 0.0
+    saturation: f64 = 0.0
+    vibrance: f64 = 0.0
+    contrast: f64 = 0.0
+    temperature: f64 = 0.0
+    tint: f64 = 0.0
+    sharpen: f64 = 0.0
+    effectsEnabled: bool = false
+    layers: Vec<bool> = []
+}
+
+@derive(std.Json)
+priv struct PreviewRequest {
+    variant: str
+    path: str
+    revision: str
+    size: str = "medium"
+    format: str = "webp"
+    quality: Option<f64> = .None
+    maxLongSide: f64 = 512.0
+    duration: str = "4"
+    fps: str = "8"
+    sidecarHash: str = "plain"
+    adjustments: PreviewAdjustments = PreviewAdjustments {}
+}
+
+@derive(std.Json)
+priv struct PreviewEdits {
+    effects: bool
+    modulate: bool
+    exponent: f64
+    saturation: f64
+    linear: bool
+    slope: f64
+    intercept: f64
+    recombine: bool
+    red: f64
+    green: f64
+    blue: f64
+    sigma: f64
+}
+
+@derive(std.Json)
+priv struct PreviewClip {
+    args: Vec<str>
+    timeoutMs: u64 = 30000
+    maxBytes: u64 = 16777216
+}
+
+@derive(std.Json)
+priv struct PreviewRecipe {
+    cacheKey: str
+    renderer: str
+    width: u64
+    format: str
+    quality: u64
+    sharpTasks: Vec<str> = []
+    edits: Option<PreviewEdits> = .None
+    webp: Option<PreviewWebp> = .None
+    jpeg: Option<PreviewJpeg> = .None
+    clip: Option<PreviewClip> = .None
+}
+
+priv fn preview_edits(a: PreviewAdjustments) -> Option<PreviewEdits> {
+    let effects = false
+    if a.effectsEnabled {
+        for enabled in a.layers {
+            if enabled {
+                effects = true
+                break
+            }
+        }
+    }
+    let modulate = a.exposure.abs() > 0.001 || a.saturation.abs() > 0.001 || a.vibrance.abs() > 0.001
+    let linear = a.contrast.abs() > 0.001
+    let recombine = a.temperature.abs() > 0.001 || a.tint.abs() > 0.001
+    if !modulate && !linear && !recombine && !effects && a.sharpen.abs() <= 0.001 { return .None }
+    let slope = (1.0 + a.contrast / 100.0).clamp(0.2, 3.0)
+    .Some(PreviewEdits {
+        effects: effects, modulate: modulate, exponent: a.exposure * 0.75,
+        saturation: (1.0 + (a.saturation + a.vibrance * 0.55) / 100.0).clamp(0.0, 3.0),
+        linear: linear, slope: slope, intercept: 128.0 * (1.0 - slope),
+        recombine: recombine,
+        red: (1.0 + a.temperature / 320.0 - a.tint / 620.0).clamp(0.25, 2.0),
+        green: (1.0 + a.tint / 520.0).clamp(0.25, 2.0),
+        blue: (1.0 - a.temperature / 320.0 - a.tint / 620.0).clamp(0.25, 2.0),
+        sigma: if a.sharpen > 0.001 { (1.0 + a.sharpen / 55.0).clamp(1.0, 4.5) } else { 0.0 },
+    })
+}
+
+// These truncated digests are identifiers in the existing v2 cache layout.
+// The cache record itself still verifies the key and the complete payload.
+priv fn preview_hash(text: str) -> str {
+    let hash = std.enc.hex_str(std.crypto.md5(text))
+    hash[0..12].clone()
+}
+
+priv fn preview_fast(ext: str) -> bool {
+    ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "webp" || ext == "bmp"
+        || ext == "avif" || ext == "heic" || ext == "heif" || ext == "tif" || ext == "tiff"
+}
+
+priv fn preview_recipe(req: PreviewRequest) -> Option<PreviewRecipe> {
+    let path = req.path
+    if path.is_empty() || path.contains("\0") || req.revision.is_empty() { return .None }
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? { return .None }
+    let ext = std.text.lower(std.path.extension(name) ?? "")
+    let video = fs_classify("v.$ext") == "video"
+    let grid = req.variant == "grid"
+    let original = req.variant == "viewer"
+    let clip = req.variant == "preview"
+    if (grid || original) && (video || ext == "gif" || ext == "svg") { return .None }
+    let format = if original || clip { "webp" } else { req.format.clone() }
+    if format != "webp" && format != "jpeg" { return .None }
+    let raw = req.quality ?? (if grid { 90.0 } else { 100.0 })
+    let quality = if clip { 100 } else { raw.floor().clamp(1.0, 100.0).to_u64() }
+    let revision = req.revision.clone()
+    let rendered = PreviewRecipe {
+        cacheKey: "", renderer: if preview_fast(ext) { "bun" } else { "sharp" },
+        width: 0, quality: quality, format: format.clone(),
+    }
+    let key = ""
+    let suffix = ""
+    if grid {
+        let width = req.maxLongSide.round().clamp(128.0, 2048.0).to_u64()
+        rendered.width = width
+        key = "v2|grid|$path|$revision|$width|$quality|$format"
+        suffix = "grid-$width.$format"
+    } else if original {
+        rendered.renderer = "sharp"
+        key = "v2|viewer-webp|$path|$revision|$quality"
+        suffix = "viewer-original-q$quality.webp"
+    } else {
+        let size = req.size
+        if size == "small" { rendered.width = 256 }
+        else if size == "medium" { rendered.width = 640 }
+        else if size == "large" { rendered.width = 1024 }
+        else { return .None }
+        if clip {
+            let duration = req.duration
+            let fps = req.fps
+            revision = "preview-$revision-d$duration-f$fps"
+            rendered.renderer = "preview"
+            let width = rendered.width
+            rendered.clip = .Some(PreviewClip {
+                args: [
+                    "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-threads", "1", "-i", path.clone(), "-map", "0:v:0", "-t", duration.clone(),
+                    "-filter_threads", "1", "-vf", "scale=$width:$width:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=$fps",
+                    "-an", "-sn", "-dn", "-threads", "1", "-c:v", "libvpx-vp9",
+                    "-b:v", "200k", "-crf", "40", "-f", "webm", "pipe:1",
+                ],
+            })
+            suffix = "$size.webm"
+        } else {
+            if req.variant == "frame" || (req.variant == "thumbnail" && video) {
+                rendered.renderer = "frame"
+            } else if req.variant == "thumbnail" {
+                let editHash = req.sidecarHash
+                revision = "$revision-$editHash"
+                rendered.edits = preview_edits(req.adjustments)
+                if rendered.edits is .Some(_) { rendered.renderer = "edited" }
+            } else { return .None }
+            suffix = "$size.$format"
+        }
+        key = "v2|$path|$revision|$size|$format|q$quality"
+    }
+    let source = preview_hash("v2|$path")
+    let digest = preview_hash(key)
+    let cacheKey = "${source}_${digest}_$suffix"
+    if !thumbnail_owned("$cacheKey.cache") { return .None }
+    rendered.cacheKey = move cacheKey
+    preview_encoder(req.variant, mut rendered)
+    .Some(move rendered)
+}
+
+priv fn thumbnail_plan_command(input: str) -> str {
+    let batch = std.json.decode<Vec<PreviewRequest>>(input) ?? { return failure("request", "Invalid thumbnail plan.") }
+    if batch.len() > 64 { return failure("request", "Too many thumbnail variants.") }
+    let output: Vec<Option<PreviewRecipe>> = []
+    for req in batch { output.push(preview_recipe(req)) }
+    std.json.encode(output)
+}
+
+test "thumbnail variant keys use the v2 digest layout and bound edits" {
+    assert preview_hash("abc") == "900150983cd2"
+    assert preview_edits(PreviewAdjustments { contrast: -0.001 }) is .None
+    assert preview_edits(PreviewAdjustments { layers: [true] }) is .None
+    assert preview_edits(PreviewAdjustments { effectsEnabled: true, layers: [false] }) is .None
+    assert preview_edits(PreviewAdjustments { effectsEnabled: true, layers: [false, true] }) is .Some(_)
+    assert preview_recipe(PreviewRequest { path: "a.GIF", revision: "test", variant: "grid" }) is .None
+    assert preview_recipe(PreviewRequest { path: "a.png", revision: "test", variant: "thumbnail", size: "../large" }) is .None
+}

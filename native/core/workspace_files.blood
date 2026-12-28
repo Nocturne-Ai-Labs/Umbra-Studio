@@ -1,0 +1,397 @@
+namespace umbra
+
+// Portable Canvas v1–v8. Decode only index and ownership fields. Coordinates,
+// stroke buffers, prompts and pipeline parameters stay in the original JSON.
+priv const WORKSPACE_LIMIT: u64 = 16777216
+priv const WORKSPACE_LAST_REVISION: u64 = 9007199254740991
+
+@derive(std.Json)
+priv struct WorkspaceRequest {
+    directory: str
+    action: str
+    id: str = ""
+    pointId: str = ""
+    key: str = ""
+    expected: u64 = 0
+}
+
+@derive(std.Json)
+priv struct WorkspaceLayer {
+    id: str = ""
+    kind: str
+    visible: bool = true
+    imageUrl: str = ""
+    maskEntityId: str = ""
+}
+
+@derive(std.Json)
+priv struct WorkspaceStage { acceptanceMaskUrl: str = "" }
+
+@derive(std.Json)
+priv struct WorkspaceGeneration { staging: Vec<WorkspaceStage> = [], pending: Vec<WorkspaceStage> = [] }
+
+@derive(std.Json, Copy)
+priv struct WorkspaceBox { width: f64 = 1024.0, height: f64 = 1024.0 }
+
+@derive(std.Json)
+priv struct WorkspaceDocument {
+    version: u64 = 1
+    id: str
+    name: str = ""
+    updatedAt: u64 = 0
+    serverRevision: u64 = 0
+    revision: u64 = 0
+    entities: Vec<WorkspaceLayer>
+    generationAlignment: f64 = 8.0
+    generationBbox: WorkspaceBox = WorkspaceBox {}
+    generation: WorkspaceGeneration = WorkspaceGeneration {}
+}
+
+@derive(std.Json)
+priv struct WorkspacePoint { id: str, name: str, createdAt: u64, project: WorkspaceDocument }
+
+@derive(std.Json)
+priv struct WorkspaceSummary {
+    id: str
+    name: str
+    updatedAt: u64
+    entityCount: u64
+    generationWidth: u64
+    generationHeight: u64
+    thumbnail: bool
+    image: str
+}
+
+@derive(std.Json)
+priv struct WorkspacePointSummary {
+    id: str
+    name: str
+    createdAt: u64
+    revision: u64
+    entityCount: u64
+    stagingCount: u64
+}
+
+priv fn workspace_token(text: str) -> bool {
+    if text.is_empty() || text.len() > 255 { return false }
+    let stem = std.text.ascii_lower_str(text.split(".")[0])
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt"))
+        && stem.byte(3) >= 49 && stem.byte(3) <= 57 { return false }
+    for c in text.chars() {
+        if !(c == 45 || c == 46 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) { return false }
+    }
+    true
+}
+
+priv fn workspace_id(text: str) -> bool {
+    workspace_token(text) && text.len() <= 120 && !text.starts_with("-") && !text.ends_with("-") && !text.ends_with(".")
+}
+
+priv fn workspace_point_key(key: str) -> bool {
+    workspace_token(key) && key.len() <= 120 && key != "." && key != ".."
+}
+
+priv fn workspace_image(name: str) -> bool {
+    if !workspace_token(name) { return false }
+    let dot = std.text.rfind(name, ".") ?? { return false }
+    if dot == 0 { return false }
+    let ext = std.text.ascii_lower_str(name[dot + 1..name.len()].clone())
+    ext == "avif" || ext == "bmp" || ext == "gif" || ext == "jpeg" || ext == "jpg"
+        || ext == "png" || ext == "tif" || ext == "tiff" || ext == "webp"
+}
+
+priv fn workspace_valid(doc: WorkspaceDocument, id: str) -> bool {
+    if doc.id != id || doc.version > 8 || doc.serverRevision > WORKSPACE_LAST_REVISION { return false }
+    for layer in doc.entities {
+        if layer.kind == "regional-guidance" { continue }
+        if layer.id.is_empty() || !(layer.kind == "mask" || layer.kind == "raster" || layer.kind == "text"
+            || layer.kind == "gradient" || layer.kind == "shape" || layer.kind == "path"
+            || layer.kind == "reference" || layer.kind == "control") { return false }
+    }
+    doc.entities.len() <= 4096
+}
+
+priv fn workspace_dimension(value: f64, step: f64) -> u64 {
+    (std.f64.floor(std.num.clamp(value, step, 65536.0) / step + 0.5) * step).to_u64()
+}
+
+priv fn workspace_size(path: str, limit: u64) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? { return false }
+    info.kind == .File && info.len > 0 && info.len <= limit
+}
+
+priv fn workspace_index(directory: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let rows: Vec<WorkspaceSummary> = []
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.kind != .Dir || !workspace_id(entry.name) { continue }
+        let root = std.path.join(directory, entry.name)
+        if !portable_directory_safe(root) { continue }
+        let path = std.path.join(root, "project.json")
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, WORKSPACE_LIMIT) ?? { continue }
+        let doc = std.json.decode_bytes<WorkspaceDocument>(bytes) ?? { continue }
+        if !workspace_valid(doc, entry.name) || doc.name.len() > 4096 { continue }
+        // Legacy regional guidance masks disappear on the editor's v8 import.
+        let skip: Set<str> = Set.new()
+        for layer in doc.entities {
+            if layer.kind == "regional-guidance" { skip.insert(layer.maskEntityId.clone()) }
+        }
+        let count = 0u64
+        let image = ""
+        for layer in doc.entities {
+            if layer.kind == "regional-guidance" || layer.kind == "mask" && skip.contains(layer.id) { continue }
+            count += 1
+            if !layer.visible || !(layer.kind == "mask" || layer.kind == "raster") { continue }
+            let name = std.text.strip_prefix(layer.imageUrl, "umbra-canvas-asset:") ?? { continue }
+            image = if workspace_image(name) { name.clone() } else { "" }
+        }
+        let step = if doc.generationAlignment == 0.0 { 8.0 } else { std.num.clamp(std.f64.floor(doc.generationAlignment + 0.5), 1.0, 256.0) }
+        let stamp = if doc.updatedAt == 0 { std.sys.Clock.wall().ns.to_u64() / 1000000 } else { doc.updatedAt }
+        rows.push(WorkspaceSummary {
+            id: entry.name.clone(), name: doc.name.clone(), updatedAt: stamp, entityCount: count,
+            generationWidth: workspace_dimension(doc.generationBbox.width, step),
+            generationHeight: workspace_dimension(doc.generationBbox.height, step),
+            thumbnail: workspace_size(std.path.join(root, "thumbnail.png"), WORKSPACE_LIMIT), image: move image
+        })
+    }
+    std.json.encode(rows)
+}
+
+// Only matching envelopes belong to this collection. Neither listing nor
+// retention trusts an ID taken from the contents as a path to another file.
+priv fn workspace_point(path: str, id: str, key: str) -> Option<WorkspacePointSummary> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, WORKSPACE_LIMIT) ?? { return .None }
+    let point = std.json.decode_bytes<WorkspacePoint>(bytes) ?? { return .None }
+    if point.id != key || !workspace_valid(point.project, id) || point.name.len() > 4096 { return .None }
+    .Some(WorkspacePointSummary { id: key.clone(), name: point.name.clone(), createdAt: point.createdAt,
+        revision: point.project.revision, entityCount: point.project.entities.len(), stagingCount: point.project.generation.staging.len() })
+}
+
+priv fn workspace_points(dir: str, id: str) -> Vec<WorkspacePointSummary> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<WorkspacePointSummary> = []
+    if !std.sys.Fs.exists(dir)? { return move rows }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .File { continue }
+        let key = std.text.strip_suffix(entry.name, ".json") ?? { continue }
+        if !workspace_point_key(key) { continue }
+        let point = workspace_point(std.path.join(dir, entry.name), id, key) ?? { continue }
+        rows.push(move point)
+    }
+    move rows
+}
+
+priv fn workspace_point_operation(req: WorkspaceRequest, dir: str, input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid Canvas restore point.")
+    if !portable_directory_safe(dir) { return invalid }
+    if req.action == "points" { return std.json.encode(workspace_points(dir, req.id)?) }
+    let key = req.pointId
+    if !workspace_point_key(key) { return invalid }
+    let path = std.path.join(dir, "$key.json")
+    if !portable_leaf(path) { return invalid }
+    if req.action == "add-point" {
+        let bytes = (std.json.Cursor.new(input).field("point") ?? { return invalid }).raw() ?? { return invalid }
+        if bytes.len() > WORKSPACE_LIMIT { return failure("large", "The Canvas restore point exceeds the 16 MB limit.") }
+        let point = std.json.decode_bytes<WorkspacePoint>(bytes) ?? { return invalid }
+        if point.id != key || !workspace_valid(point.project, req.id) || point.project.serverRevision != req.expected { return invalid }
+        if point.name.len() > 4096 || !portable_directory(dir)? || std.sys.Fs.exists(path)? { return invalid }
+        std.sys.Fs.write_durable(path, bytes, .Stable)?
+        let rows = workspace_points(dir, req.id)?
+        if rows.len() > 50 {
+            rows.sort_by { a, b =>
+                if a.createdAt != b.createdAt { b.createdAt.cmp(a.createdAt) } else { a.name.cmp(b.name) }
+            }
+            for i in 50..rows.len() {
+                let old = rows[i].id
+                let source = std.path.join(dir, "$old.json")
+                if workspace_point(source, req.id, old) is .Some(_) { std.sys.Fs.remove(source)? }
+            }
+        }
+        return "true"
+    }
+    if !std.sys.Fs.exists(path)? { return "null" }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, WORKSPACE_LIMIT) ?? { return invalid }
+    let saved = std.json.decode_bytes<WorkspacePoint>(data) ?? { return invalid }
+    if saved.id != key || !workspace_valid(saved.project, req.id) { return invalid }
+    if req.action == "remove-point" {
+        std.sys.Fs.remove(path)?
+        return "true"
+    }
+    let body = data.to_str() ?? { return invalid }
+    "{\"point\":$body}"
+}
+
+// The same check covers immutable layer assets and transient generation masks.
+// Forking uses this set to copy exactly the referenced files, leaving undo
+// history and older snapshots intact in the source project.
+priv fn workspace_assets(doc: WorkspaceDocument, root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let dir = std.path.join(root, "assets")
+    if !portable_directory_safe(dir) { return .None }
+    let urls: Vec<str> = []
+    for layer in doc.entities { urls.push(layer.imageUrl.clone()) }
+    for item in doc.generation.pending { urls.push(item.acceptanceMaskUrl.clone()) }
+    for item in doc.generation.staging { urls.push(item.acceptanceMaskUrl.clone()) }
+    let seen: Set<str> = Set.new()
+    let files: Vec<str> = []
+    for url in urls {
+        let name = std.text.strip_prefix(url, "umbra-canvas-asset:") ?? { continue }
+        if seen.contains(name) { continue }
+        if !workspace_image(name) || !workspace_size(std.path.join(dir, name), 268435456) { return .None }
+        seen.insert(name.clone())
+        files.push(name.clone())
+    }
+    .Some(move files)
+}
+
+// Copy only the current immutable references. A new directory is claimed
+// exclusively and its document is the last durable write. No source data
+// passes through the server during a fork.
+priv fn workspace_copy(from: str, to: str, limit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !migration_stage_safe(from) || !migration_stage_safe(to) { return false }
+    let before = std.sys.Fs.lstat(from)?
+    if before.kind != .File || before.len == 0 || before.len > limit { return false }
+    let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+    let _copied = std.sys.Fs.copy_file_with(from, to, options)?
+    let after = std.sys.Fs.lstat(from)?
+    let target = std.sys.Fs.lstat(to)?
+    before == after && target.kind == .File && target.len == before.len
+}
+
+priv fn workspace_fork(base: str, root: str, doc: WorkspaceDocument, bytes: [u8]) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid Canvas fork destination.")
+    if !workspace_id(doc.id) || !workspace_valid(doc, doc.id) || doc.version != 8
+        || doc.serverRevision != 1 || doc.revision != 0 { return invalid }
+    let files = workspace_assets(doc, root) ?? { return failure("request", "A Canvas image asset is missing or empty.") }
+    let target = std.path.join(base, doc.id)
+    if !portable_directory_safe(target) || std.sys.Fs.exists(target)? { return invalid }
+    let lock = canvas_lock(base, doc.id) ?? { return invalid }
+    defer std.sys.Fs.Lock.release(move lock)
+    std.sys.Fs.create_dir(target)?
+    let assets = std.path.join(target, "assets")
+    std.sys.Fs.create_dir(assets)?
+    for name in files {
+        let source = std.path.join(std.path.join(root, "assets"), name)
+        if !workspace_copy(source, std.path.join(assets, name), 268435456)? { return invalid }
+    }
+    let thumb = std.path.join(root, "thumbnail.png")
+    if workspace_size(thumb, WORKSPACE_LIMIT) && !workspace_copy(thumb, std.path.join(target, "thumbnail.png"), WORKSPACE_LIMIT)? {
+        return invalid
+    }
+    if !portable_directory_safe(target) || workspace_assets(doc, target) is .None { return invalid }
+    std.sys.Fs.write_durable(std.path.join(target, "project.json"), bytes, .Stable)?
+    "true"
+}
+
+priv fn workspace_project(req: WorkspaceRequest, root: str, path: str, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid or unsupported Canvas project. The original file was preserved.")
+    if !portable_directory_safe(root) || !portable_leaf(path) { return invalid }
+    let exists = std.sys.Fs.exists(path)?
+    let revision = 0u64
+    let saved = ""
+    if exists {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, WORKSPACE_LIMIT) ?? { return invalid }
+        let doc = std.json.decode_bytes<WorkspaceDocument>(data) ?? { return invalid }
+        if !workspace_valid(doc, req.id) { return invalid }
+        revision = doc.serverRevision
+        if req.action == "read" || req.action == "check" || req.action == "check-links" { saved = data.to_str() ?? { return invalid } }
+    }
+    if req.action != "read" && !exists && canvas_has_backup(root, true)? {
+        return failure("conflict", "Canvas recovery is incomplete. The project backups were preserved.")
+    }
+    if req.action != "read" && (revision != req.expected || !exists && (req.action == "add-point" || req.action == "fork" || req.action == "delete")) {
+        return failure("conflict", "This Canvas project changed or was deleted elsewhere. Save your draft as a copy or reload the saved project.")
+    }
+    if req.action == "read" || req.action == "check" || req.action == "check-links" {
+        if !exists { return "null" }
+        // Save preflight must still refuse damaged layers. Keep the old
+        // document inside the native process and return only its asset slots.
+        if req.action == "check-links" { return canvas_document_command(saved, true) }
+        return "{\"project\":$saved}"
+    }
+    if req.action == "delete" {
+        std.sys.Fs.remove_tree(root)?
+        return "true"
+    }
+    if req.action == "add-point" { return workspace_point_operation(req, std.path.join(root, "restore-points"), input)? }
+    if req.action != "fork" && revision >= WORKSPACE_LAST_REVISION { return failure("request", "Invalid saved Canvas server revision.") }
+    let bytes = (std.json.Cursor.new(input).field("project") ?? { return invalid }).raw() ?? { return invalid }
+    if bytes.len() > WORKSPACE_LIMIT { return failure("large", "The Canvas project document exceeds the 16 MB limit.") }
+    let project = std.json.decode_bytes<WorkspaceDocument>(bytes) ?? { return invalid }
+    if req.action == "fork" { return workspace_fork(req.directory, root, project, bytes)? }
+    if !workspace_valid(project, req.id) || project.version != 8 || project.serverRevision != revision + 1 { return invalid }
+    if !portable_directory(std.path.join(root, "assets"))? || workspace_assets(project, root) is .None {
+        return failure("request", "A Canvas image asset is missing or empty. Restore its file before saving, copying or restoring this project.")
+    }
+    std.sys.Fs.write_durable(path, bytes, .Stable)?
+    "true"
+}
+
+priv fn workspace_run(req: WorkspaceRequest, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let base = req.directory
+    let invalid = failure("forbidden", "Invalid or redirected Canvas project path.")
+    if !std.path.OsPath.from_str(base).is_absolute() || !base.ends_with("/UmbraUI/CanvasProjects")
+        || base.contains("/../") || base.contains("/./") || base.contains("\0")
+        || !portable_directory_safe(base) { return invalid }
+    if req.action == "recover" { return canvas_recover_projects(base, true)? }
+    if req.action == "list" {
+        if !std.sys.Fs.exists(base)? { return "[]" }
+        return workspace_index(base)?
+    }
+    if !workspace_id(req.id) { return invalid }
+    if req.action == "plan-save" || req.action == "plan-restore" { return canvas_save_plan(input, true) }
+    let root = std.path.join(base, req.id)
+    if req.action == "thumbnail" || req.action == "asset" {
+        let thumbnail = req.action == "thumbnail"
+        let folder = if thumbnail { root.clone() } else { std.path.join(root, "assets") }
+        if !portable_directory_safe(folder) || !thumbnail && !workspace_image(req.key) { return "null" }
+        let file = std.path.join(folder, if thumbnail { "thumbnail.png" } else { req.key.clone() })
+        let info = std.sys.Fs.lstat(file) ?? { return "null" }
+        let limit = if thumbnail { WORKSPACE_LIMIT } else { 268435456u64 }
+        return if info.kind == .File && info.len > 0 && info.len <= limit { std.json.encode(info.len) } else { "null" }
+    }
+    if !portable_directory_safe(root) { return invalid }
+    let path = std.path.join(root, "project.json")
+    let points = std.path.join(root, "restore-points")
+    if req.action == "points" || req.action == "point" { return workspace_point_operation(req, points, input)? }
+    if req.action == "read" { return workspace_project(req, root, path, input)? }
+    if req.action == "check" || req.action == "check-links" {
+        if !portable_directory_safe(std.path.join(root, "assets")) { return invalid }
+        return workspace_project(req, root, path, input)?
+    }
+    if req.action == "assets" {
+        let bytes = (std.json.Cursor.new(input).field("project") ?? { return invalid }).raw() ?? { return invalid }
+        if bytes.len() > WORKSPACE_LIMIT { return invalid }
+        let doc = std.json.decode_bytes<WorkspaceDocument>(bytes) ?? { return invalid }
+        if !workspace_valid(doc, req.id) { return invalid }
+        let files = workspace_assets(doc, root) ?? { return failure("request", "A Canvas image asset is missing or empty.") }
+        return std.json.encode(files)
+    }
+    if req.action != "save" && req.action != "fork" && req.action != "delete" && req.action != "add-point" && req.action != "remove-point" { return invalid }
+    if req.action == "save" && !portable_directory(root)? { return invalid }
+    if !std.sys.Fs.exists(root)? {
+        if req.action == "remove-point" { return "null" }
+        return failure("conflict", "The Canvas project was deleted elsewhere.")
+    }
+    // Serialize commits across Studio processes without holding a database
+    // transaction over filesystem work. Always re-read after acquiring it.
+    let lock = canvas_lock(base, req.id) ?? {
+        return failure("busy", "Canvas project storage is busy. Please retry.")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if req.action == "remove-point" { return workspace_point_operation(req, points, input)? }
+    workspace_project(req, root, path, input)?
+}
+
+priv fn workspace_files_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<WorkspaceRequest>(input) ?? { return failure("request", "Invalid Canvas workspace request.") }
+    if std.os.windows() { req.directory = req.directory.replace("\\", "/") }
+    workspace_run(req, input) ?? failure("io", "Could not access Canvas workspace files.")
+}
+
+test "Canvas storage accepts only portable project names and image leaves" {
+    assert workspace_id("canvas-12_xyz")
+    assert !workspace_id("../x") && !workspace_id("..") && !workspace_id("NUL")
+    assert workspace_image("snapshot-1A.JPEG") && !workspace_image("dir\\file.png") && !workspace_image("payload.exe")
+    assert !workspace_image("aux.png") && !workspace_point_key("com1") && workspace_point_key("100-Save")
+    assert workspace_dimension(36.0, 8.0) == 40
+}

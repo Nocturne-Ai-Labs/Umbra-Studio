@@ -1,0 +1,104 @@
+namespace rules
+
+// The host supplies Unicode case folding and ICU Script properties. Keep
+// the language decision and the exclusion of mixed-script aliases together.
+@export("characterLanguage")
+pub fn character_language(text: [u16]) -> u32 {
+    if migration_literal(text, "canonical") { return 1 }
+    if migration_literal(text, "ja") || migration_literal(text, "japanese") { return 2 }
+    if migration_literal(text, "zh-cn") || migration_literal(text, "zh") || migration_literal(text, "chinese") { return 3 }
+    0
+}
+
+@export("characterAlias")
+pub fn character_alias(language: u32, kana: u32, han: u32, hangul: u32, duplicate: u32) -> u32 {
+    if duplicate != 0 { return 0 }
+    if language == 2 && kana != 0 { return 1 }
+    if language == 3 && han != 0 && kana == 0 && hangul == 0 { return 1 }
+    0
+}
+
+// Profile tokens are case-sensitive even though the common taxonomy folds
+// case. A suffix must start on an underscore boundary or be the entire tag.
+priv fn profile_token(tag: [u16], list: str, suffix: bool) -> bool {
+    let start = 0u64
+    while start < list.len() {
+        let end = start
+        while end < list.len() && list.byte(end) != 32 { end += 1 }
+        let length = end - start
+        if length == tag.len() || (suffix && length < tag.len() && tag[tag.len()-length-1] == 95) {
+            let offset = tag.len()-length
+            let i = 0u64
+            while i < length && tag[offset+i].to_u32() == list.byte(start+i).to_u32() { i += 1 }
+            if i == length { return true }
+        }
+        start = end + 1
+    }
+    false
+}
+
+priv fn profile_garment(tag: [u16]) -> bool {
+    if profile_token(tag, "maid serafuku armor japanese_armor power_armor full_armor breastplate pauldrons gauntlets greaves chainmail leggings thong_straps garters garter_belt garter_straps leg_garter thigh_strap leg_warmers arm_warmers frills ruffles pleats ribbon_trim lace_trim fur_trim", false) { return true }
+    profile_token(tag, "tank_top crop_top tube_top halter_top camisole blouse blazer leotard tunic robe cape overalls overcoat sarong jumpsuit trousers sleeves sleeveless strapless boots footwear loafers sandals shoes sneakers elbow_pads knee_pads shoulder_armor", true)
+}
+
+// The optional prefix of a shaped pupil consists of lowercase ASCII words
+// separated by single hyphens. Carry the final state across long tokens.
+priv fn pupil_prefix(tag: [u16], end: u64, prior: u32) -> u32 {
+    if prior == 3 { return 3 }
+    let state = prior
+    for i in 0..end {
+        let c = tag[i]
+        if c >= 97 && c <= 122 { state = 1 }
+        else if c == 45 && state == 1 { state = 2 }
+        else { return 3 }
+    }
+    state
+}
+
+priv fn profile_pupils(tag: [u16], prior: u32) -> bool {
+    if profile_token(tag, "ringed_eyes slit_pupils horizontal_pupils no_pupils", false) { return true }
+    let suffix = "-shaped_pupils"
+    if tag.len() <= suffix.len() { return false }
+    let end = tag.len()-suffix.len()
+    for i in 0..suffix.len() {
+        if tag[end+i].to_u32() != suffix.byte(i).to_u32() { return false }
+    }
+    pupil_prefix(tag, end, prior) == 1
+}
+
+// Shared classifier flags enter as clothing and accessory. The final mask
+// reports eye pattern (1) and accessory (2). Garments always take precedence.
+// A split token retains at least 4096 units in its last window, so every
+// suffix and exact exception can be matched without copying the full tag.
+@export("characterProfileTag")
+pub fn character_profile_tag(tag: [u16], clothing: u32, accessory: u32, prior: u32, last: u32) -> u32 {
+    if last == 0 { return pupil_prefix(tag, tag.len(), prior) }
+    let flags: u32 = if profile_pupils(tag, prior) { 1 } else { 0 }
+    if clothing == 0 && (accessory != 0 || profile_token(tag, "bow ribbon hair_tubes hairclip hairpin hair_flower hair_ornament headdress", true))
+        && !profile_garment(tag) { flags += 2 }
+    flags
+}
+
+// A trailing nonempty parenthesized qualifier suppresses automatic
+// copyright suffixes. A second opening parenthesis counts as content.
+@export("characterQualified")
+pub fn character_qualified(name: [u16], prior: u32) -> u32 {
+    let state = prior
+    for c in name {
+        if c == 41 { state = if state == 2 { 3 } else { 0 } }
+        else if state == 1 || state == 2 { state = 2 }
+        else if c == 40 { state = 1 }
+        else { state = 0 }
+    }
+    state
+}
+
+test "Character localization and mixed-script exclusions" {
+    assert character_alias(2, 1, 1, 1, 0) == 1
+    assert character_alias(3, 1, 1, 0, 0) == 0
+    assert character_alias(3, 0, 1, 1, 0) == 0
+    assert character_alias(3, 0, 1, 0, 1) == 0
+    assert character_alias(3, 0, 1, 0, 0) == 1
+    assert character_alias(1, 1, 1, 1, 0) == 0
+}

@@ -2,16 +2,12 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:chil
 import { createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { platform } from 'node:os';
-import { buildListenerOrigin } from '../backend/remoteNetworkAddress';
+import { superviseUmbraLaunch } from '../shared/umbraLaunchWatch';
+import { inspectLauncherStatus } from '../shared/umbraRuntimeHealth';
 import {
-  resolveRemoteListenerHost,
-  resolveSavedRemoteEnabled,
-} from '../backend/remoteAccessPolicy';
-import {
-  UMBRA_MIGRATION_EXIT_CODE,
-  type UmbraFirstRunPhase,
-} from '../shared/onboarding/firstRun';
-import { UMBRA_UPDATE_EXIT_CODE } from '../shared/appUpdate';
+  alreadyRunningExitCode, buildListenerOrigin, childExit, clampPort, Exit, findBunBinary, findRuntimeLayout,
+  readListenerSettings, launchMode, Listener, markerAction, migrationResult, Mode, normalizeBindHost, parseArgs, waitForListener,
+} from './WebLaunchPolicy';
 import {
   clearUmbraShutdownMarker,
   isUmbraShutdownMarkerForProcess,
@@ -20,31 +16,8 @@ import {
 } from '../shared/umbraShutdownMarker';
 import { cleanupInactiveUmbraUpdaterWorkspaces } from '../shared/umbraUpdaterWorkspace';
 
-type LauncherOptions = {
-  noOpen: boolean;
-  port: number;
-  portExplicit: boolean;
-  rootOverride: string;
-  sourceRootOverride: string;
-};
-
-type RuntimeLayout = {
-  runtimeRoot: string;
-  sourceRoot: string;
-};
-
-type ServerEntrypoint = {
-  path: string;
-  label: string;
-};
-
-const DEFAULT_PORT = 8212;
-const ALREADY_RUNNING_TIMEOUT_MS = 5_000;
-const READY_TIMEOUT_MS = 120_000;
-const READY_POLL_MS = 350;
-const READY_REQUEST_TIMEOUT_MS = 1_500;
 const SHUTDOWN_MARKER_POLL_MS = 250;
-const SHUTDOWN_GRACE_TIMEOUT_MS = 12_000;
+const SHUTDOWN_GRACE_TIMEOUT_MS = 30_000;
 const SHUTDOWN_FORCE_EXIT_TIMEOUT_MS = 6_000;
 const TERMINAL_MODE_ENV = 'visible';
 const TERMINAL_CHILD_ENV = 'UMBRA_TERMINAL_CHILD';
@@ -52,171 +25,11 @@ const LAUNCHER_IN_TERMINAL_ENV = 'UMBRA_LAUNCHER_IN_TERMINAL';
 const PAUSE_ON_EXIT_ENV = 'UMBRA_PAUSE_ON_EXIT';
 const ALREADY_RUNNING_EXIT_CODE_ENV = 'UMBRA_ALREADY_RUNNING_EXIT_CODE';
 
-type ReadyCheckResult = {
-  ready: boolean;
-  runtimeRoot?: string;
-};
-
-function parseArgs(argv: string[]): LauncherOptions {
-  const options: LauncherOptions = {
-    noOpen: false,
-    port: DEFAULT_PORT,
-    portExplicit: false,
-    rootOverride: '',
-    sourceRootOverride: '',
-  };
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index] || '';
-    if (arg === '--no-open') {
-      options.noOpen = true;
-    } else if (arg === '--port') {
-      const next = Number(argv[index + 1]);
-      if (Number.isFinite(next)) options.port = Math.max(1, Math.min(65535, Math.floor(next)));
-      options.portExplicit = true;
-      index += 1;
-    } else if (arg.startsWith('--port=')) {
-      const next = Number(arg.slice('--port='.length));
-      if (Number.isFinite(next)) options.port = Math.max(1, Math.min(65535, Math.floor(next)));
-      options.portExplicit = true;
-    } else if (arg === '--root') {
-      options.rootOverride = String(argv[index + 1] || '').trim();
-      index += 1;
-    } else if (arg.startsWith('--root=')) {
-      options.rootOverride = arg.slice('--root='.length).trim();
-    } else if (arg === '--source-root') {
-      options.sourceRootOverride = String(argv[index + 1] || '').trim();
-      index += 1;
-    } else if (arg.startsWith('--source-root=')) {
-      options.sourceRootOverride = arg.slice('--source-root='.length).trim();
-    }
-  }
-
-  return options;
-}
-
-function hasServerEntrypoint(root: string): boolean {
-  return existsSync(join(root, 'UmbraServer.js')) || existsSync(join(root, 'UmbraServer.ts'));
-}
-
-function findServerEntrypoint(root: string): ServerEntrypoint | null {
-  const compiledServer = join(root, 'UmbraServer.js');
-  if (existsSync(compiledServer)) {
-    return { path: compiledServer, label: 'UmbraServer.js' };
-  }
-
-  const sourceServer = join(root, 'UmbraServer.ts');
-  if (existsSync(sourceServer)) {
-    return { path: sourceServer, label: 'UmbraServer.ts' };
-  }
-
-  return null;
-}
-
-function isCompiledUmbraExecutable(): boolean {
-  if (platform() !== 'win32') return false;
-  const executableName = process.execPath.replace(/\\/g, '/').split('/').pop()?.toLowerCase() || '';
-  return executableName === 'umbrastudio.exe';
-}
-
-function findRuntimeLayout(options: LauncherOptions): RuntimeLayout {
-  const executableRoot = dirname(process.execPath);
-  const explicitRuntimeRoot = resolve(options.rootOverride || process.env.UMBRA_ROOT || process.cwd());
-  const explicitSourceRoot = resolve(options.sourceRootOverride || process.env.UMBRA_SOURCE_ROOT || '');
-  if (explicitSourceRoot && hasServerEntrypoint(explicitSourceRoot)) {
-    return { runtimeRoot: explicitRuntimeRoot, sourceRoot: explicitSourceRoot };
-  }
-
-  const candidates = (
-    isCompiledUmbraExecutable()
-      ? [
-          options.rootOverride,
-          process.env.UMBRA_ROOT,
-          executableRoot,
-          process.cwd(),
-          resolve(import.meta.dir, '..'),
-        ]
-      : [
-          options.rootOverride,
-          process.env.UMBRA_ROOT,
-          process.cwd(),
-          executableRoot,
-          resolve(import.meta.dir, '..'),
-        ]
-  ).filter((entry): entry is string => Boolean(entry && entry.trim()));
-
-  for (const candidate of candidates) {
-    const resolved = resolve(candidate);
-    if (hasServerEntrypoint(resolved)) {
-      return { runtimeRoot: resolved, sourceRoot: resolved };
-    }
-    const resourceApp = join(resolved, 'resources', 'app');
-    if (hasServerEntrypoint(resourceApp)) {
-      return { runtimeRoot: resolved, sourceRoot: resourceApp };
-    }
-  }
-
-  const fallbackRoot = resolve(options.rootOverride || process.cwd());
-  return { runtimeRoot: fallbackRoot, sourceRoot: fallbackRoot };
-}
-
-function isPortableRuntime(runtimeRoot: string, sourceRoot: string): boolean {
-  if (isCompiledUmbraExecutable()) return true;
-  if (existsSync(join(runtimeRoot, 'portable-mode'))) return true;
-  const relativeSource = relative(resolve(runtimeRoot), resolve(sourceRoot)).replace(/\\/g, '/');
-  return relativeSource === 'resources/app' || relativeSource.startsWith('resources/app/');
-}
-
-function clampPort(value: unknown, fallback: number): number {
-  const numeric = Math.floor(Number(value));
-  if (!Number.isFinite(numeric)) return fallback;
-  return Math.max(1, Math.min(65535, numeric));
-}
-
-function normalizeBindHost(value: unknown, fallback = '0.0.0.0'): string {
-  const raw = String(value || '').trim();
-  if (!raw) return fallback;
-  if (raw === 'localhost') return '127.0.0.1';
-  if (raw === '127.0.0.1' || raw === '0.0.0.0' || raw === '::' || raw === '::1') return raw;
-  if (/^[a-z0-9.-]+$/i.test(raw) || /^[0-9a-f:.]+$/i.test(raw)) return raw;
-  return fallback;
-}
-
-function loadRemoteLauncherSettings(runtimeRoot: string): { bindHost?: string; port?: number } {
-  try {
-    const settingsPath = join(runtimeRoot, 'User', 'Config', 'UmbraRemote', 'settings.json');
-    if (!existsSync(settingsPath)) return {};
-    const parsed = JSON.parse(readFileSync(settingsPath, 'utf-8')) as Record<string, unknown>;
-    const enabled = resolveSavedRemoteEnabled(parsed.enabled, true);
-    return {
-      bindHost: resolveRemoteListenerHost(enabled, normalizeBindHost(parsed.bindHost, '')),
-      port: parsed.port ? clampPort(parsed.port, DEFAULT_PORT) : undefined,
-    };
-  } catch {
-    return {};
-  }
-}
-
-function findBunBinary(runtimeRoot: string): string | null {
-  const bunName = process.platform === 'win32' ? 'bun.exe' : 'bun';
-  const candidates = [
-    process.env.UMBRA_BUN,
-    join(runtimeRoot, 'Runtime', 'Bun', process.platform, bunName),
-    join(runtimeRoot, 'resources', 'bin', process.platform, bunName),
-  ].filter((entry): entry is string => Boolean(entry && entry.trim()));
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-
-  if (process.env.UMBRA_ALLOW_SYSTEM_BUN === '1') {
-    const finder = process.platform === 'win32' ? 'where' : 'which';
-    const result = spawnSync(finder, ['bun'], { encoding: 'utf-8', shell: process.platform === 'win32' });
-    const first = result.stdout?.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
-    if (result.status === 0 && first) return first;
-  }
-
-  return null;
+function locateSystemBun(): string | null {
+  const finder = process.platform === 'win32' ? 'where' : 'which';
+  const result = spawnSync(finder, ['bun'], { encoding: 'utf-8', shell: process.platform === 'win32' });
+  const first = result.stdout?.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+  return result.status === 0 && first ? first : null;
 }
 
 function todayStamp(): string {
@@ -247,13 +60,6 @@ function writeBanner() {
   writeLine('');
 }
 
-function shouldRelaunchInVisibleTerminal(): boolean {
-  if (platform() !== 'win32') return false;
-  if (process.env[TERMINAL_CHILD_ENV] === '1') return false;
-  if (process.env[LAUNCHER_IN_TERMINAL_ENV] === '1') return false;
-  return isCompiledUmbraExecutable();
-}
-
 function relaunchInVisibleTerminal() {
   const args = Bun.argv.slice(2);
   const executableRoot = dirname(process.execPath);
@@ -273,8 +79,7 @@ function relaunchInVisibleTerminal() {
 }
 
 async function pauseBeforeExitIfRequested() {
-  if (process.env[PAUSE_ON_EXIT_ENV] !== '1') return;
-  if (platform() !== 'win32') return;
+  if (!(launchMode(platform(), process.execPath, process.env) & Mode.Pause)) return;
   writeLine('');
   writeLine('[UmbraWebLauncher] Press Enter to close this terminal.');
   await new Promise<void>((resolvePause) => {
@@ -292,59 +97,6 @@ async function exitLauncher(code: number, pauseBeforeExit = true): Promise<void>
   process.exit(code);
 }
 
-function configuredAlreadyRunningExitCode(): number {
-  const rawCode = Number(process.env[ALREADY_RUNNING_EXIT_CODE_ENV]);
-  if (!Number.isFinite(rawCode)) return 0;
-  return Math.max(0, Math.min(255, Math.floor(rawCode)));
-}
-
-function normalizeRuntimeRootForCompare(value: string): string {
-  return resolve(String(value || '').trim()).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
-
-async function checkReady(localOrigin: string): Promise<ReadyCheckResult> {
-  const controller = new AbortController();
-  let requestTimer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race<ReadyCheckResult>([
-      fetch(`${localOrigin}/api/healthz/ready`, {
-        cache: 'no-store',
-        signal: controller.signal,
-      }).then(async (response) => {
-        if (!response.ok) return { ready: false };
-        const body = await response.json().catch(() => ({})) as Record<string, unknown>;
-        return {
-          ready: true,
-          runtimeRoot: String(body.runtimeRoot || '').trim(),
-        };
-      }).catch(() => ({ ready: false })),
-      new Promise<ReadyCheckResult>((resolveTimeout) => {
-        requestTimer = setTimeout(() => {
-          controller.abort();
-          resolveTimeout({ ready: false });
-        }, READY_REQUEST_TIMEOUT_MS);
-      }),
-    ]);
-  } finally {
-    if (requestTimer) clearTimeout(requestTimer);
-    controller.abort();
-  }
-}
-
-async function waitForReady(localOrigin: string, timeoutMs: number): Promise<ReadyCheckResult> {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeoutMs) {
-    try {
-      const result = await checkReady(localOrigin);
-      if (result.ready) return result;
-    } catch {
-      // Server is still starting.
-    }
-    await Bun.sleep(READY_POLL_MS);
-  }
-  return { ready: false };
-}
-
 function openBrowser(url: string) {
   if (platform() === 'win32') {
     spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
@@ -355,23 +107,6 @@ function openBrowser(url: string) {
     return;
   }
   spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
-}
-
-function forceTerminateExactProcess(pid: number, label: string) {
-  if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) return;
-  try {
-    if (platform() === 'win32') {
-      spawnSync('taskkill.exe', ['/PID', String(pid), '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-        timeout: 10_000,
-      });
-      return;
-    }
-    process.kill(pid, 'SIGKILL');
-  } catch (error) {
-    console.warn(`[UmbraWebLauncher] Could not force-stop ${label} PID ${pid}:`, error);
-  }
 }
 
 async function waitForExitWithin(exitPromise: Promise<number>, timeoutMs: number): Promise<number | null> {
@@ -393,55 +128,50 @@ async function waitForChildExitWithShutdownSupervision(
   runtimeRoot: string,
 ): Promise<SupervisedChildExit> {
   let marker: UmbraShutdownMarker | null = null;
-  let markerObserved = false;
-
-  while (true) {
-    const currentMarker = readUmbraShutdownMarker(runtimeRoot);
-    if (isUmbraShutdownMarkerForProcess(currentMarker, child.pid || 0)) {
-      marker = currentMarker;
-      if (!markerObserved) {
-        markerObserved = true;
-        writeLine(`[UmbraWebLauncher] Umbra requested ${marker.reason} shutdown; waiting for Bun PID ${marker.serverPid}.`);
+  // Attach one exit handler for the entire process lifetime. Racing the same
+  // promise every 250 ms retains every losing handler until the server exits.
+  const timedOut = new Promise<void>(resolveTimeout => {
+    const timer = setInterval(() => {
+      const current = readUmbraShutdownMarker(runtimeRoot);
+      if (!current) return;
+      const nowMs = Date.now();
+      const action = markerAction(isUmbraShutdownMarkerForProcess(current, child.pid || 0, { nowMs }),
+        current.launcherPid || 0, process.pid, nowMs - current.requestedAtMs, SHUTDOWN_GRACE_TIMEOUT_MS);
+      if (!action) return;
+      if (!marker) {
+        marker = current;
+        writeLine(`[UmbraWebLauncher] Umbra requested ${current.reason} shutdown; waiting for Bun PID ${current.serverPid}.`);
       }
-      if (Date.now() - marker.requestedAtMs >= SHUTDOWN_GRACE_TIMEOUT_MS) {
-        writeLine(`[UmbraWebLauncher] Bun PID ${marker.serverPid} did not exit gracefully. Terminating the owned server process.`);
-        forceTerminateExactProcess(marker.serverPid, 'Umbra server');
-        const forcedCode = await waitForExitWithin(exitPromise, SHUTDOWN_FORCE_EXIT_TIMEOUT_MS);
-        if (forcedCode !== null) {
-          return { code: forcedCode, forced: true, shutdownMarker: marker };
-        }
-        throw new Error(`Umbra Bun process ${marker.serverPid} remained alive after the forced shutdown attempt.`);
+      if (action === 2) {
+        clearInterval(timer);
+        resolveTimeout();
       }
-    }
-
-    const exited = await waitForExitWithin(exitPromise, SHUTDOWN_MARKER_POLL_MS);
-    if (exited !== null) {
-      return { code: exited, forced: false, shutdownMarker: marker };
-    }
-  }
+    }, SHUTDOWN_MARKER_POLL_MS);
+    void exitPromise.then(() => clearInterval(timer));
+  });
+  const code = await Promise.race([exitPromise, timedOut]);
+  if (typeof code === 'number') return { code, forced: false, shutdownMarker: marker };
+  writeLine(`[UmbraWebLauncher] Bun PID ${child.pid} did not exit gracefully. Terminating the owned server process.`);
+  if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+  const forcedCode = await waitForExitWithin(exitPromise, SHUTDOWN_FORCE_EXIT_TIMEOUT_MS);
+  if (forcedCode !== null) return { code: forcedCode, forced: true, shutdownMarker: marker };
+  throw new Error(`Umbra Bun process ${child.pid} remained alive after the forced shutdown attempt.`);
 }
 
-function shutdownExitCodeForMarker(marker: UmbraShutdownMarker | null): number | null {
-  if (!marker) return null;
-  if (marker.reason === 'update') return UMBRA_UPDATE_EXIT_CODE;
-  if (marker.reason === 'migration') return UMBRA_MIGRATION_EXIT_CODE;
-  return null;
-}
-
-function wireShutdown(child: ChildProcessWithoutNullStreams) {
+function wireShutdown(child: ChildProcessWithoutNullStreams, readiness: AbortController) {
+  child.stdin.on('error', () => { /* Already exiting. */ });
   let shuttingDown = false;
   let forceTimer: ReturnType<typeof setTimeout> | null = null;
   const stop = () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    try {
-      child.kill();
-    } catch {
-      // Best-effort shutdown only.
-    }
+    readiness.abort();
+    // A private pipe reaches this child even before its HTTP listener exists.
+    // Sending SIGTERM through ChildProcess.kill() forcibly exits Bun on Windows.
+    child.stdin.end('Q');
     forceTimer = setTimeout(() => {
-      forceTerminateExactProcess(child.pid || 0, 'Umbra server');
-    }, SHUTDOWN_GRACE_TIMEOUT_MS);
+      if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+    }, SHUTDOWN_GRACE_TIMEOUT_MS + SHUTDOWN_FORCE_EXIT_TIMEOUT_MS);
     forceTimer.unref?.();
   };
   process.on('SIGINT', stop);
@@ -453,36 +183,28 @@ function wireShutdown(child: ChildProcessWithoutNullStreams) {
   };
 }
 
-function readOnboardingPhase(runtimeRoot: string): UmbraFirstRunPhase | '' {
-  const statePath = join(runtimeRoot, 'User', 'Config', 'onboarding.json');
-  try {
-    const parsed = JSON.parse(readFileSync(statePath, 'utf8')) as { phase?: unknown };
-    const phase = String(parsed.phase || '').trim();
-    return ['pending', 'migrating', 'complete', 'failed'].includes(phase)
-      ? phase as UmbraFirstRunPhase
-      : '';
-  } catch {
-    return '';
-  }
-}
-
 async function waitForExternalMigration(runtimeRoot: string): Promise<'complete' | 'failed'> {
-  while (true) {
-    const phase = readOnboardingPhase(runtimeRoot);
-    if (phase === 'complete' || phase === 'failed') return phase;
-    await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+  const path = join(runtimeRoot, 'User', 'Config', 'onboarding.json');
+  for (;;) {
+    try {
+      const result = migrationResult(JSON.parse(readFileSync(path, 'utf8')).phase);
+      if (result) return result;
+    } catch { /* The external worker may still be publishing state. */ }
+    await Bun.sleep(500);
   }
 }
 
 async function main() {
-  if (shouldRelaunchInVisibleTerminal()) {
+  if (launchMode(platform(), process.execPath, process.env) & Mode.Relaunch) {
     relaunchInVisibleTerminal();
     return;
   }
 
   const launchStartedAt = Date.now();
   const options = parseArgs(Bun.argv.slice(2));
-  const { runtimeRoot, sourceRoot } = findRuntimeLayout(options);
+  const files = { platform: platform(), execPath: process.execPath, cwd: process.cwd(),
+    launcherRoot: resolve(import.meta.dir, '..'), env: process.env, exists: existsSync };
+  const { runtimeRoot, sourceRoot, serverEntrypoint } = findRuntimeLayout(options, files);
   const cleanUpdaterWorkspaces = () => {
     try {
       const removed = cleanupInactiveUmbraUpdaterWorkspaces(runtimeRoot);
@@ -496,10 +218,12 @@ async function main() {
   cleanUpdaterWorkspaces();
   const updaterCleanupTimer = setInterval(cleanUpdaterWorkspaces, 5_000);
   updaterCleanupTimer.unref?.();
-  const serverEntrypoint = findServerEntrypoint(sourceRoot);
-  const bunPath = findBunBinary(runtimeRoot);
-  const launcherDevMode = !isPortableRuntime(runtimeRoot, sourceRoot) && process.env.UMBRA_DEV_MODE !== '0';
-  const remoteSettings = loadRemoteLauncherSettings(runtimeRoot);
+  const bunPath = findBunBinary(runtimeRoot, files, locateSystemBun);
+  const resourcePath = relative(runtimeRoot, sourceRoot).replaceAll('\\', '/');
+  const mode = launchMode(files.platform, files.execPath, files.env, existsSync(join(runtimeRoot, 'portable-mode')),
+    resourcePath === 'resources/app' || resourcePath.startsWith('resources/app/'));
+  const launcherDevMode = !!(mode & Mode.Development);
+  const remoteSettings = readListenerSettings(join(runtimeRoot, 'User', 'Config', 'UmbraRemote', 'settings.json'));
   const effectivePort = options.portExplicit
     ? options.port
     : clampPort(process.env.UMBRA_PORT || remoteSettings.port || options.port, options.port);
@@ -520,23 +244,29 @@ async function main() {
     return;
   }
 
-  const alreadyRunning = await waitForReady(localOrigin, ALREADY_RUNNING_TIMEOUT_MS);
-  if (alreadyRunning.ready) {
-    const runningRoot = normalizeRuntimeRootForCompare(alreadyRunning.runtimeRoot || '');
-    const expectedRoot = normalizeRuntimeRootForCompare(runtimeRoot);
-    if (runningRoot && runningRoot !== expectedRoot) {
-      writeBanner();
-      writeLine(`[UmbraWebLauncher] Port ${options.port} is already serving a different Umbra runtime.`);
-      writeLine(`[UmbraWebLauncher] Running root: ${alreadyRunning.runtimeRoot}`);
+  const listener = await waitForListener(
+    () => inspectLauncherStatus(runtimeRoot, localOrigin),
+    () => console.warn('[UmbraWebLauncher] This installation is still starting. Waiting for its existing server to become ready.'),
+  );
+  if (listener !== Listener.Start && listener !== Listener.Reuse) {
+    writeBanner();
+    if (listener === Listener.Foreign) {
+      writeLine(`[UmbraWebLauncher] Port ${effectivePort} is serving another installation or an unrecognized service.`);
       writeLine(`[UmbraWebLauncher] Expected root: ${runtimeRoot}`);
-      writeLine('[UmbraWebLauncher] Stop the other Umbra server, then launch this build again.');
-      await exitLauncher(1);
-      return;
+      writeLine('[UmbraWebLauncher] Check the configured port or stop the other service before launching again.');
+    } else if (listener === Listener.Lost) {
+      writeLine('[UmbraWebLauncher] The existing Umbra server stopped responding during startup. Check its log before retrying.');
+    } else {
+      writeLine(`[UmbraWebLauncher] Could not verify that ${localOrigin} is available. Check the listener settings before retrying.`);
     }
+    await exitLauncher(1);
+    return;
+  }
+  if (listener === Listener.Reuse) {
     writeBanner();
     writeLine(`[UmbraWebLauncher] Umbra is already running at ${appUrl} (checked in ${Date.now() - launchStartedAt}ms)`);
     if (!options.noOpen) openBrowser(appUrl);
-    process.exit(configuredAlreadyRunningExitCode());
+    process.exit(alreadyRunningExitCode(process.env[ALREADY_RUNNING_EXIT_CODE_ENV]));
   }
 
   const cacheRoot = join(runtimeRoot, 'Runtime', 'Cache');
@@ -571,14 +301,16 @@ async function main() {
         UMBRA_CACHE_DIR: cacheRoot,
         UMBRA_THUMBNAIL_CACHE_DIR: thumbnailCacheDir,
         UMBRA_WEB_LAUNCHER: '1',
+        UMBRA_LAUNCHER_PIPE: '1',
         UMBRA_TERMINAL_MODE: TERMINAL_MODE_ENV,
         UMBRA_DEV_MODE: launcherDevMode ? '1' : '0',
         NODE_ENV: launcherDevMode ? (process.env.NODE_ENV || 'development') : 'production',
       },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    const unwireShutdown = wireShutdown(child);
+    const readiness = new AbortController();
+    const unwireShutdown = wireShutdown(child, readiness);
     child.stdout.on('data', (chunk) => {
       logStream.write(chunk);
       process.stdout.write(chunk);
@@ -588,43 +320,45 @@ async function main() {
       process.stderr.write(chunk);
     });
     const exitPromise = new Promise<number>((resolveExit) => {
+      child.once('error', error => {
+        console.error('[UmbraWebLauncher] Could not start server:', error);
+        readiness.abort();
+        unwireShutdown();
+        logStream.end();
+        resolveExit(1);
+      });
       child.once('exit', (code) => {
+        readiness.abort();
         unwireShutdown();
         logStream.end();
         resolveExit(code ?? 0);
       });
     });
-    const firstResult = await Promise.race([
-      waitForReady(localOrigin, READY_TIMEOUT_MS).then((ready) => ({ type: 'ready' as const, ready })),
-      exitPromise.then((code) => ({ type: 'exit' as const, code })),
-    ]);
-
-    if (firstResult.type === 'ready') {
-      if (firstResult.ready.ready) {
+    if (child.pid) {
+      void superviseUmbraLaunch({
+        sourceRoot, serverPid: child.pid, launcherPid: process.pid, signal: readiness.signal,
+        inspect: () => inspectLauncherStatus(runtimeRoot, localOrigin),
+        processState: () => readiness.signal.aborted ? 'canceled' : 'running',
+        warning: () => console.warn('[UmbraWebLauncher] Server is still starting. Continuing to check for readiness.'),
+      }).then(outcome => {
+        if (outcome !== 'ready' || readiness.signal.aborted) return;
         writeLine(`[UmbraWebLauncher] Ready in ${Date.now() - serverLaunchStartedAt}ms: ${appUrl}`);
         if (!browserOpened) {
           openBrowser(appUrl);
           browserOpened = true;
         }
-      } else {
-        console.warn(`[UmbraWebLauncher] Server is still starting after ${Date.now() - serverLaunchStartedAt}ms. Open ${appUrl} when ready.`);
-      }
+      }).catch(error => console.warn('[UmbraWebLauncher] Readiness check failed.', error));
     }
-
-    const supervisedExit = firstResult.type === 'exit'
-      ? { code: firstResult.code, forced: false, shutdownMarker: null }
-      : await waitForChildExitWithShutdownSupervision(child, exitPromise, runtimeRoot);
-    const code = supervisedExit.forced
-      ? shutdownExitCodeForMarker(supervisedExit.shutdownMarker) ?? supervisedExit.code
-      : supervisedExit.code;
+    const supervisedExit = await waitForChildExitWithShutdownSupervision(child, exitPromise, runtimeRoot);
+    const { code, action } = childExit(supervisedExit.code, supervisedExit.forced, supervisedExit.shutdownMarker?.reason);
     writeLine('');
     writeLine(`[UmbraWebLauncher] Umbra server exited with code ${code}.`);
-    if (code === UMBRA_UPDATE_EXIT_CODE) {
+    if (action === Exit.Update) {
       writeLine('[UmbraWebLauncher] External updater has control. Closing this launcher so application files can be replaced.');
       await exitLauncher(0, false);
       return;
     }
-    if (code !== UMBRA_MIGRATION_EXIT_CODE) {
+    if (action !== Exit.Migration) {
       await exitLauncher(code);
       return;
     }
@@ -637,7 +371,7 @@ async function main() {
   }
 }
 
-void main().catch(async (error) => {
+if (import.meta.main) void main().catch(async (error) => {
   console.error('[UmbraWebLauncher] Fatal launcher error:', error);
   await exitLauncher(1);
 });

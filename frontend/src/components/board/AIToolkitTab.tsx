@@ -16,25 +16,7 @@ import { getLocalServerFrameUrl, openLocalServerAppFolder } from '@/lib/localSer
 import { useToastStore } from '@/store/useToastStore';
 import { isUmbraRemoteClient } from '@/utils/hostOnly';
 
-interface AIToolkitStatus {
-  installed: boolean;
-  detected: boolean;
-  path: string;
-  uiPath: string;
-  url: string;
-  port: number;
-  running: boolean;
-  healthy: boolean;
-  pid: number | null;
-  uptime: number;
-  ownership: 'owned' | 'external-compatible' | 'none' | string;
-  nodeAvailable: boolean;
-  nodeVersion: string;
-  uiDependenciesInstalled: boolean;
-  datasetsPath: string;
-  datasetsShared: boolean;
-  datasetsVerification: 'shared' | 'different' | 'unverified';
-}
+import { aiToolkit, useTrainerStatus, type AIToolkitStatus } from '@/lib/trainerStatus';
 
 interface ToolActionResult {
   status: 'running' | 'completed' | 'failed';
@@ -92,9 +74,10 @@ function DatasetHandoffWarning({ path }: { path: string }) {
 
 export function AIToolkitTab({ isActive }: { isActive: boolean }) {
   const addToast = useToastStore((state) => state.addToast);
-  const [status, setStatus] = useState<AIToolkitStatus>(EMPTY_STATUS);
-  const [statusLoading, setStatusLoading] = useState(true);
-  const [statusError, setStatusError] = useState('');
+  const sample = useTrainerStatus(aiToolkit, isActive ? 3000 : 20000);
+  const status = useMemo(() => ({ ...EMPTY_STATUS, ...sample.value }), [sample.value]);
+  const statusError = sample.error;
+  const [statusLoading, setStatusLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [actionLogs, setActionLogs] = useState<string[]>([]);
   const [frameMounted, setFrameMounted] = useState(false);
@@ -112,32 +95,16 @@ export function AIToolkitTab({ isActive }: { isActive: boolean }) {
     return () => { mountedRef.current = false; };
   }, []);
 
-  const fetchStatus = useCallback(async (quiet = false) => {
-    if (!quiet) setStatusLoading(true);
-    try {
-      const response = await fetch('/api/data-forge/ai-toolkit/status', { cache: 'no-store' });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(payload?.error || `Status request failed (${response.status})`);
-      if (!mountedRef.current) return null;
-      const next = { ...EMPTY_STATUS, ...(payload || {}) } as AIToolkitStatus;
-      setStatus(next);
-      setStatusError('');
-      if (next.healthy) setFrameMounted(true);
-      return next;
-    } catch (error: any) {
-      if (!mountedRef.current) return null;
-      setStatusError(String(error?.message || 'AI-Toolkit status is unavailable.'));
-      return null;
-    } finally {
-      if (mountedRef.current && !quiet) setStatusLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    void fetchStatus();
-    const interval = window.setInterval(() => void fetchStatus(true), isActive ? 3000 : 15000);
-    return () => window.clearInterval(interval);
-  }, [fetchStatus, isActive]);
+    if (status.healthy) setFrameMounted(true);
+  }, [status.healthy]);
+
+  const fetchStatus = useCallback(async (quiet = false, manual = false) => {
+    if (!quiet) setStatusLoading(true);
+    try { return await (manual ? aiToolkit.refresh() : aiToolkit.afterAction()); }
+    catch { return null; }
+    finally { if (mountedRef.current && !quiet) setStatusLoading(false); }
+  }, []);
 
   const runToolAction = useCallback(async (action: 'install' | 'update') => {
     if (remoteClient || busyAction) return;
@@ -278,7 +245,7 @@ export function AIToolkitTab({ isActive }: { isActive: boolean }) {
           <button
             type="button"
             title="Refresh AI-Toolkit status"
-            onClick={() => void fetchStatus()}
+            onClick={() => void fetchStatus(false, true)}
             disabled={statusLoading}
             className="flex h-9 w-9 items-center justify-center rounded-md border border-white/10 text-zinc-400 hover:border-white/25 hover:text-zinc-100 disabled:opacity-40"
           >

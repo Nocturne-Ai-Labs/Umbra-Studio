@@ -1,18 +1,27 @@
-import { normalizeMossPromptField, type MossPromptField } from '../shared/umbra-ui/mossPromptFields';
+import type { MossPromptField } from '../shared/umbra-ui/mossPromptFields';
 import { stampGeneratedImageMetadata } from './GeneratedImageMetadata';
-import { normalizeImagePipelineSettings, applyImagePipelineSettings, type ImagePipelineSettings } from '../shared/umbra-ui/imagePipelineSettings';
+import { applyImagePipelineSettings, type ImagePipelineSettings } from '../shared/umbra-ui/imagePipelineSettings';
 import { applyMossSamplingSettings, assertMossSamplingAvailable } from '../shared/umbra-ui/mossSampling';
 import { applyMossPromptEnhancer, assertMossPromptEnhancerAvailable } from '../shared/umbra-ui/mossPromptEnhancer';
 import { applyFlux3References, flux3LayoutElements, removeFlux3BlankReference } from '../shared/umbra-ui/flux3Edit';
 import { compileMossLayoutPrompt } from '../shared/umbra-ui/mossLayout';
-import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
-import { mkdir, open, rename, rm } from 'fs/promises';
-import { basename, dirname, extname, join, resolve, sep } from 'path';
+import type { CanvasReplacementHooks } from './CanvasPublication';
+import { sep } from 'node:path';
+import { cloneJob, InpaintLedger } from './native/InpaintLedger';
+import { waitForServiceHistory, type InpaintHistoryLabel } from './native/ServiceHistory';
+import { timeOrder } from './native/TimeOrder';
+import { foldServiceJob, jobPromptId } from './native/JobState';
+import { inpaintCatalog, settleInpaint } from './native/InpaintLifecycle';
+import {
+  advanceInpaint, beginInpaintLaunch, claimInpaintItems, inpaintBatch, inpaintPreview, inpaintRoute, publishInpaint, type InpaintDisplay,
+} from './native/InpaintRuntime';
+import { bindClassicInpaint, bindInpaintEdit, finishInpaintGraph } from './native/InpaintGraph';
+import { batchInpaintPlans, directInpaintOutputs, inpaintRequest, inpaintWorkflow, labelCanvasOutputs } from './native/InpaintSubmit';
+import { appendUmbraUiControlPreprocessorGraph, buildClassicNodes, buildNativeNodes } from './native/InpaintBuild';
 import { cancelComfyJobById } from './UmbraQueueJobControl';
 import { recordGeneratedMediaOutputs } from './GeneratedMediaActivity';
 import { fetchComfyOutput } from './ComfyOutputTransfer';
 import {
-  normalizeUmbraUiModelFamilyKey,
   type UmbraUiInpaintAdapter,
   type UmbraUiInpaintControlAdapterType,
   type UmbraUiInpaintControlMode,
@@ -23,26 +32,21 @@ import {
   type UmbraUiPipelineModelSource,
 } from '../shared/umbra-ui/pipelineTypes';
 import {
-  getUmbraUiInpaintPrimaryModelIssue,
-  inferUmbraUiClassicModelArchitecture,
-  inferUmbraUiIpAdapterArchitecture,
-} from '../shared/umbra-ui/inpaintModelCompatibility';
+  inpaintMetadataPaths, prepareInpaintTool, retireInpaintInputs, stageInpaintInputs,
+  type InpaintTicket, type InpaintTool, type InpaintUpload,
+} from './native/InpaintTools';
 import { resolveUmbraUiInpaintBaseSeed } from './UmbraUiInpaintSeed';
+import { planInpaintSubmission } from './native/InpaintPreflight';
+import { previewAction, previewDataUrl, previewPayload } from './native/Preview';
+import { generationRules } from './native/GenerationRules';
+import {
+  inpaintPhase, stageInpaintJob, inpaintMetadataTemplate, bindInpaintSample,
+} from './native/InpaintJob';
 
-const IMAGE_EXTENSIONS = new Set(['.avif', '.bmp', '.gif', '.jpeg', '.jpg', '.png', '.tif', '.tiff', '.webp']);
-const JOB_RETENTION_MS = 6 * 60 * 60 * 1000;
-const HISTORY_TIMEOUT_MS = 6 * 60 * 60 * 1000;
-const HISTORY_POLL_INTERVAL_MS = 800;
-const QUEUE_CHECK_INTERVAL_MS = 2_400;
-const ORPHANED_PROMPT_GRACE_MS = 15_000;
-const MAX_SOURCE_BYTES = 256 * 1024 * 1024;
-const MAX_GENERATION_PIXELS = 64 * 1024 * 1024;
-const MAX_PREVIEW_DATA_URL_LENGTH = 8 * 1024 * 1024;
-
-function finiteNumberOrFallback(value: unknown, fallback: number): number {
-  if (value === null || value === undefined || value === '') return fallback;
-  const numeric = Number(value);
-  return Number.isFinite(numeric) ? numeric : fallback;
+// Omit unset intervals so service-history owns the provider defaults.
+function historyInterval(value?: number) {
+  const interval = Number(value);
+  return interval ? Math.max(1, Math.round(interval)) : undefined;
 }
 
 function buildComfyWebSocketUrl(baseUrl: string, clientId: string): string {
@@ -53,158 +57,8 @@ function buildComfyWebSocketUrl(baseUrl: string, clientId: string): string {
   return url.toString();
 }
 
-function sniffComfyPreviewMime(bytes: Uint8Array): string {
-  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-  if (bytes.byteLength >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
-  if (bytes.byteLength >= 12) {
-    const header = new TextDecoder('utf-8').decode(bytes.subarray(0, 12));
-    if (header.startsWith('RIFF') && header.slice(8, 12) === 'WEBP') return 'image/webp';
-  }
-  return '';
-}
-
-async function decodeComfyPreviewFrame(data: unknown): Promise<{ mimeType: string; bytes: Uint8Array } | null> {
-  let bytes: Uint8Array;
-  if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
-  else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  else if (typeof Blob !== 'undefined' && data instanceof Blob) bytes = new Uint8Array(await data.arrayBuffer());
-  else return null;
-  if (bytes.byteLength < 8) return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const eventType = view.getUint32(0, false);
-  if (eventType === 1) {
-    const imageType = view.getUint32(4, false);
-    let image = bytes.subarray(8);
-    if (bytes.byteLength > 32 && sniffComfyPreviewMime(bytes.subarray(32))) image = bytes.subarray(32);
-    if (image.byteLength <= 0) return null;
-    return {
-      mimeType: sniffComfyPreviewMime(image) || (imageType === 2 ? 'image/png' : imageType === 3 ? 'image/webp' : 'image/jpeg'),
-      bytes: image,
-    };
-  }
-  if (eventType !== 4) return null;
-  const metadataLength = view.getUint32(4, false);
-  const imageStart = 8 + Math.max(0, metadataLength);
-  if (imageStart >= bytes.byteLength) return null;
-  let mimeType = 'image/jpeg';
-  try {
-    const metadata = JSON.parse(new TextDecoder().decode(bytes.subarray(8, imageStart)));
-    mimeType = String(metadata?.image_type || metadata?.mimeType || mimeType).trim() || mimeType;
-  } catch {
-    // Preview metadata is optional; the image payload remains usable.
-  }
-  const image = bytes.subarray(imageStart);
-  return { mimeType: sniffComfyPreviewMime(image) || mimeType, bytes: image };
-}
-
-function comfyPreviewDataUrl(frame: { mimeType: string; bytes: Uint8Array } | null): string {
-  if (!frame || frame.bytes.byteLength <= 0) return '';
-  const dataUrl = `data:${frame.mimeType || 'image/jpeg'};base64,${Buffer.from(frame.bytes).toString('base64')}`;
-  return dataUrl.length <= MAX_PREVIEW_DATA_URL_LENGTH ? dataUrl : '';
-}
-
-export function readComfyNodeInputChoices(input: unknown): string[] {
-  if (!Array.isArray(input)) return [];
-  const descriptor = input[1] && typeof input[1] === 'object'
-    ? input[1] as Record<string, unknown>
-    : null;
-  const choices = Array.isArray(input[0])
-    ? input[0]
-    : input[0] === 'COMBO' && Array.isArray(descriptor?.options)
-    ? descriptor.options
-    : [];
-  return choices
-    .map((value: unknown) => String(value || '').trim().replace(/\\/g, '/'))
-    .filter(Boolean);
-}
-
 export function toComfyNodeInputChoice(value: unknown): string {
   return String(value || '').trim().replace(/[\\/]+/g, sep);
-}
-
-const CONTROL_PREPROCESSOR_NODES: Record<string, string> = {
-  canny: 'CannyEdgePreprocessor',
-  depth: 'DepthAnythingV2Preprocessor',
-  pose: 'DWPreprocessor',
-  lineart: 'LineArtPreprocessor',
-  lineart_anime: 'AnimeLineArtPreprocessor',
-  softedge: 'HEDPreprocessor',
-  scribble: 'FakeScribblePreprocessor',
-  face_mesh: 'MediaPipe-FaceMeshPreprocessor',
-  mlsd: 'M-LSDPreprocessor',
-  normal_map: 'MiDaS-NormalMapPreprocessor',
-  pidi: 'PiDiNetPreprocessor',
-  content_shuffle: 'ShufflePreprocessor',
-};
-const NATIVE_REFERENCE_METHODS = new Set<UmbraUiInpaintReferenceMethod>([
-  'flux3_reference',
-  'ip_adapter',
-  'flux_redux',
-  'flux_kontext',
-  'flux2_reference',
-  'qwen_image_reference',
-  'qwen_image21_reference',
-  'hidream_o1_reference',
-]);
-const CLASSIC_REFERENCE_METHODS = new Set<UmbraUiInpaintReferenceMethod>([
-  'style_model',
-  'ip_adapter',
-]);
-const IP_ADAPTER_WEIGHT_TYPES = new Set<UmbraUiIpAdapterWeightType>([
-  'linear',
-  'ease in',
-  'ease out',
-  'ease in-out',
-  'reverse in-out',
-  'weak input',
-  'weak output',
-  'weak middle',
-  'strong middle',
-  'style transfer',
-  'composition',
-  'strong style transfer',
-  'style and composition',
-  'style transfer precise',
-  'composition precise',
-]);
-const IP_ADAPTER_COMBINE_MODES = new Set<UmbraUiIpAdapterCombineEmbeds>([
-  'concat',
-  'add',
-  'subtract',
-  'average',
-  'norm average',
-]);
-const IP_ADAPTER_SCALING_MODES = new Set<UmbraUiIpAdapterEmbedsScaling>([
-  'V only',
-  'K+V',
-  'K+V w/ C penalty',
-  'K+mean(V) w/ C penalty',
-]);
-
-function validateClassicIpAdapterArchitecture(
-  reference: Pick<UmbraUiInpaintReferenceLayer, 'name' | 'modelName'>,
-  settings: Pick<UmbraUiInpaintSettings, 'modelFamily' | 'checkpointName'>,
-): void {
-  const adapterArchitecture = inferUmbraUiIpAdapterArchitecture(reference.modelName);
-  if (adapterArchitecture === 'unknown') {
-    throw new Error(
-      `${reference.name || 'Reference layer'} uses an IP Adapter whose SD architecture cannot be verified from its filename. `
-      + 'Choose weights whose filename declares SD15 or SDXL.',
-    );
-  }
-  const modelArchitecture = inferUmbraUiClassicModelArchitecture(settings.modelFamily, settings.checkpointName);
-  if (modelArchitecture === 'unknown') {
-    throw new Error(
-      `Umbra cannot verify whether ${settings.checkpointName || settings.modelFamily || 'the selected checkpoint'} is SD 1.5 or SDXL. `
-      + 'Choose an explicit compatible model pipeline before using IP Adapter.',
-    );
-  }
-  if (adapterArchitecture !== modelArchitecture) {
-    throw new Error(
-      `${reference.name || 'Reference layer'} uses ${adapterArchitecture === 'sdxl' ? 'SDXL' : 'SD 1.5'} IP Adapter weights, `
-      + `but the selected model pipeline is ${modelArchitecture === 'sdxl' ? 'SDXL' : 'SD 1.5'}.`,
-    );
-  }
 }
 
 export type UmbraUiInpaintItemStatus = 'staging' | 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
@@ -216,35 +70,20 @@ export interface UmbraUiInpaintSource {
   read: () => Promise<ArrayBuffer | Uint8Array>;
 }
 
-export interface UmbraUiInpaintControlLayer {
+export interface UmbraUiInpaintControlLayer extends UmbraUiControlPreprocessorSettings {
   id: string;
   name: string;
   image: UmbraUiInpaintSource;
   adapterType: UmbraUiInpaintControlAdapterType;
   controlMode: UmbraUiInpaintControlMode;
-  controlType: 'raw' | 'canny' | 'depth' | 'pose' | 'lineart' | 'lineart_anime' | 'softedge' | 'scribble' | 'face_mesh' | 'mlsd' | 'normal_map' | 'pidi' | 'content_shuffle';
   modelName: string;
   weight: number;
   beginStepPercent: number;
   endStepPercent: number;
-  processorResolution: number;
-  lowThreshold: number;
-  highThreshold: number;
-  detectBody: boolean;
-  detectFace: boolean;
-  detectHands: boolean;
-  maxFaces: number;
-  minimumConfidence: number;
-  scoreThreshold: number;
-  distanceThreshold: number;
-  normalStrength: number;
-  backgroundThreshold: number;
-  safeMode: boolean;
-  processorSeed: number;
 }
 
 export interface UmbraUiControlPreprocessorSettings {
-  controlType: UmbraUiInpaintControlLayer['controlType'];
+  controlType: 'raw' | 'canny' | 'depth' | 'pose' | 'lineart' | 'lineart_anime' | 'softedge' | 'scribble' | 'face_mesh' | 'mlsd' | 'normal_map' | 'pidi' | 'content_shuffle';
   processorResolution: number;
   lowThreshold: number;
   highThreshold: number;
@@ -272,21 +111,13 @@ export interface UmbraUiLayerUpscaleSettings {
   maxDimension: number;
 }
 
-export interface UmbraUiLayerUpscaleResult {
-  bytes: Uint8Array;
-  contentType: string;
-  output: UmbraUiInpaintOutput;
-}
+export type UmbraUiLayerUpscaleResult = UmbraUiControlPreprocessResult;
 
 export interface UmbraUiBackgroundRemovalSettings {
   model?: string;
 }
 
-export interface UmbraUiBackgroundRemovalResult {
-  bytes: Uint8Array;
-  contentType: string;
-  output: UmbraUiInpaintOutput;
-}
+export type UmbraUiBackgroundRemovalResult = UmbraUiControlPreprocessResult;
 
 export interface UmbraUiInpaintReferenceLayer {
   id: string;
@@ -412,91 +243,6 @@ export interface UmbraUiInpaintLora {
   strengthClip: number;
 }
 
-export function validateUmbraUiInpaintLayerProviderContract(
-  controlLayers: UmbraUiInpaintControlLayer[],
-  referenceLayers: UmbraUiInpaintReferenceLayer[],
-  inpaintAdapter: UmbraUiInpaintAdapter = 'classic_conditioning',
-  modelFamily = '',
-): void {
-  const incompatibleShuffle = controlLayers.find((control) => (
-    control.controlType === 'content_shuffle' && control.adapterType !== 't2i_adapter'
-  ));
-  if (incompatibleShuffle) {
-    throw new Error(`${incompatibleShuffle.name || 'Control layer'} uses Content Shuffle, which requires a T2I Adapter.`);
-  }
-  if (inpaintAdapter === 'native_edit') {
-    const incompatibleControl = controlLayers.find((control) => (
-      control.adapterType !== 'z_image_control'
-      || control.controlMode !== 'balanced'
-      || Math.abs(control.beginStepPercent) > 0.0001
-      || Math.abs(control.endStepPercent - 1) > 0.0001
-    ));
-    if (incompatibleControl) {
-      throw new Error(
-        `${incompatibleControl.name || 'Control layer'} requests ${incompatibleControl.adapterType}/${incompatibleControl.controlMode}, `
-        + 'but this native model-patch contract only accepts Z-Image Control at its full fixed step range.',
-      );
-    }
-    const incompatibleReference = referenceLayers.find((reference) => !NATIVE_REFERENCE_METHODS.has(reference.method));
-    if (incompatibleReference) {
-      throw new Error(
-        `${incompatibleReference.name || 'Reference layer'} requests ${incompatibleReference.method}, `
-        + 'but the native edit contract requires an exact FLUX, Qwen Image, or HiDream-O1 reference provider.',
-      );
-    }
-    if (new Set(referenceLayers.map((reference) => reference.method)).size > 1) {
-      throw new Error('A native edit request cannot mix reference methods from different model architectures.');
-    }
-    return;
-  }
-  if (inpaintAdapter === 'flux_fill') {
-    if (controlLayers.length > 0) {
-      throw new Error('The flux_fill inpaint provider does not declare compatible canvas control layers.');
-    }
-    const incompatibleReference = referenceLayers.find((reference) => reference.method !== 'flux_redux');
-    if (incompatibleReference) {
-      throw new Error(
-        `${incompatibleReference.name || 'Reference layer'} requests ${incompatibleReference.method}, `
-        + 'but the FLUX Fill contract only accepts FLUX Redux references.',
-      );
-    }
-    return;
-  }
-  if (inpaintAdapter !== 'classic_conditioning') {
-    if (controlLayers.length > 0 || referenceLayers.length > 0) {
-      throw new Error(`The ${inpaintAdapter} inpaint provider does not declare compatible canvas control or reference layers.`);
-    }
-    return;
-  }
-  const isAnima = normalizeUmbraUiModelFamilyKey(modelFamily) === 'anima';
-  const incompatibleLllite = controlLayers.find((control) => control.adapterType === 'anima_lllite' && !isAnima);
-  if (incompatibleLllite) {
-    throw new Error(`${incompatibleLllite.name || 'Control layer'} requires the Anima model family for Anima LLLite.`);
-  }
-  const compatibleClassicAdapters = new Set<UmbraUiInpaintControlAdapterType>([
-    'controlnet',
-    't2i_adapter',
-    'control_lora',
-    ...(isAnima ? ['anima_lllite' as const] : []),
-  ]);
-  const incompatibleControl = controlLayers.find((control) => (
-    !compatibleClassicAdapters.has(control.adapterType) || control.controlMode !== 'balanced'
-  ));
-  if (incompatibleControl) {
-    throw new Error(
-      `${incompatibleControl.name || 'Control layer'} requests ${incompatibleControl.adapterType}/${incompatibleControl.controlMode}, `
-      + 'but this graph only declares classic CONTROL_NET-compatible adapters with balanced conditioning.',
-    );
-  }
-  const incompatibleReference = referenceLayers.find((reference) => !CLASSIC_REFERENCE_METHODS.has(reference.method));
-  if (incompatibleReference) {
-    throw new Error(
-      `${incompatibleReference.name || 'Reference layer'} requests ${incompatibleReference.method}, `
-      + 'but this inpaint graph only declares classic style-model or IP Adapter references.',
-    );
-  }
-}
-
 interface UploadedControlLayer extends Omit<UmbraUiInpaintControlLayer, 'image'> {
   imageInputName: string;
 }
@@ -575,27 +321,8 @@ interface UmbraUiInpaintServiceOptions {
   queueCheckIntervalMs?: number;
   orphanedPromptGraceMs?: number;
   onPreview?: (preview: UmbraUiInpaintPreviewEvent) => void;
-  atomicReplacementHooks?: {
-    forceBackupPath?: boolean;
-    afterBackupCreated?: (paths: {
-      temporaryPath: string;
-      finalPath: string;
-      backupPath: string;
-    }) => void | Promise<void>;
-  };
+  atomicReplacementHooks?: CanvasReplacementHooks;
   buildBaseWorkflow: (settings: UmbraUiInpaintSettings, seed: number) => Promise<UmbraUiInpaintBaseWorkflow>;
-}
-
-function collectQueuePromptIds(payload: any): Set<string> {
-  const ids = new Set<string>();
-  for (const key of ['queue_running', 'queue_pending']) {
-    const entries = Array.isArray(payload?.[key]) ? payload[key] : [];
-    for (const entry of entries) {
-      const id = String(Array.isArray(entry) ? entry[1] : entry?.prompt_id || entry?.promptId || '').trim();
-      if (id) ids.add(id);
-    }
-  }
-  return ids;
 }
 
 function createId(prefix: string): string {
@@ -606,446 +333,15 @@ function createId(prefix: string): string {
   }
 }
 
-const ATOMIC_BACKUP_MARKER = '.umbra-atomic-backup-';
-const LEGACY_ATOMIC_BACKUP_MARKER = '.backup-';
-
-async function writeFileDurably(path: string, data: string): Promise<void> {
-  const handle = await open(path, 'w');
-  try {
-    await handle.writeFile(data, 'utf8');
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-}
-
-async function syncFileBestEffort(path: string): Promise<void> {
-  const handle = await open(path, 'r').catch(() => null);
-  if (!handle) return;
-  try {
-    await handle.sync().catch(() => undefined);
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
-
-async function syncContainingDirectoryBestEffort(path: string): Promise<void> {
-  const handle = await open(dirname(path), 'r').catch(() => null);
-  if (!handle) return;
-  try {
-    await handle.sync().catch(() => undefined);
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
-
-function syncFileSyncBestEffort(path: string): void {
-  let descriptor = -1;
-  try {
-    descriptor = openSync(path, 'r');
-    fsyncSync(descriptor);
-  } catch {
-    // Best effort on filesystems that do not expose durable file sync.
-  } finally {
-    if (descriptor >= 0) {
-      try { closeSync(descriptor); } catch { /* already closed */ }
-    }
-  }
-}
-
-function isUsableJobLedgerSync(path: string): boolean {
-  try {
-    if (!statSync(path).isFile()) return false;
-    const payload = JSON.parse(readFileSync(path, 'utf8'));
-    return Boolean(payload && typeof payload === 'object' && Array.isArray(payload.jobs));
-  } catch {
-    return false;
-  }
-}
-
-async function replaceFileAtomically(
-  temporaryPath: string,
-  finalPath: string,
-  hooks?: UmbraUiInpaintServiceOptions['atomicReplacementHooks'],
-): Promise<void> {
-  let initialError: unknown = new Error('The forced atomic replacement fallback could not preserve the current file.');
-  if (!hooks?.forceBackupPath) {
-    try {
-      await rename(temporaryPath, finalPath);
-      await syncFileBestEffort(finalPath);
-      await syncContainingDirectoryBestEffort(finalPath);
-      return;
-    } catch (error) {
-      initialError = error;
-    }
-  }
-  const backupPath = `${finalPath}${ATOMIC_BACKUP_MARKER}${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  try {
-    await rename(finalPath, backupPath);
-    await syncFileBestEffort(backupPath);
-    await syncContainingDirectoryBestEffort(finalPath);
-  } catch {
-    throw initialError;
-  }
-  try {
-    await hooks?.afterBackupCreated?.({ temporaryPath, finalPath, backupPath });
-    await rename(temporaryPath, finalPath);
-  } catch (replacementError) {
-    const restored = await rename(backupPath, finalPath).then(() => true).catch(() => false);
-    if (restored) {
-      await syncFileBestEffort(finalPath);
-      await syncContainingDirectoryBestEffort(finalPath);
-    }
-    throw replacementError;
-  }
-  await syncFileBestEffort(finalPath);
-  await syncContainingDirectoryBestEffort(finalPath);
-  await rm(backupPath, { force: true }).catch(() => undefined);
-  await syncContainingDirectoryBestEffort(finalPath);
-}
-
-function recoverInterruptedAtomicReplacementSync(finalPath: string): void {
-  const directory = dirname(finalPath);
-  const filename = basename(finalPath);
-  let entries: string[] = [];
-  try {
-    entries = readdirSync(directory);
-  } catch {
-    return;
-  }
-  const newBackupPrefix = `${filename}${ATOMIC_BACKUP_MARKER}`;
-  const legacyBackupPrefix = `${filename}${LEGACY_ATOMIC_BACKUP_MARKER}`;
-  const backups = entries
-    .filter((entry) => {
-      if (entry.startsWith(newBackupPrefix)) return /^\d+-[a-z0-9]{4,12}$/i.test(entry.slice(newBackupPrefix.length));
-      if (entry.startsWith(legacyBackupPrefix)) return /^(?:\d+-[a-z0-9]{4,12}|interrupted)$/i.test(entry.slice(legacyBackupPrefix.length));
-      return false;
-    })
-    .map((entry) => ({
-      name: entry,
-      mtimeMs: (() => {
-        try { return statSync(join(directory, entry)).mtimeMs; } catch { return 0; }
-      })(),
-      usable: isUsableJobLedgerSync(join(directory, entry)),
-    }))
-    .sort((left, right) => right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name));
-  let finalUsable = isUsableJobLedgerSync(finalPath);
-  const selected = backups.find((backup) => backup.usable);
-  if (!finalUsable && selected) {
-    try {
-      rmSync(finalPath, { force: true });
-      renameSync(join(directory, selected.name), finalPath);
-      syncFileSyncBestEffort(finalPath);
-      finalUsable = true;
-    } catch {
-      return;
-    }
-  }
-  if (finalUsable) {
-    for (const backup of backups) {
-      try { rmSync(join(directory, backup.name), { force: true }); } catch { /* best effort */ }
-    }
-  }
-  for (const entry of entries) {
-    if (!entry.startsWith(`${filename}.`) || !entry.endsWith('.tmp')) continue;
-    try { rmSync(join(directory, entry), { force: true }); } catch { /* best effort */ }
-  }
-}
-
-function sanitizeFilename(rawName: unknown, fallback: string): string {
-  const normalized = String(rawName || '').trim().replace(/\\/g, '/').split('/').pop() || fallback;
-  const extension = extname(normalized).toLowerCase();
-  const safeExtension = IMAGE_EXTENSIONS.has(extension) ? extension : '.png';
-  const stem = normalized.slice(0, extension ? -extension.length : undefined)
-    .replace(/[^a-z0-9._ -]+/gi, '_')
-    .replace(/\s+/g, '_')
-    .replace(/^\.+|\.+$/g, '')
-    .slice(0, 100) || fallback;
-  return `${stem}${safeExtension}`;
-}
-
 function readPromptId(payload: any): string {
-  return String(payload?.prompt_id ?? payload?.promptId ?? payload?.id ?? '').trim();
+  return jobPromptId(payload?.prompt_id ?? payload?.promptId ?? payload?.id);
 }
 
-function readHistoryRecord(payload: any, promptId: string): any | null {
-  if (!payload || typeof payload !== 'object') return null;
-  return payload[promptId] || payload?.history?.[promptId] || payload?.data?.[promptId] || null;
-}
+export { appendUmbraUiControlPreprocessorGraph };
 
-function readExecutionError(record: any): string {
-  const messages = Array.isArray(record?.status?.messages) ? record.status.messages : [];
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const entry = messages[index];
-    if (!Array.isArray(entry) || String(entry[0] || '') !== 'execution_error') continue;
-    const detail = entry[1] && typeof entry[1] === 'object' ? entry[1] : {};
-    const nodeType = String(detail.node_type || '').trim();
-    const message = String(detail.exception_message || detail.error || '').trim();
-    return `${nodeType ? `${nodeType}: ` : ''}${message || 'ComfyUI inpaint execution failed.'}`;
-  }
-  return '';
-}
-
-function collectOutputs(record: any): UmbraUiInpaintOutput[] {
-  const outputs = record?.outputs;
-  if (!outputs || typeof outputs !== 'object') return [];
-  const collected: UmbraUiInpaintOutput[] = [];
-  for (const nodeOutput of Object.values(outputs as Record<string, unknown>)) {
-    if (!nodeOutput || typeof nodeOutput !== 'object') continue;
-    for (const key of ['images', 'files']) {
-      const items = (nodeOutput as Record<string, unknown>)[key];
-      if (!Array.isArray(items)) continue;
-      for (const item of items) {
-        if (!item || typeof item !== 'object') continue;
-        const source = item as Record<string, unknown>;
-        const filename = String(source.filename || source.name || '').trim();
-        const fullpath = String(source.fullpath || source.fullPath || source.path || '').trim();
-        if (!filename && !fullpath) continue;
-        collected.push({
-          filename,
-          subfolder: String(source.subfolder || '').trim(),
-          type: String(source.type || 'output').trim() || 'output',
-          fullpath,
-        });
-      }
-    }
-  }
-  return collected;
-}
-
-function cloneJob(job: UmbraUiInpaintJob): UmbraUiInpaintJob {
-  return {
-    ...job,
-    items: job.items.map((item) => ({
-      ...item,
-      outputs: item.outputs.map((output) => ({ ...output })),
-    })),
-  };
-}
-
-function isGraphReference(value: unknown, graph: Record<string, any>): value is [string | number, number] {
-  return Array.isArray(value)
-    && value.length === 2
-    && (typeof value[0] === 'string' || typeof value[0] === 'number')
-    && Object.prototype.hasOwnProperty.call(graph, String(value[0]));
-}
-
-type UmbraUiGraphRef = [string, number];
-
-interface UmbraUiInpaintGraphBindings {
-  model: UmbraUiGraphRef;
-  clip: UmbraUiGraphRef | null;
-  vae: UmbraUiGraphRef;
-  positive: UmbraUiGraphRef;
-  negative: UmbraUiGraphRef;
-}
-
-function normalizeGraphReference(value: unknown, graph: Record<string, any>): UmbraUiGraphRef | null {
-  if (!isGraphReference(value, graph)) return null;
-  return [String(value[0]), Math.max(0, Math.floor(Number(value[1]) || 0))];
-}
-
-function collectDependencyClosure(graph: Record<string, any>, rootIds: string[]): Set<string> {
-  const retained = new Set<string>();
-  const visit = (nodeId: string) => {
-    if (retained.has(nodeId)) return;
-    const node = graph[nodeId];
-    if (!node || typeof node !== 'object') return;
-    retained.add(nodeId);
-    for (const value of Object.values(node.inputs || {})) {
-      if (isGraphReference(value, graph)) visit(String(value[0]));
-    }
-  };
-  for (const rootId of rootIds) visit(rootId);
-  return retained;
-}
-
-function findUmbraInpaintBindings(graph: Record<string, any>): UmbraUiInpaintGraphBindings {
-  const root = Object.entries(graph).find(([, node]) => String(node?.class_type || '') === 'UmbraPowerPrompter');
-  if (root) {
-    return {
-      model: [root[0], 0],
-      clip: [root[0], 1],
-      vae: [root[0], 2],
-      positive: [root[0], 3],
-      negative: [root[0], 4],
-    };
-  }
-
-  const samplerClasses = new Set(['UmbraKSamplerHiResFix', 'UmbraKSampler', 'UmbraKSamplerNormal', 'KSampler', 'KSamplerAdvanced']);
-  const sampler = Object.entries(graph).find(([, node]) => samplerClasses.has(String(node?.class_type || '')));
-  if (!sampler) {
-    throw new Error('The selected locked pipeline does not expose a sampler binding for inpainting.');
-  }
-  const samplerInputs = sampler[1]?.inputs || {};
-  const model = normalizeGraphReference(samplerInputs.model, graph);
-  const positive = normalizeGraphReference(samplerInputs.positive, graph);
-  const negative = normalizeGraphReference(samplerInputs.negative, graph);
-  let vae = normalizeGraphReference(samplerInputs.vae, graph);
-  if (!vae) {
-    const decode = Object.values(graph).find((node: any) => {
-      if (String(node?.class_type || '') !== 'VAEDecode') return false;
-      const samples = normalizeGraphReference(node?.inputs?.samples, graph);
-      return samples?.[0] === sampler[0];
-    }) as any;
-    vae = normalizeGraphReference(decode?.inputs?.vae, graph);
-  }
-  const loraRoot = Object.entries(graph).find(([, node]) => String(node?.class_type || '') === 'UmbraA1111LoraSyntax');
-  const clip = loraRoot
-    ? [loraRoot[0], 1] satisfies UmbraUiGraphRef
-    : (() => {
-      const animaPrompt = Object.values(graph).find((node: any) => (
-        ['Anima38BV2Prompt', 'UmbraAnima38BV2RetainedPrompt'].includes(String(node?.class_type || ''))
-        && normalizeGraphReference(node?.inputs?.native_clip, graph)
-      )) as any;
-      if (animaPrompt) return normalizeGraphReference(animaPrompt.inputs.native_clip, graph);
-      const encoder = Object.values(graph).find((node: any) => (
-        String(node?.class_type || '').startsWith('CLIPTextEncode')
-        && normalizeGraphReference(node?.inputs?.clip, graph)
-      )) as any;
-      return normalizeGraphReference(encoder?.inputs?.clip, graph);
-    })();
-  if (!model || !vae || !positive || !negative) {
-    throw new Error('The selected locked pipeline is missing model, VAE, or conditioning bindings required by inpainting.');
-  }
-  return { model, clip, vae, positive, negative };
-}
-
-function applyUmbraUiInpaintTiledVae(graph: Record<string, any>, tiledVae: UmbraUiInpaintSettings['tiledVae']) {
-  if (!tiledVae?.enabled) return;
-  const tileSize = Math.max(128, Math.min(2048, Math.round(finiteNumberOrFallback(tiledVae.tileSize, 512))));
-  const overlap = Math.max(0, Math.min(Math.min(256, tileSize - 1), Math.round(finiteNumberOrFallback(tiledVae.overlap, 64))));
-  for (const node of Object.values(graph)) {
-    if (!node || typeof node !== 'object') continue;
-    const classType = String((node as any).class_type || '').trim();
-    const inputs = (node as any).inputs && typeof (node as any).inputs === 'object' ? (node as any).inputs : {};
-    if (classType === 'VAEEncode') {
-      (node as any).class_type = 'VAEEncodeTiled';
-      (node as any).inputs = { pixels: inputs.pixels, vae: inputs.vae, tile_size: tileSize, overlap };
-    } else if (classType === 'VAEDecode') {
-      (node as any).class_type = 'VAEDecodeTiled';
-      (node as any).inputs = { samples: inputs.samples, vae: inputs.vae, tile_size: tileSize, overlap };
-    }
-  }
-}
-
-function createNodeAllocator(graph: Record<string, any>) {
-  let nextId = Object.keys(graph).reduce((maximum, key) => {
-    const numeric = Number(key);
-    return Number.isFinite(numeric) ? Math.max(maximum, Math.floor(numeric)) : maximum;
-  }, 0) + 1;
-  return (node: any): string => {
-    while (Object.prototype.hasOwnProperty.call(graph, String(nextId))) nextId += 1;
-    const id = String(nextId);
-    nextId += 1;
-    graph[id] = node;
-    return id;
-  };
-}
-
-export function appendUmbraUiControlPreprocessorGraph(
-  graph: Record<string, any>,
-  imageRef: UmbraUiGraphRef,
-  settings: UmbraUiControlPreprocessorSettings,
-  title = 'Control Preprocessor',
-): UmbraUiGraphRef {
-  const controlType = settings.controlType;
-  if (controlType === 'raw') return imageRef;
-  const addNode = createNodeAllocator(graph);
-  const resolution = Math.max(64, Math.min(4096, Math.round(finiteNumberOrFallback(settings.processorResolution, 512))));
-  const lowThreshold = Math.max(0, Math.min(255, Math.round(finiteNumberOrFallback(settings.lowThreshold, 100))));
-  const highThreshold = Math.max(0, Math.min(255, Math.round(finiteNumberOrFallback(settings.highThreshold, 200))));
-  let node: Record<string, any>;
-  if (controlType === 'canny') {
-    node = {
-      class_type: 'CannyEdgePreprocessor',
-      inputs: {
-        image: imageRef,
-        low_threshold: Math.min(lowThreshold, highThreshold),
-        high_threshold: Math.max(lowThreshold, highThreshold),
-        resolution,
-      },
-    };
-  } else if (controlType === 'depth') {
-    node = {
-      class_type: 'DepthAnythingV2Preprocessor',
-      inputs: { image: imageRef, ckpt_name: 'depth_anything_v2_vits.pth', resolution },
-    };
-  } else if (controlType === 'pose') {
-    node = {
-      class_type: 'DWPreprocessor',
-      inputs: {
-        image: imageRef,
-        detect_hand: settings.detectHands ? 'enable' : 'disable',
-        detect_body: settings.detectBody ? 'enable' : 'disable',
-        detect_face: settings.detectFace ? 'enable' : 'disable',
-        resolution,
-        bbox_detector: 'yolox_l.onnx',
-        pose_estimator: 'dw-ll_ucoco_384.onnx',
-        scale_stick_for_xinsr_cn: 'disable',
-      },
-    };
-  } else if (controlType === 'lineart' || controlType === 'lineart_anime') {
-    node = {
-      class_type: controlType === 'lineart' ? 'LineArtPreprocessor' : 'AnimeLineArtPreprocessor',
-      inputs: {
-        image: imageRef,
-        ...(controlType === 'lineart' ? { coarse: 'disable' } : {}),
-        resolution,
-      },
-    };
-  } else if (controlType === 'softedge' || controlType === 'scribble') {
-    node = {
-      class_type: controlType === 'softedge' ? 'HEDPreprocessor' : 'FakeScribblePreprocessor',
-      inputs: { image: imageRef, safe: settings.safeMode ? 'enable' : 'disable', resolution },
-    };
-  } else if (controlType === 'face_mesh') {
-    node = {
-      class_type: 'MediaPipe-FaceMeshPreprocessor',
-      inputs: {
-        image: imageRef,
-        max_faces: Math.max(1, Math.min(50, Math.round(finiteNumberOrFallback(settings.maxFaces, 10)))),
-        min_confidence: Math.max(0.1, Math.min(1, finiteNumberOrFallback(settings.minimumConfidence, 0.5))),
-        resolution,
-      },
-    };
-  } else if (controlType === 'mlsd') {
-    node = {
-      class_type: 'M-LSDPreprocessor',
-      inputs: {
-        image: imageRef,
-        score_threshold: Math.max(0.01, Math.min(2, finiteNumberOrFallback(settings.scoreThreshold, 0.1))),
-        dist_threshold: Math.max(0.01, Math.min(20, finiteNumberOrFallback(settings.distanceThreshold, 0.1))),
-        resolution,
-      },
-    };
-  } else if (controlType === 'normal_map') {
-    node = {
-      class_type: 'MiDaS-NormalMapPreprocessor',
-      inputs: {
-        image: imageRef,
-        a: Math.max(0, Math.min(Math.PI * 5, finiteNumberOrFallback(settings.normalStrength, Math.PI * 2))),
-        bg_threshold: Math.max(0, Math.min(1, finiteNumberOrFallback(settings.backgroundThreshold, 0.1))),
-        resolution,
-      },
-    };
-  } else if (controlType === 'pidi') {
-    node = {
-      class_type: 'PiDiNetPreprocessor',
-      inputs: { image: imageRef, safe: settings.safeMode ? 'enable' : 'disable', resolution },
-    };
-  } else {
-    node = {
-      class_type: 'ShufflePreprocessor',
-      inputs: {
-        image: imageRef,
-        resolution,
-        seed: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.round(finiteNumberOrFallback(settings.processorSeed, 0)))),
-      },
-    };
-  }
-  const nodeId = addNode({ ...node, _meta: { title } });
-  return [nodeId, 0];
+async function readImage(source: UmbraUiInpaintSource) {
+  const bytes = await source.read();
+  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
 }
 
 function randomSeed(): number {
@@ -1054,139 +350,65 @@ function randomSeed(): number {
   return Number(((BigInt(bytes[0]) << 21n) ^ BigInt(bytes[1])) % BigInt(Number.MAX_SAFE_INTEGER));
 }
 
-export function buildUmbraUiInpaintPowerPrompterMetadata(
-  settings: UmbraUiInpaintSettings,
-  item: Pick<UmbraUiInpaintJobItem, 'id' | 'ppuid' | 'seed'>,
-  promptCount: number,
-): Record<string, unknown> {
-  const executedPrompt = settings.mossLayout
-    ? compileMossLayoutPrompt(settings.prompt, settings.layoutRegions || [], {
-      x: settings.generationRegionX, y: settings.generationRegionY,
-      width: settings.generationRegionWidth, height: settings.generationRegionHeight,
-    }, settings)
-    : settings.prompt;
-  const enabledLoras = (Array.isArray(settings.loras) ? settings.loras : [])
-    .filter((lora) => lora?.enabled !== false && String(lora?.name || '').trim())
-    .map((lora) => ({
-      id: String(lora.id || '').trim(),
-      name: String(lora.name || '').trim().replace(/\\/g, '/'),
-      enabled: true,
-      queueEnabled: true,
-      queueSetIds: [1],
-      strengthModel: finiteNumberOrFallback(lora.strengthModel, 1),
-      strengthClip: finiteNumberOrFallback(lora.strengthClip, finiteNumberOrFallback(lora.strengthModel, 1)),
-    }));
-  const workflowResources = Object.fromEntries(Object.entries(settings.workflowResources || {})
-    .map(([key, value]) => [String(key || '').trim(), String(value || '').trim().replace(/\\/g, '/')])
-    .filter(([key, value]) => key.length > 0 && value.length > 0));
-  const generation = {
-    mediaType: 'image',
-    outputOwner: 'umbra_ui',
-    outputMode: 'inpainting',
-    modelFamily: settings.modelFamily,
-    modelType: settings.modelSource,
-    checkpointName: settings.checkpointName,
-    imagePipeline: normalizeImagePipelineSettings(settings.imagePipeline),
-    workflowResources,
-    layoutRegions: settings.layoutRegions || [],
-    negativePrompt: settings.negativePrompt,
-    seed: item.seed,
-    controlAfterGenerate: settings.seedMode,
-    seedIncrement: settings.seedIncrement,
-    steps: settings.steps,
-    cfg: settings.cfg,
-    clipSkip: settings.clipSkip,
-    samplerName: settings.samplerName,
-    scheduler: settings.scheduler,
-    denoise: settings.mossLayout ? 1 : settings.denoise,
-    aspectRatio: 'custom',
-    swapDimensions: false,
-    width: settings.width,
-    height: settings.height,
-    batchSize: 1,
-    loras: enabledLoras,
-    tiledVae: settings.tiledVae ? { ...settings.tiledVae } : undefined,
-    hiresFix: settings.hiresFix ? { ...settings.hiresFix } : undefined,
-    detailerPipeline: (settings.detailerPipeline || []).map((stage) => ({ ...stage })),
-  };
-  const segments = (Array.isArray(settings.promptSegments) ? settings.promptSegments : [])
-    .map((segment, order) => ({
-      order,
-      slotId: String(segment?.id || `umbra-ui-prompt-${order + 1}`).trim(),
-      slotLabel: String(segment?.label || `Prompt ${order + 1}`).trim(),
-      slotType: String(segment?.slotType || 'umbra_ui_prompt').trim(),
-      variantId: String(segment?.variantId || '').trim(),
-      variantName: String(segment?.variantName || '').trim(),
-      text: String(segment?.text || '').trim(),
-      ...(normalizeMossPromptField(segment?.moss) ? { moss: normalizeMossPromptField(segment?.moss) } : {}),
-      ...(segment?.preserveRepeatedTerms === true ? { preserveRepeatedTerms: true as const } : {}),
-    }))
-    .filter((segment) => segment.text.length > 0);
-  return {
-    version: 2,
-    source: 'umbra_ui',
-    queueBackend: 'umbra_ui_inpaint',
-    ppuid: item.ppuid || createId('pp').replace(/-/g, '_'),
-    generationUid: createId('ppgen').replace(/-/g, '_'),
-    promptIndex: Math.max(0, Number(item.id) - 1),
-    promptCount: Math.max(1, promptCount),
-    promptSetId: 1,
-    setId: 1,
-    prompt: executedPrompt,
-    negativePrompt: settings.negativePrompt,
-    generation,
-    detailerPipeline: (settings.detailerPipeline || []).map((stage) => ({ ...stage })),
-    pipeline: {
-      feature: 'inpainting',
-      modelFamily: settings.modelFamily,
-      modelSource: settings.modelSource,
-    },
-    pipelineId: `inpainting:${settings.modelFamily}:${settings.modelSource}`,
-    pipelineName: settings.modelFamily,
-    apiWorkflowId: settings.workflowId,
-    apiWorkflowName: settings.workflowId,
-    segments,
-  };
-}
+type InpaintCatalogSnapshot = {
+  baseUrl: string;
+  fetchedAt: number;
+  values: Set<string>;
+  descriptor(node: string, field: string): unknown;
+  requiredInputs(node: string): string[];
+};
+
+type InpaintPreviewConnection = { socket: WebSocket; prompt: string; finish(): void };
 
 export class UmbraUiInpaintService {
   private readonly jobs = new Map<string, UmbraUiInpaintJob>();
+  private jobOrder?: { ordered: UmbraUiInpaintJob[]; visible: number };
   private readonly getComfyBaseUrl: () => string;
   private readonly getComfyInputRoot?: () => string;
   private readonly getComfyOutputRoot?: () => string;
   private readonly buildBaseWorkflow: UmbraUiInpaintServiceOptions['buildBaseWorkflow'];
-  private readonly jobStatePath: string;
-  private readonly historyPollIntervalMs: number;
-  private readonly queueCheckIntervalMs: number;
-  private readonly orphanedPromptGraceMs: number;
+  private readonly ledger?: InpaintLedger;
+  private readonly tickets = new Map<string, InpaintTicket>();
+  private readonly historyTiming: { pollMs?: number; queueMs?: number; graceMs?: number };
   private readonly onPreview?: UmbraUiInpaintServiceOptions['onPreview'];
-  private readonly atomicReplacementHooks?: UmbraUiInpaintServiceOptions['atomicReplacementHooks'];
-  private persistQueue = Promise.resolve();
-  private nodeTypesCache: { fetchedAt: number; values: Set<string>; objectInfo: Record<string, any> } | null = null;
-  private nodeTypesLoading: Promise<Set<string>> | null = null;
-  private readonly outputMetadataByPpuid = new Map<string, Record<string, unknown>>();
-  private readonly previews = new Map<string, UmbraUiInpaintPreview>();
-  private readonly previewSockets = new Map<string, WebSocket>();
+  private readonly loading: Promise<void>;
+  private nodeTypesCache?: InpaintCatalogSnapshot;
+  private nodeTypesLoading?: { baseUrl: string; request: Promise<InpaintCatalogSnapshot> };
+  private readonly outputMetadata = new WeakMap<UmbraUiInpaintJobItem, Record<string, unknown>>();
+  private readonly previews = new Map<string, InpaintDisplay>();
+  private previewSerial = 0;
+  private readonly previewSockets = new Map<UmbraUiInpaintJobItem, InpaintPreviewConnection>();
   private readonly targetedCancellations = new Map<string, Promise<boolean>>();
+  private readonly observedItems = new WeakSet<UmbraUiInpaintJobItem>();
 
   constructor(options: UmbraUiInpaintServiceOptions) {
     this.getComfyBaseUrl = options.getComfyBaseUrl;
     this.getComfyInputRoot = options.getComfyInputRoot;
     this.getComfyOutputRoot = options.getComfyOutputRoot;
     this.buildBaseWorkflow = options.buildBaseWorkflow;
-    this.jobStatePath = String(options.jobStatePath || '').trim();
-    this.historyPollIntervalMs = Math.max(1, Math.round(Number(options.historyPollIntervalMs) || HISTORY_POLL_INTERVAL_MS));
-    this.queueCheckIntervalMs = Math.max(1, Math.round(Number(options.queueCheckIntervalMs) || QUEUE_CHECK_INTERVAL_MS));
-    this.orphanedPromptGraceMs = Math.max(1, Math.round(Number(options.orphanedPromptGraceMs) || ORPHANED_PROMPT_GRACE_MS));
+    const jobStatePath = String(options.jobStatePath || '').trim();
+    if (jobStatePath) this.ledger = new InpaintLedger(jobStatePath, this.tickets, options.atomicReplacementHooks);
+    this.historyTiming = {
+      pollMs: historyInterval(options.historyPollIntervalMs), queueMs: historyInterval(options.queueCheckIntervalMs),
+      graceMs: historyInterval(options.orphanedPromptGraceMs),
+    };
     this.onPreview = options.onPreview;
-    this.atomicReplacementHooks = options.atomicReplacementHooks;
-    if (this.jobStatePath) recoverInterruptedAtomicReplacementSync(this.jobStatePath);
-    const hydration = this.hydrateJobs();
-    if (hydration.changed) this.persistJobs();
+    this.loading = this.loadLedger();
+    void this.loading.catch((error) => console.warn('[Inpaint] Could not load the job ledger:', error));
+  }
+
+  ready(): Promise<void> {
+    return this.loading;
+  }
+
+  private async loadLedger(): Promise<void> {
+    if (!this.ledger) return;
+    const hydration = this.hydrateJobs(await this.ledger.load());
+    if (hydration.changed.length) this.persistJobs(hydration.changed);
     if (hydration.resumable.length > 0) {
       queueMicrotask(() => {
         for (const [job, items] of hydration.resumable) {
-          void this.monitor(job, items).finally(() => this.cleanupStagedInputs(job.id));
+          void this.monitor(job, items).finally(() => this.cleanupStagedInputs(job.id, job));
           if (job.cancelRequested) void this.cancel(job.id).catch(() => undefined);
         }
       });
@@ -1200,28 +422,31 @@ export class UmbraUiInpaintService {
   }
 
   getPreview(jobId: string): UmbraUiInpaintPreview | null {
-    const preview = this.previews.get(String(jobId || '').trim());
-    return preview ? { ...preview } : null;
+    const key = String(jobId || '').trim();
+    const display = this.previews.get(key);
+    return display && this.jobs.get(key) === display.job && display.job.items.includes(display.item)
+      && (!display.item.promptId || !display.preview.promptId || display.item.promptId === display.preview.promptId)
+      ? { ...display.preview } : null;
   }
 
-  private stopPreviewMonitor(jobId: string, itemId?: string): void {
-    const prefix = `${jobId}:`;
-    for (const [key, socket] of this.previewSockets) {
-      if ((!itemId && key.startsWith(prefix)) || key === `${jobId}:${itemId}`) {
-        this.previewSockets.delete(key);
-        try { socket.close(); } catch { /* The monitor is already gone. */ }
-      }
+  private stopPreviewMonitor(job: UmbraUiInpaintJob, item?: UmbraUiInpaintJobItem): void {
+    for (const row of item ? [item] : job.items) {
+      const monitor = this.previewSockets.get(row);
+      if (!monitor) continue;
+      this.previewSockets.delete(row);
+      monitor.finish();
+      try { monitor.socket.close(); } catch { /* The monitor is already gone. */ }
     }
-    if (!itemId) {
-      const preview = this.previews.get(jobId);
-      if (preview) this.onPreview?.({ ...preview, active: false });
-      this.previews.delete(jobId);
+    const display = this.previews.get(job.id);
+    if (display?.job === job && (!item || display.item === item)) {
+      this.previews.delete(job.id);
+      if (this.jobs.get(job.id) === job) this.onPreview?.({ ...display.preview, active: false });
     }
   }
 
-  private async startPreviewMonitor(job: UmbraUiInpaintJob, item: UmbraUiInpaintJobItem, clientId: string): Promise<void> {
-    const key = `${job.id}:${item.id}`;
-    this.stopPreviewMonitor(job.id, item.id);
+  private async startPreviewMonitor(job: UmbraUiInpaintJob, item: UmbraUiInpaintJobItem,
+    clientId: string): Promise<InpaintPreviewConnection | undefined> {
+    this.stopPreviewMonitor(job, item);
     let socket: WebSocket;
     try {
       socket = new WebSocket(buildComfyWebSocketUrl(this.getComfyBaseUrl(), clientId));
@@ -1229,403 +454,241 @@ export class UmbraUiInpaintService {
     } catch {
       return;
     }
-    this.previewSockets.set(key, socket);
-    const update = (change: Partial<UmbraUiInpaintPreview>) => {
-      if (this.previewSockets.get(key) !== socket) return;
-      const current = this.previews.get(job.id);
-      const nextPreview = {
-        jobId: job.id,
-        itemId: item.id,
-        promptId: item.promptId || current?.promptId || '',
-        imageDataUrl: current?.itemId === item.id ? current.imageDataUrl : '',
-        step: current?.itemId === item.id ? current.step : 0,
-        maxStep: current?.itemId === item.id ? current.maxStep : 0,
-        updatedAt: Date.now(),
-        ...change,
-      };
-      this.previews.set(job.id, nextPreview);
-      this.onPreview?.({ ...nextPreview, active: true });
+    const monitor = { socket, prompt: item.promptId, finish: () => {} };
+    const publish = (display: InpaintDisplay) => {
+      this.previews.set(job.id, display);
+      this.onPreview?.({ ...display.preview, active: true });
     };
+    const frame = (serial: number, prompt: string, source: string, image: boolean) =>
+      inpaintPreview(this.jobs.get(job.id), job, item, this.previewSockets.get(item)?.socket !== socket,
+        prompt, source, image, serial, this.previews.get(job.id));
     socket.onmessage = (event) => {
       void (async () => {
+        const prompt = monitor.prompt;
         if (typeof event.data === 'string') {
-          let message: any;
-          try { message = JSON.parse(event.data); } catch { return; }
+          const message = JSON.parse(event.data);
           const type = String(message?.type || message?.event || '').trim();
+          if (previewAction(type, false) !== 2) return;
           const data = message?.data && typeof message.data === 'object' ? message.data : message;
-          const promptId = String(data?.prompt_id ?? data?.promptId ?? '').trim();
-          if (item.promptId && promptId && promptId !== item.promptId) return;
-          if (type === 'progress') {
-            update({
-              promptId: item.promptId || promptId,
-              step: Math.max(0, Math.floor(Number(data?.value ?? data?.step ?? 0) || 0)),
-              maxStep: Math.max(0, Math.floor(Number(data?.max ?? data?.maxStep ?? 0) || 0)),
-            });
-          }
+          const source = String(data?.prompt_id ?? data?.promptId ?? '').trim();
+          const display = frame(++this.previewSerial, prompt, source, false);
+          if (!display) return;
+          display.preview.step = generationRules().previewStep(Number(data?.value ?? data?.step ?? 0));
+          display.preview.maxStep = generationRules().previewStep(Number(data?.max ?? data?.maxStep ?? 0));
+          publish(display);
           return;
         }
-        const imageDataUrl = comfyPreviewDataUrl(await decodeComfyPreviewFrame(event.data));
-        if (imageDataUrl) update({ promptId: item.promptId, imageDataUrl });
+        const serial = ++this.previewSerial;
+        const payload = await previewPayload(event.data);
+        const display = frame(serial, prompt, '', true);
+        if (!display) return;
+        display.preview.imageDataUrl = previewDataUrl(payload, 'inpaint');
+        if (display.preview.imageDataUrl) publish(display);
       })().catch(() => undefined);
     };
-    socket.onclose = () => {
-      if (this.previewSockets.get(key) === socket) this.previewSockets.delete(key);
-    };
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 1_000);
       const finish = () => {
         clearTimeout(timer);
+        socket.removeEventListener('open', finish);
+        socket.removeEventListener('error', finish);
         resolve();
       };
-      socket.addEventListener('open', finish, { once: true });
-      socket.addEventListener('error', finish, { once: true });
+      const timer = setTimeout(finish, 1_000);
+      monitor.finish = finish;
+      this.previewSockets.set(item, monitor);
+      socket.onclose = () => {
+        if (this.previewSockets.get(item)?.socket === socket) this.previewSockets.delete(item);
+        finish();
+      };
+      socket.addEventListener('open', finish);
+      socket.addEventListener('error', finish);
     });
+    return monitor;
   }
 
   async flushPersistence(): Promise<void> {
-    await this.persistQueue;
+    await this.ready();
+    await this.ledger?.flush();
   }
 
   listJobs(): UmbraUiInpaintJob[] {
     this.prune();
-    return Array.from(this.jobs.values())
-      .sort((left, right) => right.createdAt - left.createdAt)
-      .slice(0, 20)
-      .map(cloneJob);
+    const { ordered, visible } = this.orderedJobs();
+    return ordered.slice(0, visible).map(cloneJob);
+  }
+
+  // This stable list is also the ledger membership revision. Only additions
+  // and removals invalidate it. The native writer retains all hidden rows.
+  private orderedJobs() {
+    return this.jobOrder ??= timeOrder(Array.from(this.jobs.values()), 'createdAt');
+  }
+
+  private rememberJob(job: UmbraUiInpaintJob) {
+    this.jobs.set(job.id, job);
+    this.jobOrder = undefined;
   }
 
   listActiveJobIds(): string[] {
-    this.prune();
-    return Array.from(this.jobs.values())
-      .filter((job) => !['completed', 'partial', 'failed', 'canceled'].includes(job.status))
-      .map((job) => job.id);
+    const active: string[] = [];
+    this.prune(active);
+    return active;
   }
 
   async preprocessControl(
     image: UmbraUiInpaintSource,
     settings: UmbraUiControlPreprocessorSettings,
   ): Promise<UmbraUiControlPreprocessResult> {
-    const requestId = createId('control-preview');
-    try {
-      const [bytesRaw, nodeTypes] = await Promise.all([image.read(), this.getNodeTypes()]);
-      const bytes = bytesRaw instanceof Uint8Array ? bytesRaw : new Uint8Array(bytesRaw);
-      if (bytes.byteLength <= 0) throw new Error('The control image is empty.');
-      if (bytes.byteLength > MAX_SOURCE_BYTES) throw new Error('The control image exceeds the 256 MB limit.');
-      for (const required of ['LoadImage', 'PreviewImage']) {
-        if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required control-preview node: ${required}.`);
-      }
-      const preprocessorNode = CONTROL_PREPROCESSOR_NODES[settings.controlType];
-      if (preprocessorNode && !nodeTypes.has(preprocessorNode)) {
-        throw new Error(`The ${settings.controlType} control preprocessor is not installed (${preprocessorNode}).`);
-      }
-      const imageInputName = await this.uploadInput(requestId, 'control', image.name, bytes);
-      const graph: Record<string, any> = {
-        '1': {
-          class_type: 'LoadImage',
-          inputs: { image: imageInputName },
-          _meta: { title: 'Umbra Control Source' },
-        },
-      };
-      const processedRef = appendUmbraUiControlPreprocessorGraph(graph, ['1', 0], settings, 'Umbra Control Preprocessor');
-      const addNode = createNodeAllocator(graph);
-      addNode({
-        class_type: 'PreviewImage',
-        inputs: { images: processedRef },
-        _meta: { title: 'Umbra Control Preview' },
-      });
-      const queueResponse = await fetch(`${this.getComfyBaseUrl()}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: `umbra-ui-control-preview-${requestId}`,
-          prompt: graph,
-          extra_data: { extra_pnginfo: { workflow: graph, umbra_control_preprocessor: settings } },
-        }),
-      });
-      if (!queueResponse.ok) {
-        const detail = await queueResponse.text().catch(() => '');
-        throw new Error(detail || `ComfyUI rejected the control preprocessor (${queueResponse.status}).`);
-      }
-      const promptId = readPromptId(await queueResponse.json().catch(() => ({})));
-      if (!promptId) throw new Error('ComfyUI did not return a control-preprocessor prompt id.');
-      const record = await this.waitForPromptRecord(promptId, () => false, 'control preprocessor');
-      const executionError = readExecutionError(record);
-      const status = String(record?.status?.status_str || '').trim().toLowerCase();
-      if (executionError || status === 'error') throw new Error(executionError || 'Control preprocessing failed.');
-      const output = collectOutputs(record)[0];
-      if (!output) throw new Error('ComfyUI completed control preprocessing without an image output.');
-      const params = new URLSearchParams({
-        filename: output.filename,
-        subfolder: output.subfolder,
-        type: output.type || 'temp',
-      });
-      const transferred = await fetchComfyOutput(`${this.getComfyBaseUrl()}/view?${params.toString()}`, { maxBytes: MAX_SOURCE_BYTES });
-      return {
-        ...transferred,
-        output,
-      };
-    } finally {
-      await this.cleanupStagedInputs(requestId);
-    }
+    return this.runImageTool(image, { route: 'control-preview', settings });
   }
 
   async upscaleLayer(
     image: UmbraUiInpaintSource,
     settings: UmbraUiLayerUpscaleSettings,
   ): Promise<UmbraUiLayerUpscaleResult> {
-    const requestId = createId('layer-upscale');
-    try {
-      const modelName = String(settings.modelName || '').trim().replace(/\\/g, '/');
-      if (!modelName) throw new Error('Choose an upscale model.');
-      const maxDimension = Math.max(512, Math.min(16384, Math.round(finiteNumberOrFallback(settings.maxDimension, 4096))));
-      const [bytesRaw, nodeTypes] = await Promise.all([
-        image.read(),
-        this.getNodeTypes(),
-      ]);
-      const availableModels = await this.getNodeInputChoices('UmbraImageUpscale', 'upscale_model');
-      const bytes = bytesRaw instanceof Uint8Array ? bytesRaw : new Uint8Array(bytesRaw);
-      if (bytes.byteLength <= 0) throw new Error('The layer image is empty.');
-      if (bytes.byteLength > MAX_SOURCE_BYTES) throw new Error('The layer image exceeds the 256 MB limit.');
-      for (const required of ['LoadImage', 'UmbraImageUpscale', 'PreviewImage']) {
-        if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required layer-upscale node: ${required}.`);
-      }
-      if (availableModels.length > 0 && !availableModels.includes(modelName)) {
-        throw new Error(`The upscale model is not installed: ${modelName}`);
-      }
-      const imageInputName = await this.uploadInput(requestId, 'layer', image.name, bytes);
-      const graph: Record<string, any> = {
-        '1': {
-          class_type: 'LoadImage',
-          inputs: { image: imageInputName },
-          _meta: { title: 'Umbra Layer Source' },
-        },
-        '2': {
-          class_type: 'UmbraImageUpscale',
-          inputs: {
-            image: ['1', 0],
-            upscale_model: modelName,
-            max_dimension: maxDimension,
-            enabled: true,
-          },
-          _meta: { title: 'Umbra Layer Upscale' },
-        },
-        '3': {
-          class_type: 'PreviewImage',
-          inputs: { images: ['2', 0] },
-          _meta: { title: 'Umbra Layer Upscale Preview' },
-        },
-      };
-      const queueResponse = await fetch(`${this.getComfyBaseUrl()}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: `umbra-ui-layer-upscale-${requestId}`,
-          prompt: graph,
-          extra_data: {
-            extra_pnginfo: {
-              workflow: graph,
-              umbra_layer_upscale: { version: 1, modelName, maxDimension },
-            },
-          },
-        }),
-      });
-      if (!queueResponse.ok) {
-        const detail = await queueResponse.text().catch(() => '');
-        throw new Error(detail || `ComfyUI rejected the layer upscale (${queueResponse.status}).`);
-      }
-      const promptId = readPromptId(await queueResponse.json().catch(() => ({})));
-      if (!promptId) throw new Error('ComfyUI did not return a layer-upscale prompt id.');
-      const record = await this.waitForPromptRecord(promptId, () => false, 'layer upscale');
-      const executionError = readExecutionError(record);
-      const status = String(record?.status?.status_str || '').trim().toLowerCase();
-      if (executionError || status === 'error') throw new Error(executionError || 'Layer upscale failed.');
-      const output = collectOutputs(record)[0];
-      if (!output) throw new Error('ComfyUI completed the layer upscale without an image output.');
-      const params = new URLSearchParams({
-        filename: output.filename,
-        subfolder: output.subfolder,
-        type: output.type || 'temp',
-      });
-      const transferred = await fetchComfyOutput(`${this.getComfyBaseUrl()}/view?${params.toString()}`, { maxBytes: MAX_SOURCE_BYTES });
-      return {
-        ...transferred,
-        output,
-      };
-    } finally {
-      await this.cleanupStagedInputs(requestId);
-    }
+    return this.runImageTool(image, { route: 'layer-upscale', settings });
   }
 
   async removeBackground(
     image: UmbraUiInpaintSource,
     settings: UmbraUiBackgroundRemovalSettings = {},
   ): Promise<UmbraUiBackgroundRemovalResult> {
-    const requestId = createId('background-removal');
+    return this.runImageTool(image, { route: 'background-removal', settings });
+  }
+
+  private async runImageTool(image: UmbraUiInpaintSource, tool: InpaintTool): Promise<UmbraUiControlPreprocessResult> {
+    const requestId = createId(tool.route);
     try {
-      const model = String(settings.model || 'isnet-anime').trim() || 'isnet-anime';
-      const [bytesRaw, nodeTypes] = await Promise.all([image.read(), this.getNodeTypes()]);
-      const bytes = bytesRaw instanceof Uint8Array ? bytesRaw : new Uint8Array(bytesRaw);
-      if (bytes.byteLength <= 0) throw new Error('The image is empty.');
-      if (bytes.byteLength > MAX_SOURCE_BYTES) throw new Error('The image exceeds the 256 MB limit.');
-      for (const required of ['LoadImage', 'Image Rembg (Remove Background)', 'PreviewImage']) {
-        if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required background-removal node: ${required}.`);
-      }
-      const imageInputName = await this.uploadInput(requestId, 'cutout', image.name, bytes);
-      const rembgRequiredInputs = this.nodeTypesCache?.objectInfo?.['Image Rembg (Remove Background)']?.input?.required || {};
-      const rembgInputs: Record<string, any> = {
-        images: ['1', 0],
-        transparency: true,
-        model,
-        post_processing: true,
-        only_mask: false,
-      };
-      if ('alpha_matting' in rembgRequiredInputs) rembgInputs.alpha_matting = false;
-      if ('alpha_matting_foreground_threshold' in rembgRequiredInputs) rembgInputs.alpha_matting_foreground_threshold = 240;
-      if ('alpha_matting_background_threshold' in rembgRequiredInputs) rembgInputs.alpha_matting_background_threshold = 10;
-      if ('alpha_matting_erode_size' in rembgRequiredInputs) rembgInputs.alpha_matting_erode_size = 10;
-      if ('background_color' in rembgRequiredInputs) rembgInputs.background_color = 'none';
-      const graph: Record<string, any> = {
-        '1': {
-          class_type: 'LoadImage',
-          inputs: { image: imageInputName },
-          _meta: { title: 'Umbra Character Source' },
-        },
-        '2': {
-          class_type: 'Image Rembg (Remove Background)',
-          inputs: rembgInputs,
-          _meta: { title: 'Umbra Character Cutout' },
-        },
-        '3': {
-          class_type: 'PreviewImage',
-          inputs: { images: ['2', 0] },
-          _meta: { title: 'Umbra Character Cutout Preview' },
-        },
-      };
-      const queueResponse = await fetch(`${this.getComfyBaseUrl()}/prompt`, {
-        method: 'POST',
+      const prepare = await prepareInpaintTool(requestId, tool);
+      const [bytes, catalog] = await Promise.all([readImage(image), this.getNodeCatalog()]);
+      const plan = await prepare(image.name, bytes.byteLength, catalog.values, catalog.descriptor, catalog.requiredInputs);
+      await stageInpaintInputs(requestId, this.inputRoot(), this.tickets, [plan.upload],
+        { source: [bytes] }, (upload, data) => this.uploadInput(upload, data));
+      const response = await fetch(`${this.getComfyBaseUrl()}/prompt`, {
+        method: 'POST', redirect: 'error',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: `umbra-ui-background-removal-${requestId}`,
-          prompt: graph,
-          extra_data: {
-            extra_pnginfo: {
-              workflow: graph,
-              umbra_background_removal: { version: 1, model },
-            },
-          },
-        }),
+        body: JSON.stringify(plan.payload),
       });
-      if (!queueResponse.ok) {
-        const detail = await queueResponse.text().catch(() => '');
-        throw new Error(detail || `ComfyUI rejected background removal (${queueResponse.status}).`);
+      if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        throw new Error(detail || `${plan.rejected} (${response.status}).`);
       }
-      const promptId = readPromptId(await queueResponse.json().catch(() => ({})));
-      if (!promptId) throw new Error('ComfyUI did not return a background-removal prompt id.');
-      const record = await this.waitForPromptRecord(promptId, () => false, 'background removal');
-      const executionError = readExecutionError(record);
-      const status = String(record?.status?.status_str || '').trim().toLowerCase();
-      if (executionError || status === 'error') throw new Error(executionError || 'Background removal failed.');
-      const output = collectOutputs(record)[0];
-      if (!output) throw new Error('ComfyUI completed background removal without an image output.');
+      const promptId = readPromptId(await response.json().catch(() => ({})));
+      if (!promptId) throw new Error(plan.missingId);
+      const [output] = await this.waitForPromptOutputs(promptId, () => false, plan.label);
+      if (!output) throw new Error(plan.missingOutput);
       const params = new URLSearchParams({
-        filename: output.filename,
-        subfolder: output.subfolder,
-        type: output.type || 'temp',
+        filename: output.filename, subfolder: output.subfolder, type: output.type || 'temp',
       });
-      const transferred = await fetchComfyOutput(`${this.getComfyBaseUrl()}/view?${params.toString()}`, { maxBytes: MAX_SOURCE_BYTES });
-      return {
-        ...transferred,
-        output,
-      };
+      const transferred = await fetchComfyOutput(`${this.getComfyBaseUrl()}/view?${params.toString()}`, { maxBytes: plan.maxBytes });
+      return { ...transferred, output };
     } finally {
       await this.cleanupStagedInputs(requestId);
     }
   }
 
   async skip(jobId: string, promptId: string): Promise<UmbraUiInpaintJob | null> {
+    await this.ready();
     const job = this.jobs.get(jobId);
     if (!job) return null;
-    const item = job.items.find((candidate) => candidate.promptId === promptId && ['queued', 'running'].includes(candidate.status));
-    if (!item) throw new Error('The sample changed or finished. Refresh the queue and try again.');
-    if (!await cancelComfyJobById(this.getComfyBaseUrl(), promptId)) throw new Error('The sample has already finished.');
-    // History may have settled, or the whole job may have been canceled,
-    // while the targeted ComfyUI cancellation request was in flight.
-    if (!['queued', 'running'].includes(item.status) || ['completed', 'partial', 'failed', 'canceled'].includes(job.status)) {
+    const item = claimInpaintItems(job, 'skip', promptId).targets[0]?.item;
+    if (!item || !await this.cancelSubmittedItem(job, item, promptId, true)) {
       throw new Error('The sample changed or finished. Refresh the queue and try again.');
     }
-    item.status = 'canceled';
-    item.error = 'Skipped by user.';
-    job.updatedAt = Date.now();
-    this.persistJobs();
     return cloneJob(job);
   }
 
   async cancel(jobIdInput: string): Promise<UmbraUiInpaintJob | null> {
+    await this.ready();
     const job = this.jobs.get(String(jobIdInput || '').trim());
     if (!job) return null;
-    if (['completed', 'partial', 'failed', 'canceled'].includes(job.status)) return cloneJob(job);
+    if (inpaintBatch(job, job, 'stop') !== 'stop') return cloneJob(job);
     // A staging item may already have an in-flight /prompt request. The submitter
     // keeps this intent until it receives an ID and can cancel that exact prompt.
     job.cancelRequested = true;
     job.cancelError = '';
-    job.updatedAt = Date.now();
-    this.persistJobs();
-    const targets = job.items.filter((item) =>
-      ['queued', 'running'].includes(item.status) && !!String(item.promptId || '').trim());
-    const results = await Promise.allSettled(targets.map((item) => this.cancelSubmittedItem(job, item)));
+    this.touch(job);
+    const { targets, wake } = claimInpaintItems(job, 'stop');
+    for (const item of wake) this.previewSockets.get(item)?.finish();
+    const results = await Promise.allSettled(targets.map(({ item, prompt }) => this.cancelSubmittedItem(job, item, prompt)));
+    if (inpaintBatch(this.jobs.get(job.id), job, 'settle') !== 'settle') return cloneJob(job);
     const failures = results.flatMap((result, index) => {
-      if (result.status === 'fulfilled' && result.value) return [];
+      const { item, prompt } = targets[index];
+      const action = inpaintRoute(job, job, item, 'result', prompt, false,
+        result.status === 'rejected' ? 'error' : result.value);
+      if (action === 'ignore') return [];
       const detail = result.status === 'rejected'
         ? String(result.reason instanceof Error ? result.reason.message : result.reason)
         : 'ComfyUI did not cancel the prompt; it may have finished already.';
-      return [`Sample ${targets[index].id}: ${detail}`];
+      return [`Sample ${item.id}: ${detail}`];
     });
-    this.settleCanceledJobIfFinished(job);
-    if (failures.length > 0) job.cancelError = failures.join(' ');
-    if (failures.length > 0 && !job.items.some((item) => item.status === 'staging')) job.cancelRequested = false;
-    job.updatedAt = Date.now();
-    this.persistJobs();
-    if (failures.length > 0) {
+    const { report } = this.settleJob(job, 'cancel', failures.length > 0);
+    if (report) job.cancelError = failures.join(' ');
+    this.touch(job);
+    if (report) {
       throw new UmbraUiInpaintCancellationError(job.cancelError || 'Could not cancel every sample.', cloneJob(job));
     }
     return cloneJob(job);
   }
 
-  private async cancelSubmittedItem(job: UmbraUiInpaintJob, item: UmbraUiInpaintJobItem): Promise<boolean> {
-    if (item.status === 'canceled') return true;
-    if (item.status !== 'queued' && item.status !== 'running') return false;
-    const promptId = String(item.promptId || '').trim();
-    if (!promptId) return false;
+  // Whole-job cancellation and a concurrent skip must share the request.
+  // Return the original promise so there is no extra turn before claiming
+  // an acknowledgement that is racing an output reservation.
+  private requestCancellation(promptId: string): Promise<boolean> {
     let request = this.targetedCancellations.get(promptId);
     if (!request) {
       request = cancelComfyJobById(this.getComfyBaseUrl(), promptId);
       this.targetedCancellations.set(promptId, request);
     }
+    return request;
+  }
+
+  private releaseCancellation(promptId: string, request: Promise<boolean>) {
+    if (this.targetedCancellations.get(promptId) === request) this.targetedCancellations.delete(promptId);
+  }
+
+  private async cancelSubmittedItem(job: UmbraUiInpaintJob, item: UmbraUiInpaintJobItem,
+    selected?: string, skip = false): Promise<boolean> {
+    const promptId = selected ?? jobPromptId(item.promptId);
+    if (selected === undefined) {
+      const stop = inpaintRoute(this.jobs.get(job.id), job, item, 'select', promptId);
+      if (stop !== 'request') return stop === 'stopped';
+    }
+    const request = this.requestCancellation(promptId);
     let canceled: boolean;
     try {
       canceled = await request;
     } finally {
-      if (this.targetedCancellations.get(promptId) === request) this.targetedCancellations.delete(promptId);
+      this.releaseCancellation(promptId, request);
     }
-    if (canceled && ['queued', 'running'].includes(item.status) && item.outputs.length === 0) {
-      item.status = 'canceled';
-      item.error = 'Canceled by user.';
-      job.updatedAt = Date.now();
-      this.stopPreviewMonitor(job.id, item.id);
-      this.persistJobs();
-    }
-    return item.status === 'canceled';
+    const reply = inpaintRoute(this.jobs.get(job.id), job, item, 'reply', promptId, skip, canceled);
+    if (reply === 'finished') throw new Error('The sample has already finished.');
+    if (reply !== 'cancel' && reply !== 'skip') return reply === 'stopped';
+    this.stopPreviewMonitor(job, item);
+    this.touch(job);
+    return true;
   }
 
-  private settleCanceledJobIfFinished(job: UmbraUiInpaintJob): void {
-    if (job.items.some((item) => ['staging', 'queued', 'running'].includes(item.status))) return;
-    job.completed = job.items.filter((item) => item.status === 'completed').length;
-    job.failed = job.items.filter((item) => item.status === 'failed').length;
-    job.status = job.items.every((item) => item.status === 'canceled') ? 'canceled'
-      : job.completed === job.total ? 'completed'
-      : job.completed > 0 ? 'partial' : 'failed';
-    job.cancelRequested = false;
-    this.stopPreviewMonitor(job.id);
+  private touch(job: UmbraUiInpaintJob) {
+    job.updatedAt = Date.now();
+    this.persistJobs([job]);
+  }
+
+  private settleJob(job: UmbraUiInpaintJob, mode: 'staged' | 'cancel' | 'finish', failed = false, submitted = 0) {
+    const result = settleInpaint(job, mode, failed, submitted);
+    if (result.close) this.stopPreviewMonitor(job);
+    return result;
+  }
+
+  private async finishSubmission(job: UmbraUiInpaintJob, queued: UmbraUiInpaintJobItem[], changed: boolean) {
+    if (inpaintBatch(this.jobs.get(job.id), job, 'staged', changed) !== 'staged') return cloneJob(job);
+    const staged = this.settleJob(job, 'staged', !!job.cancelError, queued.length);
+    this.touch(job);
+    if (staged.monitor) {
+      void this.monitor(job, queued).finally(() => this.cleanupStagedInputs(job.id, job));
+    } else {
+      await this.cleanupStagedInputs(job.id, job);
+    }
+    return cloneJob(job);
   }
 
   async submit(
@@ -1633,697 +696,148 @@ export class UmbraUiInpaintService {
     mask: UmbraUiInpaintSource,
     settings: UmbraUiInpaintSettings,
   ): Promise<UmbraUiInpaintJob> {
+    await this.ready();
     this.prune();
     const prompt = String(settings.prompt || '').trim();
-    if (!prompt) throw new Error('Enter an inpaint prompt before generating.');
-    if (settings.mossLayout) {
-      if (normalizeUmbraUiModelFamilyKey(settings.modelFamily) !== 'mossimage' || !settings.sourceFreeGeneration
-        || settings.controlLayers?.length || settings.referenceLayers?.length) {
-        throw new Error('MOSS layout mode requires source-free MOSS generation without control or reference layers.');
-      }
-      compileMossLayoutPrompt(prompt, settings.layoutRegions || [], {
+    const { plan, controlLayers, referenceLayers, verify } = await planInpaintSubmission(settings, prompt);
+    const layout = settings.mossLayout
+      ? compileMossLayoutPrompt(prompt, settings.layoutRegions || [], {
         x: settings.generationRegionX, y: settings.generationRegionY,
         width: settings.generationRegionWidth, height: settings.generationRegionHeight,
-      }, settings);
-    }
-    const samples = Math.max(1, Math.min(8, Math.round(finiteNumberOrFallback(settings.samples, 1))));
-    const seedIncrement = settings.seedIncrement === 100 || settings.seedIncrement === 1000
-      ? settings.seedIncrement
-      : 1;
+      }, settings)
+      : undefined;
+    const { samples, seedIncrement } = plan;
     const baseSeed = resolveUmbraUiInpaintBaseSeed(settings.seed, seedIncrement, samples, randomSeed);
-    const now = Date.now();
-    const job: UmbraUiInpaintJob = {
-      id: createId('umbra-inpaint'),
-      status: 'staging',
-      sourceName: sanitizeFilename(source.name, 'source.png'),
-      workflowId: String(settings.workflowId || '').trim(),
-      prompt,
-      width: Math.max(64, Math.min(16384, Math.round(finiteNumberOrFallback(settings.width, 1024)))),
-      height: Math.max(64, Math.min(16384, Math.round(finiteNumberOrFallback(settings.height, 1024)))),
-      total: samples,
-      completed: 0,
-      failed: 0,
-      createdAt: now,
-      updatedAt: now,
-      items: Array.from({ length: samples }, (_, index) => ({
-        id: String(index + 1),
-        ppuid: createId('pp').replace(/-/g, '_'),
-        seed: baseSeed + index * seedIncrement,
-        status: 'staging',
-        promptId: '',
-        outputs: [],
-        error: '',
-      })),
-    };
-    if (job.width * job.height > MAX_GENERATION_PIXELS) {
-      throw new Error('The inpaint generation region exceeds the 64 megapixel safety limit.');
-    }
-    if (job.width % 8 !== 0 || job.height % 8 !== 0) {
-      throw new Error('Inpaint generation width and height must use the pipeline 8-pixel latent grid.');
-    }
-    this.jobs.set(job.id, job);
-    this.persistJobs();
+    if (plan.dimensionIssue) throw new Error(plan.dimensionIssue);
+    const { job, uploads } = await stageInpaintJob({
+      id: createId('umbra-inpaint'), source: source.name, mask: mask.name,
+      workflowId: String(settings.workflowId || ''), prompt, width: plan.width, height: plan.height,
+    }, samples, seedIncrement, baseSeed, Date.now(),
+      Array.from({ length: samples }, () => createId('pp').replace(/-/g, '_')), controlLayers, referenceLayers);
+    if (this.jobs.has(job.id)) throw new Error('An inpaint job already has this identifier.');
+    this.rememberJob(job);
+    this.persistJobs([job]);
 
+    const { rows, prepare, changed, permit, receive, reject } = beginInpaintLaunch(
+      job, () => this.jobs.get(job.id), () => this.touch(job),
+    );
     try {
-      if (!['classic_conditioning', 'flux_fill', 'qwen_image_controlnet', 'native_edit'].includes(settings.inpaintAdapter)) {
-        throw new Error(`The ${settings.inpaintAdapter} inpaint provider is not supported by this Umbra build.`);
-      }
-      const primaryModelIssue = getUmbraUiInpaintPrimaryModelIssue(settings.inpaintAdapter, settings.checkpointName);
-      if (primaryModelIssue) throw new Error(primaryModelIssue);
-      const requestedControlLayers = Array.isArray(settings.controlLayers) ? settings.controlLayers : [];
-      const requestedReferenceLayers = Array.isArray(settings.referenceLayers) ? settings.referenceLayers : [];
-      const requestedReferenceMethod = requestedReferenceLayers[0]?.method;
-      const referenceLimit = ['hidream_o1_reference', 'flux3_reference', 'qwen_image21_reference'].includes(String(requestedReferenceMethod))
-        ? 9
-        : requestedReferenceMethod === 'qwen_image_reference' ? 2 : 8;
-      const controlLimit = requestedControlLayers[0]?.adapterType === 'z_image_control' ? 4 : 8;
-      if (requestedControlLayers.length > controlLimit) throw new Error(`The selected provider supports at most ${controlLimit} control layers.`);
-      if (requestedReferenceLayers.length > referenceLimit) throw new Error(`The selected provider supports at most ${referenceLimit} reference layers.`);
-      validateUmbraUiInpaintLayerProviderContract(
-        requestedControlLayers,
-        requestedReferenceLayers,
-        settings.inpaintAdapter,
-        settings.modelFamily,
-      );
-      const controlLayers = requestedControlLayers
-        .filter((control) => Number(control.weight) > 0 && !!String(control.modelName || '').trim());
-      const referenceLayers = requestedReferenceLayers
-        .filter((reference) => reference.method === 'ip_adapter'
-          ? Number(reference.weight) !== 0
-          : Number(reference.weight) > 0);
-      if (settings.inpaintAdapter !== 'classic_conditioning'
-        && settings.inpaintAdapter !== 'native_edit'
-        && controlLayers.length > 0) {
-        throw new Error(`Control layers are not compatible with the ${settings.inpaintAdapter} provider.`);
-      }
-      if (settings.inpaintAdapter !== 'classic_conditioning'
-        && settings.inpaintAdapter !== 'flux_fill'
-        && settings.inpaintAdapter !== 'native_edit'
-        && referenceLayers.length > 0) {
-        throw new Error(`Reference layers are not compatible with the ${settings.inpaintAdapter} provider.`);
-      }
-      const [sourceBytesRaw, maskBytesRaw, nodeTypes, controlImageBytesRaw, referenceImageBytesRaw, referenceMaskBytesRaw] = await Promise.all([
-        source.read(),
-        mask.read(),
-        this.getNodeTypes(),
-        Promise.all(controlLayers.map((control) => control.image.read())),
-        Promise.all(referenceLayers.map((reference) => reference.image.read())),
-        Promise.all(referenceLayers.map((reference) => reference.mask?.read() || Promise.resolve(null))),
+      if (plan.providerIssue) throw new Error(plan.providerIssue);
+      const [sourceBytes, maskBytes, catalog, controlImageBytes, referenceImageBytes, referenceMaskBytes] = await Promise.all([
+        readImage(source), readImage(mask), this.getNodeCatalog(),
+        Promise.all(controlLayers.map(layer => readImage(layer.image))),
+        Promise.all(referenceLayers.map(layer => readImage(layer.image))),
+        Promise.all(referenceLayers.map(layer => layer.mask ? readImage(layer.mask) : null)),
       ]);
-      const sourceBytes = sourceBytesRaw instanceof Uint8Array ? sourceBytesRaw : new Uint8Array(sourceBytesRaw);
-      const maskBytes = maskBytesRaw instanceof Uint8Array ? maskBytesRaw : new Uint8Array(maskBytesRaw);
-      if (sourceBytes.byteLength <= 0 || maskBytes.byteLength <= 0) throw new Error('The inpaint source or mask is empty.');
-      if (sourceBytes.byteLength > MAX_SOURCE_BYTES || maskBytes.byteLength > MAX_SOURCE_BYTES) {
-        throw new Error('The inpaint source or mask exceeds the 256 MB limit.');
-      }
-      const controlImageBytes = controlImageBytesRaw.map((bytes) => (
-        bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-      ));
-      if (controlImageBytes.some((bytes) => bytes.byteLength <= 0 || bytes.byteLength > MAX_SOURCE_BYTES)) {
-        throw new Error('A control image is empty or exceeds the 256 MB limit.');
-      }
-      const referenceImageBytes = referenceImageBytesRaw.map((bytes) => (
-        bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-      ));
-      if (referenceImageBytes.some((bytes) => bytes.byteLength <= 0 || bytes.byteLength > MAX_SOURCE_BYTES)) {
-        throw new Error('A reference image is empty or exceeds the 256 MB limit.');
-      }
-      const referenceMaskBytes = referenceMaskBytesRaw.map((bytes) => (
-        bytes == null ? null : bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-      ));
-      if (referenceMaskBytes.some((bytes) => bytes != null && (bytes.byteLength <= 0 || bytes.byteLength > MAX_SOURCE_BYTES))) {
-        throw new Error('A reference influence mask is empty or exceeds the 256 MB limit.');
-      }
-      const requiredNodes = settings.inpaintAdapter === 'native_edit'
-        ? []
-        : settings.inpaintAdapter === 'qwen_image_controlnet'
-        ? ['LoadImage', 'LoadImageMask', 'ControlNetLoader', 'ControlNetInpaintingAliMamaApply', 'VAEEncode', 'SetLatentNoiseMask', 'KSampler', 'VAEDecode', 'ImageCompositeMasked', 'UmbraLabSaveImage']
-        : ['LoadImage', 'LoadImageMask', 'InpaintModelConditioning', 'KSampler', 'VAEDecode', 'ImageCompositeMasked', 'UmbraLabSaveImage'];
-      for (const required of requiredNodes) {
-        if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required inpaint node: ${required}.`);
-      }
-      if (settings.tiledVae?.enabled) {
-        for (const required of ['VAEEncodeTiled', 'VAEDecodeTiled']) {
-          if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required tiled VAE node: ${required}.`);
-        }
-      }
-      if ((Number(settings.maskGrow) > 0 || Number(settings.maskFeather) > 0) && !nodeTypes.has('INPAINT_ExpandMask')) {
-        throw new Error('ComfyUI is missing the required mask grow/feather node: INPAINT_ExpandMask.');
-      }
-      if (Number(settings.colorMatch) > 0) {
-        if (settings.inpaintAdapter === 'native_edit') {
-          throw new Error('Color matching is not declared by this native edit provider.');
-        }
-        if (!nodeTypes.has('INPAINT_ColorMatch')) {
-          throw new Error('ComfyUI is missing the required color-match node: INPAINT_ColorMatch.');
-        }
-      }
-      if (Number(settings.differentialStrength) < 0.9999) {
-        if (settings.inpaintAdapter === 'native_edit') {
-          throw new Error('Differential diffusion is not declared by this native edit provider.');
-        }
-        if (!nodeTypes.has('DifferentialDiffusion')) {
-          throw new Error('ComfyUI is missing the required differential-diffusion node.');
-        }
-      }
-      if (settings.softInpaintEnabled) {
-        if (settings.inpaintAdapter === 'native_edit' && normalizeUmbraUiModelFamilyKey(settings.modelFamily) !== 'mossimage') {
-          throw new Error('Soft inpaint compositing is not declared by this native edit provider.');
-        }
-        if (!nodeTypes.has('UmbraSoftInpaintComposite')) {
-          throw new Error('ComfyUI is missing the required Umbra soft-inpaint composite node. Restart ComfyUI after updating Umbra Nodes.');
-        }
-      }
-      if (settings.fillMode === 'lama') {
-        if (settings.inpaintAdapter !== 'classic_conditioning' && settings.inpaintAdapter !== 'flux_fill') {
-          throw new Error(`LaMa/MAT prefill is not compatible with the ${settings.inpaintAdapter} provider.`);
-        }
-        for (const required of ['INPAINT_LoadInpaintModel', 'INPAINT_InpaintWithModel']) {
-          if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required model-infill node: ${required}.`);
-        }
-        if (!String(settings.inpaintModelName || '').trim()) {
-          throw new Error('Choose an installed LaMa or MAT inpaint model before using model infill.');
-        }
-        const availableInpaintModels = await this.getNodeInputChoices('INPAINT_LoadInpaintModel', 'model_name');
-        if (!availableInpaintModels.includes(settings.inpaintModelName)) {
-          throw new Error(`The selected inpaint model is not installed: ${settings.inpaintModelName}.`);
-        }
-      }
-      if (settings.inpaintAdapter === 'native_edit' && settings.fillMode !== 'neutral') {
-        throw new Error('The selected native edit provider declares neutral source fill only.');
-      }
-      if ((settings.fillMode === 'telea' || settings.fillMode === 'navier-stokes') && !nodeTypes.has('INPAINT_MaskedFill')) {
-        throw new Error('ComfyUI is missing the required OpenCV masked-fill node: INPAINT_MaskedFill.');
-      }
-      if (settings.fillMode === 'color') {
-        if (settings.inpaintAdapter === 'native_edit') {
-          throw new Error('Solid-color prefill is not declared by this native edit provider.');
-        }
-        if (!nodeTypes.has('EmptyImage')) throw new Error('ComfyUI is missing the required color-infill node: EmptyImage.');
-      }
-      if (settings.fillMode === 'tile') {
-        if (settings.inpaintAdapter === 'native_edit') {
-          throw new Error('Tile prefill is not declared by this native edit provider.');
-        }
-        if (!nodeTypes.has('UmbraTileInfill')) throw new Error('Umbra Nodes is missing the required tile-infill node: UmbraTileInfill.');
-      }
-      if (settings.seamlessX || settings.seamlessY) {
-        if (settings.inpaintAdapter !== 'classic_conditioning') {
-          throw new Error(`Seamless X/Y is not compatible with the ${settings.inpaintAdapter} provider.`);
-        }
-        if (!nodeTypes.has('UmbraSeamlessTiling')) {
-          throw new Error('Umbra Nodes is missing the required seamless node: UmbraSeamlessTiling.');
-        }
-      }
-      if (settings.outputOnlyMaskedRegions) {
-        if (settings.inpaintAdapter === 'native_edit') {
-          throw new Error('Masked-only RGBA output is not declared by this native edit provider.');
-        }
-        for (const required of ['InvertMask', 'JoinImageWithAlpha']) {
-          if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required masked-output node: ${required}.`);
-        }
-      }
-      if (settings.semanticCutout) {
-        if (!settings.outputOnlyMaskedRegions) {
-          throw new Error('Semantic cutout requires masked-only RGBA output.');
-        }
-        for (const required of [
-          'Image Rembg (Remove Background)',
-          'SplitImageWithAlpha',
-          'MaskComposite',
-          'InvertMask',
-          'JoinImageWithAlpha',
-        ]) {
-          if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required semantic-cutout node: ${required}.`);
-        }
-      }
-      if (settings.inpaintAdapter === 'qwen_image_controlnet' && !String(settings.adapterModelName || '').trim()) {
-        throw new Error('The Qwen Image inpaint pipeline does not declare its required inpainting ControlNet model.');
-      }
-      if (settings.inpaintAdapter === 'qwen_image_controlnet') {
-        const availableControlNets = await this.getNodeInputChoices('ControlNetLoader', 'control_net_name');
-        if (!availableControlNets.includes(settings.adapterModelName)) {
-          throw new Error(`The Qwen Image inpainting ControlNet is not installed: ${settings.adapterModelName}.`);
-        }
-      }
-      if (controlLayers.length > 0) {
-        const sharedControlLayers = controlLayers.filter((control) => (
-          control.adapterType === 'controlnet'
-          || control.adapterType === 't2i_adapter'
-          || control.adapterType === 'control_lora'
-        ));
-        const animaLlliteLayers = controlLayers.filter((control) => control.adapterType === 'anima_lllite');
-        const zImageControlLayers = controlLayers.filter((control) => control.adapterType === 'z_image_control');
-        const requireNodes = (requiredNodes: string[], providerLabel: string) => {
-          for (const required of requiredNodes) {
-            if (!nodeTypes.has(required)) {
-              throw new Error(`ComfyUI is missing the required ${providerLabel} node: ${required}.`);
-            }
-          }
-        };
-        if (sharedControlLayers.length > 0) {
-          requireNodes(['ControlNetLoader', 'ControlNetApplyAdvanced'], 'ControlNet');
-          const availableModels = await this.getNodeInputChoices('ControlNetLoader', 'control_net_name');
-          const missingModel = sharedControlLayers.find((control) => !availableModels.includes(control.modelName));
-          if (missingModel) {
-            throw new Error(`The selected control model is not installed: ${missingModel.modelName || '(empty)'}.`);
-          }
-        }
-        if (animaLlliteLayers.length > 0) {
-          requireNodes(['AnimaLLLiteApply'], 'Anima LLLite');
-          const availableModels = await this.getNodeInputChoices('AnimaLLLiteApply', 'lllite_name');
-          const missingModel = animaLlliteLayers.find((control) => !availableModels.includes(control.modelName));
-          if (missingModel) {
-            throw new Error(`The selected Anima LLLite weights are not installed: ${missingModel.modelName || '(empty)'}.`);
-          }
-        }
-        if (zImageControlLayers.length > 0) {
-          requireNodes(['ModelPatchLoader', 'ZImageFunControlnet'], 'Z-Image Control');
-          const availableModels = await this.getNodeInputChoices('ModelPatchLoader', 'name');
-          const missingModel = zImageControlLayers.find((control) => !availableModels.includes(control.modelName));
-          if (missingModel) {
-            throw new Error(`The selected model patch is not installed: ${missingModel.modelName || '(empty)'}.`);
-          }
-        }
-        for (const control of controlLayers) {
-          const preprocessorNode = CONTROL_PREPROCESSOR_NODES[control.controlType];
-          if (preprocessorNode && !nodeTypes.has(preprocessorNode)) {
-            throw new Error(`The ${control.controlType} control preprocessor is not installed (${preprocessorNode}).`);
-          }
-        }
-      }
-      if (referenceLayers.length > 0 && settings.inpaintAdapter === 'classic_conditioning') {
-        const styleReferences = referenceLayers.filter((reference) => reference.method === 'style_model');
-        const ipAdapterReferences = referenceLayers.filter((reference) => reference.method === 'ip_adapter');
-        if (styleReferences.length > 0) {
-          for (const required of ['CLIPVisionLoader', 'CLIPVisionEncode', 'StyleModelLoader', 'StyleModelApply']) {
-            if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required style-reference node: ${required}.`);
-          }
-          const missingResource = styleReferences.find((reference) => (
-            !String(reference.modelName || '').trim() || !String(reference.visionModelName || '').trim()
-          ));
-          if (missingResource) throw new Error(`Choose a style model and vision encoder for ${missingResource.name}.`);
-          const [availableStyleModels, availableVisionModels] = await Promise.all([
-            this.getNodeInputChoices('StyleModelLoader', 'style_model_name'),
-            this.getNodeInputChoices('CLIPVisionLoader', 'clip_name'),
-          ]);
-          const unavailableResource = styleReferences.find((reference) => (
-            !availableStyleModels.includes(reference.modelName)
-            || !availableVisionModels.includes(reference.visionModelName)
-          ));
-          if (unavailableResource) throw new Error(`A style-reference model required by ${unavailableResource.name} is not installed.`);
-        }
-        if (ipAdapterReferences.length > 0) {
-          for (const reference of ipAdapterReferences) validateClassicIpAdapterArchitecture(reference, settings);
-          for (const required of ['LoadImage', 'IPAdapterModelLoader', 'CLIPVisionLoader', 'IPAdapterAdvanced']) {
-            if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required IP Adapter node: ${required}.`);
-          }
-          if (ipAdapterReferences.some((reference) => !!reference.mask) && !nodeTypes.has('LoadImageMask')) {
-            throw new Error('ComfyUI is missing the required IP Adapter influence-mask node: LoadImageMask.');
-          }
-          const missingResource = ipAdapterReferences.find((reference) => (
-            !String(reference.modelName || '').trim() || !String(reference.visionModelName || '').trim()
-          ));
-          if (missingResource) throw new Error(`Choose an IP Adapter model and vision encoder for ${missingResource.name}.`);
-          const [availableIpAdapterModels, availableVisionModels] = await Promise.all([
-            this.getNodeInputChoices('IPAdapterModelLoader', 'ipadapter_file'),
-            this.getNodeInputChoices('CLIPVisionLoader', 'clip_name'),
-          ]);
-          const unavailableResource = ipAdapterReferences.find((reference) => (
-            !availableIpAdapterModels.includes(reference.modelName)
-            || !availableVisionModels.includes(reference.visionModelName)
-          ));
-          if (unavailableResource) throw new Error(`An IP Adapter model required by ${unavailableResource.name} is not installed.`);
-        }
-      }
-      if (referenceLayers.length > 0 && settings.inpaintAdapter === 'flux_fill') {
-        for (const required of ['LoadImage', 'CLIPVisionLoader', 'CLIPVisionEncode', 'StyleModelLoader', 'StyleModelApply']) {
-          if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required FLUX Redux node: ${required}.`);
-        }
-        const missingResource = referenceLayers.find((reference) => (
-          !String(reference.modelName || '').trim() || !String(reference.visionModelName || '').trim()
-        ));
-        if (missingResource) throw new Error(`Choose a FLUX Redux style model and vision encoder for ${missingResource.name}.`);
-        const [availableStyleModels, availableVisionModels] = await Promise.all([
-          this.getNodeInputChoices('StyleModelLoader', 'style_model_name'),
-          this.getNodeInputChoices('CLIPVisionLoader', 'clip_name'),
-        ]);
-        const unavailableResource = referenceLayers.find((reference) => (
-          !availableStyleModels.includes(reference.modelName)
-          || !availableVisionModels.includes(reference.visionModelName)
-        ));
-        if (unavailableResource) throw new Error(`A FLUX Redux model required by ${unavailableResource.name} is not installed.`);
-      }
-      if (referenceLayers.length > 0 && settings.inpaintAdapter === 'native_edit') {
-        const method = referenceLayers[0]?.method;
-        const requiredNodes = method === 'ip_adapter'
-          ? ['LoadImage', 'IPAdapterModelLoader', 'CLIPVisionLoader', 'IPAdapterAdvanced']
-          : method === 'flux_redux'
-          ? ['LoadImage', 'CLIPVisionLoader', 'CLIPVisionEncode', 'StyleModelLoader', 'StyleModelApply']
-          : method === 'qwen_image21_reference'
-          ? ['LoadImage', 'TextEncodeQwenImage21']
-          : method === 'qwen_image_reference'
-          ? ['LoadImage', 'TextEncodeQwenImageEditPlus']
-          : method === 'flux3_reference'
-            ? ['LoadImage', 'ReferenceMultiLatent']
-          : method === 'hidream_o1_reference'
-            ? ['LoadImage', 'HiDreamO1ReferenceImages']
-            : ['LoadImage', 'VAEEncode', 'ReferenceLatent'];
-        for (const required of requiredNodes) {
-          if (!nodeTypes.has(required)) throw new Error(`ComfyUI is missing the required native reference node: ${required}.`);
-        }
-        if (method === 'ip_adapter' && referenceLayers.some((reference) => !!reference.mask) && !nodeTypes.has('LoadImageMask')) {
-          throw new Error('ComfyUI is missing the required IP Adapter influence-mask node: LoadImageMask.');
-        }
-        const weightedReference = method === 'flux_redux' || method === 'ip_adapter'
-          ? undefined
-          : referenceLayers.find((reference) => Math.abs(Number(reference.weight) - 1) > 0.0001);
-        if (weightedReference) {
-          throw new Error(`${weightedReference.name} uses a weight that the native ReferenceLatent contract does not support. Use 1.0.`);
-        }
-        if (method === 'flux_redux' || method === 'ip_adapter') {
-          const missingResource = referenceLayers.find((reference) => (
-            !String(reference.modelName || '').trim() || !String(reference.visionModelName || '').trim()
-          ));
-          if (missingResource) throw new Error(`Choose a ${method === 'ip_adapter' ? 'IP Adapter model' : 'FLUX Redux style model'} and vision encoder for ${missingResource.name}.`);
-          const [availableModels, availableVisionModels] = await Promise.all([
-            this.getNodeInputChoices(method === 'ip_adapter' ? 'IPAdapterModelLoader' : 'StyleModelLoader', method === 'ip_adapter' ? 'ipadapter_file' : 'style_model_name'),
-            this.getNodeInputChoices('CLIPVisionLoader', 'clip_name'),
-          ]);
-          const unavailableResource = referenceLayers.find((reference) => (
-            !availableModels.includes(reference.modelName) || !availableVisionModels.includes(reference.visionModelName)
-          ));
-          if (unavailableResource) throw new Error(`A model required by ${unavailableResource.name} is not installed.`);
-        }
-      }
-      const [sourceInputName, maskInputName, controlImageInputNames, referenceImageInputNames, referenceMaskInputNames] = await Promise.all([
-        this.uploadInput(job.id, 'source', source.name, sourceBytes),
-        this.uploadInput(job.id, 'mask', mask.name, maskBytes),
-        Promise.all(controlLayers.map((control, index) => this.uploadInput(
-          job.id,
-          `control_${index + 1}`,
-          control.image.name,
-          controlImageBytes[index],
-        ))),
-        Promise.all(referenceLayers.map((reference, index) => this.uploadInput(
-          job.id,
-          `reference_${index + 1}`,
-          reference.image.name,
-          referenceImageBytes[index],
-        ))),
-        Promise.all(referenceLayers.map((reference, index) => reference.mask && referenceMaskBytes[index]
-          ? this.uploadInput(job.id, `reference_mask_${index + 1}`, reference.mask.name, referenceMaskBytes[index]!)
-          : Promise.resolve(''))),
-      ]);
-      const uploadedControlLayers: UploadedControlLayer[] = controlLayers.map((control, index) => ({
-        id: control.id,
-        name: control.name,
-        adapterType: control.adapterType,
-        controlMode: control.controlMode,
-        controlType: control.controlType,
-        modelName: String(control.modelName || '').trim(),
-        weight: Math.max(0, Math.min(10, finiteNumberOrFallback(control.weight, 0))),
-        beginStepPercent: Math.max(0, Math.min(1, finiteNumberOrFallback(control.beginStepPercent, 0))),
-        endStepPercent: Math.max(0, Math.min(1, finiteNumberOrFallback(control.endStepPercent, 1))),
-        processorResolution: Math.max(64, Math.min(4096, Math.round(finiteNumberOrFallback(control.processorResolution, 512)))),
-        lowThreshold: Math.max(0, Math.min(255, Math.round(finiteNumberOrFallback(control.lowThreshold, 100)))),
-        highThreshold: Math.max(0, Math.min(255, Math.round(finiteNumberOrFallback(control.highThreshold, 200)))),
-        detectBody: control.detectBody !== false,
-        detectFace: control.detectFace !== false,
-        detectHands: control.detectHands !== false,
-        maxFaces: Math.max(1, Math.min(50, Math.round(finiteNumberOrFallback(control.maxFaces, 10)))),
-        minimumConfidence: Math.max(0.1, Math.min(1, finiteNumberOrFallback(control.minimumConfidence, 0.5))),
-        scoreThreshold: Math.max(0.01, Math.min(2, finiteNumberOrFallback(control.scoreThreshold, 0.1))),
-        distanceThreshold: Math.max(0.01, Math.min(20, finiteNumberOrFallback(control.distanceThreshold, 0.1))),
-        normalStrength: Math.max(0, Math.min(Math.PI * 5, finiteNumberOrFallback(control.normalStrength, Math.PI * 2))),
-        backgroundThreshold: Math.max(0, Math.min(1, finiteNumberOrFallback(control.backgroundThreshold, 0.1))),
-        safeMode: control.safeMode !== false,
-        processorSeed: Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.round(finiteNumberOrFallback(control.processorSeed, 0)))),
-        imageInputName: controlImageInputNames[index],
+      if (!prepare()) return await this.finishSubmission(job, [], changed());
+      const nodeTypes = catalog.values;
+      await verify({
+        sourceSize: sourceBytes.byteLength, maskSize: maskBytes.byteLength,
+        controlSizes: controlImageBytes.map(bytes => bytes.byteLength),
+        referenceSizes: referenceImageBytes.map(bytes => bytes.byteLength),
+        maskSizes: referenceMaskBytes.map(bytes => bytes?.byteLength ?? -1),
+      }, nodeTypes, catalog.descriptor);
+      if (!prepare()) return await this.finishSubmission(job, [], changed());
+      const uploaded = await stageInpaintInputs(job.id, this.inputRoot(), this.tickets, uploads, {
+        source: [sourceBytes], mask: [maskBytes], control: controlImageBytes,
+        reference: referenceImageBytes, influence: referenceMaskBytes,
+      }, (upload, data) => this.uploadInput(upload, data), prepare);
+      if (!uploaded || !prepare()) return await this.finishSubmission(job, [], changed());
+      const uploadedControlLayers: UploadedControlLayer[] = controlLayers.map(({ image, ...layer }, index) => ({
+        ...layer, imageInputName: uploaded.control[index],
       }));
-      const uploadedReferenceLayers: UploadedReferenceLayer[] = referenceLayers.map((reference, index) => ({
-        id: reference.id,
-        name: reference.name,
-        method: reference.method,
-        modelName: String(reference.modelName || '').trim(),
-        visionModelName: String(reference.visionModelName || '').trim(),
-        crop: reference.crop === 'none' ? 'none' : 'center',
-        strengthType: reference.strengthType === 'attn_bias' ? 'attn_bias' : 'multiply',
-        weight: reference.method === 'ip_adapter'
-          ? Math.max(-1, Math.min(5, finiteNumberOrFallback(reference.weight, 0)))
-          : Math.max(0, Math.min(10, finiteNumberOrFallback(reference.weight, 0))),
-        beginStepPercent: Math.max(0, Math.min(1, finiteNumberOrFallback(reference.beginStepPercent, 0))),
-        endStepPercent: Math.max(0, Math.min(1, finiteNumberOrFallback(reference.endStepPercent, 1))),
-        ipAdapterWeightType: IP_ADAPTER_WEIGHT_TYPES.has(reference.ipAdapterWeightType)
-          ? reference.ipAdapterWeightType
-          : 'linear',
-        ipAdapterCombineEmbeds: IP_ADAPTER_COMBINE_MODES.has(reference.ipAdapterCombineEmbeds)
-          ? reference.ipAdapterCombineEmbeds
-          : 'concat',
-        ipAdapterEmbedsScaling: IP_ADAPTER_SCALING_MODES.has(reference.ipAdapterEmbedsScaling)
-          ? reference.ipAdapterEmbedsScaling
-          : 'V only',
-        imageInputName: referenceImageInputNames[index],
-        maskInputName: referenceMaskInputNames[index] || undefined,
+      const uploadedReferenceLayers: UploadedReferenceLayer[] = referenceLayers.map(({ image, mask, ...layer }, index) => ({
+        ...layer, ...uploaded.reference[index],
       }));
 
+      let template: Awaited<ReturnType<typeof inpaintMetadataTemplate>> | undefined;
       const queuedItems: UmbraUiInpaintJobItem[] = [];
-      for (const item of job.items) {
-        if (job.cancelRequested) {
-          item.status = 'canceled';
-          item.error = 'Canceled by user before submission.';
-          job.updatedAt = Date.now();
-          this.persistJobs();
-          continue;
-        }
+      const plans = samples > 1 ? batchInpaintPlans(
+        () => this.jobs.get(job.id) === job && !job.cancelRequested && !changed(),
+      ) : undefined;
+      const workflow = inpaintWorkflow(source.name, settings, uploadedReferenceLayers, plans);
+      const availableNodes = Object.fromEntries([...nodeTypes].map(type => [type, true]));
+      for (const binding of rows) {
+        const { item } = binding;
+        let preview: InpaintPreviewConnection | undefined;
+        if (!permit(binding, 'metadata')) continue;
         try {
-          item.ppuid ||= createId('pp').replace(/-/g, '_');
-          const powerPrompterMetadata = buildUmbraUiInpaintPowerPrompterMetadata(settings, item, job.total);
+          template ??= await inpaintMetadataTemplate(settings, source.name, job, {
+            controls: uploadedControlLayers, references: uploadedReferenceLayers,
+          }, prompt === settings.prompt ? layout : undefined);
+          if (!permit(binding, 'base')) continue;
+          const sample = bindInpaintSample(template, item, job.total, binding.ppuid, createId('ppgen').replace(/-/g, '_'));
           const base = await this.buildBaseWorkflow(settings, item.seed);
-          const graph = this.buildWorkflow(base.promptGraph, sourceInputName, maskInputName, uploadedControlLayers, uploadedReferenceLayers, source.name, settings, item.seed, nodeTypes);
+          if (!permit(binding, 'graph')) continue;
+          const graph = await this.buildWorkflow(base.promptGraph, uploaded.source, uploaded.mask,
+            uploadedControlLayers, uploadedReferenceLayers, source.name, settings, item.seed, nodeTypes, workflow);
+          if (!permit(binding, 'preview')) continue;
           applyImagePipelineSettings(graph, settings.imagePipeline);
           applyMossSamplingSettings(graph, settings.imagePipeline?.mossSampling);
-          assertMossSamplingAvailable(graph, Object.fromEntries([...nodeTypes].map(type => [type, true])));
+          assertMossSamplingAvailable(graph, availableNodes);
           applyMossPromptEnhancer(graph, settings.imagePipeline?.mossPromptEnhancer === true);
-          assertMossPromptEnhancerAvailable(graph, Object.fromEntries([...nodeTypes].map(type => [type, true])));
-          if (settings.outputFolder) {
-            for (const node of Object.values(graph)) {
-              if (!['UmbraLabSaveImage', 'UmbraLabSaveImageSimple'].includes(node.class_type)) continue;
-              node.inputs.output_folder = settings.outputFolder;
-              node.inputs.save_to_yyyy_mm_dd_folder = true;
-            }
-          }
-          const previewClientId = `umbra-ui-inpaint-${job.id}-${item.id}`;
-          await this.startPreviewMonitor(job, item, previewClientId);
-          if (job.cancelRequested) {
-            this.stopPreviewMonitor(job.id, item.id);
-            item.status = 'canceled';
-            item.error = 'Canceled by user before submission.';
-            job.updatedAt = Date.now();
-            this.persistJobs();
-            continue;
-          }
+          assertMossPromptEnhancerAvailable(graph, availableNodes);
+          directInpaintOutputs(graph, settings.outputFolder);
+          const request = inpaintRequest(template, binding.index, graph, sample);
+          preview = await this.startPreviewMonitor(job, item, request.clientId);
+          if (!permit(binding, 'dispatch')) continue;
           const response = await fetch(`${this.getComfyBaseUrl()}/prompt`, {
-            method: 'POST',
+            method: 'POST', redirect: 'error',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              client_id: previewClientId,
-              prompt: graph,
-              extra_data: {
-                extra_pnginfo: {
-                  workflow: graph,
-                  umbra_power_prompter: powerPrompterMetadata,
-                  umbra_inpaint: {
-                    version: 4,
-                    source: 'umbra_ui_inpaint',
-                    canvasProjectId: settings.canvasProjectId,
-                    sourceFreeGeneration: settings.sourceFreeGeneration === true,
-                    mossLayout: settings.mossLayout === true,
-                    operationMode: settings.operationMode,
-                    workflowId: settings.workflowId,
-                    modelFamily: settings.modelFamily,
-                    modelSource: settings.modelSource,
-                    inpaintAdapter: settings.inpaintAdapter,
-                    adapterModelName: settings.adapterModelName,
-                    checkpointName: settings.checkpointName,
-                    generationRegion: {
-                      x: settings.generationRegionX,
-                      y: settings.generationRegionY,
-                      width: settings.generationRegionWidth,
-                      height: settings.generationRegionHeight,
-                    },
-                    submissionRegion: {
-                      x: settings.submissionRegionX,
-                      y: settings.submissionRegionY,
-                      width: settings.submissionRegionWidth,
-                      height: settings.submissionRegionHeight,
-                    },
-                    processing: {
-                      mode: settings.processingScaleMode,
-                      requestedWidth: settings.processingWidth,
-                      requestedHeight: settings.processingHeight,
-                      width: job.width,
-                      height: job.height,
-                    },
-                    sourceName: source.name,
-                    prompt: powerPrompterMetadata.prompt,
-                    promptSegments: settings.promptSegments,
-                    negativePrompt: settings.negativePrompt,
-                    loras: settings.loras,
-                    imagePipeline: settings.imagePipeline,
-                    workflowResources: settings.workflowResources,
-                    layoutRegions: settings.layoutRegions || [],
-                    seed: item.seed,
-                    seedMode: settings.seedMode,
-                    seedIncrement: settings.seedIncrement,
-                    steps: settings.steps,
-                    cfg: settings.cfg,
-                    clipSkip: settings.clipSkip,
-                    samplerName: settings.samplerName,
-                    scheduler: settings.scheduler,
-                    denoise: settings.mossLayout ? 1 : settings.denoise,
-                    samples: settings.samples,
-                    maskGrow: settings.maskGrow,
-                    maskFeather: settings.maskFeather,
-                    canvasMaskGrow: settings.canvasMaskGrow,
-                    canvasMaskFeather: settings.canvasMaskFeather,
-                    contextPadding: settings.contextPadding,
-                    processingScaleMode: settings.processingScaleMode,
-                    processingWidth: settings.processingWidth,
-                    processingHeight: settings.processingHeight,
-                    coherenceMode: settings.coherenceMode,
-                    coherenceEdgeSize: settings.coherenceEdgeSize,
-                    coherenceMinimumDenoise: settings.coherenceMinimumDenoise,
-                    fillMode: settings.fillMode,
-                    infillColor: settings.infillColor,
-                    infillTileSize: settings.infillTileSize,
-                    inpaintModelName: settings.inpaintModelName,
-                    seamlessX: settings.seamlessX,
-                    seamlessY: settings.seamlessY,
-                    outputOnlyMaskedRegions: settings.outputOnlyMaskedRegions,
-                    semanticCutout: settings.semanticCutout === true,
-                    colorMatch: settings.colorMatch,
-                    differentialStrength: settings.differentialStrength,
-                    softInpaintEnabled: settings.softInpaintEnabled,
-                    softInpaintPreservation: settings.softInpaintPreservation,
-                    softInpaintTransitionContrast: settings.softInpaintTransitionContrast,
-                    softInpaintMaskInfluence: settings.softInpaintMaskInfluence,
-                    tiledVae: settings.tiledVae,
-                    width: job.width,
-                    height: job.height,
-                    controlLayers: uploadedControlLayers.map((control) => ({
-                      id: control.id,
-                      name: control.name,
-                      adapterType: control.adapterType,
-                      controlMode: control.controlMode,
-                      controlType: control.controlType,
-                      modelName: control.modelName,
-                      weight: control.weight,
-                      beginStepPercent: control.beginStepPercent,
-                      endStepPercent: control.endStepPercent,
-                      processorResolution: control.processorResolution,
-                      lowThreshold: control.lowThreshold,
-                      highThreshold: control.highThreshold,
-                      detectBody: control.detectBody,
-                      detectFace: control.detectFace,
-                      detectHands: control.detectHands,
-                      maxFaces: control.maxFaces,
-                      minimumConfidence: control.minimumConfidence,
-                      scoreThreshold: control.scoreThreshold,
-                      distanceThreshold: control.distanceThreshold,
-                      normalStrength: control.normalStrength,
-                      backgroundThreshold: control.backgroundThreshold,
-                      safeMode: control.safeMode,
-                      processorSeed: control.processorSeed,
-                    })),
-                    referenceLayers: uploadedReferenceLayers.map((reference) => ({
-                      id: reference.id,
-                      name: reference.name,
-                      method: reference.method,
-                      modelName: reference.modelName,
-                      visionModelName: reference.visionModelName,
-                      crop: reference.crop,
-                      strengthType: reference.strengthType,
-                      weight: reference.weight,
-                      beginStepPercent: reference.beginStepPercent,
-                      endStepPercent: reference.endStepPercent,
-                      ipAdapterWeightType: reference.ipAdapterWeightType,
-                      ipAdapterCombineEmbeds: reference.ipAdapterCombineEmbeds,
-                      ipAdapterEmbedsScaling: reference.ipAdapterEmbedsScaling,
-                      hasInfluenceMask: !!reference.maskInputName,
-                    })),
-                  },
-                },
-              },
-            }),
+            body: request.body,
           });
           if (!response.ok) {
             const detail = await response.text().catch(() => '');
             throw new Error(detail || `ComfyUI rejected the inpaint workflow (${response.status}).`);
           }
           const promptId = readPromptId(await response.json().catch(() => ({})));
-          if (!promptId) throw new Error('ComfyUI did not return an inpaint prompt id.');
-          item.promptId = promptId;
-          item.status = 'queued';
-          this.outputMetadataByPpuid.set(item.ppuid, powerPrompterMetadata);
+          const action = receive(binding, promptId);
+          if (action === 'ignore') continue;
+          if (preview) preview.prompt = promptId;
+          this.outputMetadata.set(item, sample.power);
           queuedItems.push(item);
-          if (job.cancelRequested) {
+          if (action === 'cancel') {
             try {
-              if (!await this.cancelSubmittedItem(job, item)) {
+              const canceled = await this.cancelSubmittedItem(job, item);
+              if (inpaintRoute(this.jobs.get(job.id), job, item, 'late', promptId, false, canceled) === 'refused') {
                 job.cancelError = `Sample ${item.id} finished or could not be canceled in ComfyUI.`;
               }
             } catch (error: any) {
-              job.cancelError = `Sample ${item.id}: ${String(error?.message || error || 'Targeted cancellation failed.')}`;
+              if (inpaintRoute(this.jobs.get(job.id), job, item, 'late', promptId, false, 'error') === 'error') {
+                job.cancelError = `Sample ${item.id}: ${String(error?.message || error || 'Targeted cancellation failed.')}`;
+              }
             }
           }
         } catch (error: any) {
-          this.stopPreviewMonitor(job.id, item.id);
-          item.status = 'failed';
+          if (!reject(binding)) continue;
           item.error = String(error?.message || error || 'Failed to queue inpaint sample.');
+        } finally {
+          if (preview && !preview.prompt && this.previewSockets.get(item) === preview) this.stopPreviewMonitor(job, item);
         }
-        job.updatedAt = Date.now();
-        this.persistJobs();
+        if (this.jobs.get(job.id) === job) this.touch(job);
       }
-
-      job.failed = job.items.filter((item) => item.status === 'failed').length;
-      if (job.items.some((item) => ['queued', 'running'].includes(item.status))) job.status = 'queued';
-      else this.settleCanceledJobIfFinished(job);
-      if (job.cancelError && !job.items.some((item) => item.status === 'staging')) job.cancelRequested = false;
-      job.updatedAt = Date.now();
-      this.persistJobs();
-      if (queuedItems.length > 0) {
-        void this.monitor(job, queuedItems).finally(() => this.cleanupStagedInputs(job.id));
-      } else {
-        await this.cleanupStagedInputs(job.id);
-      }
-      return cloneJob(job);
+      return await this.finishSubmission(job, queuedItems, changed());
     } catch (error: any) {
+      if (inpaintBatch(this.jobs.get(job.id), job, 'staged', changed()) !== 'staged') throw error;
       const message = String(error?.message || error || 'Failed to stage the inpaint job.');
-      for (const item of job.items) {
-        if (item.status === 'staging') {
-          item.status = 'failed';
-          item.error = message;
-        }
+      for (const row of rows) {
+        if (reject(row)) row.item.error = message;
       }
-      job.failed = job.items.filter((item) => item.status === 'failed').length;
-      this.settleCanceledJobIfFinished(job);
-      job.updatedAt = Date.now();
-      this.persistJobs();
-      await this.cleanupStagedInputs(job.id);
+      this.settleJob(job, 'finish');
+      this.touch(job);
+      await this.cleanupStagedInputs(job.id, job);
       throw error;
     }
   }
 
-  private async uploadInput(jobId: string, role: string, sourceName: string, bytes: Uint8Array): Promise<string> {
-    const safeName = `${role}_${sanitizeFilename(sourceName, `${role}.png`)}`;
-    const subfolder = `umbra-ui-inpaint/${jobId}`;
+  private async uploadInput({ role, safeName, subfolder }: InpaintUpload, bytes: Uint8Array) {
     const form = new FormData();
     form.append('image', new Blob([Buffer.from(bytes)]), safeName);
     form.append('type', 'input');
     form.append('subfolder', subfolder);
     form.append('overwrite', 'true');
     const response = await fetch(`${this.getComfyBaseUrl()}/upload/image`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error',
       body: form,
       signal: AbortSignal.timeout(5 * 60_000),
     });
@@ -2331,20 +845,10 @@ export class UmbraUiInpaintService {
       const detail = await response.text().catch(() => '');
       throw new Error(detail || `ComfyUI rejected the ${role} input (${response.status}).`);
     }
-    const payload: any = await response.json().catch(() => null);
-    if (!payload || typeof payload.name !== 'string' || !payload.name.trim()
-      || typeof payload.subfolder !== 'string' || payload.type !== 'input') {
-      throw new Error(`ComfyUI returned an invalid ${role} upload response. Retry the operation.`);
-    }
-    const returnedName = payload.name.trim();
-    const returnedSubfolder = payload.subfolder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    if (returnedName !== safeName || returnedSubfolder !== subfolder) {
-      throw new Error(`ComfyUI returned an invalid ${role} upload path. Retry the operation.`);
-    }
-    return returnedSubfolder ? `${returnedSubfolder}/${returnedName}` : returnedName;
+    return response.json().catch(() => null);
   }
 
-  private buildWorkflow(
+  private async buildWorkflow(
     sourceGraph: Record<string, any>,
     sourceInputName: string,
     maskInputName: string,
@@ -2354,1368 +858,196 @@ export class UmbraUiInpaintService {
     settings: UmbraUiInpaintSettings,
     seed: number,
     nodeTypes: Set<string>,
-  ): Record<string, any> {
-    if (settings.sourceFreeGeneration) {
-      // Native edit graphs still require the uploaded blank source and full mask.
-      const graph = settings.inpaintAdapter === 'native_edit' && !settings.mossLayout
-        ? this.buildNativeEditWorkflow(sourceGraph, sourceInputName, maskInputName, controlLayers, referenceLayers, settings, seed)
-        : structuredClone(sourceGraph);
-      const sourceStem = sanitizeFilename(sourceName, 'canvas.png').replace(/\.[^.]+$/, '');
-      for (const node of Object.values(graph)) {
-        if (!node || typeof node !== 'object' || String((node as any).class_type || '') !== 'UmbraLabSaveImage') continue;
-        const inputs = (node as any).inputs && typeof (node as any).inputs === 'object'
-          ? { ...(node as any).inputs }
-          : {};
-        (node as any).inputs = {
-          ...inputs,
-          filename_prefix: `UmbraUI_Canvas_${sourceStem}_%date%`,
-          output_folder: settings.outputFolder || 'Umbra UI/canvas',
-        };
-        (node as any)._meta = { ...((node as any)._meta || {}), title: 'Umbra UI Canvas Output' };
+    workflow = inpaintWorkflow(sourceName, settings, referenceLayers),
+  ): Promise<Record<string, any>> {
+    const { run } = workflow;
+    if (!workflow.native) {
+      if (workflow.canvas) {
+        const graph = structuredClone(sourceGraph);
+        labelCanvasOutputs(graph, await workflow.output());
+        return graph;
       }
-      return graph;
+      const classic = await bindClassicInpaint(sourceGraph, run);
+      await buildClassicNodes(classic, sourceInputName, maskInputName, controlLayers, referenceLayers,
+        settings, seed, nodeTypes, workflow.classicOutput(), toComfyNodeInputChoice, run);
+      return classic.graph;
     }
-    if (settings.inpaintAdapter === 'native_edit') {
-      return this.buildNativeEditWorkflow(
-        sourceGraph,
-        sourceInputName,
-        maskInputName,
-        controlLayers,
-        referenceLayers,
-        settings,
-        seed,
-      );
-    }
-    const bindings = findUmbraInpaintBindings(sourceGraph);
-    const retained = collectDependencyClosure(sourceGraph, Array.from(new Set([
-      bindings.model[0],
-      bindings.vae[0],
-      bindings.positive[0],
-      bindings.negative[0],
-      ...(bindings.clip ? [bindings.clip[0]] : []),
-    ])));
-    const graph: Record<string, any> = {};
-    for (const nodeId of retained) graph[nodeId] = structuredClone(sourceGraph[nodeId]);
-    const addNode = createNodeAllocator(graph);
-    const ref = (nodeId: string, output = 0): [string, number] => [nodeId, output];
-    let modelRef = bindings.model;
-    let vaeRef = bindings.vae;
-    if (settings.seamlessX || settings.seamlessY) {
-      const seamlessId = addNode({
-        class_type: 'UmbraSeamlessTiling',
-        inputs: {
-          model: modelRef,
-          vae: vaeRef,
-          seamless_x: settings.seamlessX,
-          seamless_y: settings.seamlessY,
-        },
-        _meta: { title: 'Seamless X/Y Model + VAE' },
-      });
-      modelRef = ref(seamlessId, 0);
-      vaeRef = ref(seamlessId, 1);
-    }
-
-    const sourceId = addNode({
-      class_type: 'LoadImage',
-      inputs: { image: sourceInputName },
-      _meta: { title: 'Umbra Inpaint Working Image' },
-    });
-    const maskId = addNode({
-      class_type: 'LoadImageMask',
-      inputs: { image: maskInputName, channel: 'red' },
-      _meta: { title: 'Umbra Inpaint Mask' },
-    });
-
-    let maskRef = ref(maskId);
-    if (nodeTypes.has('INPAINT_ExpandMask') && (settings.maskGrow > 0 || settings.maskFeather > 0)) {
-      const expandedMaskId = addNode({
-        class_type: 'INPAINT_ExpandMask',
-        inputs: {
-          mask: maskRef,
-          grow: Math.max(0, Math.min(2048, Math.round(finiteNumberOrFallback(settings.maskGrow, 0)))),
-          blur: Math.max(0, Math.min(2048, Math.round(finiteNumberOrFallback(settings.maskFeather, 0)))),
-          blur_type: 'gaussian',
-        },
-        _meta: { title: 'Grow + Feather Mask' },
-      });
-      maskRef = ref(expandedMaskId);
-    }
-
-    let workingImageRef = ref(sourceId);
-    if (settings.fillMode === 'lama') {
-      const inpaintModelId = addNode({
-        class_type: 'INPAINT_LoadInpaintModel',
-        inputs: { model_name: toComfyNodeInputChoice(settings.inpaintModelName) },
-        _meta: { title: 'Load LaMa / MAT Infill Model' },
-      });
-      const modelFillId = addNode({
-        class_type: 'INPAINT_InpaintWithModel',
-        inputs: {
-          inpaint_model: ref(inpaintModelId),
-          image: ref(sourceId),
-          mask: maskRef,
-          seed,
-        },
-        _meta: { title: 'Model Prefill Masked Area' },
-      });
-      workingImageRef = ref(modelFillId);
-    } else if (settings.fillMode === 'color') {
-      const color = /^#[0-9a-f]{6}$/i.test(settings.infillColor)
-        ? Number.parseInt(settings.infillColor.slice(1), 16)
-        : 0x7f7f7f;
-      const colorId = addNode({
-        class_type: 'EmptyImage',
-        inputs: {
-          width: settings.width,
-          height: settings.height,
-          batch_size: 1,
-          color,
-        },
-        _meta: { title: 'Solid Infill Color' },
-      });
-      const colorFillId = addNode({
-        class_type: 'ImageCompositeMasked',
-        inputs: {
-          destination: ref(sourceId),
-          source: ref(colorId),
-          x: 0,
-          y: 0,
-          resize_source: false,
-          mask: maskRef,
-        },
-        _meta: { title: 'Color Prefill Masked Area' },
-      });
-      workingImageRef = ref(colorFillId);
-    } else if (settings.fillMode === 'tile') {
-      const tileFillId = addNode({
-        class_type: 'UmbraTileInfill',
-        inputs: {
-          image: ref(sourceId),
-          mask: maskRef,
-          tile_size: Math.max(8, Math.min(512, Math.round(finiteNumberOrFallback(settings.infillTileSize, 32)))),
-          seed,
-        },
-        _meta: { title: 'Tile Prefill Masked Area' },
-      });
-      workingImageRef = ref(tileFillId);
-    } else if ((settings.fillMode === 'telea' || settings.fillMode === 'navier-stokes')
-      && nodeTypes.has('INPAINT_MaskedFill')) {
-      const fillId = addNode({
-        class_type: 'INPAINT_MaskedFill',
-        inputs: {
-          image: ref(sourceId),
-          mask: maskRef,
-          fill: settings.fillMode,
-          falloff: Math.max(0, Math.min(2048, Math.round(finiteNumberOrFallback(settings.maskFeather, 0)))),
-        },
-        _meta: { title: 'Prefill Masked Area' },
-      });
-      workingImageRef = ref(fillId);
-    }
-    const conditioningPixelsRef = workingImageRef;
-
-    let positiveConditioningRef = bindings.positive;
-    let negativeConditioningRef = bindings.negative;
-
-    for (const reference of referenceLayers) {
-      if (reference.method === 'ip_adapter') validateClassicIpAdapterArchitecture(reference, settings);
-      const imageId = addNode({
-        class_type: 'LoadImage',
-        inputs: { image: reference.imageInputName },
-        _meta: { title: `${reference.name} Reference Image` },
-      });
-      if (reference.method === 'ip_adapter') {
-        const modelLoaderId = addNode({
-          class_type: 'IPAdapterModelLoader',
-          inputs: { ipadapter_file: toComfyNodeInputChoice(reference.modelName) },
-          _meta: { title: `${reference.name} IP Adapter Model` },
-        });
-        const visionLoaderId = addNode({
-          class_type: 'CLIPVisionLoader',
-          inputs: { clip_name: toComfyNodeInputChoice(reference.visionModelName) },
-          _meta: { title: `${reference.name} IP Adapter Vision` },
-        });
-        const attentionMaskId = reference.maskInputName
-          ? addNode({
-            class_type: 'LoadImageMask',
-            inputs: { image: reference.maskInputName, channel: 'red' },
-            _meta: { title: `${reference.name} IP Adapter Influence Mask` },
-          })
-          : '';
-        const applyId = addNode({
-          class_type: 'IPAdapterAdvanced',
-          inputs: {
-            model: modelRef,
-            ipadapter: ref(modelLoaderId),
-            image: ref(imageId),
-            weight: reference.weight,
-            weight_type: reference.ipAdapterWeightType,
-            combine_embeds: reference.ipAdapterCombineEmbeds,
-            start_at: Math.min(reference.beginStepPercent, reference.endStepPercent),
-            end_at: Math.max(reference.beginStepPercent, reference.endStepPercent),
-            embeds_scaling: reference.ipAdapterEmbedsScaling,
-            clip_vision: ref(visionLoaderId),
-            ...(attentionMaskId ? { attn_mask: ref(attentionMaskId) } : {}),
-          },
-          _meta: { title: `Apply ${reference.name} IP Adapter` },
-        });
-        modelRef = ref(applyId);
-        continue;
-      }
-      if (reference.method !== 'style_model' && reference.method !== 'flux_redux') {
-        throw new Error(`${reference.name} requests an unsupported conditioning reference method: ${reference.method}.`);
-      }
-      const visionLoaderId = addNode({
-        class_type: 'CLIPVisionLoader',
-        inputs: { clip_name: toComfyNodeInputChoice(reference.visionModelName) },
-        _meta: { title: `${reference.name} Vision Encoder` },
-      });
-      const visionEncodeId = addNode({
-        class_type: 'CLIPVisionEncode',
-        inputs: { clip_vision: ref(visionLoaderId), image: ref(imageId), crop: reference.crop },
-        _meta: { title: `${reference.name} Vision Features` },
-      });
-      const styleLoaderId = addNode({
-        class_type: 'StyleModelLoader',
-        inputs: { style_model_name: toComfyNodeInputChoice(reference.modelName) },
-        _meta: { title: `${reference.name} Style Model` },
-      });
-      const applyId = addNode({
-        class_type: 'StyleModelApply',
-        inputs: {
-          conditioning: positiveConditioningRef,
-          style_model: ref(styleLoaderId),
-          clip_vision_output: ref(visionEncodeId),
-          strength: reference.weight,
-          strength_type: reference.strengthType,
-        },
-        _meta: { title: reference.method === 'flux_redux' ? `Apply ${reference.name} Redux` : `Apply ${reference.name}` },
-      });
-      positiveConditioningRef = ref(applyId);
-    }
-
-    for (const control of controlLayers) {
-      if (control.adapterType === 'anima_lllite'
-        && normalizeUmbraUiModelFamilyKey(settings.modelFamily) !== 'anima') {
-        throw new Error(`${control.name} requires the Anima model family for Anima LLLite.`);
-      }
-      const controlImageId = addNode({
-        class_type: 'LoadImage',
-        inputs: { image: control.imageInputName },
-        _meta: { title: `${control.name} Control Image` },
-      });
-      const controlImageRef = appendUmbraUiControlPreprocessorGraph(
-        graph,
-        ref(controlImageId),
-        control,
-        `${control.name} ${control.controlType.replace(/_/g, ' ')}`,
-      );
-      if (control.adapterType === 'anima_lllite') {
-        const applyId = addNode({
-          class_type: 'AnimaLLLiteApply',
-          inputs: {
-            model: modelRef,
-            lllite_name: toComfyNodeInputChoice(control.modelName),
-            image: controlImageRef,
-            strength: control.weight,
-            start_percent: Math.min(control.beginStepPercent, control.endStepPercent),
-            end_percent: Math.max(control.beginStepPercent, control.endStepPercent),
-            preserve_wrapper: true,
-            mask: maskRef,
-          },
-          _meta: { title: `Apply ${control.name} Anima LLLite` },
-        });
-        modelRef = ref(applyId);
-        continue;
-      }
-      const loaderId = addNode({
-        class_type: 'ControlNetLoader',
-        inputs: { control_net_name: toComfyNodeInputChoice(control.modelName) },
-        _meta: { title: `${control.name} ControlNet` },
-      });
-      const applyId = addNode({
-        class_type: 'ControlNetApplyAdvanced',
-        inputs: {
-          positive: positiveConditioningRef,
-          negative: negativeConditioningRef,
-          control_net: ref(loaderId),
-          image: controlImageRef,
-          strength: control.weight,
-          start_percent: Math.min(control.beginStepPercent, control.endStepPercent),
-          end_percent: Math.max(control.beginStepPercent, control.endStepPercent),
-          vae: vaeRef,
-        },
-        _meta: { title: `Apply ${control.name}` },
-      });
-      positiveConditioningRef = ref(applyId, 0);
-      negativeConditioningRef = ref(applyId, 1);
-    }
-
-    if (settings.softInpaintEnabled
-      && settings.inpaintAdapter !== 'qwen_image_controlnet'
-      && nodeTypes.has('DifferentialDiffusion')
-      && Number(settings.differentialStrength) > 0) {
-      const differentialId = addNode({
-        class_type: 'DifferentialDiffusion',
-        inputs: {
-          model: modelRef,
-          strength: Math.max(0, Math.min(1, finiteNumberOrFallback(settings.differentialStrength, 0))),
-        },
-        _meta: { title: 'Differential Inpaint Blend' },
-      });
-      modelRef = ref(differentialId);
-    }
-
-    let samplerPositiveRef = positiveConditioningRef;
-    let samplerNegativeRef = negativeConditioningRef;
-    let samplerLatentRef: UmbraUiGraphRef;
-    if (settings.inpaintAdapter === 'qwen_image_controlnet') {
-      const controlNetId = addNode({
-        class_type: 'ControlNetLoader',
-        inputs: { control_net_name: toComfyNodeInputChoice(settings.adapterModelName) },
-        _meta: { title: 'Qwen Image Inpainting ControlNet' },
-      });
-      const applyId = addNode({
-        class_type: 'ControlNetInpaintingAliMamaApply',
-        inputs: {
-          positive: positiveConditioningRef,
-          negative: negativeConditioningRef,
-          control_net: ref(controlNetId),
-          vae: vaeRef,
-          image: workingImageRef,
-          mask: maskRef,
-          strength: 1,
-          start_percent: 0,
-          end_percent: 1,
-        },
-        _meta: { title: 'Apply Qwen Image Inpainting ControlNet' },
-      });
-      samplerPositiveRef = ref(applyId, 0);
-      samplerNegativeRef = ref(applyId, 1);
-      const encodeId = addNode({
-        class_type: 'VAEEncode',
-        inputs: { pixels: workingImageRef, vae: vaeRef },
-        _meta: { title: 'Encode Qwen Inpaint Source' },
-      });
-      const noiseMaskId = addNode({
-        class_type: 'SetLatentNoiseMask',
-        inputs: { samples: ref(encodeId), mask: maskRef },
-        _meta: { title: 'Apply Qwen Inpaint Noise Mask' },
-      });
-      samplerLatentRef = ref(noiseMaskId);
-    } else {
-      const conditioningId = addNode({
-        class_type: 'InpaintModelConditioning',
-        inputs: {
-          positive: positiveConditioningRef,
-          negative: negativeConditioningRef,
-          vae: vaeRef,
-          pixels: conditioningPixelsRef,
-          mask: maskRef,
-          noise_mask: true,
-        },
-        _meta: { title: settings.inpaintAdapter === 'flux_fill' ? 'FLUX Fill Conditioning' : 'Umbra Inpaint Conditioning' },
-      });
-      samplerPositiveRef = ref(conditioningId, 0);
-      samplerNegativeRef = ref(conditioningId, 1);
-      samplerLatentRef = ref(conditioningId, 2);
-    }
-
-    const samplerId = addNode({
-      class_type: 'KSampler',
-      inputs: {
-        model: modelRef,
-        seed,
-        steps: Math.max(1, Math.min(10000, Math.round(finiteNumberOrFallback(settings.steps, 35)))),
-        cfg: Math.max(0, Math.min(100, finiteNumberOrFallback(settings.cfg, 4))),
-        sampler_name: String(settings.samplerName || 'er_sde').trim() || 'er_sde',
-        scheduler: String(settings.scheduler || 'simple').trim() || 'simple',
-        positive: samplerPositiveRef,
-        negative: samplerNegativeRef,
-        latent_image: samplerLatentRef,
-        denoise: Math.max(0.01, Math.min(1, finiteNumberOrFallback(settings.denoise, 0.8))),
-      },
-      _meta: { title: 'Umbra Inpaint Sampler' },
-    });
-    const decodeId = addNode({
-      class_type: 'VAEDecode',
-      inputs: { samples: ref(samplerId), vae: vaeRef },
-      _meta: { title: 'Decode Inpaint Sample' },
-    });
-
-    let generatedRef = ref(decodeId);
-    if (nodeTypes.has('INPAINT_ColorMatch') && Number(settings.colorMatch) > 0) {
-      const colorMatchId = addNode({
-        class_type: 'INPAINT_ColorMatch',
-        inputs: {
-          target: generatedRef,
-          reference: ref(sourceId),
-          exclude_mask: maskRef,
-          strength: Math.max(0, Math.min(1, finiteNumberOrFallback(settings.colorMatch, 0))),
-        },
-        _meta: { title: 'Match Source Color' },
-      });
-      generatedRef = ref(colorMatchId);
-    }
-
-    let outputRef: UmbraUiGraphRef;
-    if (settings.outputOnlyMaskedRegions) {
-      const invertedMaskId = addNode({
-        class_type: 'InvertMask',
-        inputs: { mask: maskRef },
-        _meta: { title: 'Transparent Outside Generated Mask' },
-      });
-      if (settings.semanticCutout) {
-        const removeBackgroundId = addNode({
-          class_type: 'Image Rembg (Remove Background)',
-          inputs: {
-            images: generatedRef,
-            transparency: true,
-            model: 'isnet-anime',
-            post_processing: true,
-            only_mask: false,
-            alpha_matting: true,
-            alpha_matting_foreground_threshold: 240,
-            alpha_matting_background_threshold: 10,
-            alpha_matting_erode_size: 5,
-            background_color: 'none',
-          },
-          _meta: { title: 'Extract Generated Subject' },
-        });
-        const splitAlphaId = addNode({
-          class_type: 'SplitImageWithAlpha',
-          inputs: { image: ref(removeBackgroundId) },
-          _meta: { title: 'Separate Subject Transparency' },
-        });
-        const combinedTransparencyId = addNode({
-          class_type: 'MaskComposite',
-          inputs: {
-            destination: ref(invertedMaskId),
-            source: ref(splitAlphaId, 1),
-            x: 0,
-            y: 0,
-            operation: 'add',
-          },
-          _meta: { title: 'Clip Cutout To Generated Region' },
-        });
-        const alphaId = addNode({
-          class_type: 'JoinImageWithAlpha',
-          inputs: { image: ref(splitAlphaId, 0), alpha: ref(combinedTransparencyId) },
-          _meta: { title: 'Semantic Cutout RGBA Output' },
-        });
-        outputRef = ref(alphaId);
-      } else {
-        const alphaId = addNode({
-          class_type: 'JoinImageWithAlpha',
-          inputs: { image: generatedRef, alpha: ref(invertedMaskId) },
-          _meta: { title: 'Masked Region RGBA Output' },
-        });
-        outputRef = ref(alphaId);
-      }
-    } else if (settings.softInpaintEnabled && nodeTypes.has('UmbraSoftInpaintComposite')) {
-      const compositeId = addNode({
-        class_type: 'UmbraSoftInpaintComposite',
-        inputs: {
-          original: ref(sourceId),
-          generated: generatedRef,
-          mask: maskRef,
-          preservation: Math.max(0, Math.min(1, finiteNumberOrFallback(settings.softInpaintPreservation, 0.5))),
-          transition_contrast: Math.max(0.25, Math.min(8, finiteNumberOrFallback(settings.softInpaintTransitionContrast, 2))),
-          mask_influence: Math.max(0, Math.min(1, finiteNumberOrFallback(settings.softInpaintMaskInfluence, 0))),
-        },
-        _meta: { title: 'Adaptive Soft Inpaint Composite' },
-      });
-      outputRef = ref(compositeId);
-    } else {
-      const compositeId = addNode({
-        class_type: 'ImageCompositeMasked',
-        inputs: {
-          destination: ref(sourceId),
-          source: generatedRef,
-          x: 0,
-          y: 0,
-          resize_source: false,
-          mask: maskRef,
-        },
-        _meta: { title: 'Non-Destructive Inpaint Composite' },
-      });
-      outputRef = ref(compositeId);
-    }
-
-    const hiresFix = settings.hiresFix;
-    if (hiresFix?.enabled) {
-      if (!nodeTypes.has('UmbraKSamplerHiResFix')) {
-        throw new Error('Canvas Hires Fix requires the current Umbra-Nodes build. Update Umbra-Nodes and try again.');
-      }
-      const encodeCompositeId = addNode({
-        class_type: 'VAEEncode',
-        inputs: { pixels: outputRef, vae: vaeRef },
-        _meta: { title: 'Encode Canvas Composite For Hires Fix' },
-      });
-      const hiresSamplerId = addNode({
-        class_type: 'UmbraKSamplerHiResFix',
-        inputs: {
-          model: modelRef,
-          vae: vaeRef,
-          positive: samplerPositiveRef,
-          negative: samplerNegativeRef,
-          latent_image: ref(encodeCompositeId),
-          seed,
-          steps: Math.max(1, Math.min(10000, Math.round(finiteNumberOrFallback(settings.steps, 35)))),
-          cfg: Math.max(0, Math.min(100, finiteNumberOrFallback(settings.cfg, 4))),
-          sampler_name: String(settings.samplerName || 'er_sde').trim() || 'er_sde',
-          scheduler: String(settings.scheduler || 'simple').trim() || 'simple',
-          denoise: 0,
-          enabled: true,
-          upscaler: String(hiresFix.upscaler || 'Latent').trim() || 'Latent',
-          resize_mode: hiresFix.resizeMode === 'dimensions' ? 'resize to' : 'upscale by',
-          scale_by: Math.max(1, Math.min(8, finiteNumberOrFallback(hiresFix.scaleBy, 2))),
-          resize_width: Math.max(0, Math.min(16384, Math.round(finiteNumberOrFallback(hiresFix.targetWidth, 0)))),
-          resize_height: Math.max(0, Math.min(16384, Math.round(finiteNumberOrFallback(hiresFix.targetHeight, 0)))),
-          hires_steps: Math.max(0, Math.min(10000, Math.round(finiteNumberOrFallback(hiresFix.steps, 0)))),
-          hires_cfg: Math.max(0, Math.min(100, finiteNumberOrFallback(hiresFix.cfg, 0))),
-          hires_sampler_name: String(hiresFix.samplerName || 'use_same').trim().toLowerCase() === 'use_same'
-            ? 'Use same'
-            : String(hiresFix.samplerName || settings.samplerName),
-          hires_scheduler: String(hiresFix.scheduler || 'use_same').trim().toLowerCase() === 'use_same'
-            ? 'Use same'
-            : String(hiresFix.scheduler || settings.scheduler),
-          hires_denoise: Math.max(0, Math.min(1, finiteNumberOrFallback(hiresFix.denoise, 0.35))),
-        },
-        _meta: { title: 'Canvas Hires Fix' },
-      });
-      const decodeHiresId = addNode({
-        class_type: 'VAEDecode',
-        inputs: { samples: ref(hiresSamplerId), vae: vaeRef },
-        _meta: { title: 'Decode Canvas Hires Fix' },
-      });
-      outputRef = ref(decodeHiresId);
-    }
-
-    const enabledDetailerStages = (settings.detailerPipeline || []).filter((stage) => stage?.enabled !== false);
-    if (enabledDetailerStages.length > 0) {
-      if (!nodeTypes.has('UmbraImageDetailer')) {
-        throw new Error('Canvas detailers require the current Umbra-Nodes build. Update Umbra-Nodes and try again.');
-      }
-      if (!bindings.clip) {
-        throw new Error('The selected Canvas pipeline does not expose the CLIP connection required by detailers.');
-      }
-      const detailerId = addNode({
-        class_type: 'UmbraImageDetailer',
-        inputs: {
-          image: outputRef,
-          model: modelRef,
-          clip: bindings.clip,
-          vae: vaeRef,
-          positive: samplerPositiveRef,
-          negative: samplerNegativeRef,
-          seed,
-          pipeline_json: JSON.stringify(settings.detailerPipeline || []),
-          person_detail: false,
-          face_detail: false,
-          eye_detail: false,
-          hand_detail: false,
-        },
-        _meta: { title: 'Canvas Detailer Pipeline' },
-      });
-      outputRef = ref(detailerId);
-    }
-    if (!settings.outputOnlyMaskedRegions) {
-      const finalCompositeId = addNode({
-        class_type: 'ImageCompositeMasked',
-        inputs: {
-          destination: ref(sourceId),
-          source: outputRef,
-          x: 0,
-          y: 0,
-          resize_source: true,
-          mask: maskRef,
-        },
-        _meta: { title: 'Final Inpaint Mask Preservation' },
-      });
-      outputRef = ref(finalCompositeId);
-    }
-    const sourceStem = sanitizeFilename(sourceName, 'image.png').replace(/\.[^.]+$/, '');
-    const outputModeLabel = settings.operationMode === 'outpaint' ? 'Outpaint' : 'Inpaint';
-    addNode({
-      class_type: 'UmbraLabSaveImage',
-      inputs: {
-        images: outputRef,
-        filename_prefix: `UmbraUI_${outputModeLabel}_${sourceStem}_%date%`,
-        positive_prompt: settings.prompt,
-        negative_prompt: settings.negativePrompt,
-        positive: samplerPositiveRef,
-        negative: samplerNegativeRef,
-        output_folder: settings.outputFolder || `Umbra UI/${settings.operationMode === 'outpaint' ? 'outpainting' : 'inpainting'}`,
-        save_to_yyyy_mm_dd_folder: true,
-        save_to_set_subfolder: false,
-        set_subfolder: '',
-        save_set_to_style_subfolder: '',
-        model_name: settings.checkpointName,
-        seed,
-        steps: Math.max(1, Math.min(10000, Math.round(finiteNumberOrFallback(settings.steps, 35)))),
-        cfg: Math.max(0, Math.min(100, finiteNumberOrFallback(settings.cfg, 4))),
-        sampler_name: String(settings.samplerName || 'er_sde').trim() || 'er_sde',
-        scheduler: String(settings.scheduler || 'simple').trim() || 'simple',
-      },
-      _meta: { title: 'Umbra UI Inpainting Output' },
-    });
-    applyUmbraUiInpaintTiledVae(graph, settings.tiledVae);
-    return graph;
-  }
-
-  private buildNativeEditWorkflow(
-    sourceGraph: Record<string, any>,
-    sourceInputName: string,
-    maskInputName: string,
-    controlLayers: UploadedControlLayer[],
-    referenceLayers: UploadedReferenceLayer[],
-    settings: UmbraUiInpaintSettings,
-    seed: number,
-  ): Record<string, any> {
-    const graph = structuredClone(sourceGraph);
-    const roleOf = (node: any) => String(node?._meta?.umbra_role || node?._meta?.role || '').trim().toLowerCase();
-    const findRole = (role: string) => Object.entries(graph).find(([, node]) => roleOf(node) === role);
+    const edit = await bindInpaintEdit(
+      sourceGraph, sourceInputName, maskInputName, Boolean(settings.layoutRegions?.length), run,
+    );
+    const { graph, sourceEntry, findRole } = edit;
     const layoutEntry = findRole('edit_layout_prompt');
-    if (settings.layoutRegions?.length && layoutEntry?.[1]?.class_type !== 'Flux3LayoutPrompt') {
-      throw new Error('The selected edit workflow does not support FLUX3 layout boxes.');
-    }
     if (layoutEntry?.[1]?.class_type === 'Flux3LayoutPrompt') {
       layoutEntry[1].inputs.element = { __value__: flux3LayoutElements(settings.layoutRegions || [], {
         x: settings.generationRegionX, y: settings.generationRegionY,
         width: settings.generationRegionWidth, height: settings.generationRegionHeight,
       }) };
     }
-    const sourceEntry = findRole('inpaint_source');
-    const maskEntry = findRole('inpaint_mask');
-    if (!sourceEntry) throw new Error('The native edit workflow is missing the required inpaint_source role.');
-    if (!maskEntry) throw new Error('The native edit workflow is missing the required inpaint_mask role.');
-    const bindImageInput = (entry: [string, any], inputName: string, role: string) => {
-      const node = entry[1];
-      node.inputs = node.inputs && typeof node.inputs === 'object' ? node.inputs : {};
-      const field = ['image', 'source_image', 'mask_image', 'filename'].find((name) => Object.prototype.hasOwnProperty.call(node.inputs, name));
-      if (!field) throw new Error(`The native ${role} node does not expose an image input.`);
-      node.inputs[field] = inputName;
-    };
-    bindImageInput(sourceEntry, sourceInputName, 'inpaint_source');
-    bindImageInput(maskEntry, maskInputName, 'inpaint_mask');
-    const addNode = createNodeAllocator(graph);
-
-    // Bind the v2.1 autogrow contract even for a source-only edit. Never retain
-    // reference slots from a previous template or request.
-    const qwen21Entry = findRole('inpaint_reference_sink');
-    if (qwen21Entry?.[1]?.class_type === 'TextEncodeQwenImage21') {
-      const node = qwen21Entry[1];
-      if (node._meta?.umbra_reference_method !== 'qwen_image21_reference') {
-        throw new Error('Qwen Image 2.1 requires its exact reference contract.');
-      }
-      const inputs = node.inputs || {};
-      const grouped = inputs.images && typeof inputs.images === 'object' && !Array.isArray(inputs.images) ? inputs.images : {};
-      const sourceRef = normalizeGraphReference(inputs['images.image_1'] ?? grouped.image_1 ?? inputs.image_1, graph);
-      const sourceOutput = Math.max(0, Math.floor(Number(sourceEntry[1]?._meta?.umbra_output_index) || 0));
-      if (!sourceRef || sourceRef[0] !== sourceEntry[0] || sourceRef[1] !== sourceOutput
-        || !normalizeGraphReference(inputs.clip, graph) || !normalizeGraphReference(inputs.vae, graph)
-        || !Object.prototype.hasOwnProperty.call(inputs, 'prompt')
-        || !Object.prototype.hasOwnProperty.call(inputs, 'negative_prompt')) {
-        throw new Error('Qwen Image 2.1 is missing its source, CLIP, VAE, or prompt binding.');
-      }
-      for (const key of Object.keys(inputs)) {
-        if (key === 'images' || /^(?:images\.)?image_\d+$/.test(key)) delete inputs[key];
-      }
-      inputs['images.image_1'] = sourceRef;
-      node.inputs = inputs;
-    }
-
-    if (referenceLayers.length > 0) {
-      const methods = Array.from(new Set(referenceLayers.map((reference) => reference.method)));
-      if (methods.length !== 1 || !NATIVE_REFERENCE_METHODS.has(methods[0])) {
-        throw new Error('The native edit workflow requires one exact reference method per request.');
-      }
-      const method = methods[0];
-      const loadReferenceImages = () => referenceLayers.map((reference) => ({
-        reference,
-        imageId: addNode({
-          class_type: 'LoadImage',
-          inputs: { image: reference.imageInputName },
-          _meta: { title: `${reference.name} Native Reference` },
-        }),
-      }));
-
-      if (method === 'ip_adapter') {
-        const sinkEntry = findRole('inpaint_reference_model_sink');
-        const sinkMeta = sinkEntry?.[1]?._meta && typeof sinkEntry[1]._meta === 'object' ? sinkEntry[1]._meta : {};
-        if (!sinkEntry || String(sinkMeta.umbra_reference_method || '').trim().toLowerCase() !== method) {
-          throw new Error('The IP Adapter workflow does not declare an exact model sink.');
-        }
-        const sinkInputs = sinkEntry[1].inputs && typeof sinkEntry[1].inputs === 'object' ? sinkEntry[1].inputs : {};
-        let modelRef = normalizeGraphReference(sinkInputs.model, graph);
-        if (!modelRef) throw new Error('The IP Adapter sink does not expose a connected model input.');
-        for (const { reference, imageId } of loadReferenceImages()) {
-          if (!reference.modelName || !reference.visionModelName) {
-            throw new Error(`${reference.name} is missing its IP Adapter model or vision encoder.`);
-          }
-          const modelLoaderId = addNode({
-            class_type: 'IPAdapterModelLoader',
-            inputs: { ipadapter_file: toComfyNodeInputChoice(reference.modelName) },
-            _meta: { title: `${reference.name} IP Adapter Model` },
-          });
-          const visionLoaderId = addNode({
-            class_type: 'CLIPVisionLoader',
-            inputs: { clip_name: toComfyNodeInputChoice(reference.visionModelName) },
-            _meta: { title: `${reference.name} IP Adapter Vision` },
-          });
-          const attentionMaskId = reference.maskInputName
-            ? addNode({
-              class_type: 'LoadImageMask',
-              inputs: { image: reference.maskInputName, channel: 'red' },
-              _meta: { title: `${reference.name} IP Adapter Influence Mask` },
-            })
-            : '';
-          const applyId = addNode({
-            class_type: 'IPAdapterAdvanced',
-            inputs: {
-              model: modelRef,
-              ipadapter: [modelLoaderId, 0],
-              image: [imageId, 0],
-              weight: reference.weight,
-              weight_type: reference.ipAdapterWeightType,
-              combine_embeds: reference.ipAdapterCombineEmbeds,
-              start_at: Math.min(reference.beginStepPercent, reference.endStepPercent),
-              end_at: Math.max(reference.beginStepPercent, reference.endStepPercent),
-              embeds_scaling: reference.ipAdapterEmbedsScaling,
-              clip_vision: [visionLoaderId, 0],
-              ...(attentionMaskId ? { attn_mask: [attentionMaskId, 0] } : {}),
-            },
-            _meta: { title: `Apply ${reference.name} IP Adapter` },
-          });
-          modelRef = [applyId, 0];
-        }
-        sinkInputs.model = modelRef;
-        sinkEntry[1].inputs = sinkInputs;
-      } else if (method === 'flux_redux') {
-        const sinkEntry = findRole('inpaint_reference_sink');
-        const sinkMeta = sinkEntry?.[1]?._meta && typeof sinkEntry[1]._meta === 'object' ? sinkEntry[1]._meta : {};
-        if (!sinkEntry || String(sinkMeta.umbra_reference_method || '').trim().toLowerCase() !== method) {
-          throw new Error('The FLUX Redux workflow does not declare an exact conditioning sink.');
-        }
-        const sinkInputs = sinkEntry[1].inputs && typeof sinkEntry[1].inputs === 'object' ? sinkEntry[1].inputs : {};
-        const sinkField = Object.prototype.hasOwnProperty.call(sinkInputs, 'positive')
-          ? 'positive'
-          : Object.prototype.hasOwnProperty.call(sinkInputs, 'conditioning') ? 'conditioning' : '';
-        const conditioningRef = normalizeGraphReference(sinkField ? sinkInputs[sinkField] : null, graph);
-        if (!conditioningRef) throw new Error('The FLUX Redux sink does not expose a connected positive or conditioning input.');
-        let currentConditioning = conditioningRef;
-        for (const { reference, imageId } of loadReferenceImages()) {
-          if (!reference.modelName || !reference.visionModelName) {
-            throw new Error(`${reference.name} is missing its FLUX Redux style model or vision encoder.`);
-          }
-          const visionLoaderId = addNode({
-            class_type: 'CLIPVisionLoader',
-            inputs: { clip_name: toComfyNodeInputChoice(reference.visionModelName) },
-            _meta: { title: `${reference.name} Vision Encoder` },
-          });
-          const visionEncodeId = addNode({
-            class_type: 'CLIPVisionEncode',
-            inputs: { clip_vision: [visionLoaderId, 0], image: [imageId, 0], crop: reference.crop },
-            _meta: { title: `${reference.name} Redux Features` },
-          });
-          const styleLoaderId = addNode({
-            class_type: 'StyleModelLoader',
-            inputs: { style_model_name: toComfyNodeInputChoice(reference.modelName) },
-            _meta: { title: `${reference.name} Redux Model` },
-          });
-          const applyId = addNode({
-            class_type: 'StyleModelApply',
-            inputs: {
-              conditioning: currentConditioning,
-              style_model: [styleLoaderId, 0],
-              clip_vision_output: [visionEncodeId, 0],
-              strength: reference.weight,
-              strength_type: reference.strengthType,
-            },
-            _meta: { title: `Apply ${reference.name} Redux` },
-          });
-          currentConditioning = [applyId, 0];
-        }
-        sinkInputs[sinkField] = currentConditioning;
-        sinkEntry[1].inputs = sinkInputs;
-      } else if (method === 'qwen_image21_reference') {
-        if (!qwen21Entry || qwen21Entry[1]?.class_type !== 'TextEncodeQwenImage21' || referenceLayers.length > 9) {
-          throw new Error('Qwen Image 2.1 requires its native encoder and at most nine additional reference images.');
-        }
-        loadReferenceImages().forEach(({ imageId }, index) => {
-          qwen21Entry[1].inputs[`images.image_${index + 2}`] = [imageId, 0];
-        });
-      } else if (method === 'qwen_image_reference') {
-        if (referenceLayers.length > 2) {
-          throw new Error('Qwen Image Edit Plus supports at most two additional reference layers because image1 is reserved for the source image.');
-        }
-        const positiveEntry = findRole('inpaint_reference_positive_encoder');
-        const negativeEntry = findRole('inpaint_reference_negative_encoder');
-        if (!positiveEntry || !negativeEntry) {
-          throw new Error('The Qwen native edit workflow does not declare paired positive and negative reference encoder roles.');
-        }
-        const sourceMeta = sourceEntry[1]?._meta && typeof sourceEntry[1]._meta === 'object' ? sourceEntry[1]._meta : {};
-        const sourceOutput = Math.max(0, Math.floor(Number(sourceMeta.umbra_output_index) || 0));
-        const expectedSource: UmbraUiGraphRef = [sourceEntry[0], sourceOutput];
-        const prepareEncoder = (entry: [string, any], label: string) => {
-          const node = entry[1];
-          const meta = node?._meta && typeof node._meta === 'object' ? node._meta : {};
-          if (String(node?.class_type || '') !== 'TextEncodeQwenImageEditPlus'
-            || String(meta.umbra_reference_method || '').trim().toLowerCase() !== method) {
-            throw new Error(`The Qwen ${label} reference role is not an exact TextEncodeQwenImageEditPlus contract.`);
-          }
-          const inputs = node.inputs && typeof node.inputs === 'object' ? node.inputs : {};
-          const sourceRef = normalizeGraphReference(inputs.image1, graph);
-          if (!sourceRef || sourceRef[0] !== expectedSource[0] || sourceRef[1] !== expectedSource[1]) {
-            throw new Error(`The Qwen ${label} reference encoder does not reserve image1 for the declared inpaint source.`);
-          }
-          if (!normalizeGraphReference(inputs.clip, graph) || !normalizeGraphReference(inputs.vae, graph)
-            || !Object.prototype.hasOwnProperty.call(inputs, 'prompt')) {
-            throw new Error(`The Qwen ${label} reference encoder is missing its connected CLIP, VAE, or prompt binding.`);
-          }
-          delete inputs.image2;
-          delete inputs.image3;
-          node.inputs = inputs;
-          return inputs;
-        };
-        const positiveInputs = prepareEncoder(positiveEntry, 'positive');
-        const negativeInputs = prepareEncoder(negativeEntry, 'negative');
-        loadReferenceImages().forEach(({ imageId }, index) => {
-          const field = `image${index + 2}`;
-          positiveInputs[field] = [imageId, 0];
-          negativeInputs[field] = [imageId, 0];
-        });
-      } else if (method === 'flux3_reference') {
-        applyFlux3References(graph, sourceEntry[0], loadReferenceImages().map(({ imageId }) => imageId));
-      } else if (method === 'hidream_o1_reference') {
-        if (referenceLayers.length > 9) {
-          throw new Error('HiDream-O1 supports at most nine additional reference layers because image_1 is reserved for the editable source.');
-        }
-        const sinkEntry = findRole('inpaint_reference_sink');
-        const sinkMeta = sinkEntry?.[1]?._meta && typeof sinkEntry[1]._meta === 'object' ? sinkEntry[1]._meta : {};
-        if (!sinkEntry
-          || String(sinkEntry[1]?.class_type || '') !== 'HiDreamO1ReferenceImages'
-          || String(sinkMeta.umbra_reference_method || '').trim().toLowerCase() !== method) {
-          throw new Error('The HiDream-O1 native edit workflow does not declare an exact reference-images sink.');
-        }
-        const inputs = sinkEntry[1].inputs && typeof sinkEntry[1].inputs === 'object' ? sinkEntry[1].inputs : {};
-        if (!normalizeGraphReference(inputs.positive, graph) || !normalizeGraphReference(inputs.negative, graph)) {
-          throw new Error('The HiDream-O1 reference sink does not expose connected positive and negative conditioning inputs.');
-        }
-        const legacyGroupedImages = inputs.images && typeof inputs.images === 'object' && !Array.isArray(inputs.images)
-          ? inputs.images as Record<string, unknown>
-          : {};
-        const sourceMeta = sourceEntry[1]?._meta && typeof sourceEntry[1]._meta === 'object' ? sourceEntry[1]._meta : {};
-        const sourceOutput = Math.max(0, Math.floor(Number(sourceMeta.umbra_output_index) || 0));
-        const sourceRef = normalizeGraphReference(
-          inputs['images.image_1'] ?? legacyGroupedImages.image_1 ?? inputs.image_1,
-          graph,
-        );
-        if (!sourceRef || sourceRef[0] !== sourceEntry[0] || sourceRef[1] !== sourceOutput) {
-          throw new Error('The HiDream-O1 reference sink must reserve image_1 for the declared inpaint source.');
-        }
-        delete inputs.images;
-        delete inputs.image_1;
-        inputs['images.image_1'] = sourceRef;
-        for (let index = 2; index <= 10; index += 1) {
-          delete inputs[`image_${index}`];
-          delete inputs[`images.image_${index}`];
-        }
-        loadReferenceImages().forEach(({ imageId }, index) => {
-          inputs[`images.image_${index + 2}`] = [imageId, 0];
-        });
-        sinkEntry[1].inputs = inputs;
-      } else {
-        const sinkEntry = findRole('inpaint_reference_sink');
-        const vaeEntry = findRole('inpaint_reference_vae');
-        if (!sinkEntry || !vaeEntry) {
-          throw new Error('The FLUX native edit workflow does not declare its reference sink and VAE roles.');
-        }
-        const sinkMeta = sinkEntry[1]?._meta && typeof sinkEntry[1]._meta === 'object' ? sinkEntry[1]._meta : {};
-        const declaredMethod = String(sinkMeta.umbra_reference_method || '').trim().toLowerCase();
-        if (declaredMethod !== method || (method !== 'flux_kontext' && method !== 'flux2_reference')) {
-          throw new Error(`The FLUX native edit workflow does not declare the requested ${method} reference method.`);
-        }
-        const sinkInputs = sinkEntry[1].inputs && typeof sinkEntry[1].inputs === 'object' ? sinkEntry[1].inputs : {};
-        const sinkField = Object.prototype.hasOwnProperty.call(sinkInputs, 'positive')
-          ? 'positive'
-          : Object.prototype.hasOwnProperty.call(sinkInputs, 'conditioning') ? 'conditioning' : '';
-        const conditioningRef = normalizeGraphReference(sinkField ? sinkInputs[sinkField] : null, graph);
-        if (!conditioningRef) {
-          throw new Error('The FLUX native reference sink does not expose a connected positive or conditioning input.');
-        }
-        const vaeMeta = vaeEntry[1]?._meta && typeof vaeEntry[1]._meta === 'object' ? vaeEntry[1]._meta : {};
-        const vaeOutput = Math.max(0, Math.floor(Number(vaeMeta.umbra_output_index) || 0));
-        let currentConditioning = conditioningRef;
-        for (const { reference, imageId } of loadReferenceImages()) {
-          const encodeId = addNode({
-            class_type: 'VAEEncode',
-            inputs: { pixels: [imageId, 0], vae: [vaeEntry[0], vaeOutput] },
-            _meta: { title: `Encode ${reference.name} Reference` },
-          });
-          const referenceId = addNode({
-            class_type: 'ReferenceLatent',
-            inputs: { conditioning: currentConditioning, latent: [encodeId, 0] },
-            _meta: { title: `Apply ${reference.name} Reference` },
-          });
-          currentConditioning = [referenceId, 0];
-        }
-        sinkInputs[sinkField] = currentConditioning;
-        sinkEntry[1].inputs = sinkInputs;
-      }
-    }
-
-    if (controlLayers.length > 0) {
-      const sinkEntry = findRole('inpaint_control_model_sink');
-      const vaeEntry = findRole('inpaint_control_vae');
-      const sinkMeta = sinkEntry?.[1]?._meta && typeof sinkEntry[1]._meta === 'object' ? sinkEntry[1]._meta : {};
-      if (!sinkEntry
-        || !vaeEntry
-        || String(sinkMeta.umbra_control_adapter || '').trim().toLowerCase() !== 'z_image_control'
-        || String(sinkMeta.umbra_control_mode || '').trim().toLowerCase() !== 'balanced') {
-        throw new Error('The native edit graph does not declare an exact Z-Image model-patch sink and VAE binding.');
-      }
-      const sinkInputs = sinkEntry[1].inputs && typeof sinkEntry[1].inputs === 'object' ? sinkEntry[1].inputs : {};
-      let modelRef = normalizeGraphReference(sinkInputs.model, graph);
-      if (!modelRef) throw new Error('The Z-Image control sink does not expose a connected model input.');
-      const vaeMeta = vaeEntry[1]?._meta && typeof vaeEntry[1]._meta === 'object' ? vaeEntry[1]._meta : {};
-      const sourceMeta = sourceEntry[1]?._meta && typeof sourceEntry[1]._meta === 'object' ? sourceEntry[1]._meta : {};
-      const maskMeta = maskEntry[1]?._meta && typeof maskEntry[1]._meta === 'object' ? maskEntry[1]._meta : {};
-      const vaeRef: UmbraUiGraphRef = [vaeEntry[0], Math.max(0, Math.floor(Number(vaeMeta.umbra_output_index) || 0))];
-      const sourceRef: UmbraUiGraphRef = [sourceEntry[0], Math.max(0, Math.floor(Number(sourceMeta.umbra_output_index) || 0))];
-      const maskRef: UmbraUiGraphRef = [maskEntry[0], Math.max(0, Math.floor(Number(maskMeta.umbra_output_index) || 0))];
-      for (const control of controlLayers) {
-        if (control.adapterType !== 'z_image_control' || control.controlMode !== 'balanced') {
-          throw new Error(`${control.name} is not compatible with the declared Z-Image control contract.`);
-        }
-        if (Math.abs(control.beginStepPercent) > 0.0001 || Math.abs(control.endStepPercent - 1) > 0.0001) {
-          throw new Error(`${control.name} must use the full fixed step range for Z-Image Control.`);
-        }
-        const imageId = addNode({
-          class_type: 'LoadImage',
-          inputs: { image: control.imageInputName },
-          _meta: { title: `${control.name} Control Image` },
-        });
-        const imageRef = appendUmbraUiControlPreprocessorGraph(
-          graph,
-          [imageId, 0],
-          control,
-          `${control.name} ${control.controlType.replace(/_/g, ' ')}`,
-        );
-        const patchLoaderId = addNode({
-          class_type: 'ModelPatchLoader',
-          inputs: { name: toComfyNodeInputChoice(control.modelName) },
-          _meta: { title: `${control.name} Z-Image Model Patch` },
-        });
-        const applyId = addNode({
-          class_type: 'ZImageFunControlnet',
-          inputs: {
-            model: modelRef,
-            model_patch: [patchLoaderId, 0],
-            vae: vaeRef,
-            strength: control.weight,
-            image: imageRef,
-            inpaint_image: sourceRef,
-            mask: maskRef,
-          },
-          _meta: { title: `Apply ${control.name} Z-Image Control` },
-        });
-        modelRef = [applyId, 0];
-      }
-      sinkInputs.model = modelRef;
-      sinkEntry[1].inputs = sinkInputs;
-    }
-
-    if (settings.sourceFreeGeneration) removeFlux3BlankReference(graph);
-    const processorEntry = findRole('inpaint_mask_processor');
-    if (processorEntry) {
-      const inputs = processorEntry[1].inputs && typeof processorEntry[1].inputs === 'object' ? processorEntry[1].inputs : {};
-      if (Object.prototype.hasOwnProperty.call(inputs, 'grow')) inputs.grow = Math.max(0, Math.min(2048, Math.round(finiteNumberOrFallback(settings.maskGrow, 0))));
-      if (Object.prototype.hasOwnProperty.call(inputs, 'dilate')) inputs.dilate = Math.max(0, Math.min(2048, Math.round(finiteNumberOrFallback(settings.maskGrow, 0))));
-      if (Object.prototype.hasOwnProperty.call(inputs, 'blur')) inputs.blur = Math.max(0, Math.min(2048, Math.round(finiteNumberOrFallback(settings.maskFeather, 0))));
-      if (Object.prototype.hasOwnProperty.call(inputs, 'feather')) inputs.feather = Math.max(0, Math.min(2048, Math.round(finiteNumberOrFallback(settings.maskFeather, 0))));
-      processorEntry[1].inputs = inputs;
-    }
-
-    const samplerEntry = findRole('inpaint_sampler');
-    if (samplerEntry) {
-      const inputs = samplerEntry[1].inputs && typeof samplerEntry[1].inputs === 'object' ? samplerEntry[1].inputs : {};
-      if (Object.prototype.hasOwnProperty.call(inputs, 'seed')) inputs.seed = seed;
-      if (Object.prototype.hasOwnProperty.call(inputs, 'noise_seed')) inputs.noise_seed = seed;
-      if (Object.prototype.hasOwnProperty.call(inputs, 'denoise')) inputs.denoise = Math.max(0.01, Math.min(1, finiteNumberOrFallback(settings.denoise, 0.8)));
-      if (Object.prototype.hasOwnProperty.call(inputs, 'denoise_strength')) inputs.denoise_strength = Math.max(0.01, Math.min(1, finiteNumberOrFallback(settings.denoise, 0.8)));
-      samplerEntry[1].inputs = inputs;
-    }
-
-    if (!settings.outputOnlyMaskedRegions) {
-      const sourceMeta = sourceEntry[1]?._meta && typeof sourceEntry[1]._meta === 'object' ? sourceEntry[1]._meta : {};
-      const maskProcessorEntry = findRole('inpaint_mask_processor');
-      const maskSourceEntry = maskProcessorEntry || maskEntry;
-      const maskMeta = maskSourceEntry[1]?._meta && typeof maskSourceEntry[1]._meta === 'object' ? maskSourceEntry[1]._meta : {};
-      const sourceRef: UmbraUiGraphRef = [sourceEntry[0], Math.max(0, Math.floor(Number(sourceMeta.umbra_output_index) || 0))];
-      const maskRef: UmbraUiGraphRef = [maskSourceEntry[0], Math.max(0, Math.floor(Number(maskMeta.umbra_output_index) || 0))];
-      const declaredOutputs = Object.entries(graph).filter(([, node]) => roleOf(node) === 'inpaint_output');
-      const outputEntries = declaredOutputs.length > 0
-        ? declaredOutputs
-        : Object.entries(graph).filter(([, node]) => ['UmbraLabSaveImage', 'SaveImage', 'PreviewImage'].includes(String(node?.class_type || '')));
-      for (const [, outputNode] of outputEntries) {
-        const inputs = outputNode?.inputs && typeof outputNode.inputs === 'object' ? outputNode.inputs : {};
-        const imageField = Object.prototype.hasOwnProperty.call(inputs, 'images')
-          ? 'images'
-          : Object.prototype.hasOwnProperty.call(inputs, 'image') ? 'image' : '';
-        const generatedRef = normalizeGraphReference(imageField ? inputs[imageField] : null, graph);
-        if (!imageField || !generatedRef) continue;
-        const finalCompositeId = addNode({
-          class_type: 'ImageCompositeMasked',
-          inputs: {
-            destination: sourceRef,
-            source: generatedRef,
-            x: 0,
-            y: 0,
-            resize_source: true,
-            mask: maskRef,
-          },
-          _meta: { title: 'Final Native Inpaint Mask Preservation' },
-        });
-        if (settings.softInpaintEnabled && normalizeUmbraUiModelFamilyKey(settings.modelFamily) === 'mossimage') {
-          graph[finalCompositeId] = {
-            class_type: 'UmbraSoftInpaintComposite',
-            inputs: {
-              original: sourceRef,
-              generated: generatedRef,
-              mask: maskRef,
-              preservation: Math.max(0, Math.min(1, finiteNumberOrFallback(settings.softInpaintPreservation, 0.5))),
-              transition_contrast: Math.max(0.25, Math.min(8, finiteNumberOrFallback(settings.softInpaintTransitionContrast, 2))),
-              mask_influence: Math.max(0, Math.min(1, finiteNumberOrFallback(settings.softInpaintMaskInfluence, 0))),
-            },
-            _meta: { title: 'MOSS Soft Inpaint Mask Preservation' },
-          };
-        }
-        inputs[imageField] = [finalCompositeId, 0];
-        outputNode.inputs = inputs;
-      }
-    }
-
-    const hasOutput = Object.values(graph).some((node: any) => (
-      roleOf(node) === 'inpaint_output'
-      || ['UmbraLabSaveImage', 'SaveImage', 'PreviewImage'].includes(String(node?.class_type || ''))
-    ));
-    if (!hasOutput) throw new Error('The native edit workflow does not expose an inpaint_output or image output node.');
-    applyUmbraUiInpaintTiledVae(graph, settings.tiledVae);
+    const flux3 = await buildNativeNodes(edit, controlLayers, referenceLayers, toComfyNodeInputChoice, run);
+    if (flux3.length) applyFlux3References(graph, sourceEntry[0], flux3);
+    const originalKeys = workflow.canvas ? Object.keys(graph) : undefined;
+    if (originalKeys) removeFlux3BlankReference(graph);
+    await finishInpaintGraph(graph, settings, seed, originalKeys, run);
+    if (workflow.canvas) labelCanvasOutputs(graph, await workflow.output());
     return graph;
   }
 
-  private resolveComfyOutputPath(output: UmbraUiInpaintOutput): string {
-    const outputRootValue = String(this.getComfyOutputRoot?.() || '').trim();
-    if (!outputRootValue) return '';
-    const outputRoot = resolve(outputRootValue);
-    const declaredFullPath = String(output.fullpath || '').trim();
-    const candidate = declaredFullPath
-      ? resolve(declaredFullPath)
-      : resolve(join(outputRoot, String(output.subfolder || ''), String(output.filename || '')));
-    if (candidate !== outputRoot && !candidate.startsWith(`${outputRoot}${sep}`)) return '';
-    return ['.png', '.jpg', '.jpeg'].includes(extname(candidate).toLowerCase()) ? candidate : '';
-  }
-
   private async stampPowerPrompterMetadata(item: UmbraUiInpaintJobItem): Promise<void> {
-    const ppuid = String(item.ppuid || '').trim();
-    const metadata = ppuid ? this.outputMetadataByPpuid.get(ppuid) : null;
+    const metadata = this.outputMetadata.get(item);
     if (!metadata) return;
-    await Promise.all(item.outputs.map(async (output) => {
-      const path = this.resolveComfyOutputPath(output);
-      if (!path) return;
-      await stampGeneratedImageMetadata(path, 'umbra_power_prompter', JSON.stringify(metadata)).catch(() => undefined);
-    }));
+    const root = String(this.getComfyOutputRoot?.() || '').trim();
+    if (!root) return;
+    const paths = await inpaintMetadataPaths(root, item.outputs).catch(() => []);
+    if (!paths.length || String(this.getComfyOutputRoot?.() || '').trim() !== root) return;
+    const text = JSON.stringify(metadata);
+    await Promise.all(paths.map(path => stampGeneratedImageMetadata(path, 'umbra_power_prompter', text)
+      .catch(() => undefined)));
   }
 
   private async monitor(job: UmbraUiInpaintJob, items: UmbraUiInpaintJobItem[]) {
-    const jobCanceled = () => job.status === 'canceled';
-    if (jobCanceled()) {
-      for (const item of items) if (item.ppuid) this.outputMetadataByPpuid.delete(item.ppuid);
-      return;
-    }
+    const observing = (item: UmbraUiInpaintJobItem) => this.observedItems.has(item);
+    const start = inpaintBatch(this.jobs.get(job.id), job, 'observe', items.length > 0 && items.every(observing));
+    if (start === 'release') for (const item of items) this.outputMetadata.delete(item);
+    if (start !== 'observe') return;
+    // Claim all eligible rows in one synchronous turn and persist one
+    // running snapshot before starting the concurrent history reads.
+    const { targets, release } = claimInpaintItems(job, 'observe', '', items, this.observedItems);
+    for (const item of release) this.outputMetadata.delete(item);
+    const bindings = targets.map(({ item, prompt }) => ({ item, prompt, monitor: this.previewSockets.get(item) }));
     job.status = 'running';
-    job.updatedAt = Date.now();
-    this.persistJobs();
-    await Promise.all(items.map(async (item) => {
-      const canceled = () => jobCanceled() || item.status === 'canceled';
+    // A replaced prompt may never retire under this owner. Include prior
+    // successes and failures in the first durable running snapshot.
+    foldServiceJob(job, 'inpaint');
+    this.touch(job);
+    await Promise.all(bindings.map(async ({ item, prompt, monitor }) => {
+      const step = (event: 'poll' | 'reserve' | 'fault' | 'retire', count = 0) =>
+        advanceInpaint(this.jobs.get(job.id), job, item, event, prompt, count);
       try {
-        if (canceled()) return;
-        item.status = 'running';
-        job.updatedAt = Date.now();
-        this.persistJobs();
-        const record = await this.waitForHistory(job, item);
-        if (canceled()) return;
-        const executionError = readExecutionError(record);
-        const status = String(record?.status?.status_str || '').trim().toLowerCase();
-        if (executionError || status === 'error') throw new Error(executionError || 'ComfyUI inpaint execution failed.');
-        item.outputs = collectOutputs(record);
-        if (item.outputs.length <= 0) throw new Error('ComfyUI finished the inpaint sample without reporting a saved output.');
+        const outputs = await this.waitForPromptOutputs(prompt, () => step('poll') !== 'poll', 'inpaint');
+        if (step('reserve', outputs.length) !== 'reserve') return;
+        item.outputs = outputs;
         await this.stampPowerPrompterMetadata(item);
-        if (canceled()) return;
-        recordGeneratedMediaOutputs(item.outputs);
-        item.status = 'completed';
+        publishInpaint(this.jobs.get(job.id), job, item, prompt, recordGeneratedMediaOutputs);
       } catch (error: any) {
-        if (!canceled()) {
-          item.status = 'failed';
-          item.error = String(error?.message || error || 'Inpaint sample failed.');
-        }
+        if (step('fault') === 'fail') item.error = String(error?.message || error || 'Inpaint sample failed.');
       } finally {
-        job.completed = job.items.filter((candidate) => candidate.status === 'completed').length;
-        job.failed = job.items.filter((candidate) => candidate.status === 'failed').length;
-        job.updatedAt = Date.now();
-        if (item.ppuid) this.outputMetadataByPpuid.delete(item.ppuid);
-        this.persistJobs();
+        this.observedItems.delete(item);
+        if (monitor === this.previewSockets.get(item)) this.stopPreviewMonitor(job, item);
+        if (step('retire') === 'retire') {
+          this.outputMetadata.delete(item);
+          foldServiceJob(job, 'inpaint');
+          this.touch(job);
+        }
       }
     }));
-    if (jobCanceled()) return;
-    job.status = job.items.every((item) => item.status === 'canceled') ? 'canceled' : job.completed === job.total
-      ? 'completed'
-      : job.completed > 0 ? 'partial' : 'failed';
-    job.cancelRequested = false;
-    job.updatedAt = Date.now();
-    this.stopPreviewMonitor(job.id);
-    this.persistJobs();
+    const changed = bindings.some(({ item, prompt }) => !job.items.includes(item) || item.promptId !== prompt);
+    if (inpaintBatch(this.jobs.get(job.id), job, 'finish', changed || job.items.some(observing)) !== 'finish') return;
+    this.settleJob(job, 'finish');
+    this.touch(job);
   }
 
-  private async waitForHistory(job: UmbraUiInpaintJob, item: UmbraUiInpaintJobItem): Promise<any> {
-    return this.waitForPromptRecord(
-      item.promptId,
-      () => job.status === 'canceled' || item.status === 'canceled',
-      'inpaint',
-    );
+  private async waitForPromptOutputs(prompt: string, isCanceled: () => boolean, label: InpaintHistoryLabel) {
+    const result = await waitForServiceHistory({
+      label, prompt, isCanceled, getBaseUrl: () => this.getComfyBaseUrl(),
+      ...this.historyTiming,
+    });
+    if (result.executionError) throw new Error(result.executionError);
+    return result.outputs;
   }
 
-  private async waitForPromptRecord(promptId: string, isCanceled: () => boolean, label: string): Promise<any> {
-    const startedAt = Date.now();
-    let lastError = '';
-    let lastQueueCheckAt = 0;
-    let missingFromQueueSince = 0;
-    let lastHealthyAt = startedAt;
-    const readFinishedHistory = async () => {
-      const response = await fetch(`${this.getComfyBaseUrl()}/history/${encodeURIComponent(promptId)}`, {
-        cache: 'no-store', signal: AbortSignal.timeout(15_000),
-      });
-      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`.trim());
-      const record = readHistoryRecord(await response.json(), promptId);
-      if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
-      lastHealthyAt = Date.now();
-      missingFromQueueSince = 0;
-      const status = String(record?.status?.status_str || '').trim().toLowerCase();
-      return readExecutionError(record) || status === 'error' || status === 'success' || status === 'completed' || record?.status?.completed === true ? record : null;
-    };
-    while (Date.now() - startedAt < HISTORY_TIMEOUT_MS) {
-      if (isCanceled()) throw new Error(`${label} canceled.`);
-      try {
-        const record = await readFinishedHistory();
-        if (record) return record;
-      } catch (error: any) {
-        lastError = String(error?.message || error || 'history request failed');
-      }
-      const now = Date.now();
-      if (now - lastQueueCheckAt >= this.queueCheckIntervalMs) {
-        lastQueueCheckAt = now;
-        try {
-          const queueResponse = await fetch(`${this.getComfyBaseUrl()}/queue`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
-          if (queueResponse.ok) {
-            const payload = await queueResponse.json();
-            if (!payload || typeof payload !== 'object'
-              || !('queue_running' in payload) || !Array.isArray(payload.queue_running)
-              || !('queue_pending' in payload) || !Array.isArray(payload.queue_pending)) throw new Error('Invalid ComfyUI queue response.');
-            lastHealthyAt = Date.now();
-            const queuePromptIds = collectQueuePromptIds(payload);
-            if (queuePromptIds.has(promptId)) missingFromQueueSince = 0;
-            else if (!missingFromQueueSince) missingFromQueueSince = now;
-            else if (now - missingFromQueueSince >= this.orphanedPromptGraceMs) {
-              const completed = await readFinishedHistory();
-              if (completed) return completed;
-              throw new Error(`ComfyUI no longer reports ${label} prompt ${promptId} in history or its active queue.`);
-            }
-          }
-        } catch (error: any) {
-          const message = String(error?.message || error || 'queue request failed');
-          if (message.startsWith('ComfyUI no longer reports')) throw error;
-          lastError = message;
-        }
-      }
-      if (Date.now() - lastHealthyAt >= 120_000) throw new Error(`ComfyUI remained unavailable for two minutes while waiting for ${label}.${lastError ? ` ${lastError}` : ''}`);
-      await Bun.sleep(this.historyPollIntervalMs);
-    }
-    throw new Error(`Timed out waiting for ComfyUI ${label} ${promptId}.${lastError ? ` ${lastError}` : ''}`);
-  }
-
-  private async getNodeTypes(): Promise<Set<string>> {
-    if (this.nodeTypesCache && Date.now() - this.nodeTypesCache.fetchedAt < 30_000) {
-      return new Set(this.nodeTypesCache.values);
-    }
-    if (this.nodeTypesLoading) return new Set(await this.nodeTypesLoading);
-    const request = (async () => {
-      const response = await fetch(`${this.getComfyBaseUrl()}/object_info`, {
-        cache: 'no-store',
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!response.ok) throw new Error(`Unable to inspect ComfyUI inpaint support (${response.status}).`);
-      const payload = await response.json().catch(() => null);
-      if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).length === 0) {
-        throw new Error('ComfyUI returned an invalid node catalog. Retry when ComfyUI is ready.');
-      }
-      const objectInfo = payload as Record<string, any>;
-      const values = new Set(Object.keys(objectInfo));
-      this.nodeTypesCache = { fetchedAt: Date.now(), values, objectInfo };
-      return values;
-    })();
-    this.nodeTypesLoading = request;
-    try { return new Set(await request); }
-    finally { if (this.nodeTypesLoading === request) this.nodeTypesLoading = null; }
-  }
-
-  private async getNodeInputChoices(nodeType: string, inputName: string): Promise<string[]> {
-    await this.getNodeTypes();
-    const node = this.nodeTypesCache?.objectInfo?.[nodeType];
-    const input = node?.input?.required?.[inputName] ?? node?.input?.optional?.[inputName];
-    return readComfyNodeInputChoices(input);
-  }
-
-  private prune() {
-    const cutoff = Date.now() - JOB_RETENTION_MS;
-    let changed = false;
-    for (const [jobId, job] of this.jobs) {
-      if (job.updatedAt < cutoff && ['completed', 'partial', 'failed', 'canceled'].includes(job.status)) {
-        this.jobs.delete(jobId);
-        changed = true;
-      }
-    }
-    if (changed) this.persistJobs();
-  }
-
-  private hydrateJobs(): {
-    resumable: Array<[UmbraUiInpaintJob, UmbraUiInpaintJobItem[]]>;
-    changed: boolean;
-  } {
-    if (!this.jobStatePath) return { resumable: [], changed: false };
+  // Never combine names from an old request with descriptors from a newer
+  // catalog. A late response for another endpoint cannot replace the cache.
+  private async getNodeCatalog(): Promise<InpaintCatalogSnapshot> {
+    const baseUrl = this.getComfyBaseUrl();
+    const cache = this.nodeTypesCache?.baseUrl === baseUrl ? this.nodeTypesCache : undefined;
+    const pending = this.nodeTypesLoading?.baseUrl === baseUrl ? this.nodeTypesLoading : undefined;
+    const action = inpaintCatalog(cache?.fetchedAt, !!pending, Date.now());
+    if (action === 'hit') return cache!;
+    if (action === 'join') return pending!.request;
+    const request = this.fetchNodeCatalog(baseUrl);
+    this.nodeTypesLoading = { baseUrl, request };
     try {
-      const payload = JSON.parse(readFileSync(this.jobStatePath, 'utf8'));
-      const records = Array.isArray(payload?.jobs) ? payload.jobs : [];
-      const resumable: Array<[UmbraUiInpaintJob, UmbraUiInpaintJobItem[]]> = [];
-      let changed = false;
-      for (const raw of records) {
-        if (!raw || typeof raw !== 'object' || !String(raw.id || '').trim() || !Array.isArray(raw.items)) {
-          changed = true;
-          continue;
-        }
-        let job: UmbraUiInpaintJob;
-        try {
-          job = cloneJob(raw as UmbraUiInpaintJob);
-        } catch {
-          changed = true;
-          continue;
-        }
-        const persistedStatus = job.status;
-        const activeItems: UmbraUiInpaintJobItem[] = [];
-        for (const item of job.items) {
-          if (!String(item.ppuid || '').trim()) {
-            item.ppuid = createId('pp').replace(/-/g, '_');
-            changed = true;
-          }
-        }
-        if (persistedStatus === 'canceled') {
-          for (const item of job.items) {
-            if (item.status === 'staging' || item.status === 'queued' || item.status === 'running') {
-              item.status = 'canceled';
-              item.error ||= 'Canceled by user.';
-              changed = true;
-            }
-          }
-        } else {
-          for (const item of job.items) {
-            if (item.status !== 'staging' && item.status !== 'queued' && item.status !== 'running') continue;
-            if (String(item.promptId || '').trim()) {
-              if (item.status === 'staging') {
-                item.status = 'queued';
-                changed = true;
-              }
-              activeItems.push(item);
-              continue;
-            }
-            item.status = 'failed';
-            item.error = persistedStatus === 'staging'
-              ? 'Umbra restarted before this sample reached ComfyUI.'
-              : 'The persisted ComfyUI prompt id is missing.';
-            changed = true;
-          }
-        }
-        const total = job.items.length;
-        const completed = job.items.filter((item) => item.status === 'completed').length;
-        const failed = job.items.filter((item) => item.status === 'failed').length;
-        if (job.total !== total || job.completed !== completed || job.failed !== failed) changed = true;
-        job.total = total;
-        job.completed = completed;
-        job.failed = failed;
-        const recoveredStatus: UmbraUiInpaintJobStatus = persistedStatus === 'canceled'
-          ? 'canceled'
-          : activeItems.length > 0
-            ? activeItems.some((item) => item.status === 'running') ? 'running' : 'queued'
-            : total > 0 && completed === total
-              ? 'completed'
-              : completed > 0
-                ? 'partial'
-                : failed > 0
-                  ? 'failed'
-                  : job.items.length > 0 && job.items.every((item) => item.status === 'canceled')
-                    ? 'canceled'
-                    : 'failed';
-        if (job.status !== recoveredStatus) {
-          job.status = recoveredStatus;
-          changed = true;
-        }
-        if (activeItems.length === 0 && job.cancelRequested) {
-          job.cancelRequested = false;
-          changed = true;
-        }
-        this.jobs.set(job.id, job);
-        if (activeItems.length > 0) resumable.push([job, activeItems]);
-      }
-      return { resumable, changed };
-    } catch {
-      return { resumable: [], changed: false };
+      const catalog = await request;
+      if (this.nodeTypesLoading?.request === request) this.nodeTypesCache = catalog;
+      return catalog;
+    } finally {
+      if (this.nodeTypesLoading?.request === request) this.nodeTypesLoading = undefined;
     }
   }
 
-  private persistJobs(): void {
-    if (!this.jobStatePath) return;
-    const jobs = Array.from(this.jobs.values())
-      .sort((left, right) => right.createdAt - left.createdAt)
-      .map(cloneJob);
-    const snapshot = JSON.stringify({ version: 1, jobs }, null, 2);
-    const target = this.jobStatePath;
-    const temporary = `${target}.${createId('write')}.tmp`;
-    const write = async () => {
-      await mkdir(dirname(target), { recursive: true });
-      await writeFileDurably(temporary, snapshot);
-      await replaceFileAtomically(temporary, target, this.atomicReplacementHooks);
+  private async fetchNodeCatalog(baseUrl: string): Promise<InpaintCatalogSnapshot> {
+    const response = await fetch(baseUrl + '/object_info', {
+      cache: 'no-store', signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error('Unable to inspect ComfyUI inpaint support (' + response.status + ').');
+    const payload = await response.json().catch(() => null);
+    const keys = payload && typeof payload === 'object' && !Array.isArray(payload) ? Object.keys(payload) : [];
+    if (inpaintCatalog(undefined, false, 0, keys.length) !== 'publish') {
+      throw new Error('ComfyUI returned an invalid node catalog. Retry when ComfyUI is ready.');
+    }
+    const info = payload as Record<string, any>;
+    return {
+      baseUrl, fetchedAt: Date.now(), values: new Set(keys),
+      descriptor(node, field) {
+        const input = info[node]?.input;
+        return input?.required?.[field] ?? input?.optional?.[field];
+      },
+      requiredInputs: node => Object.keys(info[node]?.input?.required || {}),
     };
-    this.persistQueue = this.persistQueue.then(write, write).catch(() => undefined);
   }
 
-  private async cleanupStagedInputs(jobId: string): Promise<void> {
-    try {
-      const inputRoot = String(this.getComfyInputRoot?.() || '').trim();
-      if (!inputRoot || !/^(?:umbra-inpaint|control-preview|layer-upscale|background-removal)-[a-z0-9-]+$/i.test(jobId)) return;
-      const stagingRoot = resolve(join(inputRoot, 'umbra-ui-inpaint'));
-      const target = resolve(join(stagingRoot, jobId));
-      if (!target.startsWith(`${stagingRoot}${sep}`)) return;
-      for (let attempt = 0; attempt < 6; attempt += 1) {
-        try {
-          await rm(target, { recursive: true, force: true });
-          return;
-        } catch (error) {
-          if (attempt >= 5) throw error;
-          await Bun.sleep(500 * (attempt + 1));
+  private prune(active?: string[]) {
+    const now = Date.now();
+    const removed: string[] = [];
+    for (const [id, job] of this.jobs) {
+      const phase = inpaintPhase(job, now);
+      if (phase === 0) active?.push(job.id);
+      if (phase === 2) {
+        this.jobs.delete(id);
+        this.tickets.delete(id);
+        removed.push(id);
+      }
+    }
+    if (removed.length) {
+      this.jobOrder = undefined;
+      this.persistJobs([], removed);
+    }
+  }
+
+  private hydrateJobs(records: UmbraUiInpaintJob[]) {
+    const resumable: Array<[UmbraUiInpaintJob, UmbraUiInpaintJobItem[]]> = [];
+    const changed: UmbraUiInpaintJob[] = [];
+    for (const job of records) {
+      let assigned = false;
+      for (const item of job.items) {
+        if (!String(item.ppuid || '').trim()) {
+          item.ppuid = createId('pp').replace(/-/g, '_');
+          assigned = true;
         }
       }
+      const recovered = foldServiceJob(job, 'restore');
+      if (assigned || recovered.changed) changed.push(job);
+      this.rememberJob(job);
+      if (recovered.active.length) resumable.push([job, recovered.active]);
+    }
+    return { resumable, changed };
+  }
+
+  private persistJobs(changed: UmbraUiInpaintJob[], removed: string[] = []): void {
+    this.ledger?.enqueue(changed, removed, this.orderedJobs().ordered);
+  }
+
+  private inputRoot() {
+    return String(this.getComfyInputRoot?.() || '').trim();
+  }
+
+  private async cleanupStagedInputs(jobId: string, owner?: UmbraUiInpaintJob): Promise<void> {
+    const allowed = () => !owner || inpaintBatch(this.jobs.get(jobId), owner, 'cleanup',
+      owner.items.some(item => this.observedItems.has(item))) === 'cleanup';
+    try {
+      await retireInpaintInputs(jobId, () => this.inputRoot(), this.tickets, allowed);
     } catch {
-      // Staging cleanup is best effort; completed outputs remain authoritative.
+      // Staging cleanup is best effort. Completed outputs stay authoritative.
     }
   }
 }

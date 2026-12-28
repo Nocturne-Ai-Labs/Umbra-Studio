@@ -1,0 +1,275 @@
+namespace rules
+
+// GET, POST, PUT, DELETE map to 1..4. Scope values are the corresponding
+// list operations in ProjectRoute.ts. The next three operations in each
+// scope are read, save and delete. No cross-scope fallback is permitted.
+priv const PR_STUDIO: u32 = 2
+priv const PR_CANVAS: u32 = 9
+priv const PR_PAINT: u32 = 21
+priv const PR_HEAD: u64 = 56
+priv const PR_TRIM: u32 = 256
+priv const PR_THUMB: u32 = 512
+priv const PR_CHECK: u32 = 1024
+
+priv fn pr_prefix(path: [u32], key: str) -> bool {
+    if path.len() < key.len() { return false }
+    for i in 0..key.len() {
+        if path[i] != key.byte(i).to_u32() { return false }
+    }
+    path.len() == key.len() || path[key.len()] == 47
+}
+
+priv fn pr_hex(c: u32) -> u32 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    16
+}
+
+// Route keywords are ASCII and may be percent escaped once. The host
+// decodes identifiers with decodeURIComponent. Unsupported forms set
+// PR_CHECK to also validate unused components before returning an error.
+priv fn pr_word(raw: [u32], key: str) -> bool {
+    if raw.len() < key.len() || raw.len() > 3 * key.len() { return false }
+    let p = 0u64
+    for i in 0..key.len() {
+        if p >= raw.len() { return false }
+        let c = raw[p]
+        p += 1
+        if c == 37 {
+            if p + 2 > raw.len() { return false }
+            let high = pr_hex(raw[p])
+            let low = pr_hex(raw[p + 1])
+            if high > 15 || low > 15 { return false }
+            c = high * 16 + low
+            p += 2
+        }
+        if c != key.byte(i).to_u32() { return false }
+    }
+    p == raw.len()
+}
+
+priv fn pr_segment(mut page: [u32], end: u32) {
+    let start = page[3]
+    if start == 0 { return }
+    let part = page[2]
+    page[3] = 0
+    if part == 1 {
+        page[4] = start
+        page[5] = end
+    }
+    if part == 3 {
+        page[6] = start
+        page[7] = end
+    }
+    if (part != 2 && part != 4) || end - start > 42 { return }
+    let word = page[12..(12 + (end - start).to_u64())]
+    if part == 4 {
+        if pr_word(word, "restore") { page[11] = 1 }
+    } else if pr_word(word, "revisions") { page[10] = 1 }
+    else if pr_word(word, "thumbnail") { page[10] = 2 }
+    else if pr_word(word, "fork") { page[10] = 3 }
+    else if pr_word(word, "restore-points") { page[10] = 4 }
+    else if pr_word(word, "snapshots") { page[10] = 5 }
+}
+
+priv fn pr_operation(page: [u32], verb: u32) -> u32 {
+    let scope = page[0]
+    let count = page[2]
+    let op = page[10]
+    if scope == PR_STUDIO {
+        if count == 1 {
+            if verb == 1 { return 3 }
+            if verb == 3 { return 4 }
+            if verb == 4 { return 5 }
+        }
+        if op == 1 {
+            if count == 2 && verb == 1 { return 6 }
+            if count == 4 && page[11] != 0 && verb == 2 { return 7 }
+        }
+        return PR_CHECK + 8
+    }
+    if scope != PR_CANVAS && scope != PR_PAINT { return 0 }
+    if scope == PR_CANVAS && count == 2 {
+        if op == 2 && verb == 1 { return 14 }
+        if op == 3 && verb == 2 { return 15 }
+    }
+    if (scope == PR_CANVAS && op == 4) || (scope == PR_PAINT && op == 5) {
+        let history = if scope == PR_CANVAS { 16u32 } else { 26u32 }
+        if count == 2 && verb == 1 { return history }
+        if count == 2 && verb == 2 { return history + 1 }
+        if count == 3 && verb == 4 { return history + 2 }
+        if count == 4 && page[11] != 0 && verb == 2 { return history + 3 }
+        return PR_CHECK + history + 4
+    }
+    // The legacy project services validate a trimmed whole suffix. Never
+    // truncate unknown subpaths to an otherwise valid project identifier.
+    if verb == 1 { return PR_TRIM + scope + 1 }
+    if verb == 2 || verb == 3 { return PR_TRIM + scope + 2 }
+    if verb == 4 { return PR_TRIM + scope + 3 }
+    PR_CHECK
+}
+
+// A bounded page, in raw UTF-16 offsets. 0..3 hold scope, suffix start,
+// nonempty segment count and current start. 4..7 are the two argument
+// ranges. 8..11 track the first literal asset separator and route tokens.
+// 12..53 retain at most one escaped keyword. Return 255 to resume.
+@export("projectRoute")
+pub fn project_route(mut page: [u32], offset: u32, total: u32, verb: u32) -> u32 {
+    if page.len() < PR_HEAD { return 0 }
+    let size = (page.len() - PR_HEAD).to_u32()
+    if offset > total || size > total - offset { return 0 }
+    if offset == 0 {
+        for i in 0..12 { page[i] = 0 }
+        let path = page[PR_HEAD..page.len()]
+        let studio = "/api/umbra-ui/canvas-studio/projects"
+        let canvas = "/api/umbra-ui/canvas/projects"
+        let paint = "/api/umbra-ui/inpaint/projects"
+        let models = "/api/umbra-ui/inpaint/models"
+        if verb == 1 && total == models.len().to_u32() && pr_prefix(path, models) { return 1 }
+        let root = 0u32
+        if pr_prefix(path, studio) {
+            page[0] = PR_STUDIO
+            root = studio.len().to_u32()
+        } else if pr_prefix(path, canvas) {
+            page[0] = PR_CANVAS
+            root = canvas.len().to_u32()
+        } else if pr_prefix(path, paint) {
+            page[0] = PR_PAINT
+            root = paint.len().to_u32()
+        } else { return 0 }
+        if total == root { return if verb == 1 { page[0] } else { 0 } }
+        if size <= root { return 0 }
+        page[1] = root + 1
+    }
+    let marker = "/assets"
+    let assets = verb == 1 && (page[0] == PR_CANVAS || page[0] == PR_PAINT)
+    for i in 0..size.to_u64() {
+        let at = offset + i.to_u32()
+        if at < page[1] { continue }
+        let c = page[PR_HEAD + i]
+        if c == 47 {
+            // Only the first literal /assets/ counts, even if it occurs
+            // at offset zero in the suffix. The filename is opaque to
+            // routing. Its full range is decoded once by the host.
+            if assets && page[9] == 7 && page[8] == 0 {
+                page[8] = at - 7
+                if page[8] > page[1] {
+                    page[4] = page[1]
+                    page[5] = page[8]
+                    page[6] = at + 1
+                    page[7] = total
+                    return PR_THUMB + page[0] + 4
+                }
+            }
+            page[9] = 1
+            pr_segment(mut page, at)
+        } else {
+            if page[9] > 0 && page[9] < 7 && c == marker.byte(page[9].to_u64()).to_u32() {
+                page[9] += 1
+            } else { page[9] = 0 }
+            if page[3] == 0 {
+                page[2] += 1
+                page[3] = at
+            }
+            if (page[2] == 2 || page[2] == 4) && at - page[3] < 42 {
+                page[12 + (at - page[3]).to_u64()] = c
+            }
+        }
+    }
+    if offset + size < total { return 255 }
+    pr_segment(mut page, total)
+    pr_operation(page, verb)
+}
+
+// Input is the set of known enumerable Comfy node names, in wire order.
+// Model loading needs its matching applicator. Semantic cutout requires
+// background removal, alpha splitting, mask composition and masked output.
+@export("projectFeatures")
+pub fn project_features(nodes: u32) -> u32 {
+    // Eight independent features occupy input bits 2..9 and output 1..8.
+    let flags = (nodes >> 1) & 510
+    let masked_output = (1u32 << 10) | (1u32 << 11)
+    let background = 1u32 << 12
+    let cutout = masked_output | background | (1u32 << 13) | (1u32 << 14)
+    if (nodes & 3) == 3 { flags += 1 }
+    if (nodes & masked_output) == masked_output { flags += 512 }
+    if (nodes & background) != 0 { flags += 1024 }
+    if (nodes & cutout) == cutout { flags += 2048 }
+    flags
+}
+
+test "project feature prerequisites and single-pass route words" {
+    assert project_features(32767) == 4095
+    assert project_features(1) == 0
+    assert project_features(31744) == 3584
+    assert project_features(3072) == 512
+    let key: [u32; 9] = [37,55,50,101,115,116,111,114,101]
+    assert pr_word(key, "restore")
+    assert !pr_word(key, "Restore")
+}
+
+// Response policy for the three project stores. A successful call emits
+// its envelope key. A failed call emits a fallback message. The host
+// retains the original JS object and never serializes a project twice.
+priv fn pr_message(mut page: [u32], status: u32, text: str) -> u32 {
+    if page.len() <= text.len() { return 0 }
+    page[0] = status
+    for i in 0..text.len() { page[i + 1] = text.byte(i).to_u32() }
+    text.len().to_u32()
+}
+
+// Facts: a service threw, missing value, revision conflict, ENOENT,
+// Canvas conflict status. Bit 16 of the status allows a raw thrown value.
+@export("projectReply")
+pub fn project_reply(mut page: [u32], op: u32, facts: u32, core_status: u32) -> u32 {
+    if op == 8 { return pr_message(mut page, 405, "Unsupported Canvas Studio project operation.") }
+    if op == 20 { return pr_message(mut page, 405, "Unsupported Canvas restore-point operation.") }
+    if op == 30 { return pr_message(mut page, 405, "Unsupported canvas restore-point operation.") }
+    let listing = op == PR_STUDIO || op == PR_CANVAS || op == PR_PAINT
+    if (facts & 1) == 0 {
+        if (facts & 2) != 0 {
+            if op == 3 { return pr_message(mut page, 404, "The Canvas Studio project was not found.") }
+            if op == 10 { return pr_message(mut page, 404, "The Canvas project was not found.") }
+            if op == 22 { return pr_message(mut page, 404, "The inpaint project was not found.") }
+        }
+        if listing { return pr_message(mut page, 200, "projects") }
+        if op == 5 || op == 12 || op == 18 || op == 24 || op == 28 { return pr_message(mut page, 200, "") }
+        if op == 6 { return pr_message(mut page, 200, "revisions") }
+        if op == 16 { return pr_message(mut page, 200, "restorePoints") }
+        if op == 17 { return pr_message(mut page, 200, "restorePoint") }
+        if op == 26 { return pr_message(mut page, 200, "snapshots") }
+        if op == 27 { return pr_message(mut page, 200, "snapshot") }
+        return pr_message(mut page, 200, "project")
+    }
+    let status = if listing { 500u32 } else { 400u32 }
+    if op == 4 && (facts & 4) != 0 { status = 409 }
+    if op == 7 && (facts & 8) != 0 { status = 404 }
+    if (op == 11 || op == 15 || op == 19) && (facts & 16) != 0 { status = 409 }
+    if op > PR_PAINT && core_status != 0 { status = core_status }
+    if op >= PR_CANVAS { status |= 65536 }
+    if op == 2 { return pr_message(mut page, status, "Failed to list Canvas Studio projects.") }
+    if op == 3 { return pr_message(mut page, status, "Failed to load the Canvas Studio project.") }
+    if op == 4 { return pr_message(mut page, status, "Failed to save the Canvas Studio project.") }
+    if op == 5 { return pr_message(mut page, status, "Failed to delete the Canvas Studio project.") }
+    if op == 6 { return pr_message(mut page, status, "Failed to list Canvas Studio revisions.") }
+    if op == 7 { return pr_message(mut page, status, "Failed to restore the Canvas Studio revision.") }
+    if op == 9 { return pr_message(mut page, status, "Failed to list Canvas projects.") }
+    if op == 10 { return pr_message(mut page, status, "Failed to load the Canvas project.") }
+    if op == 11 { return pr_message(mut page, status, "Failed to save the Canvas project.") }
+    if op == 12 { return pr_message(mut page, status, "Failed to delete the Canvas project.") }
+    if op == 15 { return pr_message(mut page, status, "Failed to copy the Canvas project.") }
+    if op == 16 { return pr_message(mut page, status, "Failed to list Canvas restore points.") }
+    if op == 17 { return pr_message(mut page, status, "Failed to create the Canvas restore point.") }
+    if op == 18 { return pr_message(mut page, status, "Failed to delete the Canvas restore point.") }
+    if op == 19 { return pr_message(mut page, status, "Failed to restore the Canvas restore point.") }
+    if op == 21 { return pr_message(mut page, status, "Failed to list inpaint projects.") }
+    if op == 22 { return pr_message(mut page, status, "Failed to load the inpaint project.") }
+    if op == 23 { return pr_message(mut page, status, "Failed to save the inpaint project.") }
+    if op == 24 { return pr_message(mut page, status, "Failed to delete the inpaint project.") }
+    if op == 26 { return pr_message(mut page, status, "Failed to list canvas restore points.") }
+    if op == 27 { return pr_message(mut page, status, "Failed to create the canvas restore point.") }
+    if op == 28 { return pr_message(mut page, status, "Failed to delete the canvas restore point.") }
+    if op == 29 { return pr_message(mut page, status, "Failed to restore the canvas restore point.") }
+    pr_message(mut page, 400, "Invalid project operation.")
+}

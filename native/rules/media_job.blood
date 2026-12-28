@@ -1,0 +1,31 @@
+namespace rules
+
+// The header lease is acquired before reading the body. Never exchange it
+// for another ID, even if both IDs belong to the same owner.
+// Body: absent, string, or invalid. Result: retain, register, or reject.
+@export("mediaJobLease")
+pub fn media_job_lease(header: u32, body: u32, identical: u32) -> i32 {
+    if body == 0 { return 0 }
+    if body != 1 || (header != 0 && identical == 0) { return -1 }
+    if header == 0 { 1 } else { 0 }
+}
+
+// A positive previous slot means exclusive creation collided. Retry only
+// the next slot, with zero denoting exhaustion and -1 an incomplete render.
+@export("mediaJobSequence")
+pub fn media_job_sequence(requested: f64, previous: u32, regular: u32, bytes: f64) -> i32 {
+    if regular == 0 || !std.f64.is_finite(bytes) || bytes <= 0.0 { return -1 }
+    if previous >= 999999 { return 0 }
+    if previous != 0 { return previous.to_i32() + 1 }
+    if !std.f64.is_finite(requested) || requested < 1.0 || std.f64.floor(requested) != requested { return 1 }
+    if requested >= 1000000.0 { 0 } else { requested.to_i32() }
+}
+
+test "media job lease and sequence limits" {
+    assert media_job_lease(1, 1, 0) == -1
+    assert media_job_lease(0, 1, 0) == 1
+    assert media_job_lease(1, 1, 1) == 0
+    assert media_job_sequence(1.0, 0, 1, 0.0) == -1
+    assert media_job_sequence(1.0, 999998, 1, 2.0) == 999999
+    assert media_job_sequence(1.0, 999999, 1, 2.0) == 0
+}

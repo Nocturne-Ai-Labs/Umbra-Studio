@@ -1,0 +1,200 @@
+namespace umbra
+
+// Checkpoints let the host renew the original path authorization. No media
+// bytes travel over the pipe. EOF before commit abandons the owned stage.
+@derive(std.Json)
+priv struct PinRequest {
+    source: str, original: str, folder: str, stem: str, extension: str
+    nonce: str, device: str, inode: str
+}
+
+@derive(std.Json)
+priv struct PinCheck { phase: str, path: str, target: str }
+
+priv fn pin_check(phase: str, path: str, target: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_session_reply(std.json.encode(PinCheck { phase: phase.clone(), path: path.clone(), target: target.clone() }))?
+    (read_session_request()? ?? { return false }) == "{\"next\":true}\n"
+}
+
+priv fn pin_directory(req: PinRequest, stage: str) -> bool needs { std.sys.Fs } {
+    if !migration_stage_safe(stage) { return false }
+    let entry = std.sys.Fs.lstat(req.folder) ?? { return false }
+    let id = migration_identity(entry)
+    entry.kind == .Dir && entry.file_id().is_some() && id.dev == req.device && id.ino == req.inode
+}
+
+// read_at can return a partial block. Write only the bytes actually read,
+// and reject early EOF instead of hashing a prefix as a complete file.
+priv fn pin_digest(fd: std.os.Fd, size: u64, output: std.os.Fd, copy: bool)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.new()
+    let offset = 0u64
+    while offset < size {
+        let count = std.num.min(1048576u64, size - offset)
+        bytes.clear()
+        let read = std.sys.Fs.read_at(fd, offset, count, mut bytes)?
+        if read == 0 || read > count || bytes.len() != read { return "" }
+        hash.update(bytes.view_of())
+        if copy { std.sys.Fs.write_all(output, bytes.view_of())? }
+        offset += read
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn pin_copy(input: std.os.Fd, output: std.os.Fd, before: std.sys.Stat, expected: str,
+    stage: str, target: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let digest = pin_digest(input, before.len, output, true)?
+    if digest.is_empty() || (!expected.is_empty() && digest != expected) { return "" }
+    std.sys.Fs.sync(output, .Stable)?
+    if !pin_check("readback", stage, target)? { return "" }
+    let saved = std.sys.Fs.stat_fd(output)?
+    if saved.len != before.len || saved.nlink != 1 || pin_digest(output, before.len, output, false)? != digest
+        || std.sys.Fs.stat_fd(output)? != saved { return "" }
+    if (try std.os.fchmod(output.borrow().raw_fd(), before.mode.to_u32() & 511u32)) is .Err(error) {
+        fail std.sys.io_of(error.code, "")
+    }
+    std.sys.Fs.sync(output, .Stable)?
+    digest
+}
+
+priv fn pin_compare(path: str, existing: std.sys.Stat, digest: str)
+    -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? {
+        if (std.sys.Fs.lstat(path) ?? { return .None }) != existing { return .None }
+        fail std.sys.io_of(std.os.EACCES, path)
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    if std.sys.Fs.stat_fd(fd)? != existing { return .None }
+    let found = pin_digest(fd, existing.len, fd, false)?
+    if found.is_empty() || std.sys.Fs.stat_fd(fd)? != existing { return .None }
+    .Some(found == digest)
+}
+
+priv fn pin_publish(req: PinRequest) -> str
+    needs { std.sys.Fs, std.sys.Stdio, PreferenceGuard, std.os.Libc } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid pinned video request.")
+    let changed = failure("conflict", "The source video changed while copying. Please retry.")
+    let outside = failure("forbidden", "The dated video output folder is outside the selected pinned folder.")
+    let flavor = std.path.host_flavor()
+    let leaf = "${req.stem}${req.extension}"
+    if !archive_uuid(req.nonce) || !file_task_target(req.source, flavor) || leaf.contains("/")
+        || leaf.contains("\0") || (std.os.windows() && (leaf.contains("\\") || leaf.contains(":"))) { return invalid }
+    let stage = std.path.join_in(flavor, req.folder, ".umbra-pinned-${req.nonce}.tmp")
+    if !pin_directory(req, stage) { return outside }
+    let before = std.sys.Fs.stat(req.source)?
+    if before.kind != .File || before.file_id().is_none() || before.len == 0 || before.len > 9007199254740991u64 {
+        return failure("request", "The source video is empty or unavailable.")
+    }
+    let input = std.sys.Fs.open(req.source, .ReadNonBlock)?
+    defer { std.sys.Fs.close_quiet(move input) }
+    if std.sys.Fs.stat_fd(input)? != before { return changed }
+    let hash = std.enc.hex_32(std.crypto.sha256(req.original))
+    let base = "${req.stem}_${hash[0..10]}"
+    let index = 0u64
+    let digest = ""
+    let staged: Option<std.sys.Stat> = .None
+    let owner: Option<std.sys.Stat> = .None
+    defer {
+        if owner is .Some(created) && pin_directory(req, stage) {
+            if (try std.sys.Fs.lstat(stage)) is .Ok(current) && migration_same_object(created, current) {
+                std.sys.Fs.remove(stage) ?? ()
+            }
+        }
+    }
+    for _ in 0..1000 {
+        let suffix = if index == 0 { "" } else { "_$index" }
+        let target = std.path.join_in(flavor, req.folder, "$base$suffix${req.extension}")
+        if !file_task_target(target, flavor) || !pin_directory(req, stage) { return outside }
+        let occupant: Option<std.sys.Stat> = match try std.sys.Fs.lstat(target) {
+            .Ok(info) => .Some(info),
+            .Err(error) => {
+                if !(error.kind is .NotFound) { fail error }
+                .None
+            },
+        }
+        if occupant is .Some(existing) {
+            if existing.kind != .File || existing.file_id().is_none() || existing.len != before.len { index += 1; continue }
+            if digest.is_empty() {
+                digest = pin_digest(input, before.len, input, false)?
+                if digest.is_empty() { return changed }
+            }
+            let equal = pin_compare(target, existing, digest)? ?? { continue }
+            if !equal { index += 1; continue }
+            if !pin_check("reuse", stage, target)? || !pin_directory(req, stage) { return outside }
+            if std.sys.Fs.stat_fd(input)? != before || std.sys.Fs.stat(req.source)? != before { return changed }
+            if (std.sys.Fs.lstat(target) ?? { continue }) != existing { continue }
+            return std.json.encode(target)
+        }
+        if staged.is_none() {
+            if !pin_check("create", stage, target)? || !pin_directory(req, stage) { return outside }
+            let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .ReadWriteCreateNew, 384u32)?
+            {
+                errdefer { std.sys.Fs.close_quiet(move output) }
+                let created = std.sys.Fs.stat_fd(output) ?? std.sys.Fs.stat_fd(output)?
+                if created.file_id().is_none() || created.kind != .File {
+                    std.sys.Fs.close_quiet(move output)
+                    return changed
+                }
+                owner = .Some(created)
+                digest = pin_copy(input, output, before, digest, stage, target)?
+                staged = .Some(std.sys.Fs.stat_fd(output)?)
+            }
+            std.sys.Fs.close(move output)?
+            if digest.is_empty() { return changed }
+            let ready = std.sys.Fs.lstat(stage) ?? { return changed }
+            // NTFS may finalize write timestamps only on close.
+            let written = staged ?? { return changed }
+            if !migration_same_object(written, ready) || ready.len != before.len || ready.nlink != 1
+                || ready.mode != written.mode || (!std.os.windows() && ready != written) { return changed }
+            staged = .Some(ready)
+        }
+        if !pin_check("commit", stage, target)? || !pin_directory(req, stage) { return outside }
+        if std.sys.Fs.stat_fd(input)? != before || std.sys.Fs.stat(req.source)? != before { return changed }
+        let ready = staged ?? { return changed }
+        if (std.sys.Fs.lstat(stage) ?? { return changed }) != ready { return changed }
+        // MoveFileExW without replacement handles read-only Windows sources
+        // and exFAT. On Linux use link first for older filesystems.
+        let linked = false
+        if !std.os.windows() {
+            match try std.os.link_bytes(stage, target) {
+                .Ok => { linked = true },
+                .Err(error) => {
+                    if error.code == std.os.EEXIST { continue }
+                    if !migration_copy_required(error.code) && error.name() != "ENOSYS" {
+                        fail std.sys.io_of(error.code, target)
+                    }
+                },
+            }
+        }
+        if !linked {
+            if PreferenceGuard.create(stage, target) != 1 {
+                if (try std.sys.Fs.lstat(target)) is .Ok { continue }
+                return failure("io", "Cannot publish pinned video.")
+            }
+            owner = .None
+        }
+        if !pin_check("published", stage, target)? || !pin_directory(req, stage) { return outside }
+        let result = std.sys.Fs.lstat(target) ?? { return changed }
+        if !migration_same_object(result, ready) || result.len != ready.len || result.mode != ready.mode
+            || result.modified != ready.modified { return changed }
+        return std.json.encode(target)
+    }
+    failure("conflict", "Too many conflicting pinned video outputs. Choose another folder.")
+}
+
+priv fn serve_pinned_video() -> u8
+    needs { std.sys.Fs, std.sys.Stdio, PreferenceGuard, std.os.Libc } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<PinRequest>(line) ?? {
+            write_session_reply(failure("request", "Invalid pinned video request."))?
+            continue
+        }
+        let reply = match try pin_publish(req) {
+            .Ok(result) => move result,
+            .Err(error) => failure("io", "Pinned video publication failed: ${error.kind.message()}"),
+        }
+        write_session_reply(reply)?
+    }
+}

@@ -1,0 +1,47 @@
+namespace rules
+
+// Stable newest-first ordering. Ties keep directory or ledger order.
+// The durable snapshot always uses all indices. Only its visible count
+// is capped in history mode.
+// Columns are original timestamps, result indices and merge scratch.
+@export("timestampOrder")
+pub fn timestamp_order(mut fields: [f64], history: u32) -> u32 {
+    if fields.len() % 3 != 0 { return 0 }
+    let n = fields.len()/3
+    let visible = if history == 1 && n > 20 { 20u32 } else { n.to_u32() }
+    stable_descending(mut fields)
+    visible
+}
+
+// Indirect order also supports weighted tag tables without moving text.
+priv fn stable_descending(mut fields: [f64]) {
+    let n = fields.len()/3
+    let sorted = true
+    for i in 0..n {
+        fields[n+i] = i.to_f64()
+        if i > 0 && fields[i] > fields[i-1] { sorted = false }
+    }
+    if sorted { return }
+    let span = 1u64
+    while span < n {
+        let start = 0u64
+        while start < n {
+            let middle = std.num.min(start+span,n)
+            let end = std.num.min(middle+span,n)
+            let left = start
+            let right = middle
+            for i in start..end {
+                if right == end || (left < middle && !(fields[fields[n+left].to_u64()] < fields[fields[n+right].to_u64()])) {
+                    fields[2*n+i] = fields[n+left]
+                    left += 1
+                } else {
+                    fields[2*n+i] = fields[n+right]
+                    right += 1
+                }
+            }
+            start = end
+        }
+        for i in 0..n { fields[n+i] = fields[2*n+i] }
+        span *= 2
+    }
+}

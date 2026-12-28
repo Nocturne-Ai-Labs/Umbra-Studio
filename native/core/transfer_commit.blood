@@ -1,0 +1,226 @@
+namespace umbra
+
+// All traversal and ownership evidence stays in this lane. The host sees
+// progress, provider callbacks and the final cancellation boundary.
+@derive(std.Json)
+priv struct TreeRequest {
+    source: str, target: str, expected: TransferBatchStamp
+    moving: bool, progress: bool, watch: bool
+}
+
+priv struct TreeItem { source: str, target: str }
+priv struct MoveReceipt {
+    source: str, target: str, original: std.sys.Stat, copied: std.sys.Stat
+    children: Vec<str> = []
+}
+
+priv fn tree_snapshot(path: str, expected: std.sys.Stat, strict: bool) -> bool needs { std.sys.Fs } {
+    if !migration_stage_safe(path) { return false }
+    let info = std.sys.Fs.lstat(path) ?? { return false }
+    if !worker_same_entry(info, expected) { return false }
+    if !strict && info.kind == .Dir { return true }
+    info.modified == expected.modified && info.len == expected.len
+}
+
+priv fn tree_rollback(rows: Vec<MoveReceipt>) needs { std.sys.Fs, std.os.Libc } {
+    // Only discard the original exclusive outputs, in child-first order.
+    // Rmdir leaves foreign or subsequently edited children in place.
+    for j in 0..rows.len() {
+        let row = rows[rows.len() - j - 1]
+        if !tree_snapshot(row.target, row.copied, false) { continue }
+        if row.copied.kind == .Dir { std.os.rmdir(row.target) ?? () }
+        else { std.sys.Fs.remove(row.target) ?? () }
+    }
+}
+
+priv fn tree_changed() -> str {
+    failure("conflict", "Source changed during transfer; remaining source and copied destination retained")
+}
+
+priv fn tree_replaced() -> str {
+    failure("conflict", "Destination changed during transfer; remaining source retained")
+}
+
+priv fn tree_root(path: str, mut scratch: std.bytes.Bytes) -> Option<str> needs { FsInfo } {
+    let flavor = std.path.host_flavor()
+    if !file_task_target(path, flavor) { return .None }
+    let parent = std.path.parent_in(flavor, path) ?? { return .None }
+    let leaf = std.path.file_name_in(flavor, path) ?? { return .None }
+    let root = h3_physical(parent, mut scratch) ?? { return .None }
+    .Some(std.path.join_in(flavor, root, leaf))
+}
+
+priv fn tree_start(req: TreeRequest, original: std.sys.Stat) -> bool {
+    let facts = transfer_batch_stamp(original)
+    let expected = req.expected
+    if !expected.high.is_empty() { return facts == expected }
+    facts.kind == expected.kind && facts.device == expected.device && facts.inode == expected.inode
+        && facts.modified == expected.modified && (original.kind != .File || facts.bytes == expected.bytes)
+}
+
+priv fn tree_copy(req: TreeRequest, first: TreeItem, mut rows: Vec<MoveReceipt>) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    let work = Vec.new<TreeItem>()
+    work.push(TreeItem { source: first.source.clone(), target: first.target.clone() })
+    let flavor = std.path.host_flavor()
+    let fields: Vec<i64> = [0, 0, 0, 0, 0]
+    loop {
+        let pair = work.pop() ?? { break }
+        let source = pair.source
+        let target = pair.target
+        if !migration_stage_safe(source) || !migration_stage_safe(target) { return tree_changed() }
+        let original = std.sys.Fs.lstat(source) ?? { return tree_changed() }
+        if rows.is_empty() && !tree_start(req, original) { return tree_changed() }
+        let file = original.kind == .File
+        if req.progress {
+            let path = std.json.encode(source)
+            let total = if file { original.len } else { 0u64 }
+            if !copy_ack("{\"start\":$path,\"total\":\"$total\"}")? { return "null" }
+            if !tree_snapshot(source, original, true) { return tree_changed() }
+            if !migration_stage_safe(target) { return tree_replaced() }
+        }
+        if (request_file_info(target)?).is_some() { return "{\"exists\":true}" }
+        let copied = original
+        if original.kind == .Dir {
+            std.sys.Fs.create_dir(target)?
+            copied = std.sys.Fs.lstat(target)?
+            if copied.kind != .Dir { return tree_replaced() }
+        } else if file {
+            if FsInfo.info(source, mut fields) != 1 { return tree_changed() }
+            let cmd = CopyStreamRequest { source: source.clone(), target: target.clone(), expected: migration_identity(original),
+                accessed: "${fields[4]}", notify: false }
+            let captured: Option<std.sys.Stat> = .None
+            let result = copy_stream(cmd, mut captured)?
+            if result != "{\"done\":true}" { return result }
+            copied = captured ?? { return tree_replaced() }
+        } else if original.kind == .Symlink {
+            if std.os.windows() {
+                // Bun distinguishes NTFS file links, directory links and junctions.
+                let path = std.json.encode(source)
+                let dest = std.json.encode(target)
+                if !copy_ack("{\"link\":$path,\"target\":$dest}")? { return "null" }
+            } else {
+                let link = std.sys.Fs.read_link(source)?
+                if !tree_snapshot(source, original, true) { return tree_changed() }
+                std.sys.Fs.symlink(link, target)?
+            }
+            copied = std.sys.Fs.lstat(target)?
+            if copied.kind != .Symlink { return tree_replaced() }
+        } else { return failure("request", "Unsupported transfer source") }
+        let index = rows.len()
+        rows.push(MoveReceipt { source: source.clone(), target: target.clone(), original: original, copied: copied })
+        if !tree_snapshot(source, original, true) { return tree_changed() }
+        if !tree_snapshot(target, copied, false) { return tree_replaced() }
+        if original.kind == .Dir {
+            let entries = std.sys.Fs.list(source)?
+            if !tree_snapshot(source, original, true) { return tree_changed() }
+            for i in 0..entries.len() {
+                let leaf = entries[entries.len() - 1 - i].name
+                rows[index].children.push(leaf.clone())
+                work.push(TreeItem { source: std.path.join_in(flavor, source, leaf),
+                    target: std.path.join_in(flavor, target, leaf) })
+            }
+        } else if req.watch {
+            let dest = std.json.encode(target)
+            if !copy_ack("{\"file\":$dest}")? { return "null" }
+        }
+    }
+    "true"
+}
+
+priv fn move_contents(path: str, names: Vec<str>) -> bool needs { std.sys.Fs } {
+    let list = std.sys.Fs.list(path) ?? { return false }
+    if list.len() != names.len() { return false }
+    let seen = Set.new<str>()
+    for item in list { seen.insert(item.name.clone()) }
+    for name in names { if !seen.contains(name) { return false } }
+    true
+}
+
+// Only copied moves need a second read. An in-place edit may preserve both
+// length and mtime. Limit memory to two blocks even for a multi-GB model.
+priv fn tree_alive(mut next: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now < next { return true }
+    next = now + 10000000000
+    copy_ack("{\"verifying\":true}")?
+}
+
+priv fn move_verified(row: MoveReceipt, source: std.sys.Stat, copy: std.sys.Stat, mut next: u64)
+    -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(row.source, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move input) ?? () }
+    let output = std.sys.Fs.open(row.target, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move output) ?? () }
+    if std.sys.Fs.stat_fd(input)? != source || std.sys.Fs.stat_fd(output)? != copy { return false }
+    if source.len != copy.len { return false }
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    let offset = 0u64
+    while offset < source.len {
+        let count = std.num.min(source.len - offset, 1048576u64)
+        if !verify_file_block(input, output, offset, count, mut left, mut right)? { return false }
+        offset += count
+        if !tree_alive(mut next)? { return false }
+    }
+    if std.sys.Fs.stat_fd(input)? != source || std.sys.Fs.stat_fd(output)? != copy { return false }
+    std.sys.Fs.lstat(row.target)? == copy && std.sys.Fs.lstat(row.source)? == source
+}
+
+priv fn tree_transfer(req: TreeRequest) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, FsInfo } fails { std.sys.IoError } {
+    let scratch = std.bytes.Bytes.zeroed(131072)
+    let source = tree_root(req.source, mut scratch) ?? { return tree_changed() }
+    let target = tree_root(req.target, mut scratch) ?? { return failure("request", "Destination folder changed") }
+    if transfer_batch_key(target).starts_with(transfer_batch_key(source)) {
+        return failure("request", "Cannot copy a folder into itself, including through a linked directory")
+    }
+    let rows = Vec.new<MoveReceipt>()
+    let finished = false
+    defer { if !finished { tree_rollback(rows) } }
+    let result = tree_copy(req, TreeItem { source: move source, target: move target }, mut rows)?
+    if result != "true" { return result }
+    // After copying, retain both paths on a failed preflight or a cancelled
+    // commit. Rollback must never erase the only surviving copy.
+    finished = true
+    if !req.moving { return "true" }
+    let next = std.sys.Clock.now() + 10000000000
+    for row in rows {
+        if !tree_alive(mut next)? { return "null" }
+        if !tree_snapshot(row.source, row.original, true) { return tree_changed() }
+        if !tree_snapshot(row.target, row.copied, false) { return tree_replaced() }
+        if worker_same_entry(row.original, row.copied) { return tree_replaced() }
+        if row.original.kind == .Dir && !move_contents(row.source, row.children) { return tree_changed() }
+    }
+    if !copy_ack("{\"commit\":true}")? { return "null" }
+    for j in 0..rows.len() {
+        if !tree_alive(mut next)? { return "null" }
+        let row = rows[rows.len() - j - 1]
+        if !tree_snapshot(row.target, row.copied, false) { return tree_replaced() }
+        if !tree_snapshot(row.source, row.original, false) { return tree_changed() }
+        if row.original.kind == .File {
+            let original = std.sys.Fs.lstat(row.source)?
+            let copy = std.sys.Fs.lstat(row.target)?
+            if !worker_same_entry(original, row.original) || !worker_same_entry(copy, row.copied)
+                || !(move_verified(row, original, copy, mut next) ?? false) { return tree_replaced() }
+        }
+        if row.original.kind == .Dir { std.os.rmdir(row.source) ?? { return tree_changed() } }
+        else { std.sys.Fs.remove(row.source) ?? { return tree_changed() } }
+    }
+    "true"
+}
+
+priv fn serve_transfer_tree() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, FsInfo } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<TreeRequest>(line) ?? {
+            write_session_reply(failure("request", "Invalid folder transfer."))?
+            continue
+        }
+        let reply = match try tree_transfer(req) {
+            .Ok(value) => move value,
+            .Err(error) => failure("io", "Transfer failed: ${error.kind.message()}"),
+        }
+        write_session_reply(reply)?
+    }
+}

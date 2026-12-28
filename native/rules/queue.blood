@@ -1,0 +1,185 @@
+namespace rules
+
+// Positions use a one-based offset so zero means "not observed". Fold
+// consecutive pages into one snapshot, including jobs longer than the
+// host scratch page. Interrupted counts as canceled for progress only.
+priv const PENDING: u32 = 1
+priv const SUBMITTING: u32 = 2
+priv const RUNNING: u32 = 3
+priv const COMPLETE: u32 = 4
+priv const FAILED: u32 = 5
+priv const CANCELED: u32 = 6
+priv const INTERRUPTED: u32 = 7
+priv const INTERRUPTED_ID: u32 = 8
+priv const HEADER: u64 = 12
+
+priv fn queue_terminal(state: u32) -> bool { state >= COMPLETE && state <= INTERRUPTED }
+
+priv fn queue_status(prev: u32, totals: [u32], size: u32) -> u32 {
+    if totals[3] != 0 { return RUNNING }
+    if totals[4] != 0 { return PENDING }
+    // A final job outcome survives polling even if individual counts differ.
+    if queue_terminal(prev) { return prev }
+    if totals[1] > 0 { return FAILED }
+    if totals[5] != 0 { return INTERRUPTED }
+    if totals[6] != 0 { return CANCELED }
+    if size > 0 && totals[0] >= size { return COMPLETE }
+    PENDING
+}
+
+@export("scanQueue")
+pub fn scan_queue(mut words: [u32], offset: u32, previous: u32) -> u32 {
+    if words.len() < HEADER { return 0 }
+    if offset == 0 {
+        for i in 0..HEADER { words[i] = 0 }
+    }
+    for i in HEADER..words.len() {
+        let code = words[i]
+        let index = offset + (i - HEADER + 1).to_u32()
+        if code == COMPLETE { words[0] += 1 }
+        else if code == FAILED { words[1] += 1 }
+        else if code == CANCELED { words[2] += 1; words[6] = 1 }
+        else if code == INTERRUPTED || code == INTERRUPTED_ID {
+            words[2] += 1
+            words[5] = 1
+            if code == INTERRUPTED_ID { words[7] = 1 }
+        } else if code == RUNNING || code == SUBMITTING {
+            if words[3] == 0 { words[3] = index }
+        } else if code == PENDING && words[4] == 0 {
+            words[4] = index
+        }
+    }
+    let size = offset + (words.len() - HEADER).to_u32()
+    words[8] = if words[3] != 0 { words[3] } else if words[4] != 0 { words[4] } else { size }
+    // 1 running, 2 pending, 3 fallback active request, 4 inactive.
+    words[9] = if words[3] != 0 { 1 } else if words[4] != 0 { 2 } else { 4 }
+    words[10] = queue_status(previous, words, size)
+    words[11] = if words[3] != 0 || words[7] != 0 { 1 } else { 0 }
+    1
+}
+
+@export("queueRank")
+pub fn queue_rank(rank: u32, phase: u32, visible_only: i32, hidden: i32, selected: i32) -> u32 {
+    if visible_only != 0 {
+        if hidden != 0 { return 0 }
+        if selected != 0 { return 1 }
+        return if rank < 3 { rank + 1 } else { 5 }
+    }
+    if rank >= 3 && (phase == PENDING || phase == RUNNING) { return 3 }
+    rank
+}
+
+// Classify newest first across pages. Live rows (0) need no lookup,
+// recent terminal IDs (1) protect all copies, and only older rows (2)
+// need host facts. Timed sweeps skip the recent history allowance.
+@export("queueRetentionPlan")
+pub fn queue_retention_plan(mut states: [u32], timed: u32, recent: u32) -> u32 {
+    let count = recent
+    for i in 0..states.len() {
+        let index = states.len() - i - 1
+        if !queue_terminal(states[index]) { states[index] = 0 }
+        else if timed == 0 && count < 20 {
+            states[index] = 1
+            count += 1
+        } else { states[index] = 2 }
+    }
+    count
+}
+
+// Each pair carries held/editing flags and age in milliseconds. Keep
+// fractional and nonfinite ages intact through the cutoff comparison.
+@export("queueRetentionPage")
+pub fn queue_retention_page(mut facts: [f64]) -> u32 {
+    if facts.len() % 2 != 0 { return 0 }
+    for i in 0..(facts.len() / 2) {
+        let at = i * 2
+        facts[at] = if facts[at] != 0.0 || facts[at+1] < 30000.0 { 1.0 } else { 0.0 }
+    }
+    1
+}
+
+@export("queueTerminal")
+pub fn is_final(phase: u32) -> i32 {
+    if queue_terminal(phase) { 1 } else { 0 }
+}
+
+priv fn can_interrupt(state: u32, known_id: i32, matching: i32, interrupted: i32) -> i32 {
+    if known_id != 0 && (state == RUNNING || state == SUBMITTING) && matching != 0 && interrupted == 0 { 1 } else { 0 }
+}
+
+priv fn finish_stopped(stop: i32, completed: f64, failed: f64, interrupted: f64, removed: f64, total: f64) -> i32 {
+    if stop != 0 && (interrupted > 0.0 || completed + failed + removed < total) { 1 } else { 0 }
+}
+
+// 1 cancel, 2 clear future, 3 interrupt. Return the ordered target source.
+// Scoped UI cancellation and clear-future override explicit selections.
+@export("queueSource")
+pub fn queue_source(command: i32, ui: i32, explicit: i32, active: i32) -> i32 {
+    if command == 1 && ui != 0 { return 4 }
+    if command == 2 { return 5 }
+    if explicit != 0 { return 1 }
+    if active != 0 { return 2 }
+    if command == 3 { return 3 }
+    0
+}
+
+@export("queueInFlight")
+pub fn queue_in_flight(state: u32, id: i32, canceled: i32, aborting: i32, pending_cancel: i32) -> i32 {
+    if canceled != 0 || aborting != 0 || pending_cancel != 0 || state == RUNNING || state == SUBMITTING { return 1 }
+    if id != 0 && state != COMPLETE && state != FAILED && state != INTERRUPTED { 1 } else { 0 }
+}
+
+@export("noSubmitted")
+pub fn no_submitted(paused: i32, in_flight: i32, targeted: i32, pending_only: i32, canceled_batch: i32, affected_all: i32) -> i32 {
+    if in_flight != 0 || pending_only == 0 || affected_all == 0 { return 0 }
+    if canceled_batch != 0 || (paused != 0 && targeted != 0) { 1 } else { 0 }
+}
+
+// A partial group selection cannot cancel an atomic admission. Decide
+// every row before the host invokes any validation cancellation callback.
+priv fn batch_admission(clear: i32, canceled: i32, same_batch: i32, named: i32, hits: u32, size: u32) -> i32 {
+    if canceled != 0 { return 0 }
+    if clear != 0 || (same_batch != 0 && named != 0) { return 1 }
+    if hits == 0 { return 0 }
+    if hits == size { return 1 }
+    if same_batch != 0 { return 0 }
+    -1
+}
+
+// Return the insertion slot after removal. An active worker's new group
+// heads the dispatch queue. A removed source leaves its previous slot.
+@export("groupPlacement")
+pub fn group_placement(current: i32, previous: i32, added: i32, size: i32, worker: i32) -> i32 {
+    if added < 0 || added >= size { return -1 }
+    if worker != 0 { return if added == 0 { -1 } else { 0 } }
+    // Removing an earlier destination shifts the surviving source left.
+    // A retired source leaves its own slot, not the following slot.
+    let slot = previous
+    if current >= 0 { slot = if added < current { current } else { current + 1 } }
+    if slot >= size { slot = size - 1 }
+    if slot < 0 || slot == added { -1 } else { slot }
+}
+
+@export("pauseBlocker")
+pub fn pause_blocker(state: u32, drained: i32, stopped: i32, missing: i32, canceling: i32, defer: i32) -> i32 {
+    if stopped != 0 { return 0 }
+    if state == INTERRUPTED && drained == 0 { return 1 }
+    if defer != 0 { return if state == RUNNING || state == SUBMITTING { 1 } else { 0 } }
+    if missing != 0 || canceling != 0 { 1 } else { 0 }
+}
+
+@export("pauseSettlement")
+pub fn pause_settlement(state: u32, drained: i32, pending: i32, same_epoch: i32) -> i32 {
+    if pending == 0 { return 0 }
+    if state != COMPLETE && state != FAILED && !(state == INTERRUPTED && drained != 0) { return 0 }
+    if same_epoch != 0 { 1 } else { -1 }
+}
+
+test "atomic admission, placement and in-flight pause dependencies" {
+    assert batch_admission(0, 0, 0, 0, 1, 2) == -1
+    assert batch_admission(0, 0, 1, 1, 1, 2) == 1
+    assert group_placement(-1, 3, 6, 7, 0) == 3
+    assert group_placement(-1, 3, 6, 7, 1) == 0
+    assert pause_blocker(INTERRUPTED, 0, 0, 0, 0, 0) == 1
+    assert pause_settlement(INTERRUPTED, 1, 1, 0) == -1
+}

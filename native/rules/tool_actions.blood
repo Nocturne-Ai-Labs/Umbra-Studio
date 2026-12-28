@@ -1,0 +1,138 @@
+namespace rules
+
+// Protocol names are closed sets. Tool and tab names are case-sensitive.
+// The compatibility spellings for maintenance actions alone are folded.
+@export("toolActionToken")
+pub fn tool_action_token(kind: u32, value: [u8]) -> u32 {
+    if kind == 1 {
+        if token(value, "tools") { return 1 }
+        if token(value, "models") { return 2 }
+        if token(value, "updates") { return 3 }
+        if token(value, "onboarding") { return 4 }
+    }
+    if kind == 2 {
+        if token(value, "comfyui") { return 1 }
+        if token(value, "aitoolkit") { return 2 }
+        if token(value, "gallery") { return 3 }
+    }
+    if kind == 3 {
+        if token(value, "install") { return 1 }
+        if token(value, "update") { return 2 }
+        if token(value, "update_pytorch") || token(value, "update-pytorch") || token(value, "update_cuda")
+            || token(value, "update-cuda") || token(value, "pytorch") || token(value, "cuda")
+            || token(value, "update_torch") { return 3 }
+        if token(value, "install-sageattention") || token(value, "install_sageattention")
+            || token(value, "install-sage-attention") || token(value, "sageattention")
+            || token(value, "sage_attention") { return 4 }
+        if token(value, "custom_nodes") { return 5 }
+        if token(value, "h3_nodes") { return 6 }
+    }
+    0
+}
+
+priv const TOOL_COMMAND_BASE: u32 = 20
+priv const TOOL_FLUSH_UPDATES: u32 = 32
+priv const TOOL_RUNNING_BASE: u32 = 40
+
+// Operations 1 open Setup, 2 open Tools, 3 maintain. Never parse a remote
+// body. Claim a valid tool before validating its action so an existing
+// launch, maintenance or shutdown always takes precedence over a bad action.
+// A missing tool is sentinel 4, a default tab is sentinel 5. Zero denotes
+// an unrecognized explicit value, which cannot select a default command.
+// Steps 0 initial, 1 decoded, 2 busy, 3 claimed, 4 running, 5 stopped.
+@export("toolMaintenanceStep")
+pub fn tool_maintenance_step(op: u32, host: u32, step: u32, tool: u32, action: u32) -> u32 {
+    if op < 1 || op > 3 { return 0 }
+    if host == 0 { return if op == 3 { 3 } else { 2 } }
+    if op == 2 { return 11 }
+    if step == 0 { return 1 }
+    if op == 1 {
+        if step != 1 { return 0 }
+        if action == 5 { return 14 }
+        if action == 0 || action > 4 { return 4 }
+        return 10 + action
+    }
+    if tool == 4 { return 5 }
+    if tool != 1 && tool != 2 { return 6 }
+    if step == 1 { return 7 }
+    if step == 2 { return 8 }
+    if action == 0 || action > 6 { return 9 }
+    if tool == 2 && action == 4 { return 15 }
+    if tool == 2 && action > 4 { return 16 }
+    if step == 3 { return 17 }
+    if step == 4 {
+        let reason = if action == 6 { 5 } else { action }
+        return TOOL_RUNNING_BASE + reason
+    }
+    if step != 5 { return 0 }
+    // Bits 0..4 select one fixed setup-tools command. Bit 5 flushes the
+    // update catalog. Node-only work does not invalidate that catalog.
+    if action <= 3 {
+        return TOOL_FLUSH_UPDATES | (TOOL_COMMAND_BASE + (action - 1) * 2 + tool)
+    }
+    if action == 4 { return TOOL_FLUSH_UPDATES | (TOOL_COMMAND_BASE + 7) }
+    TOOL_COMMAND_BASE + action + 3
+}
+
+// Outputs follow backendSteps in ToolActions.ts. Operations 1 start, 2 stop,
+// 3 stop all. Comfy startup extends the HTTP
+// timeout and surfaces busy as 409. Toolkit and gallery keep their payload
+// status. Stop-all serializes the three stops regardless of a busy result.
+@export("toolBackendStep")
+pub fn tool_backend_step(op: u32, step: u32, target: u32, busy: u32) -> u32 {
+    if op == 3 {
+        if step == 0 { return 3 }
+        if step == 1 { return 11 }
+        if step == 2 { return 12 }
+        if step == 3 { return 13 }
+        if step == 4 { return 14 }
+        return 0
+    }
+    if op != 1 && op != 2 { return 0 }
+    if step == 0 { return 1 }
+    if op == 2 && step == 1 { return 2 }
+    if target == 0 || target > 3 { return 4 }
+    if op == 2 { return if step == 2 { 7 + target } else { 0 } }
+    if step == 1 { return 4 + target }
+    if step == 2 && target == 1 { return if busy != 0 { 409 } else { 200 } }
+    0
+}
+
+priv const TOOL_SPAWN_ERROR: u32 = 1
+priv const TOOL_VERIFY_FAILED: u32 = 2
+priv const TOOL_ZERO_EXIT: u32 = 4
+priv const TOOL_VERIFIED: u32 = 8
+priv const TOOL_MALFORMED_FAILURE: u32 = 16
+
+// Mode 0 computes the number of completed jobs to evict before inserting
+// one job. Active jobs cannot be evicted. Mode 1 resolves process errors,
+// explicit verification failure and exit status in that order. Only a
+// positively verified SageAttention install can change the preference.
+// A malformed or truncated failure record blocks that side effect too.
+@export("toolActionResult")
+pub fn tool_action_result(mode: u32, a: u32, b: u32, flags: u32) -> u32 {
+    if mode == 0 { return if a < b { 0 } else { a - b + 1 } }
+    if mode != 1 { return 0 }
+    if (flags & TOOL_SPAWN_ERROR) != 0 { return 3 }
+    if (flags & TOOL_VERIFY_FAILED) != 0 { return 4 }
+    if (flags & TOOL_ZERO_EXIT) == 0 { return 5 }
+    let verified = (flags & TOOL_VERIFIED) != 0 && (flags & TOOL_MALFORMED_FAILURE) == 0
+    if a == 1 && b == 4 && verified { return 2 }
+    1
+}
+
+test "tool actions require a host claim and a stopped compatible tool" {
+    assert tool_maintenance_step(1, 0, 0, 0, 0) == 2
+    assert tool_maintenance_step(3, 1, 1, 1, 0) == 7
+    assert tool_maintenance_step(3, 1, 2, 1, 0) == 8
+    assert tool_maintenance_step(3, 1, 3, 2, 4) == 15
+    assert tool_maintenance_step(3, 1, 4, 2, 3) == 43
+    assert tool_maintenance_step(3, 1, 5, 2, 3) == 58
+    assert tool_maintenance_step(3, 1, 5, 1, 6) == 29
+    assert tool_backend_step(3, 2, 0, 1) == 12
+    assert tool_backend_step(1, 2, 1, 1) == 409
+    assert tool_action_result(0, 64, 64, 0) == 1
+    assert tool_action_result(1, 1, 4, 12) == 2
+    assert tool_action_result(1, 1, 4, 28) == 1
+    assert tool_action_result(1, 1, 4, 14) == 4
+}

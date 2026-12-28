@@ -1,0 +1,253 @@
+namespace rules
+
+// Pure scalar policies used while constructing a prompt. The queues keep
+// strings, user paths and graph objects on the host. Pair each raw value
+// with its default. Non-finite inputs use the default without clamping.
+pub fn main() -> u8 { 0 }
+
+priv const MAX_SAFE: f64 = 9007199254740991.0
+
+priv fn integer(n: f64, fallback: f64, low: f64, high: f64) -> f64 {
+    if !std.f64.is_finite(n) { return fallback }
+    if n == 0.0 && low == 0.0 { return 0.0 }
+    std.num.clamp(std.f64.floor(n), low, high)
+}
+
+priv fn number(n: f64, fallback: f64, low: f64, high: f64) -> f64 {
+    if !std.f64.is_finite(n) { return fallback }
+    if n == 0.0 && low == 0.0 { return 0.0 }
+    std.num.clamp(n, low, high)
+}
+
+priv fn dimension(n: f64, fallback: f64, limit: f64, step: f64) -> f64 {
+    let size = integer(n, fallback, 64.0, limit)
+    std.f64.floor(size / step + 0.5) * step
+}
+
+priv fn hires(n: f64) -> f64 {
+    if !std.f64.is_finite(n) || n <= 0.0 { return 0.0 }
+    std.num.clamp(std.f64.floor(n / 8.0 + 0.5) * 8.0, 64.0, 16384.0)
+}
+
+@export("h3_frames")
+pub fn h3_frames(n: f64) -> f64 { h3_count(n) }
+
+priv fn h3_count(n: f64) -> f64 {
+    let count = integer(n, 124.0, 5.0, MAX_SAFE).to_u64()
+    (count + ((22 - count % 17) % 17)).to_f64()
+}
+
+priv fn video_frames(family: i32, n: f64, fallback: f64) -> f64 {
+    if family == 3 { return h3_count(n) }
+    let step: u64 = if family == 0 { 4 } else { 8 }
+    let size = integer(n, if family == 0 { fallback } else { 121.0 }, 1.0, MAX_SAFE).to_u64()
+    ((size - 1 + step / 2) / step * step + 1).to_f64()
+}
+
+priv fn video_fps(family: i32, n: f64, fallback: f64) -> f64 {
+    if family == 3 { return 24.0 }
+    let rate = if family == 2 { 24.0 } else if family == 1 { 25.0 } else { fallback }
+    integer(n, rate, 1.0, 120.0)
+}
+
+// Keep these scalar entry points for older packaged launchers that probe
+// their presence before starting Studio. Requests use controlVideo.
+@export("frames")
+pub fn rule_frames(n: f64, fallback: f64, family: i32) -> f64 {
+    video_frames(family, n, fallback)
+}
+
+@export("fps")
+pub fn rule_fps(n: f64, fallback: f64, family: i32) -> f64 {
+    video_fps(family, n, fallback)
+}
+
+@export("steps")
+pub fn rule_steps(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 1.0, 10000.0)
+}
+
+@export("sourceSize")
+pub fn rule_source_size(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 32768.0)
+}
+
+pub fn rule_denoise(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.01, 1.0)
+}
+
+@export("seed")
+pub fn rule_seed(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, MAX_SAFE)
+}
+
+pub fn rule_decode_tile_size(n: f64, fallback: f64) -> f64 {
+    dimension(n, fallback, 8192.0, 32.0)
+}
+
+pub fn rule_decode_overlap(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 4096.0)
+}
+
+pub fn rule_temporal_tile_size(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 8.0, 4096.0)
+}
+
+pub fn rule_temporal_overlap(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 4.0, 4096.0)
+}
+
+pub fn rule_interpolation(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 2.0, 16.0)
+}
+
+pub fn rule_post_scale(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 1.0, 4.0)
+}
+
+pub fn rule_max_dimension(n: f64, fallback: f64) -> f64 {
+    dimension(n, fallback, 8192.0, 8.0)
+}
+
+pub fn rule_lora_strength(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, -100.0, 100.0)
+}
+
+pub fn rule_wan_split_step(n: f64, fallback: f64, steps: f64) -> f64 {
+    integer(n, fallback, 1.0, std.num.max(1.0, steps - 1.0))
+}
+
+pub fn rule_guidance(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.0, 100.0)
+}
+
+pub fn rule_wan_shift(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.0, 100.0)
+}
+
+@export("fraction")
+pub fn rule_fraction(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.0, 1.0)
+}
+
+pub fn rule_compression(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 100.0)
+}
+
+pub fn rule_prompt_length(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 1.0, 32768.0)
+}
+
+pub fn rule_temperature(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.01, 2.0)
+}
+
+pub fn rule_prompt_top_k(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 1000.0)
+}
+
+pub fn rule_prompt_penalty(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.0, 5.0)
+}
+
+pub fn rule_h3_shift(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.01, 100.0)
+}
+
+pub fn rule_cache_threshold(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.0, 3.0)
+}
+
+pub fn rule_h3_steps(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 1.0, 1000.0)
+}
+
+pub fn rule_detailer_size(n: f64, fallback: f64) -> f64 {
+    dimension(n, fallback, 16384.0, 8.0)
+}
+
+pub fn rule_seed_offset(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 1000000.0)
+}
+
+pub fn rule_detail_denoise(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.0001, 1.0)
+}
+
+pub fn rule_feather(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 100.0)
+}
+
+pub fn rule_dilation(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, -512.0, 512.0)
+}
+
+pub fn rule_bbox_crop_factor(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 1.0, 10.0)
+}
+
+pub fn rule_sam_expansion(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 1000.0)
+}
+
+pub fn rule_drop_size(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 1.0, 16384.0)
+}
+
+pub fn rule_cycle(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 1.0, 10.0)
+}
+
+pub fn rule_hires_fix_scale_by(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 1.0, 8.0)
+}
+
+pub fn rule_hires_fix_steps(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 10000.0)
+}
+
+pub fn rule_output_upscale_max_dimension(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 512.0, 16384.0)
+}
+
+pub fn rule_tiled_vae_tile_size(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 128.0, 2048.0)
+}
+
+pub fn rule_tiled_vae_overlap(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 0.0, 256.0)
+}
+
+pub fn rule_clip_skip(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 1.0, 12.0)
+}
+
+pub fn rule_image_size(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 64.0, MAX_SAFE)
+}
+
+pub fn rule_batch_size(n: f64, fallback: f64) -> f64 {
+    integer(n, fallback, 1.0, 64.0)
+}
+
+test "model frame boundaries and tile alignment" {
+    assert h3_count(5.0) == 5.0 && h3_count(6.0) == 22.0
+    assert video_frames(0, 7.0, 81.0) == 9.0
+    assert video_frames(1, 4.0, 81.0) == 1.0
+    assert video_frames(2, 5.0, 81.0) == 9.0
+    assert video_fps(3, 60.0, 25.0) == 24.0
+    assert dimension(79.9, 512.0, 8192.0, 32.0) == 64.0
+    assert hires(68.0) == 72.0 && hires(0.0) == 0.0
+}
+
+test "control bounds and WAN fallback" {
+    assert rule_guidance(-0.0, 3.0) == 0.0
+    assert rule_image_size(100000000000000000000.0, 768.0) == MAX_SAFE
+    assert hires(67.99) == 64.0
+    assert rule_decode_tile_size(80.0, 32.0) == 96.0
+    assert rule_detailer_size(16666.0, 768.0) == 16384.0
+    assert rule_wan_split_step(37.0, 5.0, 4.0) == 3.0
+    assert rule_dilation(-12.1, 1.0) == -13.0
+    assert rule_temperature(-12.0, 0.4) == 0.01
+    assert rule_cycle(99.0, 2.0) == 10.0
+}

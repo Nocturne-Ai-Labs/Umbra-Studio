@@ -1,0 +1,171 @@
+namespace umbra
+
+// One decoder for stored recipes, imported history, and worker preflight.
+// A recipe deliberately retains disabled slots, even when their files have
+// since disappeared. Only the resolved worker stack omits them.
+priv struct MergeInvalid { message: str }
+
+priv struct MergeSlot { id: str, model: str, strength: f64, enabled: bool }
+
+priv struct MergeOptions {
+    mode: str
+    blocks: std.json.Value
+    lorasA: Vec<MergeSlot>
+    lorasB: Vec<MergeSlot>
+    clean: bool
+}
+
+priv fn merge_string(row: std.json.Value, key: str) -> str {
+    let field = row.get(key) ?? { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn merge_truthy(v: std.json.Value) -> bool {
+    !v.is_null() && v.as_bool() != .Some(false) && v.as_f64() != .Some(0.0) && (!v.is_str() || !(v.as_str() ?? "").is_empty())
+}
+
+priv fn merge_mode(raw: std.json.Value) -> str fails { MergeInvalid } {
+    if raw.get_view("mode") is .None { return "merge" }
+    let mode = merge_string(raw, "mode")
+    if mode != "merge" && mode != "lora_bake" { fail MergeInvalid { message: "Invalid model merge mode." } }
+    move mode
+}
+
+priv fn merge_slots(raw: std.json.Value, key: str) -> Vec<MergeSlot> fails { MergeInvalid } {
+    let slots = Vec.new<MergeSlot>()
+    let .Some(source) = raw.get_view(key) else { return move slots }
+    let too_many = MergeInvalid { message: "A source supports up to 32 LoRAs." }
+    let .List { items } = source else { fail too_many }
+    if items.len() > 32 { fail too_many }
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let invalid = MergeInvalid { message: "Invalid LoRA stack entry." }
+        let id = merge_string(item, "id")
+        let model = merge_string(item, "model")
+        let strength = (item.get("strength") ?? .Null).as_f64() ?? { fail invalid }
+        let enabled = (item.get("enabled") ?? .Null).as_bool() ?? { fail invalid }
+        if id.is_empty() || seen.contains(id) || !model.starts_with("loras/") || !model.ends_with(".safetensors")
+            || !(strength >= -2.0 && strength <= 2.0) { fail invalid }
+        seen.insert(id.clone())
+        slots.push(MergeSlot { id: move id, model: move model, strength, enabled })
+    }
+    move slots
+}
+
+priv fn merge_valid_blocks(blocks: std.json.Value) -> bool {
+    let .Object { keys, values } = blocks else { return false }
+    if keys.len() > 4096 { return false }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key.is_empty() || key.len() > 4 || (key.len() > 1 && key.byte(0) == 48) { return false }
+        let index = 0u64
+        for j in 0..key.len() {
+            let c = key.byte(j)
+            if c < 48 || c > 57 { return false }
+            index = index * 10 + c.to_u64() - 48
+        }
+        let weight = values.get(i).as_f64() ?? { return false }
+        if index >= 4096 || !(weight >= 0.0 && weight <= 1.0) { return false }
+    }
+    true
+}
+
+priv fn merge_options(raw: std.json.Value) -> MergeOptions fails { MergeInvalid } {
+    let mode = merge_mode(raw)?
+    let clean = true
+    if raw.get_view("cleanMetadata") is .Some(value) {
+        clean = value.as_bool() ?? { fail MergeInvalid { message: "Invalid metadata setting." } }
+    }
+    let blocks = raw.get("blocks") ?? .Null
+    if blocks.is_null() { blocks = .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+    if !merge_valid_blocks(blocks) { fail MergeInvalid { message: "Invalid block weights." } }
+    let lorasA = merge_slots(raw, "lorasA")?
+    let lorasB = merge_slots(raw, "lorasB")?
+    if mode == "lora_bake" && (merge_truthy(raw.get("b") ?? .Null) || (raw.get("ratio") ?? .Null).as_f64() != .Some(0.0)
+        || blocks.len() > 0 || !lorasB.is_empty()) {
+        fail MergeInvalid { message: "LoRA baking uses only Model A and its LoRA stack, with no blend weights." }
+    }
+    MergeOptions { mode: move mode, blocks: move blocks, lorasA: move lorasA, lorasB: move lorasB, clean }
+}
+
+priv fn merge_saved_slots(slots: Vec<MergeSlot>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for slot in slots {
+        let row = std.json.object()
+        row.push("id", .Str { value: slot.id.clone() })
+        row.push("model", .Str { value: slot.model.clone() })
+        row.push("strength", std.json.Value.from_f64(slot.strength))
+        row.push("enabled", .Bool { value: slot.enabled })
+        items.push(std.json.ObjectBuilder.finish(move row))
+    }
+    .List { items: move items }
+}
+
+priv fn merge_setup(raw: std.json.Value, options: MergeOptions, name: str, keep: bool) -> std.json.Value {
+    // Unknown setup fields in portable history remain part of its identity.
+    // A new recipe or worker request uses only the supported setup keys.
+    let out = std.json.object()
+    if keep && raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "mode" || key == "blocks" || key == "lorasA" || key == "lorasB" || key == "cleanMetadata" { continue }
+            out.push(key, values.get(i))
+        }
+    } else {
+        out.push("a", raw.get("a") ?? .Null)
+        out.push("b", raw.get("b") ?? .Str { value: "" })
+        out.push("name", .Str { value: name.clone() })
+        out.push("ratio", raw.get("ratio") ?? .Null)
+    }
+    out.push("mode", .Str { value: options.mode.clone() })
+    out.push("blocks", options.blocks)
+    out.push("lorasA", merge_saved_slots(options.lorasA))
+    out.push("lorasB", merge_saved_slots(options.lorasB))
+    out.push("cleanMetadata", .Bool { value: options.clean })
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn merge_document(doc: std.json.Value, id: str, blueprint: bool, save: bool = false)
+    -> std.json.Value fails { MergeInvalid } {
+    let title = doc.get("title") ?? .Null
+    let trimmed = js_trim(title.as_str() ?? "")
+    let setup = doc.get("setup") ?? .Null
+    if save && (trimmed.is_empty() || !preset_fits(title.as_str() ?? "", 100) || !merge_truthy(setup)) {
+        fail MergeInvalid { message: "Name the recipe first." }
+    }
+    let ratio = (setup.get("ratio") ?? .Null).as_f64() ?? -1.0
+    if (!save && ((doc.get("version") ?? .Null).as_f64() != .Some(1.0) || merge_string(doc, "id") != id))
+        || (blueprint && merge_string(doc, "kind") != "umbra-model-merge")
+        || !title.is_str() || (!blueprint && trimmed.is_empty()) || !(ratio >= 0.0 && ratio <= 1.0)
+        || !(setup.get("a") ?? .Null).is_str() || !(setup.get("b") ?? .Null).is_str() || !(setup.get("name") ?? .Null).is_str() {
+        fail MergeInvalid { message: if blueprint { "Invalid merge blueprint." } else { "Invalid recipe." } }
+    }
+    if !merge_id(id) { fail MergeInvalid { message: "Invalid recipe ID." } }
+    let options = merge_options(setup)?
+    let normalized = merge_setup(setup, options, merge_string(setup, "name"), !save)
+    if save {
+        let out = std.json.object()
+        out.push("id", .Str { value: id.clone() })
+        out.push("title", .Str { value: move trimmed })
+        out.push("version", std.json.Value.from_u64(1))
+        out.push("setup", normalized)
+        return std.json.ObjectBuilder.finish(move out)
+    }
+    let result = doc.clone()
+    json_replace_field(mut result, "setup", move normalized)
+    move result
+}
+
+test "merge setup checks block keys, duplicate slots and bake-only constraints" {
+    assert merge_valid_blocks(std.json.Value.parse(r#"{"4095":1}"#)?)
+    assert !merge_valid_blocks(std.json.Value.parse(r#"{"01":1}"#)?)
+    assert !merge_valid_blocks(std.json.Value.parse(r#"{"0":"0.5"}"#)?)
+    assert !merge_valid_blocks(std.json.Value.parse(r#"{"4096":0}"#)?)
+    let options = merge_options(std.json.Value.parse(r#"{"mode":"lora_bake","ratio":0,"b":""}"#)?)?
+    assert options.clean && options.blocks.len() == 0
+    let bad = std.json.Value.parse(r#"{"mode":"lora_bake","ratio":0,"b":"x"}"#)?
+    assert (try merge_options(bad)) is .Err(_)
+    let stack = std.json.Value.parse(r#"{"lorasA":[{"id":"x","model":"loras/x.safetensors","strength":0,"enabled":false},{"id":"x","model":"loras/y.safetensors","strength":2,"enabled":true}]}"#)?
+    assert (try merge_options(stack)) is .Err(_)
+}

@@ -72,6 +72,7 @@ export interface DatasetImage {
   filename: string;
   path: string;
   caption?: string;
+  captionRevision?: string;
   width?: number;
   height?: number;
   tags?: string[]; // Original booru tags if available

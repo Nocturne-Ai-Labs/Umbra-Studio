@@ -1,15 +1,8 @@
-import { createHash } from 'node:crypto';
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-} from 'node:fs';
+import { existsSync } from 'node:fs';
+import { withCsvScanner } from './powerPrompterCsv';
 import { dirname, join } from 'node:path';
 
 const CATALOG_FILE_NAME = 'UmbraDanbooruTagsv1.csv';
-const LEGACY_ALIAS_FILE_NAME = 'danbooru-tags.csv';
 
 // Only exact stock files are replaced. User-edited catalogs are always preserved.
 const LEGACY_STOCK_CATALOG_HASHES = new Set([
@@ -27,10 +20,6 @@ export type DefaultDanbooruTagCatalogMigration = {
   removedLegacyAlias: boolean;
 };
 
-function hashFile(filePath: string): string {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
-
 function resolveBundledCatalog(sourceDir: string, runtimeRoot: string): string {
   const candidates = [
     join(sourceDir, 'defaults', 'PowerPrompter', 'CSV', 'tags', CATALOG_FILE_NAME),
@@ -40,58 +29,20 @@ function resolveBundledCatalog(sourceDir: string, runtimeRoot: string): string {
   return candidates.find((candidate) => existsSync(candidate)) || candidates[0];
 }
 
-export function ensureDefaultDanbooruTagCatalog(input: {
+export async function ensureDefaultDanbooruTagCatalog(input: {
   userDir: string;
   sourceDir: string;
   runtimeRoot: string;
   legacyStockCatalogHashes?: ReadonlySet<string>;
   legacyStockAliasHashes?: ReadonlySet<string>;
-}): DefaultDanbooruTagCatalogMigration {
+}): Promise<DefaultDanbooruTagCatalogMigration> {
   const bundledPath = resolveBundledCatalog(input.sourceDir, input.runtimeRoot);
   const userPath = join(input.userDir, 'PowerPrompter', 'CSV', 'tags', CATALOG_FILE_NAME);
-  const legacyAliasPath = join(dirname(userPath), LEGACY_ALIAS_FILE_NAME);
-
-  if (!existsSync(bundledPath)) {
-    return {
-      action: 'missing-bundled',
-      bundledPath,
-      userPath,
-      removedLegacyAlias: false,
-    };
-  }
-
-  mkdirSync(dirname(userPath), { recursive: true });
-  const bundledHash = hashFile(bundledPath);
-  let action: DefaultDanbooruTagCatalogMigration['action'];
-
-  if (!existsSync(userPath)) {
-    copyFileSync(bundledPath, userPath);
-    action = 'installed';
-  } else {
-    const userHash = hashFile(userPath);
-    if (userHash === bundledHash) {
-      action = 'current';
-    } else if ((input.legacyStockCatalogHashes || LEGACY_STOCK_CATALOG_HASHES).has(userHash)) {
-      copyFileSync(bundledPath, userPath);
-      action = 'replaced-stock';
-    } else {
-      action = 'preserved-custom';
-    }
-  }
-
-  let removedLegacyAlias = false;
-  if (
-    existsSync(legacyAliasPath)
-    && (input.legacyStockAliasHashes || LEGACY_STOCK_ALIAS_HASHES).has(hashFile(legacyAliasPath))
-  ) {
-    rmSync(legacyAliasPath, { force: true });
-    removedLegacyAlias = true;
-  }
-
-  return {
-    action,
-    bundledPath,
-    userPath,
-    removedLegacyAlias,
-  };
+  const result = await withCsvScanner(scanner =>
+    scanner.request<Pick<DefaultDanbooruTagCatalogMigration, 'action' | 'removedLegacyAlias'>>({
+      action: 'install', path: bundledPath, directory: dirname(userPath),
+      catalogs: [...(input.legacyStockCatalogHashes ?? LEGACY_STOCK_CATALOG_HASHES)],
+      aliases: [...(input.legacyStockAliasHashes ?? LEGACY_STOCK_ALIAS_HASHES)],
+    }));
+  return { ...result, bundledPath, userPath };
 }

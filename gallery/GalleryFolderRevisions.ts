@@ -1,13 +1,18 @@
+import { join } from 'node:path';
+import { galleryRetireKeys, galleryWatchPolicy } from '../backend/native/GalleryDelivery';
+import { generationRules } from '../backend/native/GenerationRules';
+import type { GalleryInventory } from './NativeGalleryScan';
 import { watch } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { createHash, type Hash } from 'node:crypto';
 
 type WatchHandle = { close(): void; on(event: 'error', handler: () => void): unknown };
 type FileStat = { size: number; mtimeMs: number; ctimeMs: number };
+type Summary = Pick<GalleryInventory, 'entries'> & { signature: string; totalMediaCount: number };
 type Entry = {
-  signature: string; revision: number; cursor: number; digest: Hash; completedDigest: string;
+  signature: string; revision: number; cursor: number; sampled: number; digest: Hash; completedDigest: string;
   watcher?: WatchHandle; watchRetryAt: number; nextSample: number; sampling: boolean;
-  observedAt: number;
+  touchedAt: number;
 };
 type Options = {
   capacity?: number;
@@ -31,9 +36,9 @@ export class GalleryFolderRevisions {
   private revision = -1;
 
   constructor(options: Options = {}) {
-    this.capacity = Math.max(1, Math.floor(options.capacity ?? 64));
-    this.sampleSize = Math.max(1, Math.floor(options.sampleSize ?? 64));
-    this.interval = Math.max(1, Math.floor(options.sampleInterval ?? 5000));
+    this.capacity = galleryWatchPolicy('sampleOption', 64, options.capacity);
+    this.sampleSize = galleryWatchPolicy('sampleOption', 64, options.sampleSize);
+    this.interval = galleryWatchPolicy('sampleOption', 5000, options.sampleInterval);
     this.now = options.now ?? Date.now;
     this.stat = options.stat ?? lstat;
     this.watchFolder = options.watch ?? ((path, changed) => watch(path, { persistent: false }, changed));
@@ -41,57 +46,79 @@ export class GalleryFolderRevisions {
 
   peek(path: string): number { return this.entries.get(path)?.revision ?? 0; }
 
-  observe(path: string, signature: string, files: string[]): number {
+  private retire(path: string) {
+    const entry = this.entries.get(path);
+    this.entries.delete(path);
+    entry?.watcher?.close();
+  }
+
+  private arm(path: string, entry: Entry) {
+    let handle: WatchHandle | undefined;
+    const current = () => this.entries.get(path) === entry && entry.watcher === handle;
+    const failed = () => {
+      if (!current()) return;
+      entry.watcher = undefined;
+      entry.watchRetryAt = galleryWatchPolicy('retry', this.now());
+      handle?.close();
+    };
+    try {
+      handle = this.watchFolder(path, () => {
+        if (current()) entry.revision = ++this.revision;
+      });
+      entry.watcher = handle;
+      handle.on('error', failed);
+    } catch { failed(); }
+  }
+
+  observe(path: string, directory: string, plan: Summary): number {
     if (this.disposed) return 0;
-    let entry = this.entries.get(path);
-    if (!entry) {
-      while (this.entries.size >= this.capacity) {
-        const oldest = this.entries.entries().next().value!;
-        oldest[1].watcher?.close();
-        this.entries.delete(oldest[0]);
-      }
-      entry = { signature, revision: ++this.revision, cursor: 0, digest: createHash('sha256'), completedDigest: '', watchRetryAt: 0, nextSample: 0, sampling: false, observedAt: this.now() };
-    } else {
-      this.entries.delete(path);
-      if (entry.signature !== signature) {
-        entry.signature = signature;
-        entry.cursor = 0;
-        entry.digest = createHash('sha256');
-        entry.completedDigest = '';
-        entry.nextSample = 0;
-      }
+    const now = this.now();
+    const prior = this.entries.get(path);
+    const entry: Entry = prior ?? {
+      signature: plan.signature, revision: ++this.revision, cursor: 0, sampled: 0,
+      digest: createHash('sha256'), completedDigest: '', watchRetryAt: 0, nextSample: 0,
+      sampling: false, touchedAt: now,
+    };
+    const action = generationRules().gallerySamplePlan(+(entry.signature !== plan.signature),
+      +!!entry.watcher, +entry.sampling, this.activeSamples, now, entry.watchRetryAt,
+      entry.nextSample, prior ? 0 : this.entries.size, this.capacity);
+    if (action & 8) this.retire(this.entries.keys().next().value!);
+    if (action & 4) {
+      entry.signature = plan.signature;
+      entry.cursor = entry.sampled = entry.nextSample = 0;
+      entry.digest = createHash('sha256');
+      entry.completedDigest = '';
     }
-    entry.observedAt = this.now();
+    this.entries.delete(path);
+    entry.touchedAt = now;
     this.entries.set(path, entry);
-    const current = entry;
-    if (!entry.watcher && this.now() >= entry.watchRetryAt) {
-      try {
-        entry.watcher = this.watchFolder(path, () => {
-          if (this.entries.get(path) === current) current.revision = ++this.revision;
-        });
-        entry.watcher.on('error', () => {
-          current.watcher?.close(); current.watcher = undefined;
-          current.watchRetryAt = this.now() + 30000;
-        });
-      } catch { entry.watchRetryAt = this.now() + 30000; }
-    }
-    if (!entry.sampling && this.activeSamples < 2 && this.now() >= entry.nextSample) {
+    if (action & 1) this.arm(path, entry);
+    if (action & 2) {
       entry.sampling = true;
-      entry.nextSample = this.now() + this.interval;
+      entry.nextSample = now + this.interval;
       this.activeSamples++;
-      void this.sample(path, entry, signature, files).finally(() => { entry!.sampling = false; this.activeSamples--; });
+      // Use the immutable summary's raw cursor. Build paths only for this
+      // page and release the rest of the inventory before starting I/O.
+      const page: string[] = [];
+      let next = entry.cursor;
+      while (entry.sampled + page.length < plan.totalMediaCount && next < plan.entries.length && page.length < this.sampleSize) {
+        const row = plan.entries[next++];
+        if (row.kind !== 'folder') page.push(join(directory, row.name));
+      }
+      const complete = entry.sampled + page.length >= plan.totalMediaCount;
+      void this.sample(path, entry, page, next, complete)
+        .finally(() => { entry.sampling = false; this.activeSamples--; });
     }
     return entry.revision;
   }
 
-  private async sample(path: string, entry: Entry, signature: string, files: string[]) {
+  private async sample(path: string, entry: Entry, page: string[], next: number, complete: boolean) {
     // Digest identity also distinguishes inventories that changed and then
     // returned to the same names while a stat batch was in flight.
     const digest = entry.digest;
     const isCurrent = () => this.entries.get(path) === entry
-      && entry.signature === signature && entry.digest === digest;
+      && entry.digest === digest;
     try {
-      const page = files.slice(entry.cursor, entry.cursor + this.sampleSize);
       const stats: FileStat[] = [];
       for (let offset = 0; offset < page.length; offset += 8) {
         if (!isCurrent()) return;
@@ -106,33 +133,29 @@ export class GalleryFolderRevisions {
         const stat = stats[i];
         entry.digest.update(JSON.stringify([page[i], stat.size, stat.mtimeMs, stat.ctimeMs]));
       }
-      entry.cursor += page.length;
-      if (entry.cursor >= files.length) {
+      entry.cursor = next;
+      entry.sampled += page.length;
+      if (complete) {
         const digest = entry.digest.digest('hex');
         if (entry.completedDigest && entry.completedDigest !== digest) entry.revision = ++this.revision;
         entry.completedDigest = digest;
-        entry.cursor = 0;
+        entry.cursor = entry.sampled = 0;
         entry.digest = createHash('sha256');
       }
     } catch {
       // Keep the previous revision and retry later; never interpret an offline
       // cloud folder or a sharing violation as an empty/deleted directory.
-      if (isCurrent()) entry.nextSample = this.now() + 30000;
+      if (isCurrent()) entry.nextSample = galleryWatchPolicy('retry', this.now());
     }
   }
 
-  retireIdle(maxIdleMs = 5 * 60_000) {
-    const cutoff = this.now() - maxIdleMs;
-    for (const [path, entry] of this.entries) {
-      if (entry.observedAt > cutoff) continue;
-      entry.watcher?.close();
-      this.entries.delete(path);
-    }
+  retireIdle(maxIdleMs?: number) {
+    const cutoff = galleryWatchPolicy('sampleCutoff', this.now(), maxIdleMs);
+    for (const path of galleryRetireKeys(this.entries, cutoff)) this.retire(path);
   }
 
   close() {
     this.disposed = true;
-    for (const entry of this.entries.values()) entry.watcher?.close();
-    this.entries.clear();
+    for (const path of this.entries.keys()) this.retire(path);
   }
 }

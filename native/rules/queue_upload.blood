@@ -1,0 +1,162 @@
+namespace rules
+
+// Socket handles, parser identity and timers stay on the host. A stale
+// callback must never retire a newer owner, even with a reused wire ID.
+@export("uploadOwner")
+pub fn upload_owner(event: u32, active: u32, same: u32, transfer: u32, request: u32) -> u32 {
+    if active == 0 || same == 0 { return 0 }
+    if event == 2 && transfer != 0 { return 1 }
+    if event == 3 && transfer != 0 { return 4 }
+    if event == 4 { return 5 }
+    if event == 5 || event == 6 {
+        if active != 2 || (event == 5 && request == 0) { return 0 }
+        return 4
+    }
+    if event == 7 { return 4 }
+    if event == 8 { return 6 }
+    0
+}
+
+// Each pending entry carries its declared bytes and two equality flags.
+// Reserve all survivors before retiring anything. Two different entries
+// may match the same incoming transfer by token and by logical ID.
+// Returns a replacement mask or -1 if the backlog must stay intact.
+pub fn upload_pending(rows: [u32], bytes: u32) -> i32 {
+    if bytes == 0 || bytes > 134217728 || rows.len() > 24 || rows.len() % 3 != 0 { return -1 }
+    let reserved = 0u32
+    let count = 0u32
+    let mask = 0i32
+    let bit = 1i32
+    for i in 0..(rows.len() / 3) {
+        let pos = i * 3
+        if upload_schedule(3, 0, 0, 0, rows[pos + 1], rows[pos + 2]) != 0 {
+            mask += bit
+        } else {
+            if rows[pos] == 0 || rows[pos] > 134217728 { return -1 }
+            reserved += rows[pos]
+            count += 1
+        }
+        bit *= 2
+    }
+    if upload_schedule(1, bytes, count, reserved, 0, 0) == 0 { return -1 }
+    mask
+}
+
+// One admission plan for an incoming header. Low bits request install (1),
+// size error (2), retire active (8), check batch receipt (16), busy (32).
+// The high byte selects pending owners to retire after checking receipts.
+@export("uploadPending")
+pub fn upload_admit(rows: [u32], size: f64, active: u32, kind: u32,
+                    id_len: u32, token_len: u32) -> u32 {
+    let supported = if kind == 1 || kind == 2 { 1i32 } else { 0i32 }
+    let header = upload_envelope(supported, id_len, token_len, size)
+    if header == 0 { return 0 }
+    let receipt = if kind == 2 { 16u32 } else { 0u32 }
+    let replace = if active != 0 { 8u32 } else { 0u32 }
+    if header == 1 { return receipt + replace + 2 }
+    let mask = upload_pending(rows, size.to_u32())
+    if mask < 0 { return receipt + 32 }
+    receipt + replace + 1 + (mask.to_u32() << 8)
+}
+
+// State: declared bytes, UTF-16 units, UTF-8 bytes, chunk count, high
+// surrogate carry, phase. Actions: append 1, immediate parse 2, queued
+// parse 3, commit 4, wire failures 5..9, cooperative parse 10.
+@export("uploadReceive")
+pub fn upload_receive(mut state: [u32], event: u32, ordinal: f64, text: [u16],
+                      pending: u32, kind: i32, id: i32) -> u32 {
+    if state.len() != 6 || state[0] == 0 || state[0] > 134217728 { return 0 }
+    if event == 1 && state[5] == 0 {
+        let units = text.len().to_u32()
+        let ordered = if ordinal == state[3].to_f64() { 1i32 } else { 0i32 }
+        let issue = upload_chunk(ordered, units, state[1], state[0], state[3])
+        if issue != 0 { return 4 + issue }
+        // A high surrogate costs three bytes until a following low
+        // surrogate completes the four-byte pair, even across frames.
+        let high = state[4] != 0
+        let bytes = state[2]
+        for i in 0..text.len() {
+            let c = text[i]
+            if c < 128 { bytes += 1 }
+            else if c < 2048 { bytes += 2 }
+            else if high && c >= 56320 && c <= 57343 { bytes += 1 }
+            else { bytes += 3 }
+            high = c >= 55296 && c <= 56319
+        }
+        state[1] += units
+        state[2] = bytes
+        state[3] += 1
+        state[4] = if high { 1 } else { 0 }
+        return 1
+    }
+    if event == 3 && state[5] == 0 {
+        let complete = if ordinal == state[3].to_f64() { 1i32 } else { 0i32 }
+        let issue = upload_finish(complete, state[2], state[0], 1, 1)
+        state[5] = if issue == 0 { 1 } else { 2 }
+        if issue != 0 { return 6 + issue }
+        if upload_schedule(2, state[0], 0, 0, 0, 0) == 2 { return 10 }
+        return if pending != 0 { 3 } else { 2 }
+    }
+    if event == 4 && state[5] == 1 {
+        let issue = upload_finish(1, state[2], state[0], kind, id)
+        state[5] = 2
+        return if issue == 0 { 4 } else { 6 + issue }
+    }
+    0
+}
+
+// The sender serializes uploads per client. Keep canceled IDs for the full
+// ten-minute request window even when the corresponding start arrives late.
+// 1 begin: ignore 0, proceed 1, reset old receipt 2. 2 remember: delay in
+// milliseconds. 3 expire/forget: keep 0, remove 1, release empty client 2.
+@export("uploadOutcome")
+pub fn upload_outcome(event: u32, prior: u32, same: u32, count: u32) -> u32 {
+    if event == 1 {
+        if prior == 3 { return 0 }
+        return if prior == 0 { 1 } else { 2 }
+    }
+    if event == 2 {
+        // A delayed receipt cannot undo cancellation on the same socket.
+        if prior == 3 && same == 0 { return 0 }
+        return 600000
+    }
+    if event == 3 && same != 0 && count != 0 && prior != 0 {
+        return if count == 1 { 2 } else { 1 }
+    }
+    0
+}
+
+test "queue upload rejects detached commits and stale batch cancellation" {
+    let rows: [u32; 3] = [1, 0, 0]
+    assert upload_admit(rows, 9.0, 2, 1, 1, 2) == 9
+    assert upload_admit(rows, 0.0, 1, 2, 1, 1) == 26
+    assert upload_admit(rows, 1.0, 1, 2, 0, 1) == 0
+    assert upload_owner(2, 2, 1, 0, 1) == 0
+    assert upload_owner(3, 2, 1, 0, 1) == 0
+    assert upload_owner(5, 1, 1, 1, 1) == 0
+    assert upload_owner(6, 2, 1, 0, 0) == 4
+    assert upload_owner(8, 2, 0, 1, 1) == 0
+    assert upload_outcome(1, 3, 0, 0) == 0
+    assert upload_outcome(3, 2, 0, 1) == 0
+}
+
+test "queue upload counts split surrogate pairs before committing exactly once" {
+    let state: [u32; 6] = [4, 0, 0, 0, 0, 0]
+    let first: [u16; 1] = [55357]
+    let last: [u16; 1] = [56960]
+    assert upload_receive(mut state, 1, 0.0, first, 0, 0, 0) == 1
+    assert state[2] == 3
+    assert upload_receive(mut state, 1, 1.0, last, 0, 0, 0) == 1
+    assert state[2] == 4 && state[3] == 2
+    assert upload_receive(mut state, 3, 2.0, last, 1, 0, 0) == 3
+    assert upload_receive(mut state, 4, 0.0, last, 0, 1, 1) == 4
+    assert upload_receive(mut state, 4, 0.0, last, 0, 1, 1) == 0
+    assert upload_outcome(2, 3, 0, 1) == 0
+}
+
+test "pending admission accounts for both matches before checking capacity" {
+    let rows: [u32; 9] = [134217728, 1, 0, 134217728, 0, 0, 134217728, 0, 1]
+    assert upload_admit(rows, 134217728.0, 1, 2, 1, 1) == 1305
+    rows[1] = 0
+    assert upload_admit(rows, 1.0, 1, 2, 1, 1) == 48
+}

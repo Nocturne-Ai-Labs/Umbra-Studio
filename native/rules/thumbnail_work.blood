@@ -1,0 +1,73 @@
+namespace rules
+
+// The low byte selects the next FIFO. The upper byte carries the number
+// of consecutive priority admissions while a deferred request was ready.
+// Visible work can overtake a queue of placeholders without starving it.
+@export("thumbnailDispatch")
+pub fn thumbnail_dispatch(active: u32, slots: f64, immediate: u32, deferred: u32, burst: u32) -> u32 {
+    if studio_thumbnail_step(0, active, slots) == 0.0 { return 0 }
+    if deferred != 0 && (immediate == 0 || burst >= 4) { return 2 }
+    if immediate == 0 { return 0 }
+    if deferred == 0 { return 1 }
+    1 + 256 * (burst + 1)
+}
+
+// Admission is synchronous, including at the point a clear is requested.
+// A prefix clear never blocks a different source's read. After waking,
+// check again for a nested clear. The host owns the promises and bytes.
+@export("thumbnailCacheAction")
+pub fn thumbnail_cache_action(stage: u32, valid: u32, hit: u32, pending: u32, deferred: u32) -> u32 {
+    if stage == 0 {
+        if hit != 0 { return 1 }
+        if pending != 0 { return 2 }
+        return 0
+    }
+    // Reads and generation use Studio's common keyed-work policy.
+    // A visible join can additionally promote a background producer.
+    if stage == 1 || stage == 2 {
+        let route = studio_thumbnail_step(2, valid + hit * 2 + pending * 4, 0.0)
+        if stage == 2 && deferred == 0 && route == 2.0 { return 4 }
+        return route.to_u32()
+    }
+    if valid == 0 { return 0 }
+    if hit != 0 { return 1 }
+    // A read-only miss never reserves a codec slot.
+    if pending == 0 { return 0 }
+    if deferred != 0 { 3 } else { 2 }
+}
+
+// Gallery and filmstrip share active renders, and a visible Gallery request
+// can promote a matching queued warmup. An obsolete version is never a hit.
+@export("galleryPreloadAction")
+pub fn gallery_preload_action(background: u32, filmstrip: u32, media: u32, cached: u32, active: u32) -> u32 {
+    if background != 0 {
+        if media == 0 || cached != 0 || active != 0 { return 0 }
+        return 3
+    }
+    if cached != 0 { return 1 }
+    if active != 0 { return 2 }
+    if filmstrip != 0 { 5 } else { 4 }
+}
+
+// Ownership after a successful page. 1 releases the index, 2 offers it
+// to the snapshot cache, and 3 means the cache already owns it.
+@export("galleryPageAction")
+pub fn gallery_page_action(cached: u32, fast: u32, more: u32) -> u32 {
+    if cached != 0 { return 3 }
+    if fast != 0 || more != 0 { return 2 }
+    1
+}
+
+test "thumbnail fairness, targeted barriers and page work" {
+    assert thumbnail_dispatch(1, 1.0, 1, 1, 0) == 0
+    assert thumbnail_dispatch(0, 1.0, 1, 1, 3) == 1025
+    assert thumbnail_dispatch(0, 1.0, 1, 1, 4) == 2
+    assert thumbnail_cache_action(0, 1, 0, 1, 0) == 2
+    assert thumbnail_cache_action(2, 1, 0, 1, 0) == 4
+    assert thumbnail_cache_action(3, 0, 1, 1, 1) == 0
+    assert gallery_preload_action(1, 0, 1, 0, 1) == 0
+    assert gallery_page_action(0, 0, 0) == 1
+    assert gallery_page_action(0, 1, 0) == 2
+    assert gallery_page_action(0, 0, 1) == 2
+    assert gallery_page_action(1, 1, 1) == 3
+}

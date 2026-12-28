@@ -1,0 +1,207 @@
+namespace rules
+
+// Filter a wait's revisions in input order, or select idle watches to
+// retire. Expiration always precedes capacity eviction. Equal idle times
+// keep insertion order; a subscribed watch must never lose its slot.
+@export("galleryWatchRows")
+pub fn gallery_watch_rows(mut rows: [f64], mode: u32, current: f64, threshold: f64) -> u32 {
+    let count = 0u64
+    if mode == 0 {
+        let valid = threshold >= 0.0 && threshold <= current && threshold <= 9007199254740991.0
+            && std.f64.floor(threshold) == threshold
+        for i in 0..rows.len() {
+            if !valid || rows[i] > threshold {
+                rows[count] = i.to_f64()
+                count += 1
+            }
+        }
+    } else {
+        if rows.len() % 2 != 0 { return 0 }
+        let oldest = rows.len()
+        for i in 0..(rows.len() / 2) {
+            let pos = i * 2
+            if rows[pos + 1] != 0.0 { continue }
+            if !(rows[pos] > threshold) {
+                rows[count] = i.to_f64()
+                count += 1
+            } else if count == 0 && (oldest == rows.len() || rows[pos] < rows[oldest]) {
+                oldest = pos
+            }
+        }
+        if count == 0 && mode == 2 && oldest != rows.len() && (rows.len() / 2).to_f64() >= current {
+            rows[0] = (oldest / 2).to_f64()
+            count = 1
+        }
+    }
+    count.to_u32()
+}
+
+// Native handles and promises stay with the host. Signals apply to the
+// current owner only, so a late error or read cannot replace a newer watch.
+// 0 identity: bit 1 keep, 2 replace, 4 arm. 1 rename: 2 dirty, 4 debounce.
+// 2 read: 1 publish, 2 mark dirty instead, 4 notify listeners.
+// 3 initial/recovery scan. 4 continue waiting for a relevant change.
+@export("galleryWatchSignal")
+pub fn gallery_watch_signal(event: u32, live: u32, flag: u32, extra: u32, now: f64, retry: f64) -> u32 {
+    if live == 0 { return 0 }
+    if event == 0 {
+        if flag != 0 { return if now >= 0.0 { 7 } else { 3 } }
+        return if extra == 0 && now >= retry { 5 } else { 1 }
+    }
+    if event == 1 { return if flag != 0 { 2 } else if extra != 0 { 0 } else { 4 } }
+    if event == 2 { return if flag != 0 { 2 } else if extra != 0 { 5 } else { 1 } }
+    if event == 3 { return if flag != 0 || extra != 0 { 1 } else { 0 } }
+    if flag == 0 { 1 } else { 0 }
+}
+
+// Admission, retry deadline and idle cutoff. NaN denotes an omitted option.
+@export("galleryWatchPolicy")
+pub fn gallery_watch_policy(action: u32, value: f64, limit: f64) -> f64 {
+    let omitted = std.f64.is_nan(limit)
+    if action == 0 { return if value >= (if omitted { 64.0 } else { limit }) { 0.0 } else { 1.0 } }
+    if action == 1 { return if value >= (if omitted { 256.0 } else { limit }) { 0.0 } else { 1.0 } }
+    if action == 2 { return value + 30000.0 }
+    if action == 3 { return value - (if omitted { 120000.0 } else { limit }) }
+    if action == 4 { return if omitted { 100.0 } else { limit } }
+    if action == 6 { return std.num.max(1.0, std.f64.floor(if omitted { value } else { limit })) }
+    if action == 7 { return value - (if omitted { 300000.0 } else { limit }) }
+    if omitted { 20000.0 } else { limit }
+}
+
+// Forced shallow refresh drops only tree entries. A cached or shallow
+// request does not start a speculative folder summary.
+@export("galleryTreeRequest")
+pub fn gallery_tree_request(mode: u32, count: u32, flag: u32, other: u32) -> u32 {
+    if mode == 0 {
+        let flags = if flag != 0 { 1u32 } else { 0u32 }
+        if other == 0 {
+            if flag != 0 { flags += 2 }
+            flags += 4
+        }
+        return flags
+    }
+    if mode == 1 { return if count == 0 || count > 64 || flag != 0 { 400 } else { 200 } }
+    if flag != 0 { 499 } else { 503 }
+}
+
+// Codec choice is independent from the response validator. Grid and
+// original images accept weak lists; thumbnails require their exact tag.
+@export("galleryPreviewRoute")
+pub fn gallery_preview_route(stage: u32, primary: u32, secondary: u32, alternate: u32) -> u32 {
+    if stage == 0 {
+        if primary != 0 && secondary != 0 { return 1 }
+        return if alternate != 0 { 2 } else { 3 }
+    }
+    if stage == 1 {
+        if primary != 0 { return 304 }
+        return if secondary != 0 { 1 } else { 2 }
+    }
+    if stage == 2 {
+        if primary != 0 { return 1 }
+        if secondary != 0 { return 2 }
+        return 3
+    }
+    // On failure, retry only the first attempt and only if another
+    // revision has arrived. Never cache bytes for a different revision.
+    if primary == 0 && secondary != 0 && alternate == 0 { 1 } else { 0 }
+}
+
+test "watch recovery, tree refresh and thumbnail races" {
+    assert gallery_watch_signal(0,1,1,1,500.0,700.0) == 7
+    assert gallery_watch_signal(1,1,1,0,0.0,0.0) == 2
+    assert gallery_watch_signal(2,1,1,1,0.0,0.0) == 2
+    assert gallery_watch_signal(2,0,0,1,0.0,0.0) == 0
+    assert gallery_watch_policy(0,64.0,64.0) == 0.0
+    assert gallery_tree_request(0,0,1,1) == 1
+    assert gallery_tree_request(0,0,1,0) == 7
+    assert gallery_preview_route(0,1,1,0) == 1
+    assert gallery_preview_route(1,1,1,0) == 304
+    assert gallery_preview_route(3,0,1,0) == 1
+}
+
+// Folder summary refreshes may arm a watch (1), read a sample (2),
+// reset an obsolete inventory (4), or evict the oldest folder (8).
+// A changed inventory bypasses the sample interval, but never the
+// outstanding-read guard or the global limit of two active folders.
+@export("gallerySamplePlan")
+pub fn gallery_sample_plan(changed: u32, watched: u32, sampling: u32,
+        active: u32, now: f64, retry: f64, due: f64, count: u32, capacity: f64) -> u32 {
+    let flags = if changed != 0 { 4u32 } else { 0u32 }
+    if watched == 0 && now >= retry { flags += 1 }
+    if sampling == 0 && active < 2 && (changed != 0 || now >= due) { flags += 2 }
+    if count.to_f64() >= capacity { flags += 8 }
+    flags
+}
+
+test "folder samples respect retry, replacement and read ownership" {
+    assert gallery_sample_plan(0, 0, 0, 0, 19.0, 20.0, 20.0, 1, 2.0) == 0
+    assert gallery_sample_plan(1, 0, 1, 1, 20.0, 20.0, 30.0, 1, 2.0) == 5
+    assert gallery_sample_plan(1, 1, 0, 0, 20.0, 20.0, 30.0, 1, 2.0) == 6
+    assert gallery_sample_plan(0, 0, 0, 2, 20.0, 20.0, 20.0, 2, 2.0) == 9
+}
+
+// Pairs of exclusive byte ends for [path, revision] become exclusive byte
+// ends for [image URL, thumbnail URL]. Both use URI component escaping.
+// Encode once and reuse those exact bytes in the second URL.
+priv fn gallery_link_text(mut out: [u8], at: u64, text: str) -> u64 {
+    for i in 0..text.len() { out[at+i] = text.byte(i) }
+    at + text.len()
+}
+
+priv fn gallery_link_value(input: [u8], start: u64, end: u64, mut out: [u8], pos: u64) -> u64 {
+    let at = pos
+    for j in start..end {
+        let c = input[j]
+        if worker_path_plain(c) || c == 33 || c == 39 || c == 40 || c == 41 || c == 126 {
+            out[at] = c
+            at += 1
+        } else { at = worker_escape(mut out, at, c) }
+    }
+    at
+}
+
+@export("galleryLinks")
+pub fn gallery_links(input: [u8], mut slots: [u32], mut out: [u8]) -> u32 {
+    if slots.len() > 512 || slots.len() % 2 != 0 || input.len() > 131072
+        || out.len() < input.len() * 6 + slots.len() * 48 { return 0 }
+    let start = 0u64
+    let at = 0u64
+    for i in 0..slots.len() / 2 {
+        let mid = slots[2*i].to_u64()
+        let end = slots[2*i+1].to_u64()
+        if mid < start || end < mid || end > input.len() { return 0 }
+        let path = gallery_link_text(mut out, at, "/api/fs/image?path=")
+        let stop = gallery_link_value(input, start, mid, mut out, path)
+        let stamp = gallery_link_text(mut out, stop, "&rev=")
+        let image = gallery_link_value(input, mid, end, mut out, stamp)
+        slots[2*i] = image.to_u32()
+        at = gallery_link_text(mut out, image, "/api/fs/thumbnail?path=")
+        for j in path..stop {
+            out[at] = out[j]
+            at += 1
+        }
+        at = gallery_link_text(mut out, at, "&size=small&q=70&rev=")
+        for j in stamp..image {
+            out[at] = out[j]
+            at += 1
+        }
+        at = gallery_link_text(mut out, at, "&fit=cover")
+        slots[2*i+1] = at.to_u32()
+        start = end
+    }
+    if start != input.len() { return 0 }
+    at.to_u32() + 1
+}
+
+test "Gallery link batches reject incomplete rows and invalid offsets" {
+    let input = std.bytes.of_str("x/")
+    let out: Vec<u8> = []
+    for _ in 0..108 { out.push(0) }
+    let slots: Vec<u32> = [2,1]
+    assert gallery_links(input.view_of(), mut slots, mut out) == 0
+    slots[1] = 2
+    assert gallery_links(input.view_of(), mut slots, mut out) == 87
+    assert slots[0] == 28 && slots[1] == 86
+    let short: Vec<u8> = [0]
+    assert gallery_links(input.view_of(), mut slots, mut short) == 0
+}

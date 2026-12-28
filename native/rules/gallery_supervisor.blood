@@ -1,0 +1,146 @@
+namespace rules
+
+// The main process owns fs: cursors, the standalone worker owns bun:
+// cursors. Never repeat page one in another process during continuation.
+// Low bits specify which access paths the host must authorize before I/O:
+// path, all paths for a watch, search roots, or tag folders and paths.
+@export("galleryProxyPlan")
+pub fn gallery_proxy_plan(route: [u8], fast: u32, by_name: u32, snapshot: u32) -> u32 {
+    let kind = gallery_route(route, 1, 0, 0)
+    if kind == 1 { return 30000 * 16 + 1 }
+    if kind == 3 {
+        let timeout: u32 = if fast != 0 && by_name != 0 { 6000 } else { 30000 }
+        return timeout * 16 + (if snapshot == 1 { 4 } else if snapshot == 2 { 8 } else { 0 })
+    }
+    if kind == 5 || token(route, "search-suggestions") { return 6000 * 16 + 2 }
+    if token(route, "tags/summary") { return 6000 * 16 + 3 }
+    if kind == 7 { return 12000 * 16 }
+    if kind == 8 { return 20000 * 16 }
+    6000 * 16
+}
+
+// Admission, missing listener, forwarding, response and transport failure.
+// A watch has its own retry protocol. Timeouts must not submit another
+// expensive folder scan or poison the worker's shared backoff state.
+priv fn gallery_proxy_action(plan: u32, step: u32, aborted: u32, suppressed: u32,
+    delayed: u32, status: u32, timeout: u32, failures: u32) -> u32 {
+    let watch = plan % 4 == 1
+    let pinned = plan % 16 == 8
+    if step == 3 {
+        if watch { return 0 }
+        return if status >= 500 { 8 } else { 9 }
+    }
+    if aborted != 0 { return 1 }
+    if step == 0 { return if plan % 16 == 4 { 2 } else { 0 } }
+    if step == 1 {
+        if suppressed == 0 { return 3 }
+        return if pinned { 4 } else { 5 }
+    }
+    if step == 2 {
+        if delayed == 0 { return 0 }
+        return if pinned { 4 } else { 6 }
+    }
+    if timeout != 0 { return 7 }
+    if watch { return 10 }
+    let fallback: u32 = if pinned { 4 } else { 11 }
+    // 16 = record failure, 32 = request a liveness check for recovery.
+    fallback + (if failures >= 2 { 48 } else { 16 })
+}
+
+@export("galleryBridgePort")
+pub fn gallery_bridge_port(port: f64, override_port: f64) -> f64 {
+    if override_port != 0.0 && !std.f64.is_nan(override_port) { return override_port }
+    if port == 8212.0 { return 8313.0 }
+    if port + 100.0 <= 65535.0 { port + 100.0 } else { port - 100.0 }
+}
+
+// Fresh probes bypass the settled cache but may join a live probe owned
+// by the same listener. A new owner always starts with an empty cache.
+@export("galleryBridgeProbe")
+pub fn gallery_bridge_probe(use_cache: u32, cached: u32, age: f64, pending: u32) -> u32 {
+    if use_cache != 0 && cached != 0 && age < 1500.0 { return 1 }
+    if pending != 0 { 2 } else { 0 }
+}
+
+// URL and session token are mandatory. Older workers omit root metadata.
+// A supplied root mismatch is a separate diagnostic outcome.
+@export("galleryBridgeReady")
+pub fn gallery_bridge_ready(ok: u32, accepted: u32, url: u32, root: u32, public_dir: u32) -> u32 {
+    if ok == 0 || accepted == 0 { return 0 }
+    if url == 0 || root == 2 || public_dir == 2 { return 2 }
+    1
+}
+
+// Phase 0 resolves the listener after a probe. Phase 1 checks ownership
+// before spawn. Phase 2 polls the specific newly spawned child.
+priv fn gallery_bridge_start(phase: u32, cancelled: u32, running: u32, healthy: u32,
+    occupied: u32, entry: u32, elapsed: f64) -> u32 {
+    if cancelled != 0 { return 1 }
+    if phase == 0 {
+        if running != 0 { return if healthy != 0 { 2 } else { 3 } }
+        if healthy != 0 { return 4 }
+        return 0
+    }
+    if phase == 1 {
+        if occupied != 0 { return 5 }
+        if entry == 0 { return 6 }
+        return 7
+    }
+    if running == 0 { return 8 }
+    if healthy != 0 { return 9 }
+    if elapsed >= 20000.0 { return 10 }
+    11
+}
+
+// 0 fallback, 1 starting, 2 unhealthy local child, 3 split process.
+// Bit 4 requests recovery only when the desired listener is missing.
+@export("galleryBridgeStatus")
+pub fn gallery_bridge_status(desired: u32, running: u32, healthy: u32, elapsed: f64) -> u32 {
+    if healthy != 0 { return 3 }
+    if desired != 0 && elapsed < 45000.0 { return 1 }
+    if running != 0 { return 2 }
+    if desired != 0 { 4 } else { 0 }
+}
+
+@export("galleryBridgeWatch")
+pub fn gallery_bridge_watch(active: u32, current: u32, probing: u32, running: u32,
+    healthy: u32, failures: u32) -> u32 {
+    if active == 0 || current == 0 { return 0 }
+    if probing != 0 { return 1 }
+    if healthy != 0 { return 2 }
+    if running == 0 || failures >= 2 { 4 } else { 3 }
+}
+
+// A stop can race a previous start, child termination or a slow port
+// probe. Never restore a superseded intent after any of those awaits.
+priv fn gallery_bridge_recover(schedule: u32, enabled: u32, active: u32, same_epoch: u32,
+    same_owner: u32, pending: u32, elapsed: f64) -> u32 {
+    if enabled == 0 { return 2 }
+    if active == 0 || same_epoch == 0 { return 0 }
+    if same_owner == 0 { return 3 }
+    if schedule != 0 && (pending != 0 || (elapsed >= 0.0 && elapsed < 45000.0)) { return 0 }
+    1
+}
+
+@export("galleryBridgeTime")
+pub fn gallery_bridge_time(kind: u32, now: f64) -> f64 {
+    if kind == 0 { return 1200.0 }
+    if kind == 1 { return 15000.0 }
+    if kind == 2 { return now + 2000.0 }
+    if kind == 3 { return now + 5000.0 }
+    if kind == 4 { return 30000.0 }
+    if kind == 5 { return 250.0 }
+    30000.0
+}
+
+test "Gallery proxy and owner transitions" {
+    assert gallery_proxy_action(96008, 1, 0, 1, 0, 0, 0, 0) == 4
+    assert gallery_proxy_action(96008, 4, 0, 0, 0, 0, 0, 2) == 52
+    assert gallery_proxy_action(480001, 3, 0, 0, 0, 503, 0, 0) == 0
+    assert gallery_bridge_probe(1, 1, 1500.0, 1) == 2
+    assert gallery_bridge_ready(1, 1, 1, 2, 0) == 2
+    assert gallery_bridge_start(2, 0, 1, 0, 0, 0, 20000.0) == 10
+    assert gallery_bridge_status(1, 0, 0, 45000.0) == 4
+    assert gallery_bridge_recover(0, 1, 1, 0, 1, 0, 45000.0) == 0
+    assert gallery_bridge_watch(1, 0, 0, 1, 0, 2) == 0
+}

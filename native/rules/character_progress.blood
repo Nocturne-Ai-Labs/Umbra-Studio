@@ -1,0 +1,144 @@
+namespace rules
+
+// A collector owns one request state. Rate, announcement, next request,
+// retry deadline, network attempts, cache hits, local hits and sleep slice.
+// Keep the private reservation distinct from the published retry deadline:
+// a late success must not clear another request's outstanding backoff.
+@export("characterRequest")
+pub fn character_request(mut state: [f64], event: u32, value: f64, now: f64,
+                        paused: u32, stopped: u32) -> u32 {
+    if state.len() != 8 { return 0 }
+    if event == 0 {
+        state[0] = value
+        return 1
+    }
+    if event == 1 {
+        state[0] = character_control(0, value, state[0], 0, 0, 0)
+        let action = character_control(2, 0.0, 0.0, paused, stopped, state[1].to_u32())
+        if action == 2.0 { state[1] = 1.0 }
+        if action == 4.0 { state[1] = 0.0 }
+        return action.to_u32()
+    }
+    if event == 2 {
+        state[7] = character_control(3, state[2], now, 0, 0, 0)
+        if state[7] == 0.0 {
+            state[2] = now + character_control(1, state[0], 100.0, 0, 0, 0)
+        }
+        return 1
+    }
+    if event == 3 { state[4] += 1.0 }
+    else if event == 4 {
+        if state[3] > now { return 0 }
+        state[3] = 0.0
+    } else if event == 5 {
+        state[2] = character_control(4, state[2], now + value, 0, 0, 0)
+        state[3] = state[2]
+    } else if event == 6 { state[5] += 1.0 }
+    else if event == 7 { state[6] += 1.0 }
+    else if event == 8 { state[3] = 0.0 }
+    else { return 0 }
+    1
+}
+
+// The header folds characters, completed profiles, populated profiles,
+// no matches and no eligible attributes over arbitrary windows. Return a
+// retention bit per input row. Mode 1 restores only committed rows, mode 2
+// counts a discovery span and mode 3 selects ordinary tags for recovery.
+@export("characterTotals")
+pub fn character_totals(mut page: [u32], mode: u32) -> u32 {
+    if page.len() < 5 || mode > 3 { return 0 }
+    for i in 5u64..page.len() {
+        let flags = page[i]
+        let character = flags & 1 != 0
+        let done = flags & 2 != 0
+        if character && ((mode == 1 && !done) || mode == 3) {
+            page[i] = 0
+            continue
+        }
+        page[i] = 1
+        if character {
+            page[0] += 1
+            if done { page[1] += 1 }
+            if flags & 4 != 0 { page[2] += 1 }
+        }
+        if flags & 8 != 0 { page[3] += 1 }
+        if flags & 16 != 0 { page[4] += 1 }
+    }
+    1
+}
+
+// Fields 0..4 match the totals header. Next are batch number, batch size,
+// completion baseline, current batch characters, scanned, last publication,
+// displayed completed, displayed total, empty profiles, pending characters.
+// Keep checked counts cumulative across batches and report a relative count
+// only during attribute sampling. Discovery includes duplicate input rows.
+@export("characterProgress")
+pub fn character_progress(mut s: [f64], event: u32, batched: u32, a: f64, b: f64, c: f64) -> u32 {
+    if s.len() != 15 { return 0 }
+    if event == 0 {
+        s[5] = a
+        s[6] = b
+        s[7] = s[1]
+    } else if event == 1 {
+        s[9] += a
+        s[0] += b
+        s[14] += b
+    } else if event == 2 {
+        if a == 0.0 { return 0 }
+        s[7] = s[1]
+        s[8] = s[14]
+        s[14] = 0.0
+    } else if event == 3 { s[5] += 1.0 }
+    else if event == 4 {
+        let flags = a.to_u32()
+        if flags & 1 == 0 { return 0 }
+        if batched == 0 && b != 0.0 { s[0] += 1.0 }
+        if flags & 2 != 0 || c != 0.0 { return 0 }
+    } else if event == 5 {
+        // Called only after the profile has been persisted successfully.
+        let flags = a.to_u32()
+        s[1] += 1.0
+        if flags & 4 != 0 { s[2] += 1.0 }
+        if flags & 8 != 0 { s[3] += 1.0 }
+        if flags & 16 != 0 { s[4] += 1.0 }
+    } else if event == 6 {
+        if c == 0.0 && a - s[10] < b { return 0 }
+        s[10] = a
+    } else if event == 7 {
+        s[11] = a
+        s[12] = s[6]
+    } else if event == 8 {
+        s[13] = s[1] - s[2]
+        s[11] = if batched != 0 { s[1] - s[7] } else { s[1] }
+        s[12] = s[8]
+    } else { return 0 }
+    1
+}
+
+test "A late request cannot clear a longer shared retry" {
+    let clock: [f64; 8] = [100.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    assert character_request(mut clock, 1, 50.0, 0.0, 1, 0) == 2
+    assert character_request(mut clock, 1, 50.0, 0.0, 1, 0) == 3
+    assert character_request(mut clock, 1, 50.0, 0.0, 0, 0) == 4
+    assert character_request(mut clock, 5, 900.0, 100.0, 0, 0) == 1
+    assert character_request(mut clock, 5, 100.0, 200.0, 0, 0) == 1
+    assert character_request(mut clock, 4, 0.0, 999.0, 0, 0) == 0
+    assert clock[3] == 1000.0
+    assert character_request(mut clock, 2, 0.0, 900.0, 0, 0) == 1
+    assert clock[7] == 100.0
+}
+
+test "Committed rows, relative completion and checkpoint deadlines" {
+    let page: [u32; 9] = [0,0,0,0,0,1,7,11,0]
+    assert character_totals(mut page, 1) == 1
+    assert page[0] == 2 && page[1] == 2 && page[2] == 1 && page[3] == 1 && page[5] == 0
+    let stats: [f64; 15] = [2.0,2.0,1.0,1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    assert character_progress(mut stats, 0, 1, 7.0, 4.0, 0.0) == 1
+    assert character_progress(mut stats, 1, 1, 8.0, 2.0, 0.0) == 1
+    assert character_progress(mut stats, 2, 1, 4.0, 0.0, 0.0) == 1
+    assert character_progress(mut stats, 5, 1, 17.0, 0.0, 0.0) == 1
+    assert character_progress(mut stats, 6, 1, 100.0, 200.0, 0.0) == 0
+    assert character_progress(mut stats, 6, 1, 100.0, 200.0, 1.0) == 1
+    assert character_progress(mut stats, 8, 1, 0.0, 0.0, 0.0) == 1
+    assert stats[0] == 4.0 && stats[4] == 1.0 && stats[11] == 1.0 && stats[12] == 2.0
+}

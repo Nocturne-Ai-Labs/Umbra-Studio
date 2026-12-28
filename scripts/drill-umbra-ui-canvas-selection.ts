@@ -28,18 +28,23 @@ assert(state.present.entities.length === 2, 'One undo did not remove the complet
 state.redo();
 
 const beforeTransform = useUmbraCanvasStore.getState();
-const duplicateBefore = duplicateIds.map((id) => beforeTransform.present.entities.find((entity) => entity.id === id)!);
+function drawableX(snapshot: typeof beforeTransform, id: string) {
+  const entity = snapshot.present.entities.find((entry) => entry.id === id);
+  assert(entity && 'x' in entity, 'Expected a duplicate drawable layer.');
+  return entity.x;
+}
+const duplicateBefore = duplicateIds.map((id) => drawableX(beforeTransform, id));
 beforeTransform.updateDrawableTransforms(duplicateIds.map((entityId, index) => ({
   entityId,
   transform: { x: 960 + index * 128, y: 512 + index * 64, rotation: 15 + index * 5 },
 })));
 state = useUmbraCanvasStore.getState();
 assert(state.past.length === 2, 'Grouped transform must create exactly one additional undo entry.');
-assert(duplicateIds.every((id, index) => state.present.entities.find((entity) => entity.id === id && 'x' in entity)?.x === 960 + index * 128), 'Grouped transform did not update every selected layer.');
+assert(duplicateIds.every((id, index) => drawableX(state, id) === 960 + index * 128), 'Grouped transform did not update every selected layer.');
 
 state.undo();
 state = useUmbraCanvasStore.getState();
-assert(duplicateIds.every((id, index) => state.present.entities.find((entity) => entity.id === id && 'x' in entity)?.x === duplicateBefore[index].x), 'One undo did not restore the complete grouped transform.');
+assert(duplicateIds.every((id, index) => drawableX(state, id) === duplicateBefore[index]), 'One undo did not restore the complete grouped transform.');
 
 state.deleteEntities(duplicateIds);
 state = useUmbraCanvasStore.getState();

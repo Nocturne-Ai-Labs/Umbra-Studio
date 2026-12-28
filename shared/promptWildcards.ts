@@ -244,7 +244,6 @@ export function applyUmbraWildcardContextualModifiers(rawPrompt: unknown): Umbra
   const removed = new Set<string>();
   const rules: string[] = [];
   const hasAny = (...tags: string[]) => tags.some((tag) => tagSet.has(tag));
-  const hasMatching = (pattern: RegExp) => normalizedSegments.some((tag) => pattern.test(tag));
   const add = (tag: string, rule: string) => {
     if (!tagSet.has(tag) && !added.includes(tag)) added.push(tag);
     if (!rules.includes(rule)) rules.push(rule);

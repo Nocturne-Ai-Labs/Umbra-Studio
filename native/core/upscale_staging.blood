@@ -1,0 +1,261 @@
+namespace umbra
+
+// The HTTP owner retains opaque receipts by reference and serializes calls
+// touching the same batches. No session state or image data lives on the
+// JSON pipe. A worker restart cannot orphan locks or reset live ownership.
+@derive(std.Json, std.Eq)
+priv struct StageFile {
+    identity: str = ""
+    descriptor: str = ""
+    changed: str = ""
+    oversized: bool = false
+}
+
+@derive(std.Json)
+priv struct StageLease {
+    path: str = ""
+    root: str = ""
+    parent: str = ""
+    batch: str = ""
+    file: StageFile = StageFile {}
+}
+
+@derive(std.Json)
+priv struct StageWrite {
+    lease: StageLease = StageLease {}
+    scratch: StageFile = StageFile {}
+    path: str = ""
+}
+
+@derive(std.Json)
+priv struct StageRequest {
+    action: str
+    root: str
+    paths: Vec<str> = []
+    held: Vec<StageLease> = []
+    lease: StageLease = StageLease {}
+    write: StageWrite = StageWrite {}
+    id: str = ""
+    name: str = ""
+    size: u64 = 0
+    confirmed: bool = false
+    current: bool = false
+}
+
+priv fn stage_changed() -> str {
+    failure("conflict", "The staged image has changed or is no longer owned by this upscale job.")
+}
+
+priv fn stage_busy() -> str {
+    failure("conflict", "This staged image is already used by an upscale job.")
+}
+
+priv fn stage_missing() -> str {
+    failure("missing", "The staged image was not found.")
+}
+
+priv fn stage_bad_directory() -> str {
+    failure("request", "Invalid upscale staging directory.")
+}
+
+priv fn stage_bad_file() -> str {
+    failure("request", "Invalid upscale staging file.")
+}
+
+priv fn stage_batch_id(name: str, provider: bool = false) -> bool {
+    if provider {
+        if name.len() <= 14 || name.len() > 128 || !std.text.ascii_lower_str(name).starts_with("umbra-upscale-") {
+            return false
+        }
+    } else if name.len() < 8 || name.len() > 96 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 { continue }
+        if i == 0 || c != 45 { return false }
+    }
+    true
+}
+
+// Compare full native device/inode words and creation time. A directory
+// timestamp changes when a sibling is added, so only files bind ctime.
+// "" always denotes absent, "!" a link, special entry or unknown identity.
+priv fn stage_identity(path: str, info: std.sys.Stat) -> str needs { FsInfo } {
+    if info.file_id().is_none() { return "!" }
+    let fields: Vec<i64> = [0,0,0,0]
+    let kind = FsInfo.info(path, mut fields)
+    if kind != (if info.kind == .Dir { 2 } else { 1 }) { return "!" }
+    "${info.dev}/${info.inode}/${info.inode_hi}/${fields[1]}"
+}
+
+priv fn stage_directory(path: str) -> str needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let info = request_file_info(path)? ?? { return "" }
+    if info.kind != .Dir { return "!" }
+    stage_identity(path, info)
+}
+
+priv fn stage_file(path: str) -> StageFile needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let info = request_file_info(path)? ?? { return StageFile {} }
+    stage_stamp(path, info)
+}
+
+priv fn stage_stamp(path: str, info: std.sys.Stat) -> StageFile needs { FsInfo } {
+    if info.kind != .File || info.nlink != 1 { return StageFile { identity: "!" } }
+    let stamp = transfer_batch_stamp(info)
+    StageFile {
+        identity: stage_identity(path, info),
+        descriptor: "${stamp.device}/${stamp.inode}/${stamp.bytes}/${stamp.modified}",
+        oversized: info.len > 536870912,
+        changed: "${info.changed.ns}"
+    }
+}
+
+priv fn stage_valid(id: str) -> bool {
+    !id.is_empty() && id != "!"
+}
+
+priv fn stage_path_error(root: str, path: str, folder: bool) -> str {
+    let flavor = std.path.host_flavor()
+    let badPath = failure("request", "Invalid upscale staging path.")
+    let badBatch = failure("request", "Invalid upscale staging batch.")
+    if !file_task_target(path, flavor) { return if folder { badBatch } else { badPath } }
+    let batch = if folder { path.clone() } else { std.path.parent_in(flavor, path) ?? { return badPath } }
+    let parent = std.path.parent_in(flavor, batch) ?? { return badPath }
+    if remote_key(parent) != remote_key(root) { return if folder { badBatch } else { badPath } }
+    if !stage_batch_id(std.path.file_name_in(flavor, batch) ?? "") { return badBatch }
+    if !folder {
+        let name = std.path.file_name_in(flavor, path) ?? { return badPath }
+        if !valid_upload_name(name, std.os.windows()) || std.text.ascii_lower_str(name).starts_with(".umbra-upscale-") {
+            return badPath
+        }
+    }
+    ""
+}
+
+// Validate all paths before creating anything. Last spelling wins on
+// duplicate selections, with the first occurrence's position retained.
+priv fn stage_admit(req: StageRequest) -> str needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let write = req.action == "write"
+    let clear = req.action == "clear"
+    if (write || clear) && req.paths.len() != 1 { return failure("request", "Invalid upscale staging path.") }
+    if req.paths.is_empty() { return "[]" }
+    let selected = Vec.new<str>()
+    let indices = Map.new<str,u64>()
+    for path in req.paths {
+        let error = stage_path_error(req.root, path, clear)
+        if !error.is_empty() { return move error }
+        let key = remote_key(path)
+        if (try indices.get(key)) is .Ok(i) { selected[i] = path.clone() }
+        else {
+            indices.insert(move key, selected.len())
+            selected.push(path.clone())
+        }
+    }
+    let busy = Set.new<str>()
+    for lease in req.held {
+        if clear && indices.contains(remote_key(std.path.parent_in(std.path.host_flavor(), lease.path) ?? "")) {
+            return failure("conflict", "This staging batch is still used by an upscale job.")
+        }
+        if indices.contains(remote_key(lease.path)) { return stage_busy() }
+        busy.insert(lease.file.identity.clone())
+    }
+    if write && !archive_uuid(req.id) { return failure("request", "Invalid staging ticket.") }
+    if write && !std.sys.Fs.exists(req.root)? { std.sys.Fs.make_dir_all(req.root)? }
+    let root = stage_directory(req.root)?
+    if root.is_empty() { return if clear { "true" } else { stage_missing() } }
+    if !stage_valid(root) { return stage_bad_directory() }
+    let batches = Map.new<str,str>()
+    let entries = Vec.new<StageLease>()
+    for path in selected {
+        let dir = if clear { path.clone() } else { std.path.parent_in(std.path.host_flavor(), path) ?? { return stage_bad_directory() } }
+        let batch = batches.get(dir) ?? {
+            if write && !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir(dir)? }
+            let found = stage_directory(dir)?
+            if found.is_empty() { return if clear { "true" } else { stage_missing() } }
+            if !stage_valid(found) { return stage_bad_directory() }
+            batches.insert(dir.clone(), found.clone())
+            move found
+        }
+        if clear {
+            if stage_directory(req.root)? != root || stage_directory(dir)? != batch { return stage_changed() }
+            std.sys.Fs.remove_tree(dir)?
+            return "true"
+        }
+        let file = stage_file(path)?
+        if file.identity == "!" { return stage_bad_file() }
+        if !write && file.identity.is_empty() { return stage_missing() }
+        // Catch filesystem aliases beyond simple case folding.
+        if !busy.insert(file.identity.clone()) { return stage_busy() }
+        let entry = StageLease { path: path.clone(), root: root.clone(), batch: move batch, file: move file }
+        if write { return stage_begin(req, dir, entry)? }
+        entries.push(move entry)
+    }
+    std.json.encode(entries)
+}
+
+priv fn stage_parents(root: str, batch: str, lease: StageLease) -> bool needs { std.sys.Fs, FsInfo } {
+    stage_valid(lease.root) && stage_valid(lease.batch)
+        && (stage_directory(root) ?? "") == lease.root && (stage_directory(batch) ?? "") == lease.batch
+}
+
+priv fn stage_use(req: StageRequest) -> str needs { std.sys.Fs, FsInfo, std.os.Libc } fails { std.sys.IoError } {
+    let cleanup = req.action == "cleanup"
+    let stale = if cleanup { "true" } else { stage_changed() }
+    let lease = req.lease
+    if !req.current || !stage_valid(lease.file.identity) { return stale }
+    let error = stage_path_error(req.root, lease.path, false)
+    if !error.is_empty() { return move error }
+    let dir = std.path.parent_in(std.path.host_flavor(), lease.path) ?? { return stale }
+    if !stage_parents(req.root, dir, lease) { return stale }
+    let current = stage_file(lease.path)?
+    if current != lease.file && !(cleanup && current.identity.is_empty()) { return stale }
+    if !cleanup {
+        if current.oversized { return failure("large", "The source image exceeds the 512 MB upscale limit.") }
+        return std.json.encode(current.descriptor)
+    }
+    if current == lease.file { std.sys.Fs.remove(lease.path)? }
+    // Empty-only and directory-only. Siblings belong to other jobs.
+    if stage_parents(req.root, dir, lease) { std.os.rmdir(dir) ?? () }
+    "true"
+}
+
+// Exclusively reserve a private sibling. The host may stream into that
+// exact descriptor only. An interrupted write cannot truncate an existing
+// image and a late arrival cannot be overwritten by the create branch.
+priv fn stage_begin(req: StageRequest, dir: str, entry: StageLease) -> str
+    needs { std.sys.Fs, FsInfo } fails { std.sys.IoError } {
+    let path = std.path.join_in(std.path.host_flavor(), dir, ".umbra-upscale-${req.id}.part")
+    if !stage_parents(req.root, dir, entry) { return stage_changed() }
+    let output = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?
+    let opened = try std.sys.Fs.stat_fd(output)
+    std.sys.Fs.close(move output)?
+    let info = std.sys.Fs.lstat(path)?
+    if !migration_same_object(info, opened?) || info.len != 0 || !stage_parents(req.root, dir, entry) {
+        return stage_changed()
+    }
+    let scratch = stage_stamp(path, info)
+    if !stage_valid(scratch.identity) { return stage_changed() }
+    std.json.encode(StageWrite { lease: entry.clone(), scratch: move scratch, path: move path })
+}
+
+priv fn stage_finish(req: StageRequest) -> str needs { std.sys.Fs, FsInfo, PreferenceGuard } fails { std.sys.IoError } {
+    let lease = req.write.lease
+    let error = stage_path_error(req.root, lease.path, false)
+    if !error.is_empty() { return move error }
+    let dir = std.path.parent_in(std.path.host_flavor(), lease.path) ?? { return stage_changed() }
+    let path = std.path.join_in(std.path.host_flavor(), dir, ".umbra-upscale-${req.id}.part")
+    if !archive_uuid(req.id) || path != req.write.path || !stage_parents(req.root, dir, lease) { return stage_changed() }
+    let scratch = stage_file(path)?
+    if !stage_valid(scratch.identity) || scratch.identity != req.write.scratch.identity { return stage_changed() }
+    if req.action == "discard" {
+        std.sys.Fs.remove(path)?
+        return "true"
+    }
+    if std.sys.Fs.lstat(path)?.len != req.size || stage_file(lease.path)? != lease.file { return stage_changed() }
+    if lease.file.identity.is_empty() {
+        if PreferenceGuard.create(path, lease.path) != 1 { return stage_changed() }
+    } else {
+        if !stage_valid(lease.file.identity) { return stage_changed() }
+        std.sys.Fs.rename(path, lease.path)?
+    }
+    "true"
+}

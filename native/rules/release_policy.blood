@@ -1,0 +1,328 @@
+namespace rules
+
+// GitHub tags and installed versions use exact decimal components, even for
+// identifiers longer than a host Number. A zero core is valid for display,
+// but cannot authorize offering a newer package.
+priv fn rel_digit(c: u16) -> bool { c >= 48 && c <= 57 }
+
+@export("releaseVersion")
+pub fn release_version(name: [u16]) -> u32 {
+    let n = name.len()
+    let i = 0u64
+    let known = 1u32
+    for part in 0..3 {
+        if part != 0 {
+            if i >= n || name[i] != 46 { return 0 }
+            i += 1
+        }
+        let start = i
+        while i < n && rel_digit(name[i]) {
+            if name[i] != 48 { known = 2 }
+            i += 1
+        }
+        if i == start { return 0 }
+    }
+    if i == n { return known }
+    if name[i] != 45 && name[i] != 43 { return 0 }
+    let build = name[i] == 43
+    i += 1
+    let start = i
+    while i < n {
+        let c = update_fold(name[i])
+        if c == 43 && !build && i != start {
+            build = true
+            start = i+1
+        } else if c != 45 && c != 46 && !rel_digit(c) && !(c >= 97 && c <= 122) { return 0 }
+        i += 1
+    }
+    if start == n { 0 } else { known }
+}
+
+priv fn rel_end(s: [u16], from: u64, separator: u16) -> u64 {
+    let i = from
+    while i < s.len() && s[i] != separator { i += 1 }
+    i
+}
+
+priv fn rel_digits(s: [u16]) -> bool {
+    if s.is_empty() { return false }
+    for c in s { if !rel_digit(c) { return false } }
+    true
+}
+
+priv fn rel_compare_part(a: [u16], b: [u16], core: bool) -> i32 {
+    let numeric = core || rel_digits(a)
+    if !core && numeric != rel_digits(b) { return if numeric { -1 } else { 1 } }
+    let i = 0u64
+    let j = 0u64
+    if numeric {
+        while i+1 < a.len() && a[i] == 48 && rel_digit(a[i+1]) { i += 1 }
+        while j+1 < b.len() && b[j] == 48 && rel_digit(b[j+1]) { j += 1 }
+        let x = if a.is_empty() { 1u64 } else { a.len()-i }
+        let y = if b.is_empty() { 1u64 } else { b.len()-j }
+        if x != y { return if x < y { -1 } else { 1 } }
+        if a.is_empty() { return if b.is_empty() || b[j] == 48 { 0 } else if b[j] > 48 { -1 } else { 1 } }
+        if b.is_empty() { return if a[i] == 48 { 0 } else if a[i] > 48 { 1 } else { -1 } }
+    }
+    while i < a.len() && j < b.len() {
+        if a[i] != b[j] { return if a[i] < b[j] { -1 } else { 1 } }
+        i += 1
+        j += 1
+    }
+    if i < a.len() { 1 } else if j < b.len() { -1 } else { 0 }
+}
+
+priv fn rel_parts(a: [u16], b: [u16], core: bool) -> i32 {
+    let left = 0u64
+    let right = 0u64
+    let parts = 0u32
+    while !core || parts < 3 {
+        let x = rel_end(a,left,46)
+        let y = rel_end(b,right,46)
+        let result = rel_compare_part(a[left..x],b[right..y],core)
+        if result != 0 { return result }
+        if x == a.len() && y == b.len() { return 0 }
+        if !core {
+            if x == a.len() { return -1 }
+            if y == b.len() { return 1 }
+        }
+        left = if x < a.len() { x+1 } else { x }
+        right = if y < b.len() { y+1 } else { y }
+        parts += 1
+    }
+    0
+}
+
+// Configured legacy feeds compare digit prefixes in *all* dotted segments.
+// They do not have the GitHub channel's prerelease precedence semantics.
+priv fn rel_prefix(s: [u16]) -> f64 {
+    let value: f64 = 0.0
+    for c in s {
+        if !rel_digit(c) { break }
+        value = value*10.0 + (c.to_f64()-48.0)
+    }
+    if std.f64.is_finite(value) { value } else { 0.0 }
+}
+
+@export("releaseCompare")
+pub fn release_compare(text: [u16], split: u32, feed: u32) -> i32 {
+    let cut = split.to_u64()
+    if cut > text.len() { return 0 }
+    let a = text[0..cut]
+    let b = text[cut..text.len()]
+    if feed != 0 {
+        let left = 0u64
+        let right = 0u64
+        while left < a.len() || right < b.len() {
+            let x = rel_end(a,left,46)
+            let y = rel_end(b,right,46)
+            let av = rel_prefix(a[left..x])
+            let bv = rel_prefix(b[right..y])
+            if av != bv { return if av < bv { -1 } else { 1 } }
+            left = if x < a.len() { x+1 } else { x }
+            right = if y < b.len() { y+1 } else { y }
+        }
+        return 0
+    }
+    let x = rel_end(a,0,43)
+    let y = rel_end(b,0,43)
+    let p = rel_end(a[0..x],0,45)
+    let q = rel_end(b[0..y],0,45)
+    let core = rel_parts(a[0..p],b[0..q],true)
+    if core != 0 { return core }
+    if p == x { return if q == y { 0 } else { 1 } }
+    if q == y { return -1 }
+    rel_parts(a[p+1..x],b[q+1..y],false)
+}
+
+// Compare the version in the filename to the exact selected tag. Match
+// the installed Windows launcher flavor, or the Linux archive, on x64 only.
+@export("releaseAsset")
+pub fn release_asset(text: [u16], split: u32, flavor: u32) -> u32 {
+    let end = split.to_u64()
+    if end >= text.len() { return 0 }
+    let prefix = "umbra-studio-v"
+    let suffix = if flavor == 1 { "-windows-x64-bat.zip" }
+        else if flavor == 2 { "-windows-x64.zip" }
+        else if flavor == 3 { "-linux-x64.zip" } else { return 0 }
+    if prefix.len() + suffix.len() + text.len()-end != end || !update_matches(text,0,prefix)
+        || !update_matches(text,end-suffix.len(),suffix) { return 0 }
+    for i in 0..(text.len()-end) {
+        if update_fold(text[prefix.len()+i]) != update_fold(text[end+i]) { return 0 }
+    }
+    1
+}
+
+// A full twentieth page cannot be treated as a complete release history.
+// Inclusion, update counts and cache deadlines use the same policy in the
+// detached Setup controller and the main process.
+@export("releaseCatalog")
+pub fn release_catalog(kind: u32, a: u32, b: u32, c: u32, x: f64, y: f64) -> i32 {
+    if kind == 0 { return if a == 0 && b != 0 && x < y { 1 } else { 0 } }
+    if kind == 1 {
+        if b == 0 { return -1 }
+        if x < 100.0 { return 0 }
+        return if a >= 20 { -2 } else { 1 }
+    }
+    if kind == 2 {
+        if a == 0 && b == 0 { return 0 }
+        return if c != 0 && x == 2.0 && y > 0.0 { 2 } else { 1 }
+    }
+    if kind == 3 { return 300000 }
+    if kind == 4 { return 20000 }
+    if kind == 5 { return 120000 }
+    0
+}
+
+// Field alias groups use caller-observed truthiness except notes, where a
+// present empty string intentionally suppresses the legacy fallback.
+@export("releaseManifest")
+pub fn release_manifest(kind: u32, a: u32, b: u32, c: u32) -> i32 {
+    if kind == 0 {
+        if a == 0 { return -1 }
+        return if b != 0 { 1 } else if c != 0 { 2 } else { 0 }
+    }
+    if kind == 1 || kind == 2 {
+        let bit = if kind == 1 { 1u32 } else { 2u32 }
+        if (a & bit) != 0 { return 1 }
+        if (b & bit) != 0 { return 2 }
+        return if (c & bit) != 0 { 3 } else { 0 }
+    }
+    if kind == 3 {
+        if a == 0 { return -2 }
+        return if b == 0 { -3 } else { 1 }
+    }
+    if kind == 4 { return if a != 0 { 1 } else if b != 0 { 2 } else { 0 } }
+    0
+}
+
+// ZIP-only installation and manual staging both require a single portable
+// path segment. A configured feed must never overwrite its own metadata.
+@export("releasePackage")
+pub fn release_package(mut value: [u16], kind: u32) -> u32 {
+    if kind == 2 {
+        let written = 0u64
+        let previous = false
+        for i in 0..value.len() {
+            let c = update_fold(value[i])
+            let allowed = rel_digit(c) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45
+            if allowed || !previous {
+                value[written] = if allowed { value[i] } else { 45 }
+                written += 1
+            }
+            previous = !allowed
+        }
+        return written.to_u32()
+    }
+    if value.is_empty() || update_entry(value,1,0.0,0.0,0) != 3 { return 0 }
+    for c in value { if update_slash(c) { return 0 } }
+    if kind == 0 && !dataset_suffix(value,".zip") { return 0 }
+    if dataset_equals(value,"release-manifest.json") || dataset_equals(value,"how_to_apply.txt") { return 0 }
+    1
+}
+
+// Retain full 64-bit wire-size precision above the 4 GiB boundary. The host
+// hashes the response incrementally and owns all handles and network I/O.
+@export("releaseStream")
+pub fn release_stream(phase: u32, total: f64, bytes: f64, matches: u32) -> u32 {
+    let limit = 8589934592.0
+    if phase == 0 || phase == 1 {
+        if !(bytes >= 0.0 && bytes <= limit && bytes == std.f64.floor(bytes)) { return phase+1 }
+        if phase == 1 && total != 0.0 && bytes != 0.0 && total != bytes { return 2 }
+        return 0
+    }
+    if phase == 2 { return if bytes > limit || (total > 0.0 && bytes > total) { 3 } else { 0 } }
+    if bytes <= 0.0 || (total > 0.0 && bytes != total) { return 4 }
+    if matches == 0 { 5 } else { 0 }
+}
+
+@export("releaseGitStep")
+pub fn release_git_step(done: u32, ok: u32, refresh: u32) -> i32 {
+    if done == 0 { return 1 }
+    if done == 1 { return if ok != 0 { 2 } else { -1 } }
+    if done == 2 {
+        if ok == 0 { return -2 }
+        return if refresh != 0 { 3 } else { 4 }
+    }
+    if done < 6 { return (done+1).to_i32() }
+    0
+}
+
+// Native scan of porcelain v2. Return the head range in the original UTF-16
+// buffer and the first ahead/behind pair. Filenames and URLs are never parsed
+// as commands. Dirty entries include untracked files and merge conflicts.
+@export("releaseGitLine")
+pub fn release_git_line(text: [u16], mut result: [f64]) -> u32 {
+    if result.len() != 4 { return 0 }
+    for i in 0..4 { result[i] = 0.0 }
+    let clean = 1u32
+    let start = 0u64
+    let seen_ab = false
+    while start < text.len() {
+        let end = rel_end(text,start,10)
+        let l = start
+        let r = end
+        start = end+1
+        while l < r && migration_trim(text[l]) { l += 1 }
+        while r > l && migration_trim(text[r-1]) { r -= 1 }
+        if l == r { continue }
+        if text[l] != 35 { clean = 0; continue }
+        let head = "# branch.head "
+        if result[1] == 0.0 && boot_path(text[l..r],head,true) {
+            l += head.len()
+            while l < r && migration_trim(text[l]) { l += 1 }
+            result[0] = l.to_f64()
+            result[1] = r.to_f64()
+        } else if !seen_ab && boot_path(text[l..r],"# branch.ab ",true) {
+            seen_ab = true
+            while l < r {
+                if text[l] != 43 { l += 1; continue }
+                l += 1
+                let a = l
+                while l < r && rel_digit(text[l]) { l += 1 }
+                if a == l || l == r || !migration_trim(text[l]) { continue }
+                let ahead = rel_prefix(text[a..l])
+                while l < r && migration_trim(text[l]) { l += 1 }
+                if l == r || text[l] != 45 { continue }
+                l += 1
+                let b = l
+                while l < r && rel_digit(text[l]) { l += 1 }
+                if b == l { continue }
+                result[2] = ahead
+                result[3] = rel_prefix(text[b..l])
+                break
+            }
+        }
+    }
+    clean
+}
+
+@export("releaseGitStatus")
+pub fn release_git_status(ok: u32, clean: u32, remote: u32, tracking: u32, behind: f64) -> u32 {
+    if ok == 0 { return 0 }
+    let bits = if clean != 0 { 1u32 } else { 0u32 }
+    if remote != 0 && tracking != 0 { bits += 2 }
+    if behind > 0.0 { bits += 4 }
+    bits
+}
+
+// A staged directory is visible only after all files have been verified.
+// A failed exclusive create must never remove somebody else's directory.
+@export("releaseStage")
+pub fn release_stage(done: u32, failed: u32) -> u32 {
+    if failed != 0 { return if done > 1 && done <= 5 { 7 } else { 8 } }
+    if done < 6 { done+1 } else { 0 }
+}
+
+test "release limits, clean status and staging ownership" {
+    assert release_catalog(1,20,1,0,100.0,0.0) == -2
+    assert release_catalog(2,0,1,1,2.0,1.0) == 2
+    assert release_stream(1,4294967296.0,4294967297.0,1) == 2
+    assert release_stream(2,0.0,8589934593.0,1) == 3
+    assert release_git_step(2,1,0) == 4
+    assert release_git_status(0,1,1,1,8.0) == 0
+    assert release_stage(1,1) == 8
+    assert release_stage(3,1) == 7
+}
+
+

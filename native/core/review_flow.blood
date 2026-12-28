@@ -1,0 +1,285 @@
+namespace umbra
+
+// Review project documents and Gallery receipts are durable host files.
+// The native lane sees scalar state, file names and small settings snapshots.
+// It never receives source bytes, masks, brush paths or output handles.
+priv fn rf_extension(ext: str) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "bmp"
+        || ext == "avif" || ext == "tif" || ext == "tiff"
+}
+
+priv fn rf_asset_name(name: str) -> bool {
+    if !rf_extension(archive_extension(name)) || name.contains("..") { return false }
+    for c in name.chars() {
+        if !(c == 45 || c == 46 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rf_generated(name: str) -> bool {
+    let dot = std.text.rfind(name, ".") ?? { return false }
+    if dot != 36 && dot != 41 { return false }
+    let ext = archive_extension(name)
+    if ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "webp" { return false }
+    for i in 0..36 {
+        let c = name.byte(i)
+        if !(c == 45 || c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return false }
+    }
+    dot == 36 || std.text.ascii_lower_str(name[36..41].clone()) == "-mask"
+}
+
+priv fn rf_assets(row: std.json.Value, action: str) -> str {
+    let name = canvas_literal(row, "name")
+    if action == "asset-name" {
+        if !rf_asset_name(name) { return failure("request", "Invalid review asset.") }
+        return "true"
+    }
+    let keep: Set<str> = Set.new()
+    keep.insert("thumbnail.jpg")
+    for key in ["sourceFile", "maskFile", "previewFile"] { keep.insert(canvas_literal(row, key)) }
+    if row.get_view("masks") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(value) { keep.insert(value.clone()) }
+        }
+    }
+    if action == "asset" {
+        if !rf_asset_name(name) { return failure("request", "Invalid review asset.") }
+        if !keep.contains(name) { return failure("missing", "Review asset not found.") }
+        return "true"
+    }
+    // Return indexes into the host's regular-file snapshot. Unknown files
+    // and every referenced source, output and region mask are preserved.
+    let discard: Vec<u64> = []
+    if row.get_view("files") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let file = items.get(i).as_str() ?? { continue }
+            if !keep.contains(file) && rf_generated(file) { discard.push(i) }
+        }
+    }
+    std.json.encode(discard)
+}
+
+priv fn rf_gate(row: std.json.Value) -> str {
+    let expected = image_get(row, "expected", -1.0)
+    if expected < 0.0 || expected != image_get(row, "revision", -2.0) {
+        return failure("conflict", "This image changed in another session. Reload it before saving.")
+    }
+    let event = canvas_literal(row, "event")
+    if event == "detect" && image_targets(row, "targets").is_empty() {
+        return failure("request", "Select at least one detection target.")
+    }
+    if event == "detect" || event == "render" || event == "approve" || event == "export" {
+        let state = std.json.decode<ImageReview>(image_review(row)) ?? { return failure("request", "Invalid review settings.") }
+        if event == "render" && state.needsDetection {
+            return failure("request", "Run detection with the current settings before rendering, or disable Auto Detect for manual-only work.")
+        }
+        if event == "approve" && !state.canApprove {
+            return failure("request", "Render the current edits successfully before approving this image.")
+        }
+        if event == "export" && !state.canExport {
+            return failure("request", "Only approved, up-to-date images can be exported.")
+        }
+        return std.json.encode(state.floor)
+    }
+    "0"
+}
+
+priv fn rf_item_field(mut fields: Vec<BrushField>, row: std.json.Value, key: str, alias: str = "") {
+    if row.get_view(key) is .Some(v) {
+        fields.push(BrushField { key: if alias.is_empty() { key.clone() } else { alias.clone() }, value: v.to_owned() })
+    }
+}
+
+priv fn rf_empty(key: str) -> BrushField {
+    BrushField { key: key.clone(), value: .List { items: std.buf.new<std.json.Value>() } }
+}
+
+@derive(std.Json)
+priv struct RfTransition {
+    patch: std.json.Value
+    cleanup: bool
+    disable: bool
+}
+
+priv fn rf_transition(row: std.json.Value) -> str {
+    let event = canvas_literal(row, "event")
+    let edit = image_get(row, "editRevision")
+    let now = image_get(row, "now")
+    let fields: Vec<BrushField> = [
+        brush_number("updatedAt", now),
+        brush_number("revision", if event == "import" { 1.0 } else { image_get(row, "revision") + 1.0 })
+    ]
+    if event == "import" {
+        fields.push(brush_number("editRevision", 1.0))
+        fields.push(brush_text("status", "pending"))
+        for key in ["renderedEditRevision", "detectedCutoff", "detectedPadding"] {
+            fields.push(BrushField { key: key.clone(), value: .Null })
+        }
+        for key in ["regions", "rectangles", "strokes", "detectedTargets", "warnings"] { fields.push(rf_empty(key)) }
+        for key in ["error", "maskFile", "previewFile"] { fields.push(brush_text(key, "")) }
+        fields.push(brush_flag("censored", false))
+    } else if event == "receipt" || event == "registered" {
+        let receipt: Vec<BrushField> = []
+        if event == "receipt" {
+            if !canvas_bool(row, "unchanged") {
+                return failure("request", "The approved preview changed during export. Review it again before exporting.")
+            }
+            receipt.push(brush_number("editRevision", edit))
+            receipt.push(brush_number("exportedAt", now))
+            receipt.push(brush_flag("registered", false))
+            rf_item_field(mut receipt, row, "path")
+            rf_item_field(mut receipt, row, "directory")
+            fields.push(BrushField { key: "lastExport", value: brush_object(receipt) })
+        } else {
+            let saved = row.get("lastExport") ?? .Null
+            if !saved.is_object() { return failure("request", "Invalid export receipt.") }
+            json_replace_field(mut saved, "registered", .Bool { value: true })
+            fields.push(BrushField { key: "lastExport", value: move saved })
+        }
+    } else if event == "approve" || event == "reject" {
+        fields.push(brush_text("status", if event == "approve" { "approved" } else { "needs-review" }))
+    } else {
+        fields.push(brush_text("status", if event == "original" { "approved" } else { "needs-review" }))
+        fields.push(brush_text("error", if event == "failure" { canvas_literal(row, "message") } else { "" }))
+        if event == "original" || event == "edited" || event == "detected" {
+            edit += 1.0
+            fields.push(brush_number("editRevision", edit))
+        }
+        if event == "original" {
+            for key in ["rectangles", "strokes", "warnings"] { fields.push(rf_empty(key)) }
+            fields.push(brush_text("previewFile", canvas_literal(row, "sourceFile")))
+            fields.push(brush_text("maskFile", ""))
+            fields.push(brush_flag("censored", false))
+            fields.push(brush_number("renderedEditRevision", edit))
+        } else if event == "rendered" {
+            for key in ["previewFile", "maskFile", "censored"] { rf_item_field(mut fields, row, key) }
+            fields.push(brush_number("renderedEditRevision", edit))
+        } else if event == "detected" {
+            rf_item_field(mut fields, row, "floor", "detectedCutoff")
+            rf_item_field(mut fields, row, "cutoff", "detectedCensorCutoff")
+            rf_item_field(mut fields, row, "padding", "detectedPadding")
+            rf_item_field(mut fields, row, "targets", "detectedTargets")
+        } else if event != "edited" && event != "failure" {
+            return failure("request", "Invalid review transition.")
+        }
+    }
+    std.json.encode(RfTransition {
+        patch: brush_object(fields), disable: event == "original",
+        cleanup: event == "original" || event == "rendered" || event == "detected"
+    })
+}
+
+priv fn rf_stem(raw: str) -> str {
+    let stem = ""
+    for c in raw.chars() {
+        if c < 32 || c == 60 || c == 62 || c == 58 || c == 34 || c == 47 || c == 92 || c == 124 || c == 63 || c == 42 {
+            stem.push("_")
+        } else { stem.push_char(c) }
+    }
+    let end = stem.len()
+    while end > 0 && (stem.byte(end - 1) == 46 || stem.byte(end - 1) == 32) { end -= 1 }
+    if end == 0 { return "image" }
+    canvas_limit(stem[0..end].clone(), 140)
+}
+
+@derive(std.Json)
+priv struct RfExport { stem: str, previous: bool, register: bool }
+
+priv fn rf_export(row: std.json.Value) -> str {
+    if canvas_literal(row, "previewFile") == canvas_literal(row, "sourceFile") && !canvas_bool(row, "sourceMatches") {
+        return failure("request", "The imported source has changed. Import and review the image again before exporting.")
+    }
+    let previous = row.get("lastExport") ?? .Null
+    let same = previous.is_object() && image_get(previous, "editRevision", -1.0) == image_get(row, "editRevision")
+        && canvas_literal(previous, "directory") == canvas_literal(row, "directory")
+    let stem = rf_stem(canvas_literal(row, "stem"))
+    let suffix = if canvas_bool(row, "censored") { "censored" } else { "uncensored" }
+    std.json.encode(RfExport {
+        stem: "$stem-$suffix", previous: same,
+        register: same && !canvas_bool(previous, "registered")
+    })
+}
+
+@derive(std.Json)
+priv struct RfProject {
+    id: str, name: str, createdAt: f64, updatedAt: f64
+    itemCount: u64 = 0, approvedCount: u64 = 0
+}
+
+// The directory order is the tie breaker for projects saved at the same time.
+priv fn rf_inventory(row: std.json.Value) -> str {
+    let projects: Vec<RfProject> = []
+    let order: Vec<u64> = []
+    if row.get_view("projects") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let entry = items.get(i)
+            let project = RfProject {
+                id: canvas_literal(entry, "id"), name: canvas_literal(entry, "name"),
+                createdAt: image_get(entry, "createdAt"), updatedAt: image_get(entry, "updatedAt")
+            }
+            if entry.get_view("states") is .Some(.List { items: states }) {
+                project.itemCount = states.len()
+                for j in 0..states.len() {
+                    if states.get(j).as_str() == .Some("approved") { project.approvedCount += 1 }
+                }
+            } else {
+                let short = canvas_limit(project.id.clone(), 8)
+                project.name = "Unavailable project ($short)"
+            }
+            projects.push(move project)
+            order.push(i)
+        }
+    }
+    order.sort_by { a, b =>
+        if projects[a].updatedAt == projects[b].updatedAt { a.cmp(b) } else { projects[b].updatedAt.cmp(projects[a].updatedAt) }
+    }
+    let sorted: Vec<RfProject> = []
+    for index in order { sorted.push(projects[index].clone()) }
+    std.json.encode(sorted)
+}
+
+priv fn review_flow_command(input: str) -> str {
+    let invalid = failure("request", "Invalid review action.")
+    let row = std.json.decode<std.json.Value>(input) ?? { return invalid }
+    let action = canvas_literal(row, "action")
+    if action.starts_with("video-") { return video_review(row, action) }
+    if action == "inventory" { return rf_inventory(row) }
+    if action == "gate" { return rf_gate(row) }
+    if action == "transition" { return rf_transition(row) }
+    if action == "asset-name" || action == "asset" || action == "cleanup" { return rf_assets(row, action) }
+    if action == "export" { return rf_export(row) }
+    if action == "project-name" {
+        let create = canvas_bool(row, "create")
+        let name = canvas_text(row, "name", 120, if create { "Censor review" } else { "" })
+        if !create && name.is_empty() { return failure("request", "Enter a project name.") }
+        return std.json.encode(name)
+    }
+    if action == "extension" {
+        if !rf_extension(archive_extension(canvas_literal(row, "name"))) {
+            return failure("request", "Unsupported review image format.")
+        }
+        return "true"
+    }
+    if action == "size" {
+        let size = image_get(row, "size")
+        if size > 0.0 && size <= 268435456.0 { return "true" }
+        if canvas_bool(row, "preview") {
+            return failure("request", "The approved preview is missing, empty, or exceeds the export size limit. Render it again before exporting.")
+        }
+        return failure("request", "Review source images must be between 1 byte and 256 MB.")
+    }
+    invalid
+}
+
+test "review revision conflict precedes stale preview and approval failures" {
+    let request = r#"{"action":"gate","event":"approve","expected":"5","revision":5}"#
+    assert review_flow_command(request) == failure("conflict", "This image changed in another session. Reload it before saving.")
+}
+
+test "review cleanup retains user files and unrelated suffixes" {
+    assert rf_generated("00112233-4455-6677-8899-aabbccddeeff-mask.png")
+    assert !rf_generated("source.png") && !rf_generated("00112233-4455-6677-8899-aabbccddeeff.bin")
+    assert rf_stem("... ") == "image" && rf_stem("a:b? .") == "a_b_"
+}

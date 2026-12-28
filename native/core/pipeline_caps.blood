@@ -1,0 +1,362 @@
+namespace umbra
+
+// Input order is ECMAScript enumeration order. The host retains scalar values
+// and labels, so no prompt, file path or model name enters this analysis.
+@derive(std.Json)
+priv struct CapsNode {
+    id: str
+    kind: str
+    role: str = ""
+    roles: Vec<str> = []
+    ports: Vec<str> = []
+    // Non-scalar ports are excluded from literal defaults.
+    linked: Vec<str> = []
+    negativeTitle: bool = false
+    unconditional: bool = false
+    modelOnly: bool = false
+    moss: bool = false
+    shift: bool = false
+    encodingLinked: bool = false
+    provider: str = ""
+    width: Option<str> = .None
+    height: Option<str> = .None
+    method: str = ""
+    adapter: str = ""
+    mode: str = ""
+    image: str = ""
+    firstImage: str = ""
+    zeroImage: str = ""
+    vae: str = ""
+    clip: bool = false
+    model: bool = false
+    positive: bool = false
+    negative: bool = false
+}
+
+@derive(std.Json)
+priv struct CapsRequest {
+    nodes: Vec<CapsNode>
+    descriptors: Vec<CapsDescriptor> = []
+    shiftClasses: Vec<str> = []
+    saveClasses: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct CapsBinding { group: str, index: u64, port: str }
+
+@derive(std.Json)
+priv struct CapsFacts {
+    bindings: Vec<CapsBinding> = []
+    projections: Vec<CapsProjection> = []
+    model: Vec<u64> = []
+    negative: Vec<u64> = []
+    zero: Vec<u64> = []
+    loras: Vec<u64> = []
+    seed: Vec<u64> = []
+    steps: Vec<u64> = []
+    guidance: Vec<u64> = []
+    cfg: Vec<u64> = []
+    fixedGuider: Vec<u64> = []
+    clip: Vec<u64> = []
+    sampler: Vec<u64> = []
+    fixedSampler: Vec<u64> = []
+    scheduler: Vec<u64> = []
+    fixedScheduler: Vec<u64> = []
+    imageDenoise: Vec<u64> = []
+    inpaintDenoise: Vec<u64> = []
+    resolution: Vec<u64> = []
+    dimensions: Vec<u64> = []
+    width: Vec<u64> = []
+    height: Vec<u64> = []
+    hires: Vec<u64> = []
+    detailer: Vec<u64> = []
+    blockers: Vec<u64> = []
+    upscale: Vec<u64> = []
+    flow: Vec<u64> = []
+    moss: Vec<u64> = []
+    skip: Vec<u64> = []
+    output: Vec<u64> = []
+    sigmas: Vec<u64> = []
+    basic: Vec<u64> = []
+    select: Vec<u64> = []
+    step: u64 = 8
+    resize: Vec<str> = []
+    hiresControls: Vec<str> = []
+    stages: Vec<str> = []
+    customStages: bool = false
+    nativeDetailer: bool = false
+    modelSelection: bool = false
+    maxDimension: bool = false
+    references: Vec<str> = []
+    control: bool = false
+}
+
+priv fn caps_qwen(node: CapsNode, source: str) -> bool {
+    node.kind == "TextEncodeQwenImageEditPlus" && node.method == "qwen_image_reference"
+        && node.clip && !node.vae.is_empty() && node.image == source && node.ports.contains("prompt")
+}
+
+// Only the primary role identifies a provider. An ambiguous set of reference
+// contracts is deliberately retained, so the host can distinguish it from none.
+priv fn caps_canvas(nodes: Vec<CapsNode>, roles: Map<str, u64>, mut facts: CapsFacts) {
+    let size = nodes.len()
+    let source = roles.get("inpaint_source") ?? size
+    let sink = roles.get("inpaint_reference_sink") ?? size
+    let vae = roles.get("inpaint_reference_vae") ?? size
+    if sink < size {
+        let node = nodes[sink]
+        let conditioned = node.ports.contains("positive") || node.ports.contains("conditioning")
+        let first = source < size && node.firstImage == nodes[source].id
+        let bound = vae < size && node.vae == nodes[vae].id
+        if node.kind == "ReferenceMultiLatent" && node.method == "flux3_reference" && source < size
+            && node.zeroImage == nodes[source].id && node.positive && node.negative && bound {
+            facts.references.push(node.method.clone())
+        } else if (node.method == "flux_kontext" || node.method == "flux2_reference") && vae < size && conditioned {
+            facts.references.push(node.method.clone())
+        } else if node.kind == "TextEncodeQwenImage21" && node.method == "qwen_image21_reference"
+            && first && bound && node.clip && node.ports.contains("prompt") && node.ports.contains("negative_prompt") {
+            facts.references.push(node.method.clone())
+        } else if node.method == "flux_redux" && conditioned {
+            facts.references.push(node.method.clone())
+        } else if node.kind == "HiDreamO1ReferenceImages" && node.method == "hidream_o1_reference"
+            && first && node.positive && node.negative {
+            facts.references.push(node.method.clone())
+        }
+    }
+    let positive = roles.get("inpaint_reference_positive_encoder") ?? size
+    let negative = roles.get("inpaint_reference_negative_encoder") ?? size
+    if source < size && positive < size && negative < size && caps_qwen(nodes[positive], nodes[source].id)
+        && caps_qwen(nodes[negative], nodes[source].id) { facts.references.push("qwen_image_reference") }
+    let target = roles.get("inpaint_reference_model_sink") ?? size
+    if target < size && nodes[target].method == "ip_adapter" && nodes[target].model { facts.references.push("ip_adapter") }
+    let control = roles.get("inpaint_control_model_sink") ?? size
+    if control < size && roles.contains("inpaint_control_vae") {
+        let node = nodes[control]
+        facts.control = node.adapter == "z_image_control" && node.mode == "balanced" && node.model
+    }
+}
+
+priv fn caps_detailer_provider(kind: str, role: str) -> bool {
+    role == "native_detailer_provider" || role == "detailer_provider" || kind == "NativeDetailerProvider"
+        || kind == "UmbraNativeDetailerProvider" || kind == "UmbraImageDetailerProvider"
+        || kind == "UmbraFlux2DetailerSamplingProvider" || kind == "UmbraHiDreamO1DetailerSamplingProvider"
+        || kind == "UmbraIdeogram4DetailerSamplingProvider" || kind == "UmbraOmniGen2DetailerSamplingProvider"
+}
+
+priv fn caps_detailer_blocker(kind: str) -> bool {
+    kind == "BasicGuider" || kind == "DualCFGGuider" || kind == "DualModelGuider" || kind == "Flux2Scheduler"
+        || kind == "Ideogram4Scheduler" || kind == "KSamplerAdvanced" || kind == "SamplerCustom"
+        || kind == "SamplerCustomAdvanced" || kind == "SamplerLCM"
+}
+
+priv fn caps_stages(nodes: Vec<CapsNode>, providers: Vec<u64>, mut facts: CapsFacts) {
+    if !facts.hires.is_empty() {
+        let ports = nodes[facts.hires[0]].ports
+        if ports.contains("scale_by") { facts.resize.push("scale") }
+        if ports.contains("resize_width") && ports.contains("resize_height") { facts.resize.push("dimensions") }
+        if ports.contains("upscaler") { facts.hiresControls.push("upscaler") }
+        if ports.contains("hires_steps") { facts.hiresControls.push("steps") }
+        if ports.contains("hires_denoise") { facts.hiresControls.push("denoise") }
+        if ports.contains("hires_cfg") && facts.guidance.is_empty() && !facts.cfg.is_empty() { facts.hiresControls.push("cfg") }
+        if ports.contains("hires_sampler_name") { facts.hiresControls.push("sampler") }
+        if ports.contains("hires_scheduler") { facts.hiresControls.push("scheduler") }
+    }
+    if !facts.upscale.is_empty() {
+        let ports = nodes[facts.upscale[0]].ports
+        if ports.contains("enabled") {
+            facts.modelSelection = ports.contains("upscale_model")
+            facts.maxDimension = ports.contains("max_dimension")
+        } else { facts.upscale = [] }
+    }
+    if facts.detailer.is_empty() { facts.blockers = []; return }
+    let detailer = nodes[facts.detailer[0]]
+    for i in providers {
+        if nodes[i].id == detailer.provider {
+            facts.detailer.push(i)
+            facts.nativeDetailer = true
+            facts.blockers = []
+            break
+        }
+    }
+    if !facts.blockers.is_empty() {
+        for i in providers { facts.detailer.push(i) }
+        for i in facts.blockers { facts.detailer.push(i) }
+        return
+    }
+    if detailer.ports.contains("person_detail") { facts.stages.push("person") }
+    if detailer.ports.contains("face_detail") { facts.stages.push("face") }
+    if detailer.ports.contains("eye_detail") { facts.stages.push("eyes") }
+    if detailer.ports.contains("hand_detail") { facts.stages.push("hands") }
+    facts.customStages = detailer.ports.contains("pipeline_json")
+}
+
+// Keep exact literal values in the host, including booleans, integers
+// outside f64's exact range and empty strings. Pick the first scalar by
+// node encounter order, then by port preference within that node.
+priv fn caps_bind(nodes: Vec<CapsNode>, indices: Vec<u64>, group: str, primary: str, secondary: str,
+    mut bindings: Vec<CapsBinding>) {
+    for i in indices {
+        let node = nodes[i]
+        if node.ports.contains(primary) && !node.linked.contains(primary) {
+            bindings.push(CapsBinding { group: group.clone(), index: i, port: primary.clone() })
+            return
+        }
+        if !secondary.is_empty() && node.ports.contains(secondary) && !node.linked.contains(secondary) {
+            bindings.push(CapsBinding { group: group.clone(), index: i, port: secondary.clone() })
+            return
+        }
+    }
+}
+
+priv fn caps_bindings(nodes: Vec<CapsNode>, f: CapsFacts) -> Vec<CapsBinding> {
+    let bindings: Vec<CapsBinding> = []
+    caps_bind(nodes, f.seed, "seed", "seed", "noise_seed", mut bindings)
+    caps_bind(nodes, f.steps, "steps", "steps", "", mut bindings)
+    caps_bind(nodes, f.guidance, "guidance", "guidance", "", mut bindings)
+    caps_bind(nodes, f.cfg, "cfg", "cfg", "cfg_conds", mut bindings)
+    caps_bind(nodes, f.sampler, "sampler", "sampler_name", "", mut bindings)
+    caps_bind(nodes, f.scheduler, "scheduler", "scheduler", "", mut bindings)
+    caps_bind(nodes, f.imageDenoise, "imageDenoise", "denoise", "", mut bindings)
+    caps_bind(nodes, f.inpaintDenoise, "inpaintDenoise", "denoise", "", mut bindings)
+    caps_bind(nodes, f.hires, "hires", "enabled", "", mut bindings)
+    caps_bind(nodes, f.upscale, "upscale", "upscale_model", "", mut bindings)
+    caps_bind(nodes, f.flow, "flow", "shift", "", mut bindings)
+    caps_bind(nodes, f.resolution, "width", "width", "", mut bindings)
+    caps_bind(nodes, f.resolution, "height", "height", "", mut bindings)
+    // CLIP inputs are numeric coercions, not plain literals. The first
+    // direct input takes precedence even if the layer occurs earlier.
+    let direct = false
+    let layer = false
+    for i in f.clip {
+        if !direct && nodes[i].kind == "UmbraPowerPrompter" {
+            bindings.push(CapsBinding { group: "directClip", index: i, port: "clip_skip" })
+            direct = true
+        } else if !layer && nodes[i].kind == "CLIPSetLastLayer" {
+            bindings.push(CapsBinding { group: "layerClip", index: i, port: "stop_at_clip_layer" })
+            layer = true
+        }
+        if direct && layer { break }
+    }
+    move bindings
+}
+
+priv fn caps_analyze(req: CapsRequest) -> CapsFacts {
+    let facts = CapsFacts {}
+    let first: Map<str, u64> = Map.new()
+    let dimensions: Set<str> = Set.new()
+    let providers: Vec<u64> = []
+    let negative = false
+    for i in 0..req.nodes.len() {
+        let node = req.nodes[i]
+        let k = node.kind
+        let role = node.role
+        let p = node.ports
+        if !role.is_empty() && !first.contains(role) { first.insert(role.clone(), i) }
+        let unified = k == "UmbraPowerPrompter"
+        let core = unified || k == "UmbraKSamplerHiResFix" || k == "UmbraKSampler" || k == "UmbraKSamplerNormal"
+            || k == "KSampler" || k == "KSamplerAdvanced"
+        let scheduler = core || k == "IrisKSampler" || k == "BasicScheduler"
+        let family = k == "Ideogram4Scheduler" || k == "Flux2Scheduler"
+        if unified || k == "UmbraLoadCheckpoint" || k == "CheckpointLoaderSimple" || k == "DiffusersLoader"
+            || k == "UNETLoader" || k == "DiffusionModelLoader" || role == "model_loader" { facts.model.push(i) }
+        if unified {
+            facts.negative.push(i)
+            if p.contains("negative_prompt") { negative = true }
+        } else if ((k == "TextEncodeQwenImage21" || k == "TextEncodeMOSSImageVision") && p.contains("negative_prompt"))
+            || (k == "Anima38BV2Prompt" && role == "negative_prompt" && p.contains("prompt"))
+            || ((role == "negative_prompt" || node.negativeTitle) && k.starts_with("CLIPTextEncode") && (p.contains("text") || p.contains("prompt"))) {
+            facts.negative.push(i)
+            negative = true
+        }
+        if k == "ConditioningZeroOut" && (node.negativeTitle || node.unconditional) { facts.zero.push(i) }
+        if unified || k == "UmbraA1111LoraSyntax" || role == "lora_stack" || (k == "Anima38BV2Loader" && node.modelOnly) { facts.loras.push(i) }
+        if role == "seed" || ((core || k == "UmbraPowerPrompterReader" || k == "UmbraSeedValue" || k == "RandomNoise" || k == "SamplerCustom")
+            && (p.contains("seed") || p.contains("noise_seed"))) { facts.seed.push(i) }
+        if role == "steps" || ((scheduler || family) && p.contains("steps")) { facts.steps.push(i) }
+        if (k == "FluxGuidance" || k == "CLIPTextEncodeFlux" || role == "guidance") && p.contains("guidance") { facts.guidance.push(i) }
+        if (core || k == "SamplerCustom" || k == "CFGGuider" || k == "DualCFGGuider" || k == "DualModelGuider"
+            || k == "IrisKSampler" || role == "cfg") && (p.contains("cfg") || p.contains("cfg_conds")) { facts.cfg.push(i) }
+        if k.ends_with("Guider") { facts.fixedGuider.push(i) }
+        if (unified && p.contains("clip_skip")) || (k == "CLIPSetLastLayer" && p.contains("stop_at_clip_layer")) { facts.clip.push(i) }
+        if (core || k == "KSamplerSelect" || k == "IrisKSampler") && p.contains("sampler_name") { facts.sampler.push(i) }
+        if k.starts_with("Sampler") && k != "SamplerCustom" && k != "SamplerCustomAdvanced" && !p.contains("sampler_name") { facts.fixedSampler.push(i) }
+        if scheduler && p.contains("scheduler") { facts.scheduler.push(i) }
+        if k.ends_with("Scheduler") && !p.contains("scheduler") { facts.fixedScheduler.push(i) }
+        if p.contains("denoise") {
+            if node.roles.contains("img2img_sampler") || node.roles.contains("img2img_scheduler") { facts.imageDenoise.push(i) }
+            if node.roles.contains("inpaint_sampler") { facts.inpaintDenoise.push(i) }
+        }
+        if role == "resolution" || ((unified || k == "UmbraPowerPrompterReader" || family) && p.contains("width") && p.contains("height")) {
+            facts.resolution.push(i)
+            dimensions.insert(node.id.clone())
+        }
+        if k == "EmptyHiDreamO1LatentImage" { facts.step = 32 }
+        let moss = k == "CLIPLoader" && node.moss
+        if facts.step < 16 && (k == "EmptyFlux2LatentImage" || k == "EmptySD3LatentImage" || k == "IrisKSampler"
+            || k == "IrisSamplerCustomAdvanced" || k == "TextEncodeQwenImage21" || moss) { facts.step = 16 }
+        if k == "UmbraKSamplerHiResFix" && p.contains("enabled") { facts.hires.push(i) }
+        if k == "UmbraImageDetailer" || role == "detailer" { facts.detailer.push(i) }
+        if caps_detailer_provider(k, role) { providers.push(i) }
+        if caps_detailer_blocker(k) { facts.blockers.push(i) }
+        if k == "UmbraImageUpscale" || role == "final_upscale" { facts.upscale.push(i) }
+        if node.shift && req.shiftClasses.contains(k) { facts.flow.push(i) }
+        if moss { facts.moss.push(i) }
+        if k == "SkipLayerGuidanceDiTSimple" { facts.skip.push(i) }
+        if !node.encodingLinked && req.saveClasses.contains(k) { facts.output.push(i) }
+        if k == "ManualSigmas" { facts.sigmas.push(i) }
+        if k == "BasicGuider" { facts.basic.push(i) }
+        if k == "KSamplerSelect" { facts.select.push(i) }
+    }
+    if !negative { facts.negative = [] }
+    // Consumers may precede producers. Keep their input order, and constrain
+    // each axis separately when the host applies the live node schemas.
+    if !facts.resolution.is_empty() {
+        for i in 0..req.nodes.len() {
+            let node = req.nodes[i]
+            let width = match node.width { .Some(id) => dimensions.contains(id), .None => false }
+            let height = match node.height { .Some(id) => dimensions.contains(id), .None => false }
+            if width || height { facts.dimensions.push(i) }
+            if width { facts.width.push(i) }
+            if height { facts.height.push(i) }
+        }
+    }
+    facts.bindings = caps_bindings(req.nodes, facts)
+    caps_stages(req.nodes, providers, mut facts)
+    caps_canvas(req.nodes, first, mut facts)
+    move facts
+}
+
+priv fn pipeline_caps_command(input: str) -> str {
+    let req = std.json.decode<CapsRequest>(input) ?? { return failure("request", "Invalid pipeline capability request.") }
+    let facts = caps_analyze(req)
+    for descriptor in req.descriptors {
+        let plan = caps_project(facts, descriptor)
+        facts.projections.push(move plan)
+    }
+    std.json.encode(facts)
+}
+
+test "capability edges respect axis binding and primary versus additional roles" {
+    let facts = caps_analyze(CapsRequest { nodes: [
+        CapsNode { id: "x", kind: "Consumer", width: .Some("r") },
+        CapsNode { id: "r", kind: "Dimensions", role: "resolution" },
+        CapsNode { id: "d", kind: "Sampler", roles: ["inpaint_sampler", "seed"], ports: ["denoise"] },
+        CapsNode { id: "p", kind: "UmbraImageDetailer", ports: ["eye_detail"], provider: "q" },
+        CapsNode { id: "g", kind: "BasicGuider" },
+        CapsNode { id: "q", kind: "NativeDetailerProvider" }
+    ] })
+    assert facts.width.len() == 1 && facts.width[0] == 0 && facts.height.is_empty()
+    assert facts.inpaintDenoise.len() == 1 && facts.seed.is_empty()
+    assert facts.nativeDetailer && facts.blockers.is_empty() && facts.stages[0] == "eyes"
+}
+
+
+test "Capability defaults skip links and prioritize the first eligible node" {
+    let facts = caps_analyze(CapsRequest { nodes: [
+        CapsNode { id: "sampler", kind: "KSampler", ports: ["cfg", "cfg_conds", "seed", "noise_seed"], linked: ["cfg", "seed"] },
+        CapsNode { id: "reader", kind: "UmbraPowerPrompterReader", ports: ["seed"] }
+    ] })
+    assert facts.bindings.len() == 2
+    assert facts.bindings[0].index == 0 && facts.bindings[0].port == "noise_seed"
+    assert facts.bindings[1].index == 0 && facts.bindings[1].port == "cfg_conds"
+}

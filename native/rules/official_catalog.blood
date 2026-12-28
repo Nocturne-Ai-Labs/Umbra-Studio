@@ -1,0 +1,281 @@
+namespace rules
+
+// Scan the original UTF-8 bytes before the host's JSON parser can round a
+// seed. State survives page boundaries, including escapes and exponents.
+// [state, start, end, significant digits, trailing zeroes, fractional
+// digits, exponent magnitude, exponent negative, comparison with 2^53-1].
+priv fn official_digit(mut words: [u32], c: u8) {
+    if words[0] == 4 { words[5] += 1 }
+    if words[3] == 0 && c == 48 { return }
+    if words[3] < 16 && words[8] == 0 {
+        let limit = "9007199254740991"
+        let digit = limit.byte(words[3].to_u64())
+        if c < digit { words[8] = 1 }
+        if c > digit { words[8] = 2 }
+    }
+    words[3] += 1
+    if c == 48 { words[4] += 1 } else { words[4] = 0 }
+}
+
+// 1 = fractional candidate, 2 = definitely unsafe integer. Only the
+// exceptional cases require exact ECMAScript number conversion on host.
+priv fn official_magnitude(words: [u32]) -> u32 {
+    if words[3] == 0 { return 0 }
+    let power = words[6].to_i32()
+    let digits = words[3].to_i32() - words[5].to_i32() + (if words[7] == 0 { power } else { -power })
+    if digits < (words[3] - words[4]).to_i32() {
+        if words[3] <= 15 && digits >= -300 { return 0 }
+        return 1
+    }
+    if digits > 16 || digits == 16 && words[8] == 2 { return 2 }
+    0
+}
+
+@export("officialLex")
+pub fn official_lex(mut words: [u32], page: [u8], offset: u32, start: u32, last: u32) -> u32 {
+    if words.len() != 9 || start.to_u64() > page.len() || page.len() > 65536 || offset > 16777216 { return 3 }
+    let i = start.to_u64()
+    while i < page.len() {
+        let c = page[i]
+        let mode = words[0]
+        if mode == 1 {
+            if c == 92 { words[0] = 2 }
+            if c == 34 { words[0] = 0 }
+        } else if mode == 2 {
+            words[0] = 1
+        } else if mode == 0 {
+            if c == 34 { words[0] = 1 }
+            if c >= 48 && c <= 57 {
+                words[0] = 3
+                words[1] = offset + i.to_u32()
+                for j in 3u64..9u64 { words[j] = 0 }
+                official_digit(mut words, c)
+            }
+        } else if c >= 48 && c <= 57 {
+            if mode <= 4 { official_digit(mut words, c) }
+            else {
+                words[0] = 7
+                if words[6] < 100000000 { words[6] = words[6] * 10 + (c - 48).to_u32() }
+            }
+        } else if mode == 3 && c == 46 {
+            words[0] = 4
+        } else if mode <= 4 && (c == 101 || c == 69) {
+            words[0] = 5
+        } else if mode == 5 && (c == 43 || c == 45) {
+            words[0] = 6
+            if c == 45 { words[7] = 1 }
+        } else {
+            words[0] = 0
+            words[2] = offset + i.to_u32()
+            let candidate = official_magnitude(words)
+            if candidate != 0 { return candidate }
+            if c == 34 { words[0] = 1 }
+        }
+        i += 1
+    }
+    if last != 0 && words[0] >= 3 {
+        words[0] = 0
+        words[2] = offset + i.to_u32()
+        return official_magnitude(words)
+    }
+    0
+}
+
+@export("officialDigits")
+pub fn official_digits(candidate: u32, value: f64) -> u32 {
+    if !std.f64.is_finite(value) { return 1 }
+    if std.f64.floor(value) != value { return 0 }
+    if candidate == 1 { 2 } else { 3 }
+}
+
+// Exact protocol names only. Never case-fold a user-defined runtime class.
+@export("officialSocket")
+pub fn official_socket(name: [u8], field: u32) -> u32 {
+    if field == 0 {
+        if token(name, "ModelPreviewOverrideKJ") { return 1 }
+        if token(name, "ComfyMathExpression") || token(name, "DaSiWaH3TiledUpscale")
+            || token(name, "DaSiWaH3HiResRegenerate") || token(name, "DaSiWa_EnhancedVideoCombine") { return 2 }
+        if token(name, "Note") || token(name, "MarkdownNote") || token(name, "Reroute") || token(name, "Lable (DaSiWa)") { return 3 }
+        if token(name, "MiniMaxH3Director") { return 4 }
+        if token(name, "LTXDirector") { return 5 }
+    }
+    if field == 1 {
+        if token(name, "COMFY_AUTOGROW_V3") { return 1 }
+        if token(name, "COMFY_DYNAMICCOMBO_V3") { return 2 }
+    }
+    if field == 2 {
+        if token(name, "REF2VA") { return 1 }
+        if token(name, "I2VA") || token(name, "L2VA") || token(name, "FL2VA")
+            || token(name, "I2V") || token(name, "FLF2V") || token(name, "L2V") { return 2 }
+    }
+    if field == 3 {
+        if token(name, "source") { return 1 }
+        if token(name, "capture") { return 2 }
+        if token(name, "import") { return 3 }
+        if token(name, "captures") { return 4 }
+    }
+    0
+}
+
+// Error ordinals follow the exact order of checks in the native serializer.
+// Stages 7/8 govern visibility and name ordering for a node's input slots.
+@export("officialTopology")
+pub fn official_topology(stage: u32, kind: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if stage == 0 && (kind > 32 || a == 0 || b == 0) { return 1 }
+    if stage == 1 && !(kind == 1 && a > 0 && a <= 128 || kind == 2 && b != 0) { return 2 }
+    if stage == 2 && (a == 0 || b != 0 || c > 8192) { return 3 }
+    if stage == 3 && a == 0 { return 4 }
+    if stage == 4 && (a < 6 || b == 0 || c == 0) { return 5 }
+    if stage == 5 && a == 0 { return 6 }
+    if stage == 6 && a != 0 { return 7 }
+    if stage == 7 {
+        if a != 0 && b == 1 && c == 0 { return 0 }
+        if kind == 1 && d != 0 && b != 0 { return 0 }
+        return 1
+    }
+    if stage == 8 && kind == 2 && a == b { return 1 }
+    // Reject oversized API graphs before projecting their individual ports.
+    if stage == 9 && a > 1000 { return 1 }
+    0
+}
+
+// Missing or nonnumeric bounds arrive as NaN and impose no constraint.
+// Preserve the full precision of installed ComfyUI schema limits.
+@export("officialInputRange")
+pub fn official_input_range(value: f64, low: f64, high: f64) -> u32 {
+    if !std.f64.is_finite(value) || value < low || value > high { return 0 }
+    1
+}
+
+test "official workflow bounds and projection limits" {
+    assert official_topology(0, 32, 1, 1, 0, 0) == 0
+    assert official_topology(0, 33, 1, 1, 0, 0) == 1
+    assert official_topology(9, 0, 1000, 0, 0, 0) == 0
+    assert official_topology(9, 0, 1001, 0, 0, 0) == 1
+    assert official_input_range(0.25, 0.25, 0.5) == 1
+    assert official_input_range(0.5, 0.25, 0.5) == 1
+    assert official_input_range(0.75, 0.25, 0.5) == 0
+    assert official_input_range(0.0, 0.25, 0.5) == 0
+}
+
+// Dynamic template: required count is offset by one (zero means invalid).
+// The host preserves the descriptor objects themselves, including optional
+// and nested choices that use strict JS identity.
+@export("officialDynamic")
+pub fn official_dynamic(stage: u32, count: f64, minimum: f64, child: u32, named: u32, required: u32) -> u32 {
+    if stage == 0 { return if count > 16.0 { 0 } else { 1 } }
+    if stage == 1 {
+        if child == 0 || !std.f64.is_finite(count) || !std.f64.is_finite(minimum)
+            || count > 100.0 || count < 0.0 || std.f64.floor(count) != count
+            || minimum < 0.0 || minimum > count || std.f64.floor(minimum) != minimum
+            || named == 0 && count < 1.0 { return 0 }
+        return if required != 0 { 1 + minimum.to_u32() } else { 1 }
+    }
+    if stage == 2 {
+        if child == 0 { return 0 }
+        if named == 0 { return 1 }
+        if required == 0 { return 2 }
+        return 3
+    }
+    0
+}
+
+// Readiness issues are emitted in order: ownership, schema, absent nodes,
+// VSA gate, Turbo LoRA. Stage 1 distinguishes editor-only labels.
+@export("officialReadiness")
+pub fn official_readiness(stage: u32, kind: u32, managed: u32, info: u32, present: u32, turbo: u32) -> u32 {
+    if stage == 1 {
+        if kind == 3 { return 0 }
+        return if info != 0 && present == 0 { 2 } else { 1 }
+    }
+    let issues = 0u32
+    if managed == 0 { issues += 1 }
+    if info == 0 { issues += 2 }
+    else if kind == 2 {
+        if present == 0 { issues += 4 }
+        if turbo == 0 { issues += 8 }
+    }
+    issues
+}
+
+@export("officialCapture")
+pub fn official_capture(stage: u32, known: u32, pin: u32, serializer: u32, graph: u32, workflow: u32) -> u32 {
+    if stage == 0 {
+        if known == 0 || pin == 0 || serializer == 0 || graph == 0 || workflow == 0 { return 0 }
+        return 1
+    }
+    if stage == 1 {
+        if pin == 0 || serializer == 0 { return 1 }
+        if workflow == 0 { return 2 }
+    }
+    if stage == 2 {
+        if known == 0 { return 3 }
+        if graph == 0 { return 4 }
+        if workflow == 0 { return 5 }
+    }
+    if stage == 3 && graph == 0 { return 6 }
+    0
+}
+
+// Source of the description prompt: node, continuation, retake or timeline.
+@export("officialDescription")
+pub fn official_description(h3: u32, prompt: u32, version3: u32, video: u32,
+    source: u32, video_source: u32, continuation: u32, retake: u32) -> u32 {
+    if h3 != 0 {
+        let continuing = if version3 == 0 { continuation } else if video != 0 { video_source } else { source }
+        return if continuing != 0 { 1 } else { 0 }
+    }
+    if prompt != 0 { return 0 }
+    if retake != 0 { 2 } else { 3 }
+}
+
+@export("officialRoute")
+pub fn official_route(op: u32, known: u32, method: u32, remote: u32, capture_id: u32) -> u32 {
+    if op == 0 || op > 4 || (op == 4) != (capture_id != 0) { return 0 }
+    if known == 0 { return 5 }
+    if op == 1 || op == 4 { return if method == 1 { op } else { 6 } }
+    if method != 2 { return 6 }
+    if remote != 0 { return 7 }
+    op
+}
+
+test "Official dynamic inputs, links, readiness, import and capture routing" {
+    assert official_dynamic(1, 100.0, 3.0, 1, 0, 1) == 4
+    assert official_dynamic(1, 101.0, 2.0, 1, 0, 1) == 0
+    assert official_dynamic(1, 0.0, 0.0, 1, 1, 0) == 1
+    assert official_topology(7, 1, 0, 2, 0, 1) == 0
+    assert official_topology(2, 0, 1, 0, 8193, 0) == 3
+    assert official_socket(b"L2VA", 2) == 2
+    assert official_readiness(0, 2, 0, 1, 0, 0) == 13
+    assert official_capture(2, 1, 0, 0, 0, 0) == 4
+    assert official_description(1, 1, 1, 1, 0, 1, 0, 0) == 1
+    assert official_route(3, 1, 2, 1, 0) == 7
+    assert official_route(1, 1, 1, 1, 0) == 1
+    let data: [u32; 9] = [0,0,0,0,0,0,0,0,0]
+    assert official_lex(mut data, b"12345678901234567", 0, 0, 1) == 2
+    assert official_lex(mut data, b"1.00000000000000001", 0, 0, 1) == 1
+}
+
+// IDs are exact string handles into the first normalized capture. Unknown
+// values in any later row have handle zero. No prompt text is serialized.
+@export("officialQueue")
+pub fn official_queue(rows: [u32], stride: u32) -> u32 {
+    if stride < 2 || stride > 302 || (stride - 2) % 3 != 0 { return 0 }
+    let width = stride.to_u64()
+    if rows.len() < width || rows.len() % width != 0 { return 0 }
+    for i in 0..rows.len() {
+        if rows[i] == 0 || rows[i] != rows[i % width] { return 0 }
+    }
+    1
+}
+
+test "Official queue requires a single capture and exact ordered binding values" {
+    let ok: [u32;10] = [1,2,3,4,5, 1,2,3,4,5]
+    assert official_queue(ok, 5) == 1
+    assert official_queue(ok, 6) == 0
+    assert official_queue(ok, 8) == 0
+    ok[9] = 0
+    assert official_queue(ok, 5) == 0
+    ok[9] = 4
+    assert official_queue(ok, 5) == 0
+}

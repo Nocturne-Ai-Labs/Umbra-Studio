@@ -1,0 +1,123 @@
+namespace rules
+
+// Only a bounded switch name crosses this ABI. Values, paths, credentials
+// and command lines remain in the launcher. Low nibble selects the field.
+// Bits 16/32 select an inline value or consume the following token.
+// The upper bits retain the worker request's precedence across arguments.
+@export("launchOptions")
+pub fn launch_options(name: [u16], web: u32, inline_value: u32, prior: u32) -> u32 {
+    if name.len() > 14 { return 0 }
+    if web != 0 {
+        // launcher_arg classifies names without '=' as 1, 2, 4, 6.
+        let kind = launcher_arg(name)
+        if kind == 1 { return if inline_value == 0 { 1 } else { 0 } }
+        if kind != 2 && kind != 4 && kind != 6 { return 0 }
+        let field = kind / 2 + 1
+        return if inline_value != 0 { field + 16 } else { field + 32 }
+    }
+    let key = update_option(name, 0)
+    if key == 0 { return 0 }
+    if key == 10 || key == 11 { return if inline_value == 0 { key } else { 0 } }
+    if key == 12 {
+        if inline_value != 0 { return if prior == 0 { 92 } else { 0 } }
+        return if prior < 2 { 140 } else { 0 }
+    }
+    // Setup scans forwarded switches even when the preceding value is
+    // missing. It must not consume the next switch as a web launcher does.
+    if inline_value != 0 { key + 16 } else { key }
+}
+
+// 0 candidate root, 1 server entry, 2 Bun, 3 fallback, 4 maintenance.
+// Host slots: CLI source, env source, CLI runtime, env runtime, cwd,
+// executable directory, launcher directory. Each root decision carries
+// both source and runtime slots, plus the explicit-source flag.
+@export("launchPath")
+pub fn launch_path(stage: u32, index: u32, compiled: u32, source: u32, cli: u32, env: u32) -> u32 {
+    if stage == 0 {
+        let slot = launcher_layout(0, index, compiled)
+        if slot == 0 { return 0 }
+        if slot == 1 {
+            let runtime: u32 = if cli != 0 { 3 } else if env != 0 { 4 } else { 5 }
+            let selected: u32 = if source != 0 { 1 } else { 2 }
+            return 256 + runtime * 16 + selected
+        }
+        return (slot + 1) * 17
+    }
+    if stage == 1 {
+        let entry = launcher_layout(1, index, source)
+        if entry == 0 { return 0 }
+        let label: u32 = if entry % 2 == 1 { 1 } else { 2 }
+        return if entry > 2 { label + 4 } else { label }
+    }
+    if stage == 2 { return launcher_layout(2, index, env) }
+    if stage == 3 { return if cli != 0 { 3 } else { 5 } }
+    if stage == 4 { return if compiled != 0 { 1 } else { 2 } }
+    0
+}
+
+// 0 request timeout, 1 listener sleep, 2 marker sleep, 3 startup poll.
+// Positive values are bounded delays, zero is timeout, -1 is settled.
+@export("launchPoll")
+pub fn launch_poll(stage: u32, elapsed: f64, limit: f64, settled: u32) -> i32 {
+    if stage == 3 { return if settled != 0 { 1500 } else { 350 } }
+    if stage > 2 { return 0 }
+    if settled != 0 { return -1 }
+    if !std.f64.is_finite(limit) || !std.f64.is_finite(elapsed) || elapsed >= limit { return 0 }
+    let cap = if stage == 0 { 1000.0 } else if stage == 1 { 250.0 } else { 100.0 }
+    std.num.clamp(std.f64.floor(limit-elapsed), 1.0, cap).to_i32()
+}
+
+// Stage 0: no evidence, stale check, adopt exact marker, or refuse.
+// Stage 1: legacy launchers can only be inferred from attributed parents.
+// Stage 2: unrecorded children without a root require a matching server
+// start identity. Parent PIDs on their own can be reused after exit.
+@export("launchAdoption")
+pub fn launch_adoption(stage: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if stage == 0 {
+        if a != 0 && b != 0 { return 2 }
+        if c != 0 { return 3 }
+        return if a != 0 { 1 } else { 0 }
+    }
+    if stage == 1 {
+        if a != 0 || b == 0 { return 0 }
+        return if c != 0 && d != 0 { 2 } else { 1 }
+    }
+    if stage == 2 {
+        if a != 0 || b != 0 || c == 0 { return 0 }
+        return if d != 0 { 2 } else { 1 }
+    }
+    0
+}
+
+// Stage 0: skip zero, reject invalid identifiers and distinguish self.
+// Stage 1: signal only after a fresh start-identity check. Stage 2 rejects
+// ambiguous saved records before they can suppress a live-process check.
+@export("launchProcess")
+pub fn launch_process(stage: u32, pid: f64, own: f64, a: u32, b: u32) -> u32 {
+    if pid == 0.0 { return 0 }
+    if !(pid > 0.0 && pid <= 2147483647.0 && std.f64.floor(pid) == pid) { return 3 }
+    if pid == own { return 4 }
+    if stage == 0 { return 1 }
+    if stage == 1 {
+        if a == 0 { return 0 }
+        return if b != 0 { 1 } else { 2 }
+    }
+    if stage == 2 { return if a != 0 && b == 0 { 1 } else { 3 } }
+    3
+}
+
+test "Launcher path, retry budgets and shutdown evidence" {
+    assert launch_path(0,0,1,1,0,1) == 321
+    assert launch_path(0,3,1,0,0,0) == 102
+    assert launch_path(1,2,0,1,0,0) == 0
+    assert launch_path(1,2,0,0,0,0) == 5
+    assert launch_path(2,3,0,0,0,0) == 0
+    assert launch_poll(1,998.0,1000.0,0) == 2
+    assert launch_poll(2,999.0,1000.0,1) == -1
+    assert launch_adoption(0,0,0,0,0) == 0
+    assert launch_adoption(0,1,0,1,0) == 3
+    assert launch_adoption(2,0,0,1,0) == 1
+    assert launch_process(0,9007199254740991.0,10.0,0,0) == 3
+    assert launch_process(1,100.0,100.0,1,1) == 4
+    assert launch_process(1,100.0,101.0,0,1) == 0
+}

@@ -1,0 +1,105 @@
+namespace umbra
+
+// Data Forge batches contain at most six pages of 200 posts each. Materialize
+// the normalized rows and character sets in memory before taking the WAL writer.
+@derive(std.Json)
+priv struct CorpusBatch {
+    directory: str
+    action: str
+    expected: str
+    revision: str
+    records: str = "[]"
+    metadata: str = "{}"
+    matrix: str = ""
+}
+
+priv fn corpus_usage(db: u64) -> str needs { Sql } fails { DbError } {
+    scalar(db, "SELECT (p.page_count-f.freelist_count)*s.page_size FROM pragma_page_count p,pragma_freelist_count f,pragma_page_size s")?
+}
+
+priv fn seed_corpus(db: u64) needs { Sql } fails { DbError } {
+    execute(db, "INSERT OR IGNORE INTO danbooru_corpus_meta(key,value) VALUES ('state','empty'),('corpus_mode','all'),('target_posts','2000000'),('available_posts','0'),('available_posts_checked_at','0'),('available_posts_minimum_score','0'),('scanned_posts','0'),('indexed_posts','0'),('run_started_posts','0'),('minimum_score','0'),('request_count','0'),('last_batch_size','0'),('tag_matrix_json',''),('error',''),('search_revision',''),('corpus_bytes','0')")?
+}
+
+priv fn corpus_counters(db: u64) needs { Sql } fails { DbError } {
+    if scalar(db, "SELECT 1 FROM danbooru_corpus_meta WHERE key='corpus_bytes'")? == "1" { return }
+    execute(db, "BEGIN IMMEDIATE")?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    seed_corpus(db)?
+    execute(db, "UPDATE danbooru_corpus_meta SET value=(SELECT count(*) FROM danbooru_corpus_posts) WHERE key='indexed_posts'")?
+    execute(db, "COMMIT")?
+}
+
+priv fn stage_corpus(db: u64, rows: str) needs { Sql } fails { DbError } {
+    if scalar(db, "SELECT json_type(?1)='array' AND json_array_length(?1)<=1200", rows)? != "1" { fail DbError { code: 18 } }
+    execute(db, "CREATE TEMP TABLE batch(id INTEGER PRIMARY KEY CHECK(id>0), score INTEGER NOT NULL, rating TEXT NOT NULL, created TEXT NOT NULL, tags TEXT NOT NULL, n INTEGER NOT NULL, characters TEXT, copyrights TEXT NOT NULL) STRICT")?
+    // First general tag set wins. A later character observation updates
+    // just its context, matching the existing incremental index semantics.
+    execute(db, "INSERT INTO batch SELECT value->>'$.id',value->>'$.score',value->>'$.rating',value->>'$.createdAt',value->>'$.tags',value->>'$.count',value->>'$.characters',value->>'$.copyrights' FROM json_each(?) WHERE value->>'$.count'>0 ON CONFLICT(id) DO UPDATE SET characters=excluded.characters,copyrights=excluded.copyrights WHERE excluded.characters IS NOT NULL", rows)?
+    execute(db, "CREATE TEMP TABLE people AS SELECT b.id AS post_id,j.value AS character FROM batch b,json_each(b.characters) j WHERE b.characters IS NOT NULL")?
+}
+
+priv fn apply_corpus(db: u64, metadata: str) -> str needs { Sql } fails { DbError } {
+    let initial = corpus_usage(db)?
+    execute(db, "INSERT INTO danbooru_corpus_fts(rowid,tags) SELECT b.id,b.tags FROM batch b WHERE NOT EXISTS (SELECT 1 FROM danbooru_corpus_posts p WHERE p.id=b.id)")?
+    execute(db, "INSERT OR IGNORE INTO danbooru_corpus_posts(id,score,rating,created_at,tag_count) SELECT id,score,rating,created,n FROM batch")?
+    let inserted = scalar(db, "SELECT changes()")?
+    execute(db, "INSERT OR REPLACE INTO danbooru_corpus_context(post_id,copyrights) SELECT id,copyrights FROM batch WHERE characters IS NOT NULL")?
+    execute(db, "DELETE FROM danbooru_corpus_characters WHERE post_id IN (SELECT id FROM batch WHERE characters IS NOT NULL)")?
+    execute(db, "INSERT OR IGNORE INTO danbooru_corpus_characters(character,post_id) SELECT character,post_id FROM people")?
+    execute(db, "INSERT OR REPLACE INTO danbooru_corpus_meta(key,value) SELECT key,cast(value AS TEXT) FROM json_each(?) WHERE key IN ('last_post_id','request_count','last_batch_size','scanned_posts','updated_at','error','tag_matrix_json')", metadata)?
+    execute(db, "UPDATE danbooru_corpus_meta SET value=cast(value AS INTEGER)+? WHERE key='indexed_posts'", inserted)?
+    // Track the change in allocated pages under the sole writer, excluding
+    // concurrent Gallery and Editor work. This is an estimate, as pages can be reused.
+    execute(db, "UPDATE danbooru_corpus_meta SET value=max(0,cast(value AS INTEGER)+?1-?2) WHERE key='corpus_bytes'", corpus_usage(db)?, initial)?
+    inserted
+}
+
+priv fn clear_corpus(db: u64) needs { Sql } fails { DbError } {
+    execute(db, "DROP TABLE danbooru_corpus_fts")?
+    execute(db, "DELETE FROM danbooru_corpus_posts")?
+    execute(db, "DELETE FROM danbooru_corpus_characters")?
+    execute(db, "DELETE FROM danbooru_corpus_context")?
+    execute(db, "DELETE FROM danbooru_corpus_related_cache")?
+    execute(db, "DELETE FROM danbooru_corpus_meta")?
+    corpus_schema(db)?
+    seed_corpus(db)?
+}
+
+priv fn corpus_command(request: CorpusBatch) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    try { commit_corpus(request)? } catch {
+        DbError { code } => {
+            if code == 5 || code == 6 { return failure("busy", "Studio storage is busy. The tag index and cursor were retained. Please retry.") }
+            fail DbError { code }
+        }
+    }
+}
+
+priv fn commit_corpus(request: CorpusBatch) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    if (request.action != "ingest" && request.action != "reset") || request.revision.is_empty() || request.revision == request.expected {
+        return failure("request", "Invalid tag index operation.")
+    }
+    let db = Sql.existing(std.path.join(request.directory, "GalleryDb.db"))
+    if db == 0 { return failure("io", "Could not open the Studio database.") }
+    defer Sql.close(db)
+    execute(db, "PRAGMA busy_timeout=5000")?
+    execute(db, "PRAGMA synchronous=NORMAL")?
+    execute(db, "PRAGMA temp_store=MEMORY")?
+    if request.action == "ingest" { stage_corpus(db, request.records)? }
+    let fields = if request.matrix.is_empty() { request.metadata.clone() } else {
+        scalar(db, "SELECT json_set(?1,'$.tag_matrix_json',?2)", request.metadata, request.matrix)?
+    }
+    begin_write(db, std.sys.Clock.now() + 5000000000)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    if scalar(db, "SELECT value FROM danbooru_corpus_meta WHERE key='search_revision'")? != request.expected {
+        execute(db, "ROLLBACK")?
+        return failure("conflict", "The tag index changed. Refresh before retrying.")
+    }
+    let inserted = "0"
+    if request.action == "ingest" { inserted = apply_corpus(db, fields)? }
+    else { clear_corpus(db)? }
+    execute(db, "UPDATE danbooru_corpus_meta SET value=? WHERE key='search_revision'", request.revision)?
+    let metadata = corpus_metadata(db)?
+    execute(db, "COMMIT")?
+    "{\"inserted\":$inserted,\"metadata\":$metadata}"
+}

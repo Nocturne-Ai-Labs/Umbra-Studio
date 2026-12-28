@@ -1,0 +1,208 @@
+namespace rules
+
+// Preserve original UTF-16 spelling and return the bounds of a single file
+// name. Paths may be wrapped in separators but cannot contain a directory.
+// Zero rejects the ID, one preserves the suffix, two appends .json.
+@export("workflowFileName")
+pub fn workflow_file_name(id: [u16], mut bounds: [u32]) -> u32 {
+    if bounds.len() != 2 { return 0 }
+    let first = 0u64
+    let end = id.len()
+    while first < end && runtime_slash(id[first]) { first += 1 }
+    while end > first && runtime_slash(id[end - 1]) { end -= 1 }
+    if runtime_segment(id[first..end], 2) == 0 { return 0 }
+    bounds[0] = first.to_u32()
+    bounds[1] = end.to_u32()
+    if end - first >= 5 && update_matches(id, end - 5, ".json") { return 1 }
+    2
+}
+
+test "workflow file selection keeps the original spelling inside a single directory" {
+    let bounds: Vec<u32> = [0, 0]
+    assert workflow_file_name([92, 97, 46, 74, 83, 79, 78, 47], mut bounds) == 1
+    assert bounds[0] == 1 && bounds[1] == 7
+    assert workflow_file_name([47, 97, 92], mut bounds) == 2
+    assert workflow_file_name([97, 92, 98], mut bounds) == 0
+    assert workflow_file_name([97, 46, 46, 98], mut bounds) == 0
+    assert workflow_file_name([47, 46], mut bounds) == 0
+    assert workflow_file_name([0], mut bounds) == 0
+}
+
+// File lists and the bridge share the same validation and policy reasons.
+// A registry row can instead use its graph verdict and even an empty graph
+// issue list. A policy hold always retains the complete workflow reasons.
+@export("workflowCatalogEntry")
+pub fn workflow_catalog_entry(registry: u32, valid: u32, held: u32, graph: u32, issues: u32) -> u32 {
+    if registry == 0 {
+        if held != 0 { return 2 }
+        return if valid != 0 { 1 } else { 0 }
+    }
+    let flags = pipeline_eligible(held, graph, valid)
+    if held == 0 && issues != 0 { flags |= 4 }
+    flags
+}
+
+// Actions: skip, inspect, retain the completed prefix, or inspect while
+// prefetching one more document. A bad read is recoverable in both modes.
+// A bad validation ends the file part of a bridge scan only. Native
+// captures belong to the official panel and remain visible to the bridge.
+@export("workflowCatalogRead")
+pub fn workflow_catalog_read(bridge: u32, present: u32, capture: u32, failed: u32, bytes: f64) -> u32 {
+    if failed != 0 { return if bridge != 0 { 2 } else { 0 } }
+    if present == 0 || (capture != 0 && bridge == 0) { return 0 }
+    if bytes >= 0.0 && bytes < 2097152.0 { return 3 }
+    1
+}
+
+// Preserve an explicit false from a live registration. Only nullish
+// compatibility inherits the previous setting. File mtimes never pass
+// through this integer conversion.
+@export("workflowCatalogBridge")
+pub fn workflow_catalog_bridge(mut times: [f64], supplied: u32, compatible: u32, prior: u32) -> u32 {
+    if times.len() != 2 { return 0 }
+    let value = if std.f64.is_finite(times[0]) { times[0] } else { times[1] }
+    times[0] = if value <= 0.0 { 0.0 } else { std.f64.floor(value) }
+    if supplied != 0 { compatible } else { prior }
+}
+
+// Input columns 0 and 3 hold the file time and the bridge compatibility
+// or pipeline priority. Sort the least significant numeric key first.
+// Output columns 4 and 5 hold original indices and exclusive ICU run ends.
+// Registry feature and model family precede both numeric keys, so its
+// stable locale pass covers the complete priority-ranked sequence.
+@export("workflowCatalogOrder")
+pub fn workflow_catalog_order(mut rows: [f64], kind: u32) -> u32 {
+    if rows.is_empty() || rows.len() % 6 != 0 || kind > 2 { return 0 }
+    let n = rows.len() / 6
+    stable_descending(mut rows[0..3 * n])
+    if kind == 0 {
+        for i in 0..n { rows[4 * n + i] = rows[n + i] }
+    } else {
+        for i in 0..n { rows[2 * n + i] = rows[3 * n + rows[n + i].to_u64()] }
+        stable_descending(mut rows[2 * n..5 * n])
+        for i in 0..n { rows[4 * n + i] = rows[n + rows[3 * n + i].to_u64()] }
+    }
+    if kind == 2 {
+        rows[5 * n] = n.to_f64()
+        return n.to_u32()
+    }
+    let start = 0u64
+    while start < n {
+        let time = rows[rows[4 * n + start].to_u64()]
+        let category = if kind == 1 { rows[2 * n + rows[3 * n + start].to_u64()] } else { 0.0 }
+        let end = start + 1
+        while end < n && rows[rows[4 * n + end].to_u64()] == time {
+            if kind == 1 && rows[2 * n + rows[3 * n + end].to_u64()] != category { break }
+            end += 1
+        }
+        rows[5 * n + start] = end.to_f64()
+        start = end
+    }
+    n.to_u32()
+}
+
+test "workflow catalog policy and admission preserve distinct routes" {
+    assert workflow_catalog_entry(0, 1, 1, 0, 0) == 2
+    assert workflow_catalog_entry(1, 1, 1, 1, 1) == 0
+    assert workflow_catalog_entry(1, 0, 0, 1, 1) == 5
+    assert workflow_catalog_entry(1, 1, 0, 2, 1) == 4
+    assert workflow_catalog_read(0, 1, 1, 0, 100.0) == 0
+    assert workflow_catalog_read(1, 1, 1, 0, 100.0) == 3
+    assert workflow_catalog_read(1, 1, 0, 0, 2097152.0) == 1
+    assert workflow_catalog_read(1, 0, 0, 1, 0.0) == 2
+    let times: Vec<f64> = [-1.1, 3.0]
+    assert workflow_catalog_bridge(mut times, 1, 0, 1) == 0 && times[0] == 0.0
+}
+
+test "workflow catalog ordering separates compatible ties and retains source order" {
+    let rows: Vec<f64> = [8.5, 8.5, 10.0, 8.5, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert workflow_catalog_order(mut rows, 1) == 4
+    assert rows[16] == 0.0 && rows[17] == 3.0 && rows[18] == 2.0 && rows[19] == 1.0
+    assert rows[20] == 2.0 && rows[22] == 3.0 && rows[23] == 4.0
+    assert workflow_catalog_order(mut rows, 0) == 4
+    assert rows[16] == 2.0 && rows[17] == 0.0 && rows[18] == 1.0 && rows[19] == 3.0
+    assert rows[20] == 1.0 && rows[21] == 4.0
+    assert workflow_catalog_order(mut rows[0..13], 0) == 0
+}
+
+// The first group is shared graph evidence. Later groups contain only
+// pipeline-specific evidence. Compact each list in place, retaining the
+// earliest occurrence. Stamp 1 survives every group. Other stamps expire
+// at the next boundary so siblings can independently report the same issue.
+// Each group is [length, verdict, ...issue IDs]. The final dictionary-size
+// words are scratch. Verdicts: 0 unknown, 1 valid, 2 invalid, bit 2 online.
+@export("workflowReadiness")
+pub fn workflow_readiness(mut rows: [u32], dictionary: u32, status: u32, online: u32) -> u32 {
+    if dictionary.to_u64() > rows.len() || status > 2 || online > 1 { return 0 }
+    let end = rows.len() - dictionary.to_u64()
+    for i in end..rows.len() { rows[i] = 0 }
+    let start = 0u64
+    let group = 0u32
+    let inherited = status
+    while start < end {
+        if end - start < 2 { return 0 }
+        let next = start + 2 + rows[start].to_u64()
+        if next > end { return 0 }
+        group += 1
+        let count = 0u64
+        for i in (start + 2)..next {
+            let id = rows[i]
+            if id >= dictionary { return 0 }
+            let slot = end + id.to_u64()
+            if rows[slot] == 1 || rows[slot] == group { continue }
+            rows[slot] = group
+            rows[start + 2 + count] = id
+            count += 1
+        }
+        rows[start] = count.to_u32()
+        let verdict = if count != 0 { 2u32 } else { inherited }
+        if group == 1 { inherited = verdict }
+        rows[start + 1] = verdict | (online * 4)
+        start = next
+    }
+    group
+}
+
+// Request errors precede the catalog scan. Resolve a completed scan by
+// deepest match, then availability, then highest-priority ambiguity.
+// Loading is a distinct stage because a catalog entry can disappear.
+@export("workflowResolution")
+pub fn workflow_resolution(stage: u32, flags: u32, depth: u32) -> u32 {
+    if stage == 0 {
+        if (flags & 1) == 0 { return 1 }
+        if (flags & 2) == 0 { return 2 }
+        if (flags & 4) == 0 { return 3 }
+        return 0
+    }
+    if stage == 1 {
+        if depth < 2 { return 4 }
+        if depth < 3 { return 5 }
+        if (flags & 1) == 0 { return 6 }
+        if (flags & 2) != 0 { return 7 }
+        return 0
+    }
+    if stage == 2 && flags == 1 { return 0 }
+    8
+}
+
+test "workflow graph issues compact once per scope and inherit shared faults" {
+    let rows: Vec<u32> = [2,0,0,0, 4,0,1,0,1,2, 1,0,1, 0,0, 8,8,8]
+    assert workflow_readiness(mut rows, 3, 1, 1) == 4
+    assert rows[0] == 1 && rows[1] == 6
+    assert rows[4] == 2 && rows[6] == 1 && rows[7] == 2
+    assert rows[10] == 1 && rows[11] == 6 && rows[14] == 6
+    let local: Vec<u32> = [0,0, 1,0,0, 0,0, 0]
+    assert workflow_readiness(mut local, 1, 0, 0) == 3
+    assert local[3] == 2 && local[6] == 0
+    assert workflow_readiness(mut local, 0, 0, 0) == 0
+}
+
+test "workflow resolution preserves failure precedence" {
+    assert workflow_resolution(0, 0, 0) == 1
+    assert workflow_resolution(0, 3, 0) == 3
+    assert workflow_resolution(1, 2, 3) == 6
+    assert workflow_resolution(1, 3, 4) == 7
+    assert workflow_resolution(2, 0, 0) == 8
+}

@@ -1,0 +1,122 @@
+namespace umbra
+
+// Portable JSON shared with the Python worker. All names derive from the
+// configured root and an ID. HTTP callers can never choose a path here.
+@derive(std.Json)
+priv struct MergeRequest {
+    action: str
+    work: str = ""
+    models: str = ""
+    id: str = ""
+    created: str = ""
+    comfyRoot: str = ""
+    category: str = ""
+    failed: bool = false
+    folds: Vec<DatasetFold> = []
+    value: std.json.Value = .Null
+}
+
+priv fn merge_absolute(path: str) -> bool {
+    !path.is_empty() && std.path.is_abs_in(std.path.host_flavor(), path) && !path.contains("\0")
+}
+
+priv fn merge_join(base: str, leaf: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, leaf)
+}
+
+priv fn merge_read(path: str, id: str, blueprint: bool) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864) ?? { return .None }
+    let raw = bytes.to_str() ?? { return .None }
+    if !json_valid_unicode(raw) { return .None }
+    let doc = std.json.Value.parse(raw) ?? { return .None }
+    let normalized = merge_document(doc, id, blueprint) ?? { return .None }
+    .Some(move normalized)
+}
+
+priv fn merge_history_summary(doc: std.json.Value) -> str {
+    let summary = std.json.object()
+    for key in ["id", "title", "createdAt", "family"] {
+        if doc.get_view(key) is .Some(value) { summary.push(key, value) }
+    }
+    std.json.encode(std.json.ObjectBuilder.finish(move summary))
+}
+
+priv fn merge_list(directory: str, blueprint: bool) -> str needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(directory) ?? { return "[]" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for entry in entries {
+        if entry.kind != .File { continue }
+        let id = std.text.strip_suffix(entry.name, ".json") ?? { continue }
+        if !merge_id(id) { continue }
+        let doc = merge_read(merge_join(directory, entry.name), id, blueprint) ?? { continue }
+        let text = if blueprint { merge_history_summary(doc) } else { std.json.encode(doc) }
+        if out.len() + text.len() > 67108862 { return failure("large", "Merge history exceeds 64 MiB.") }
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str(text)
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+priv fn merge_reply(doc: std.json.Value) -> str {
+    // A user-supplied blueprint may itself contain fields called error or code.
+    "{\"document\":${std.json.encode(doc)}}"
+}
+
+priv fn merge_publish(directory: str, path: str, id: str, doc: std.json.Value, blueprint: bool)
+    -> str needs { std.sys.Fs, std.sys.Clock, PreferenceGuard } fails { std.sys.IoError } {
+    let unsafe = failure("io", "Invalid merge history location.")
+    let data = std.json.encode_pretty(doc)
+    if data.len() > 67108800 { return failure("large", "Merge document exceeds 64 MiB.") }
+    if !portable_directory(directory)? { return unsafe }
+    let guard = portable_lock(path)? ?? { return failure("busy", "Merge history is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(directory) || !portable_leaf(path) { return unsafe }
+    if !blueprint {
+        std.sys.Fs.write_durable(path, data, .Stable)?
+        return merge_reply(doc)
+    }
+    // Python doesn't take the Studio lock. Publish a flushed sibling using
+    // the OS's no-replace operation. If another publisher won the race,
+    // accept only an identical normalized document.
+    if !std.sys.Fs.exists(path)? && create_preference(directory, path, data)? { return merge_reply(doc) }
+    let before = merge_read(path, id, true) ?? { return failure("damaged", "Invalid merge blueprint.") }
+    let left = std.json.encode(before)
+    let right = std.json.encode(doc)
+    let conflict = failure("conflict", "A different blueprint already uses this ID. Existing history was not changed.")
+    let a = merge_canonical(std.json.Cursor.new(left), 0) ?? { return conflict }
+    let b = merge_canonical(std.json.Cursor.new(right), 0) ?? { return conflict }
+    if a != b { return conflict }
+    merge_reply(doc)
+}
+
+priv fn merge_store(req: MergeRequest) -> str needs { std.sys.Fs, std.sys.Clock, PreferenceGuard }
+    fails { std.sys.IoError } {
+    let blueprint = req.action == "blueprint" || req.action == "blueprints" || req.action == "import"
+    let directory = merge_join(req.work, if blueprint { "Blueprints" } else { "Recipes" })
+    let unsafe = failure("io", "Invalid merge history location.")
+    if !merge_absolute(req.work) || !portable_directory_safe(directory) { return unsafe }
+    if req.action == "recipes" || req.action == "blueprints" { return merge_list(directory, blueprint) }
+    if req.action == "save" || req.action == "import" {
+        let id = if !blueprint && req.value.get_view("id") is .None { req.id.clone() } else { merge_string(req.value, "id") }
+        if blueprint && !merge_id(id) { return failure("request", "Invalid recipe ID.") }
+        let doc = try { merge_document(req.value, id, blueprint, !blueprint)? }
+            catch { MergeInvalid { message } => { return failure("request", message) } }
+        return merge_publish(directory, merge_join(directory, "$id.json"), id, doc, blueprint)?
+    }
+    let id = req.value.as_str() ?? ""
+    if !merge_id(id) { return failure("request", "Invalid recipe ID.") }
+    let path = merge_join(directory, "$id.json")
+    if req.action == "blueprint" {
+        let doc = merge_read(path, id, true) ?? { return failure("damaged", "Invalid merge blueprint.") }
+        return merge_reply(doc)
+    }
+    if req.action != "delete" { return failure("request", "Invalid merge history request.") }
+    if !std.sys.Fs.exists(directory)? { return "true" }
+    let guard = portable_lock(path)? ?? { return failure("busy", "Merge history is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(directory) || !portable_leaf(path) { return unsafe }
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    "true"
+}

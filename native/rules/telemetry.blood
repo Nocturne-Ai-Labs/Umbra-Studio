@@ -1,0 +1,76 @@
+namespace rules
+
+// One summary per active client followed by the chronological event ring.
+// Each group stores sample count, finite count, sum (then mean) and maximum.
+priv const TELEMETRY_CLIENT: u64 = 20
+priv const TELEMETRY_EVENT: u64 = 5
+
+@export("telemetryTime")
+pub fn telemetry_time(now: f64, at: f64) -> f64 {
+    if at == 0.0 || !std.f64.is_finite(at) || at > now + 30000.0 || at < now - 600000.0 { now } else { at }
+}
+
+@export("telemetryScan")
+pub fn telemetry_scan(mut data: [f64], clients: u32, now: f64, window: f64) -> u32 {
+    let start = TELEMETRY_CLIENT * clients.to_u64()
+    if clients > 32 || data.len() < start || (data.len() - start) % TELEMETRY_EVENT != 0 { return 0 }
+    for n in 0..clients.to_u64() {
+        let base = n * TELEMETRY_CLIENT
+        for j in 0..19 { data[base + j] = 0.0 }
+        data[base + 19] = if now - data[base + 19] < 30000.0 { 1.0 } else { 0.0 }
+    }
+    let size = (data.len() - start) / TELEMETRY_EVENT
+    for i in 0..size {
+        let e = start + i * TELEMETRY_EVENT
+        let client = data[e]
+        data[e] = 0.0
+        if now - data[e + 2] > window { continue }
+        // Recent events from an evicted client still belong to the feed.
+        data[e] = 1.0
+        if !(client >= 1.0 && client <= clients.to_f64()) { continue }
+        let c = (client.to_u64() - 1) * TELEMETRY_CLIENT
+        data[c] += 1.0
+        let kind = data[e + 1]
+        if !(kind >= 1.0 && kind <= 4.0) { continue }
+        let k = c + 1 + (kind.to_u64() - 1) * 4
+        data[k] += 1.0
+        if kind == 3.0 && data[e + 4] > 0.0 { data[c + 18] += data[e + 4] }
+        let ms = if data[e + 3] > 0.0 { data[e + 3] } else { 0.0 }
+        if !std.f64.is_finite(ms) { continue }
+        data[k + 1] += 1.0
+        data[k + 2] += ms
+        if data[k + 3] < ms { data[k + 3] = ms }
+        if kind == 1.0 { data[c + 17] = ms }
+    }
+    for n in 0..clients.to_u64() {
+        let base = n * TELEMETRY_CLIENT
+        for j in 0..3 {
+            let k = base + 1 + j * 4
+            if data[k + 1] > 0.0 { data[k + 2] = data[k + 2] / data[k + 1] }
+        }
+    }
+    1
+}
+
+// Plan a single bounded append before the caller mutates the live ring.
+// The first 5 words are output (accepted, first write, next head, size,
+// report). Remaining words are last-seen timestamps in insertion order.
+// Return 1 to retain all clients, 2 + the oldest index on eviction.
+@export("telemetryAppend")
+pub fn telemetry_append(mut page: [f64], input: u32, head: u32, count: u32, elapsed: f64) -> u32 {
+    if page.len() < 6 || page.len() > 38 || head >= 2000 || count > 2000 { return 0 }
+    let accepted = if input <= 120 { input } else { 120 }
+    let total = accepted + count
+    let excess = if total > 2000 { total - 2000 } else { 0 }
+    page[0] = accepted.to_f64()
+    page[1] = ((head + count) % 2000).to_f64()
+    page[2] = ((head + excess) % 2000).to_f64()
+    page[3] = (total - excess).to_f64()
+    page[4] = if accepted > 0 && elapsed > 15000.0 { 1.0 } else { 0.0 }
+    if page.len() < 38 { return 1 }
+    let oldest: u64 = 5
+    for i in 6..38 {
+        if page[i] < page[oldest] { oldest = i }
+    }
+    (oldest - 3).to_u32()
+}

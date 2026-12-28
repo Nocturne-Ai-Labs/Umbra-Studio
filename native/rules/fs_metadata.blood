@@ -1,0 +1,29 @@
+namespace rules
+
+// Synchronous sidebar policy. The client supplies URL text to the host;
+// the host provides its parseInt result and force token classification.
+// Bits: 1 missing required path, 2 flat virtual folder, 4 force scan,
+// 8 default output root. Bits 4..7 carry the bounded tree depth.
+@export("fsNavigation")
+pub fn fs_navigation(tree: u32, present: u32, virtual: u32, force: u32, depth: f64) -> u32 {
+    if present == 0 && tree == 0 { return 1 }
+    if virtual != 0 { return 2 }
+    let flags = if force == 1 || (tree == 0 && force == 2) { 4u32 } else { 0u32 }
+    if present == 0 { flags += 8 }
+    if tree != 0 && std.f64.is_finite(depth) {
+        flags += 16 * std.num.clamp(depth, 0.0, 8.0).to_u32()
+    }
+    flags
+}
+
+test "FS metadata keeps tree and summary URL semantics independent" {
+    assert fs_navigation(1, 0, 0, 2, 3000.0) == 136
+    assert fs_navigation(1, 1, 0, 1, -5.0) == 4
+    assert fs_navigation(0, 0, 0, 2, 8.0) == 1
+    assert fs_navigation(0, 1, 0, 2, 8.0) == 4
+    assert fs_navigation(1, 1, 1, 1, 7.0) == 2
+    assert fs_browse_number(3, -2.0, 0.0, 0.0) == 0.0
+    assert fs_browse_number(3, 3.5, 0.0, 0.0) == 3.5
+    assert fs_browse_cache(3, 30000.0, 0.0, 0.0) == 1
+    assert fs_browse_cache(3, 0.0, 385.0, 0.0) == 2
+}

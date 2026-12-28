@@ -1,0 +1,215 @@
+namespace umbra
+
+// Pure catalog policies. Keep provider credentials, URLs, image metadata,
+// snapshot payloads and download receipts with the process that owns them.
+@derive(std.Json)
+priv struct CivitaiVersion { id: f64, missing: Vec<bool> }
+
+@derive(std.Json)
+priv struct CivitaiRoot { key: str, user: bool }
+
+@derive(std.Json)
+priv struct CivitaiInput {
+    action: str
+    kind: str = ""
+    name: str = ""
+    path: str = ""
+    value: f64 = 0.0
+    count: u64 = 0
+    expected: f64 = 0.0
+    add: bool = false
+    replace: bool = false
+    versions: Vec<CivitaiVersion> = []
+    roots: Vec<CivitaiRoot> = []
+    exact: bool = false
+    directory: bool = false
+    suffix: str = ""
+    jobs: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+priv struct CivitaiLookup {
+    status: u64 = 200
+    message: str = ""
+    search: str = ""
+    name: str = ""
+    kind: str = ""
+    value: f64 = 0.0
+}
+
+priv fn civitai_query(name: str) -> str {
+    let leaf = trash_name(name)
+    let ext = model_extension(leaf)
+    let end = leaf.len()
+    if model_kind(ext) == "model" || ext == ".bin" { end -= ext.len() }
+    let query = ""
+    let space = false
+    for c in leaf[0..end].chars() {
+        if csv_space(c) || c == 95 || c == 45 || c == 91 || c == 93 || c == 123 || c == 125 || c == 40 || c == 41 {
+            space = !query.is_empty()
+        } else {
+            if space { query.push(" "); space = false }
+            query.push_char(c)
+        }
+    }
+    move query
+}
+
+priv fn civitai_lookup(req: CivitaiInput) -> CivitaiLookup {
+    let name = trash_name(req.name)
+    if req.kind == "hash" {
+        let digest = sidecar_hash(std.text.lower(name))
+        if !digest.is_empty() { return CivitaiLookup { name: move digest, kind: "hash" } }
+        return CivitaiLookup { status: 404 }
+    }
+    if req.kind == "name" || req.kind == "lora" || req.kind == "checkpoint" {
+        if req.kind == "name" && req.count == 0 { return CivitaiLookup { status: 404 } }
+        let query = civitai_query(if req.kind == "name" { name } else { trash_basename(name, std.path.host_flavor() == .Windows) })
+        if query.is_empty() { return CivitaiLookup { status: 404 } }
+        let path = std.text.lower(std.text.replace(req.path, "\\", "/"))
+        let kind = if req.kind == "lora" { "LORA" } else if req.kind == "checkpoint" { "Checkpoint" }
+            else if path.contains("/lora") || path.contains("/lycoris") { "LORA" }
+            else if path.contains("/checkpoint") || path.contains("/diffusion_models") || path.contains("/unet") { "Checkpoint" }
+            else { return CivitaiLookup { status: 404 } }
+        let search = "query=${form_url_component(query)}&types=$kind&limit=5"
+        return CivitaiLookup { name: move query, kind: move kind, search: move search }
+    }
+    let n = req.value
+    let positive = std.f64.is_finite(n) && n > 0.0
+    let safe = positive && n <= 9007199254740991.0 && n.floor() == n
+    if req.kind == "edit" {
+        if req.add && (!safe || req.replace) { return CivitaiLookup { status: 400, message: "Invalid model ID update" } }
+        return CivitaiLookup { value: if req.add { n } else { 0.0 } }
+    }
+    if req.kind == "refresh" {
+        if !safe || req.expected != n { return CivitaiLookup { status: 502, message: "Invalid model response from CivitAI" } }
+        return CivitaiLookup { value: n }
+    }
+    if req.kind == "saved" {
+        if n < 1.0 || n > 9007199254740991.0 { return CivitaiLookup { status: 400, message: "Missing modelId" } }
+        return CivitaiLookup { value: n.floor() }
+    }
+    if req.kind == "model" {
+        if name.is_empty() { return CivitaiLookup { status: 400, message: "Missing model id" } }
+        if name == "." || name == ".." { return CivitaiLookup { status: 400, message: "Invalid model id" } }
+        return CivitaiLookup { name: move name }
+    }
+    if req.kind == "version" && name.is_empty() { return CivitaiLookup { status: 400, message: "Missing version id" } }
+    if req.kind == "version" || req.kind == "preview" {
+        if !positive || req.kind == "preview" && !safe { return CivitaiLookup { status: 400, message: "Invalid version id" } }
+        return CivitaiLookup { value: n }
+    }
+    if req.kind == "parent" && positive { return CivitaiLookup { value: n, name: move name } }
+    CivitaiLookup { status: 404, message: "Model id not found for version" }
+}
+
+@derive(std.Json, Copy)
+priv struct CivitaiPreview { take: u64, enrich: bool }
+
+// All versions share a single five-image budget. Images after the cutoff
+// cannot trigger optional metadata traffic or consume any more slots.
+priv fn civitai_previews(versions: Vec<CivitaiVersion>) -> Vec<CivitaiPreview> {
+    let remaining = 5u64
+    let result: Vec<CivitaiPreview> = []
+    for version in versions {
+        if remaining == 0 { break }
+        let take = std.num.min(remaining, version.missing.len())
+        let enrich = false
+        if version.id > 0.0 {
+            for i in 0..take { if version.missing[i] { enrich = true; break } }
+        }
+        result.push(CivitaiPreview { take, enrich })
+        remaining -= take
+    }
+    move result
+}
+
+@derive(std.Json)
+priv struct CivitaiDownload {
+    status: u64 = 200
+    message: str = ""
+    index: u64 = 0
+    fileName: str = ""
+    modelType: str = ""
+    folder: str = ""
+}
+
+// Choose the most specific lexical root, returning an ordinal into the
+// host's allowlist. The worker revalidates physical containment at commit.
+priv fn civitai_download(req: CivitaiInput) -> CivitaiDownload {
+    let selected = req.roots.len()
+    let user = false
+    let length = 0u64
+    for i in 0..req.roots.len() {
+        let root = req.roots[i]
+        if root.user {
+            if !req.exact && !user { selected = i }
+            user = true
+        }
+        if !req.exact || root.key.len() <= length { continue }
+        if req.path == root.key || req.path.starts_with("${root.key}/") {
+            selected = i
+            length = root.key.len()
+        }
+    }
+    if !user { return CivitaiDownload { status: 500, message: "User models root unavailable" } }
+    if req.exact && req.path.is_empty() { return CivitaiDownload { status: 400, message: "Invalid download destination folder" } }
+    if req.exact && !req.directory { return CivitaiDownload { status: 400, message: "Download destination must be a folder" } }
+    if selected == req.roots.len() { return CivitaiDownload { status: 400, message: "Download destination is outside model roots" } }
+    let file = trash_name(req.name)
+    if file.is_empty() { file = "model-${req.suffix}.safetensors" }
+    let kind = trash_name(req.kind)
+    if kind.is_empty() { kind = "Other" }
+    let folder = download_folder(kind)
+    CivitaiDownload { index: selected, fileName: move file, modelType: move kind, folder: move folder }
+}
+
+@derive(std.Json, Copy)
+priv struct CivitaiEvent { invalidate: bool, retain: u64 = 1024 }
+
+priv fn civitai_history(jobs: Vec<std.json.Value>) -> bool {
+    if jobs.len() > 512 { return false }
+    for job in jobs { if job.as_str().is_none() { return false } }
+    true
+}
+
+priv fn civitai_catalog_command(input: str) -> str {
+    let req = std.json.decode<CivitaiInput>(input) ?? { return failure("request", "Invalid catalog request.") }
+    if req.action == "lookup" { return std.json.encode(civitai_lookup(req)) }
+    if req.action == "previews" { return std.json.encode(civitai_previews(req.versions)) }
+    if req.action == "download" { return std.json.encode(civitai_download(req)) }
+    if req.action == "history" { return std.json.encode(civitai_history(req.jobs)) }
+    if req.action == "event" {
+        let status = trash_name(req.name)
+        let terminal = status == "completed" || status == "failed" || status == "cancelled"
+        return std.json.encode(CivitaiEvent { invalidate: terminal })
+    }
+    failure("request", "Unknown catalog request.")
+}
+
+test "Civitai catalog limits optional metadata to returned images" {
+    let rows = civitai_previews([
+        CivitaiVersion { id: 2.0, missing: [false,true,false] },
+        CivitaiVersion { id: 3.0, missing: [false,false,true] },
+        CivitaiVersion { id: 4.0, missing: [true] },
+    ])
+    assert rows.len() == 2 && rows[0].enrich && !rows[1].enrich && rows[1].take == 2
+}
+
+test "Civitai catalog distinguishes name recovery and unsupported folders" {
+    let req = CivitaiInput { action: "lookup", kind: "name", count: 1, name: "Δ__[a]-(B).Safetensors", path: "C:\\Loras\\Δ.pt" }
+    let plan = civitai_lookup(req)
+    assert plan.name == "Δ a B" && plan.kind == "LORA"
+    req.path = "/other/Δ.pt"
+    assert civitai_lookup(req).status == 404
+}
+
+test "Civitai catalog selects the deepest matching root at component boundaries" {
+    let req = CivitaiInput { action: "download", exact: true, directory: true, path: "/a/b/sub",
+        roots: [CivitaiRoot { key: "/a", user: true }, CivitaiRoot { key: "/a/b", user: false }] }
+    assert civitai_download(req).index == 1
+    req.path = "/a/bb"
+    assert civitai_download(req).index == 0
+    req.path = "/aa"
+    assert civitai_download(req).status == 400
+}

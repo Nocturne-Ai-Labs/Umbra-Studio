@@ -1,0 +1,167 @@
+namespace rules
+
+// Normalize the actual UTF-8 wire bytes. Every control becomes one
+// underscore, and adjacent separators collapse before the directory slash.
+@export("datasetZipName")
+pub fn dataset_zip_name(mut wire: [u8], directory: u32) -> i32 {
+    if wire.is_empty() { return -2 }
+    let n = wire.len() - 1
+    let start = 0u64
+    let end = 0u64
+    let i = 0u64
+    while i <= n {
+        let c = wire[i]
+        if i == n || c == 47 || c == 92 {
+            if end > start {
+                if wire[start] == 46 && (end == start + 1 || (end == start + 2 && wire[start + 1] == 46)) { return -1 }
+                wire[end] = 47
+                end += 1
+                start = end
+            }
+        } else {
+            wire[end] = if c < 32 { 95 } else { c }
+            end += 1
+        }
+        i += 1
+    }
+    if end == 0 { return -2 }
+    if directory == 0 { end -= 1 }
+    if end > 65535 { return -3 }
+    end.to_i32()
+}
+
+priv fn dataset_zip_size(value: f64) -> bool {
+    value >= 0.0 && value <= 4294967295.0 && std.f64.floor(value) == value
+}
+
+// Per request: files, directories, source bytes, guaranteed wire bytes,
+// central directory length, write cursor and current member payload.
+// Mode 0 deflate, 1 store, 2 directory. Reserve the end record, both
+// copies of the UTF-8 path, descriptors and stored file bytes up front.
+@export("datasetZipLayout")
+pub fn dataset_zip_layout(mut state: [f64], mode: u32, width: u32, size: f64) -> u32 {
+    if state.len() != 7 || mode > 2 || (mode == 2 && size != 0.0) { return 5 }
+    if width == 0 || width > 65535 { return 3 }
+    if !dataset_zip_size(size) { return 4 }
+    let total = state[0] + state[1]
+    if total >= 65535.0 { return 1 }
+    let tail = 46.0 + width.to_f64()
+    let local = 30.0 + width.to_f64() + (if mode == 2 { 0.0 } else { 16.0 })
+    let reserved = (if total == 0.0 { 22.0 } else { state[3] }) + local + tail + (if mode == 1 { size } else { 0.0 })
+    if reserved > 4294967295.0 { return 2 }
+    if mode == 2 { state[1] += 1.0 } else { state[0] += 1.0 }
+    state[2] += size
+    state[3] = reserved
+    state[4] += tail
+    0
+}
+
+// Charge compressed data as it becomes available. Never issue a write
+// that leaves insufficient space for the remaining mandatory records.
+// Events: overhead, stored bytes, deflated bytes, member end, archive end.
+@export("datasetZipBudget")
+pub fn dataset_zip_budget(mut state: [f64], event: u32, bytes: f64, observed: f64, expected: f64) -> u32 {
+    if state.len() != 7 || event > 4 { return 5 }
+    if event == 4 { return if state[5] == state[3] && state[6] == 0.0 { 0 } else { 5 } }
+    if event == 3 {
+        if observed != expected { return 6 }
+        if !dataset_zip_size(observed) || !dataset_zip_size(state[6]) { return 4 }
+        state[6] = 0.0
+        return 0
+    }
+    if !dataset_zip_size(bytes) { return 2 }
+    let reserve = state[3] + (if event == 2 { bytes } else { 0.0 })
+    if reserve > 4294967295.0 || state[5] + bytes > reserve { return 2 }
+    if event != 0 {
+        if observed > expected || (event == 1 && state[6] + bytes > expected) { return 6 }
+        state[6] += bytes
+    }
+    state[3] = reserve
+    state[5] += bytes
+    0
+}
+
+priv fn dataset_zip_word(mut out: [u8], at: u64, value: u32) {
+    out[at] = (value & 255).to_u8()
+    out[at + 1] = ((value >> 8) & 255).to_u8()
+}
+
+priv fn dataset_zip_long(mut out: [u8], at: u64, value: u32) {
+    dataset_zip_word(mut out, at, value)
+    dataset_zip_word(mut out, at + 2, value >> 16)
+}
+
+// The host supplies local civil time, CRC32 and raw zlib bytes. ZIP32
+// headers, placeholders, descriptor flags and DOS dates are shared by both
+// platforms. For the end record width, packed and offset hold entry count,
+// central directory length and its starting offset, respectively.
+@export("datasetZipRecord")
+pub fn dataset_zip_record(mut out: [u8], kind: u32, mode: u32, width: u32, crc: u32,
+        packed: u32, size: u32, offset: u32, year: i32, month: u32, day: u32,
+        hours: u32, minutes: u32, seconds: u32) -> u32 {
+    if out.len() < 46 || kind > 3 || mode > 2 || width > 65535 { return 0 }
+    for i in 0..46 { out[i] = 0 }
+    if kind == 1 {
+        dataset_zip_long(mut out, 0, 0x08074b50)
+        dataset_zip_long(mut out, 4, crc)
+        dataset_zip_long(mut out, 8, packed)
+        dataset_zip_long(mut out, 12, size)
+        return 16
+    }
+    if kind == 3 {
+        dataset_zip_long(mut out, 0, 0x06054b50)
+        dataset_zip_word(mut out, 8, width)
+        dataset_zip_word(mut out, 10, width)
+        dataset_zip_long(mut out, 12, packed)
+        dataset_zip_long(mut out, 16, offset)
+        return 22
+    }
+    let central = kind == 2
+    let shift = if central { 2u64 } else { 0u64 }
+    let date = ((std.num.clamp(year, 1980, 2107) - 1980).to_u32() << 9) | (month << 5) | day
+    let time = (hours << 11) | (minutes << 5) | (seconds / 2)
+    dataset_zip_long(mut out, 0, if central { 0x02014b50 } else { 0x04034b50 })
+    dataset_zip_word(mut out, 4, 20)
+    dataset_zip_word(mut out, 6 + shift, if mode == 2 { 0x800 } else { 0x808 })
+    dataset_zip_word(mut out, 8 + shift, if mode == 0 { 8 } else { 0 })
+    dataset_zip_word(mut out, 10 + shift, time)
+    dataset_zip_word(mut out, 12 + shift, date)
+    dataset_zip_word(mut out, 26 + shift, width)
+    if !central { return 30 }
+    dataset_zip_word(mut out, 6, 20)
+    dataset_zip_long(mut out, 16, crc)
+    dataset_zip_long(mut out, 20, packed)
+    dataset_zip_long(mut out, 24, size)
+    if mode == 2 { dataset_zip_long(mut out, 38, 16) }
+    dataset_zip_long(mut out, 42, offset)
+    46
+}
+
+test "dataset ZIP reserves directory, descriptor and Unicode name space before streaming" {
+    let state: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert dataset_zip_layout(mut state, 2, 2, 0.0) == 0
+    assert dataset_zip_layout(mut state, 0, 5, 4294967295.0) == 0
+    assert state[3] == 204.0 && state[4] == 99.0
+    assert dataset_zip_layout(mut state, 1, 5, 4294967295.0) == 2
+    assert dataset_zip_budget(mut state, 2, 4294967091.0, 0.0, 4294967295.0) == 0
+    assert dataset_zip_budget(mut state, 2, 1.0, 0.0, 4294967295.0) == 2
+    assert dataset_zip_budget(mut state, 3, 0.0, 10.0, 9.0) == 6
+    assert dataset_zip_budget(mut state, 3, 0.0, 9.0, 9.0) == 0
+    assert dataset_zip_budget(mut state, 4, 0.0, 0.0, 0.0) == 5
+    assert dataset_zip_budget(mut state, 0, 204.0, 0.0, 0.0) == 0
+    assert dataset_zip_budget(mut state, 4, 0.0, 0.0, 0.0) == 0
+    state[0] = 65534.0
+    assert dataset_zip_layout(mut state, 0, 1, 0.0) == 1
+    assert dataset_zip_layout(mut state, 0, 65536, 0.0) == 3
+    assert dataset_zip_layout(mut state, 0, 1, 4294967296.0) == 4
+}
+
+test "dataset ZIP normalization and traversal" {
+    let name: Vec<u8> = [47, 65, 92, 47, 10, 1, 0]
+    assert dataset_zip_name(mut name, 1) == 5
+    assert name[0] == 65 && name[1] == 47 && name[2] == 95 && name[3] == 95 && name[4] == 47
+    let bad: Vec<u8> = [47, 65, 92, 46, 46, 0]
+    assert dataset_zip_name(mut bad, 0) == -1
+    let empty: Vec<u8> = [47, 0]
+    assert dataset_zip_name(mut empty, 0) == -2
+}

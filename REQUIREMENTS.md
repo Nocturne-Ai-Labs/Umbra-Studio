@@ -93,13 +93,18 @@ managed Python tools:
 
 ```bash
 sudo apt update
-sudo apt install git curl ca-certificates python3-dev build-essential libgl1 libglib2.0-0
+sudo apt install git curl ca-certificates python3-dev build-essential libgl1 libglib2.0-0 lsof procps
 ```
 
 Equivalent packages may be used on other distributions. Some ComfyUI custom
 nodes compile Python extensions, and OpenCV-backed tools require the GL runtime.
 AI Toolkit additionally needs Node.js 20 or newer until its upstream UI stops
 requiring a host Node installation.
+
+For local tool management, Studio uses `lsof`, `ps` (from `procps`) and readable
+`/proc` entries for processes owned by your account. If it cannot verify who
+owns a port, it leaves the listener running. Missing process tools do not
+prevent Studio itself from starting.
 
 ## Feature Requirements
 
@@ -252,6 +257,43 @@ repairs and extra model packs are under **Advanced**. Skipping AI Toolkit does n
 Readiness checks verify installation and model integrity without generating an image.
 
 ## Source Development
+
+The portable Windows and Linux x64 packages include the Studio core. Building
+it from source requires Python 3.10 or newer, Clang 16 or newer, LLVM
+lld (including `wasm-ld`), and either
+`lld-link` on Windows or `ar` on Linux. The first build uses Blood 0.0.23
+from PATH or installs the verified SDK in `native/build`. It verifies the
+SQLite 3.55.0 source archive and builds SQLite with FTS5 enabled. To work
+offline, supply the host SDK and SQLite archives to `scripts/build-blood.py`
+with `--sdk-archive` and `--sqlite-archive`.
+
+`bun run build:blood` builds the host executable and `umbra-rules.wasm` in
+`native/bin`. The server runs these small Blood generation rules in process.
+Set `BLOOD_WASM_LD` to the LLVM WebAssembly linker path if it is outside PATH.
+`bun run test:blood` also checks, lints and tests the Blood sources.
+The normal development commands rebuild a missing or outdated core. Use
+`bun run test:packaging` after building to check native staging and rollback
+against disposable files.
+
+Studio stores the Gallery, Editor, model library, download receipts, search
+index and settings snapshots in `User/Config/GalleryDb.db`. The first launch
+imports older databases and retains the originals. Large collections need
+space for both copies and SQLite's temporary write-ahead log. Close Studio
+before copying a database for recovery and keep any accompanying WAL files.
+Trainer databases, media, captions, portable settings, PowerPrompter lists
+and image receipts stay separate. Blood locks each list or receipt file
+while applying an update and preserves damaged files for recovery.
+
+If a settings document is missing or damaged, close Studio and back up
+`User/Config` before attempting recovery. Send one UTF-8 JSON object on
+standard input to `native/bin/umbra-core restore-preference` (use
+`umbra-core.exe` on Windows). In a portable package the executable is under
+`resources/app/native/bin`. Set `directory` to the absolute path of the
+configuration folder and `target` to `settings.json`,
+`powerprompter-settings.json` or `umbra-user-settings.json`. The command
+requires a verified snapshot, refuses to replace a valid file and preserves
+damaged bytes in a verified backup before restoring. Check the response for
+`restored` and `backup` or an `error` before restarting Studio.
 
 Portable packaging builds FFmpeg from the six checksum-pinned source archives in
 `defaults/MediaTools/source-build-manifest.json`. Linux builders need a C/C++

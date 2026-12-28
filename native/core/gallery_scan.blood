@@ -1,0 +1,131 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct GalleryScanRequest {
+    action: str
+    directory: str = ""
+    paths: Vec<str> = []
+    managed: bool = false
+    cursor: u64 = 0
+}
+
+@derive(std.Json)
+priv struct GalleryScanEntry { name: str, kind: str }
+
+@derive(std.Json)
+priv struct GalleryInventory {
+    entries: Vec<GalleryScanEntry> = []
+    counts: FsCounts = FsCounts {}
+    warmFolders: Vec<str> = []
+    warmMedia: Vec<u64> = []
+}
+
+// The host applies its numeric locale comparator before consuming these
+// indexes. Alternate the last and first two items, rotating up to 24 deep.
+priv fn gallery_scan_window(count: u64, cursor: u64) -> Vec<u64> {
+    if count == 0 { return [] }
+    let offset = (cursor / 2 * 2) % std.num.min(count, 24)
+    let slots: Vec<u64> = []
+    for i in offset..std.num.min(offset + 2, count) {
+        slots.push(if cursor % 2 == 0 { count - 1 - i } else { i })
+    }
+    move slots
+}
+
+// Shallow name-only scans. The caller authorizes each root independently,
+// including configured output aliases. Never descend into a child or stat
+// cloud media while preparing a summary or watching the tree.
+priv fn gallery_scan_directory(req: GalleryScanRequest) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let folders: Vec<str> = []
+    let inventory = GalleryInventory {}
+    let watching = req.action == "watch"
+    let tree = watching || req.action == "tree"
+    let warm = req.action == "warm"
+    // Fs.list sorts by UTF-8 bytes. Keep directory order for stable ICU
+    // ties, capped searches and the managed child rotation.
+    let entries: Vec<std.sys.DirEntry> = []
+    let dir = std.os.DirFd.open_dir(req.directory)?
+    defer dir.close_quiet()
+    dir.list_dir_into(mut entries)?
+    for entry in entries {
+        if entry.kind == .Dir {
+            if tree || (warm && req.managed && !entry.name.starts_with(".")) {
+                folders.push(entry.name.clone())
+            }
+            if tree { continue }
+            inventory.counts.subfolderCount += 1
+            inventory.entries.push(GalleryScanEntry { name: entry.name.clone(), kind: "folder" })
+        } else if !tree && entry.kind == .File {
+            // Standalone Gallery includes .hidden.png but not a bare .png.
+            let kind = discovery_media(entry.name)
+            if !fs_accept(mut inventory.counts, kind, "") { continue }
+            inventory.entries.push(GalleryScanEntry { name: entry.name.clone(), kind: move kind })
+        }
+    }
+    if watching {
+        // Watchers compare sets of child directory names only. The order
+        // here is not exposed to clients. Length framing avoids ambiguous
+        // concatenation and the reply remains fixed-size on wide trees.
+        folders.sort_by { a, b => a.cmp(b) }
+        let hash = std.crypto.Sha256.new()
+        for name in folders {
+            hash.update("${name.len()}:")
+            hash.update(name)
+        }
+        return std.json.encode(std.enc.hex_32(hash.finish()))
+    }
+    if tree { return std.json.encode(folders) }
+    if warm {
+        if !folders.is_empty() {
+            let start = (req.cursor % folders.len()) * 16
+            for i in 0..std.num.min(16, folders.len()) {
+                inventory.warmFolders.push(folders[(start + i) % folders.len()].clone())
+            }
+        }
+        inventory.warmMedia = gallery_scan_window(inventory.entries.len() - inventory.counts.subfolderCount, req.cursor)
+    }
+    std.json.encode(inventory)
+}
+
+// Metadata search must distinguish a stale record from an inaccessible file.
+// Empty slots preserve the indexes of paths denied by the host authorizer.
+priv fn gallery_scan_live(paths: Vec<str>) -> str needs { FsInfo } {
+    let live: Vec<bool> = []
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    for path in paths {
+        if path.is_empty() {
+            live.push(false)
+            continue
+        }
+        if !std.path.is_abs_in(std.path.host_flavor(), path) { return failure("request", "Expected an absolute media path.") }
+        let status = FsInfo.info(path, mut fields)
+        if status < 0 { return failure("io", "Could not inspect Gallery media.") }
+        live.push(status == 1)
+    }
+    std.json.encode(live)
+}
+
+priv fn gallery_scan_command(input: str) -> str needs { std.os.Libc, FsInfo } {
+    let req = std.json.decode<GalleryScanRequest>(input) ?? { return failure("request", "Invalid Gallery scan.") }
+    if req.action == "live" { return gallery_scan_live(req.paths) }
+    if (req.action != "tree" && req.action != "watch" && req.action != "inventory" && req.action != "warm")
+        || !std.path.is_abs_in(std.path.host_flavor(), req.directory) {
+        return failure("request", "Invalid Gallery scan or folder.")
+    }
+    match try gallery_scan_directory(req) {
+        .Ok(reply) => move reply,
+        .Err(error) => if error.name() == "ENOENT" || error.name() == "ENOTDIR" {
+            failure("missing", "Gallery folder no longer exists.")
+        } else { failure("io", "Could not list Gallery folder.") },
+    }
+}
+
+test "Gallery thumbnail prewarm rotates over both ends of a sorted page" {
+    assert gallery_scan_window(0, 0).is_empty()
+    assert gallery_scan_window(1, 9).len() == 1
+    assert gallery_scan_window(3, 2).len() == 1
+    assert gallery_scan_window(80, 0)[0] == 79
+    assert gallery_scan_window(80, 1)[1] == 1
+    assert gallery_scan_window(80, 22)[1] == 56
+    assert gallery_scan_window(80, 24)[0] == 79
+}

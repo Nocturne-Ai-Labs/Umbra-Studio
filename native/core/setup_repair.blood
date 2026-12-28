@@ -1,0 +1,173 @@
+namespace umbra
+
+// Derived from the same immutable evidence as setup_group. The host retains
+// the exact consent digest, executable paths, probes and mutation gates.
+@derive(std.Json)
+priv struct SetupRuntimePackage {
+    missing: bool
+    unverified: bool
+    optional: bool
+    enabled: bool
+    detail: str
+}
+
+@derive(std.Json)
+priv struct SetupObservation {
+    installedVersion: str = ""
+    installedFrontendVersion: str = ""
+    installedCommit: str = ""
+    pythonVerified: bool = false
+    background: str = ""
+    backgroundVerified: bool = false
+    backgroundVersion: str = ""
+    backgroundTarget: str = ""
+    backgroundDetail: str = ""
+}
+
+@derive(std.Json)
+priv struct SetupRepairStep {
+    kind: str
+    target: str
+    pins: Vec<str> = []
+    installedVersion: str = ""
+    verified: bool
+    installedCommit: str = ""
+    requiredVersion: str = ""
+    requiredCommits: Vec<str> = []
+    installedFrontendVersion: str = ""
+    requiredFrontendVersion: str = ""
+    filesVerified: bool
+    pythonDependenciesVerified: bool
+    runtimeReadiness: str = "unverified"
+}
+
+@derive(std.Json)
+priv struct SetupRepair {
+    label: str = ""
+    featureIds: Vec<str> = []
+    steps: Vec<SetupRepairStep> = []
+    filesVerified: bool = true
+    issues: Vec<str> = []
+    classes: Vec<str> = []
+    api: Vec<str> = []
+    official: Vec<str> = []
+}
+
+priv fn setup_repair_order(req: SetupInspection) -> Vec<str> {
+    let ids: Vec<str> = []
+    if req.features.is_empty() { return move ids }
+    if !req.observation.background.is_empty() && !req.observation.backgroundVerified {
+        ids.push("background-removal-compatibility")
+    }
+    ids.push("all-managed-dependencies")
+    let h3 = false
+    let ltx = false
+    for feature in req.features {
+        if feature.id == "official-dasiwa-h3-26" { h3 = true }
+        if feature.id == "official-dasiwa-ltx23-50" { ltx = true }
+    }
+    if h3 && ltx { ids.push("official-video-workflows") }
+    for feature in req.features { if !feature.workflows.is_empty() { ids.push(feature.id.clone()) } }
+    move ids
+}
+
+priv fn setup_class_probes(req: SetupInspection, group: SetupGroup, mut plan: SetupRepair, all: bool) {
+    let seen: Set<str> = Set.new()
+    for index in group.selection {
+        let feature = req.features[index]
+        if all {
+            for name in feature.builtins { setup_add_unique(mut plan.classes, mut seen, name) }
+        }
+        for node in feature.nodes {
+            if all {
+                for name in node.classes { setup_add_unique(mut plan.classes, mut seen, name) }
+            }
+            if node.status != "ready" {
+                let reason = if node.reason.is_empty() { node.status } else { node.reason }
+                plan.issues.push("${node.name}: $reason")
+            }
+        }
+        if (!feature.commit.is_empty() && !feature.commitVerified) || req.core < feature.core.rank
+            || req.frontend < feature.frontend.rank {
+            plan.issues.push("The installed ComfyUI core/frontend bundle still needs repair.")
+        }
+        for package in feature.dependencies {
+            if (package.missing || package.unverified) && (!package.optional || package.enabled) {
+                plan.issues.push(package.detail.clone())
+            }
+        }
+    }
+    let workflows = group.workflowIds.clone()
+    if all {
+        workflows = []
+        for feature in req.features {
+            if feature.id == "official-dasiwa-h3-26" || feature.id == "official-dasiwa-ltx23-50" {
+                for id in feature.workflows { workflows.push(id.clone()) }
+            }
+        }
+    }
+    let unique: Set<str> = Set.new()
+    for id in workflows {
+        if id.starts_with("[Umbra UI] ") { setup_add_unique(mut plan.api, mut unique, id) }
+        else { setup_add_unique(mut plan.official, mut unique, id) }
+    }
+}
+
+priv fn setup_project_repair(req: SetupInspection, suites: Vec<SetupSuite>, mut group: SetupGroup) {
+    if group.selection.is_empty() { return }
+    let all = group.id == "all-managed-dependencies"
+    let background = group.id == "background-removal-compatibility"
+    let plan = SetupRepair {}
+    plan.label = if all { "All managed dependencies" }
+        else if background { "Background removal package compatibility" }
+        else if group.id == "official-video-workflows" { "Official H3 + LTX workflow dependencies" }
+        else { req.features[group.selection[0]].label.clone() }
+    for index in group.selection { plan.featureIds.push(req.features[index].id.clone()) }
+    let env = req.observation
+    if !background {
+        let pins: Vec<str> = []
+        if !group.core.value.is_empty() { pins.push(group.core.value.clone()) }
+        if !group.frontend.value.is_empty() { pins.push(group.frontend.value.clone()) }
+        for commit in group.commits { if !commit.is_empty() { pins.push(commit.clone()) } }
+        plan.steps.push(SetupRepairStep {
+            kind: "comfyui", target: "ComfyUI", pins: move pins,
+            installedVersion: env.installedVersion.clone(), installedCommit: env.installedCommit.clone(),
+            requiredVersion: group.core.value.clone(), requiredCommits: group.commits.clone(),
+            installedFrontendVersion: env.installedFrontendVersion.clone(), requiredFrontendVersion: group.frontend.value.clone(),
+            filesVerified: group.coreVerified, pythonDependenciesVerified: env.pythonVerified,
+            verified: group.coreVerified && env.pythonVerified
+        })
+        for i in group.suites {
+            let suite = suites[i]
+            plan.steps.push(SetupRepairStep {
+                kind: "node", target: suite.target.clone(), pins: suite.pins.clone(), requiredCommits: suite.pins.clone(),
+                installedVersion: suite.installedVersion.clone(), installedCommit: suite.installedCommit.clone(),
+                requiredVersion: suite.requiredVersion.value.clone(), runtimeReadiness: suite.runtimeReadiness.clone(),
+                filesVerified: suite.filesVerified, pythonDependenciesVerified: suite.pythonDependenciesVerified,
+                verified: suite.filesVerified && suite.pythonDependenciesVerified
+            })
+        }
+        setup_class_probes(req, group, mut plan, all)
+    }
+    // Preserve optional installations on general repairs. Explicit validation
+    // is allowed to check the installed packages without adding a pin.
+    if !env.background.is_empty() && (background || (all && (env.backgroundVerified || env.background == "repair-required"))) {
+        let validate = env.background == "validation-required"
+        let step = SetupRepairStep {
+            kind: "package", target: "BackgroundRemoval", installedVersion: env.backgroundVersion.clone(),
+            filesVerified: true, verified: env.backgroundVerified, pythonDependenciesVerified: env.backgroundVerified
+        }
+        if !validate {
+            step.requiredVersion = env.backgroundTarget.clone()
+            step.pins = [env.backgroundTarget.clone(), "albumentationsx==2.4.11"]
+        }
+        plan.steps.push(move step)
+        if background && !env.backgroundVerified {
+            plan.issues.push(env.backgroundDetail.clone())
+            if !validate { group.holds.push(env.backgroundDetail.clone()) }
+        }
+        if background && env.background == "ready" { plan.classes = ["TransparentBGSession+", "ImageRemoveBackground+"] }
+    }
+    for step in plan.steps { if !step.filesVerified { plan.filesVerified = false } }
+    group.repair = move plan
+}

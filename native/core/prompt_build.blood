@@ -1,0 +1,556 @@
+namespace umbra
+
+// Only card indices cross back to the host. Unicode normalization, date
+// collation and the serialized shuffle salt use the browser's JS conventions.
+@derive(std.Json, Copy)
+priv struct PromptMember { id: u64, order: f64, weight: u64 }
+
+@derive(std.Json)
+priv struct PromptCard {
+    slot: u64
+    id: str
+    text: str
+    clean: str
+    name: str
+    folder: str
+    style: bool
+    role: u64
+    age: u64
+    skip: bool
+    rerolls: u64
+    links: Vec<str>
+    blocks: Vec<str>
+    sets: Vec<PromptMember>
+}
+
+@derive(std.Json)
+priv struct PromptBuild {
+    mode: str
+    active: u64
+    maximum: u64
+    limit: u64
+    all: bool
+    same: bool
+    salt: str
+    exhaustive: bool
+    countOnly: bool
+    cards: Vec<PromptCard>
+}
+
+@derive(std.Json)
+priv struct BuildPromptRow {
+    prompt: str
+    cards: Vec<u64>
+    set: u64
+    seed: str
+    name: str
+    folder: str
+}
+
+@derive(std.Json)
+priv struct BuildPromptPage {
+    rows: Vec<BuildPromptRow> = []
+    done: bool = false
+    count: f64 = 0.0
+    truncated: bool = false
+    collapse: bool = true
+}
+
+@derive(Copy)
+priv struct PromptBudget { id: u64, available: u64, limit: u64 }
+
+priv fn prompt_product(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > 9007199254740991 / b { return 9007199254740991 }
+    a * b
+}
+
+// Count-only deliberately counts the pre-deduplication product, including
+// repeats. Sum the tail of the maximum-reroll distribution. This avoids
+// enumerating combinations and never multiplies above MAX_SAFE_INTEGER.
+@derive(Copy)
+priv struct PromptBin { slot: u64, weight: u64 }
+
+priv fn prompt_available(req: PromptBuild, set: u64) -> u64 {
+    let styles: u64 = 0
+    let groups: Map<u64, u64> = Map.new()
+    let totals: Vec<u64> = []
+    let max_roll: u64 = 1
+    for c in req.cards {
+        if !c.skip && c.text.is_empty() { continue }
+        for m in c.sets {
+            if m.id != set { continue }
+            if c.style {
+                styles += 1
+                continue
+            }
+            if !groups.contains(c.slot) {
+                groups.insert(c.slot, totals.len())
+                totals.push(0)
+            }
+            let pos = groups.get(c.slot) ?? { continue }
+            totals[pos] += if req.exhaustive { 1 } else { m.weight }
+            max_roll = std.num.max(max_roll, c.rerolls)
+        }
+    }
+    if totals.is_empty() { return styles }
+    let ways: u64 = 1
+    for n in totals { ways = prompt_product(ways, n) }
+    let weighted = ways
+    if max_roll > 1 && ways < 9007199254740991 {
+        let buckets: Vec<Vec<PromptBin>> = []
+        for i in 0..(max_roll + 1) { buckets.push([]) }
+        for c in req.cards {
+            if c.style || (!c.skip && c.text.is_empty()) { continue }
+            for m in c.sets {
+                if m.id != set { continue }
+                let pos = groups.get(c.slot) ?? { continue }
+                let n = if req.exhaustive { 1 } else { m.weight }
+                buckets[c.rerolls].push(PromptBin { slot: pos, weight: n })
+            }
+        }
+        let at_most: Vec<u64> = []
+        for i in 0..totals.len() { at_most.push(0) }
+        for r in 1..max_roll {
+            for bin in buckets[r] { at_most[bin.slot] += bin.weight }
+            let smaller: u64 = 1
+            for n in at_most { smaller = prompt_product(smaller, n) }
+            weighted = std.num.min(9007199254740991, weighted + (ways - smaller))
+            if weighted == 9007199254740991 { break }
+        }
+    }
+    prompt_product(weighted, std.num.max(styles, 1))
+}
+
+priv fn prompt_budgets(req: PromptBuild) -> Vec<PromptBudget> {
+    let plans: Vec<PromptBudget> = []
+    let shared = req.mode == "variants" && req.all && req.limit > 0
+    let sets: Set<u64> = Set.new()
+    if req.mode == "variants" {
+        for c in req.cards { for m in c.sets { sets.insert(m.id) } }
+    } else { sets.insert(req.active) }
+    for id in 1..(req.maximum + 1) {
+        if !sets.contains(id) { continue }
+        let n = if shared || (req.countOnly && req.mode != "prompt") { prompt_available(req, id) } else { 1 }
+        if n == 0 { continue }
+        let limit = if shared { 0 } else if req.limit == 0 { 9007199254740992 } else { req.limit }
+        plans.push(PromptBudget { id, available: n, limit })
+    }
+    if shared {
+        let left = req.limit
+        while left > 0 {
+            let active: u64 = 0
+            for plan in plans { if plan.available > plan.limit { active += 1 } }
+            if active == 0 { break }
+            let share = std.num.max(1, left / active)
+            for plan in mut plans {
+                let take = std.num.min(left, std.num.min(share, plan.available - plan.limit))
+                plan.limit += take
+                left -= take
+            }
+        }
+    }
+    move plans
+}
+
+@derive(Copy)
+priv struct PromptChoice { card: u64, weight: u64, order: f64 }
+
+@derive(Copy)
+priv struct PromptPick { card: u64, ordinal: u64, hash: u32, pos: u64 }
+
+priv struct PromptGrid {
+    slots: Vec<Vec<u64>> = []
+    digits: Vec<u64> = []
+    styles: Vec<PromptPick> = []
+    first_style: u64 = 9007199254740991
+    candidates: Map<str, u64>
+    styled: Map<str, u64>
+    seen: Set<str>
+    exhausted: bool = false
+    base_limit: u64 = 0
+    bases: u64 = 0
+    current: Vec<u64> = []
+    style_pos: u64 = 0
+    styling: bool = false
+    emitted: u64 = 0
+}
+
+priv fn prompt_empty() -> PromptGrid {
+    PromptGrid { candidates: Map.new(), styled: Map.new(), seen: Set.new() }
+}
+
+priv fn prompt_pick(c: PromptCard, index: u64, ordinal: u64, prefix: u32, pos: u64, shuffle: bool) -> PromptPick {
+    let hash = prefix
+    if shuffle {
+        wild_hash(mut hash, "|$pos|")
+        wild_hash(mut hash, c.id)
+        wild_hash(mut hash, ":")
+        wild_hash(mut hash, c.text)
+    }
+    PromptPick { card: index, ordinal, hash, pos }
+}
+
+priv fn prompt_shuffle(mut picks: Vec<PromptPick>) {
+    picks.sort_by { a, b =>
+        if a.hash == b.hash { a.pos.cmp(b.pos) } else { a.hash.cmp(b.hash) }
+    }
+}
+
+priv fn prompt_grid(req: PromptBuild, plan: PromptBudget, salt: u32) -> PromptGrid {
+    let grid = prompt_empty()
+    let choices: Vec<PromptChoice> = []
+    let set = plan.id
+    let shuffle = !req.salt.is_empty()
+    for i in 0..req.cards.len() {
+        let card = req.cards[i]
+        if card.style { grid.first_style = std.num.min(grid.first_style, card.slot) }
+        if !card.skip && card.text.is_empty() { continue }
+        for m in card.sets {
+            if m.id == set {
+                choices.push(PromptChoice { card: i, weight: m.weight, order: m.order })
+            }
+        }
+    }
+    choices.sort_by { a, b =>
+        let x = req.cards[a.card]
+        let y = req.cards[b.card]
+        if x.style != y.style { if x.style { .Greater } else { .Less } }
+        else if !x.style && x.role != y.role { x.role.cmp(y.role) }
+        else if x.slot != y.slot { x.slot.cmp(y.slot) }
+        else if a.order < b.order { .Less }
+        else if a.order > b.order { .Greater }
+        else if x.age != y.age { x.age.cmp(y.age) }
+        else { a.card.cmp(b.card) }
+    }
+    let style_hash = salt
+    if shuffle { wild_hash(mut style_hash, "|set:$set|style") }
+    let i: u64 = 0
+    while i < choices.len() {
+        let start = i
+        let slot = req.cards[choices[i].card].slot
+        let prefix = salt
+        if shuffle { wild_hash(mut prefix, "|set:$set|slot:$slot") }
+        let picks: Vec<PromptPick> = []
+        let pos: u64 = 0
+        while i < choices.len() && req.cards[choices[i].card].slot == slot {
+            let index = choices[i].card
+            let c = req.cards[index]
+            if c.style {
+                let pick = prompt_pick(c, index, i - start, style_hash, grid.styles.len(), shuffle)
+                grid.styles.push(pick)
+            } else {
+                // Identical repeats only change the first shuffled position.
+                let repeat = if shuffle && !req.exhaustive { choices[i].weight } else { 1 }
+                let first = prompt_pick(c, index, 0, prefix, pos, shuffle)
+                for j in 1..repeat {
+                    let pick = prompt_pick(c, index, 0, prefix, pos + j, true)
+                    if pick.hash < first.hash { first = pick }
+                }
+                pos += repeat
+                picks.push(first)
+            }
+            i += 1
+        }
+        if picks.is_empty() { continue }
+        if shuffle { prompt_shuffle(mut picks) }
+        let group: Vec<u64> = []
+        for pick in picks {
+            group.push(pick.card)
+            let id = req.cards[pick.card].id
+            if !grid.candidates.contains(id) { grid.candidates.insert(id.clone(), pick.card) }
+        }
+        grid.slots.push(move group)
+        grid.digits.push(0)
+    }
+    if shuffle { prompt_shuffle(mut grid.styles) }
+    grid.styled = grid.candidates.clone()
+    for pick in grid.styles {
+        let id = req.cards[pick.card].id
+        if !grid.styled.contains(id) { grid.styled.insert(id.clone(), pick.card) }
+    }
+    grid.exhausted = grid.slots.is_empty()
+    let n = std.num.max(1, grid.styles.len())
+    grid.base_limit = (plan.limit + n - 1) / n
+    move grid
+}
+
+priv struct PromptEntry {
+    cards: Vec<u64> = []
+    prompt: str = ""
+    rerolls: u64 = 1
+}
+
+// Resolve one simultaneous link pass at a time. Replaced IDs remain selected
+// until the next pass. A linked occupant cannot be displaced by a rival.
+priv fn prompt_resolve(cards: Vec<PromptCard>, move selected: Vec<u64>, candidates: Map<str, u64>) -> PromptEntry {
+    let linked = for idx in selected { if !cards[idx].links.is_empty() { break true } } else { false }
+    if linked {
+        for pass in 0..32 {
+            let previous = selected.clone()
+            let ids: Set<str> = Set.new()
+            let slots: Map<u64, u64> = Map.new()
+            for i in 0..previous.len() {
+                let card = cards[previous[i]]
+                ids.insert(card.id.clone())
+                if !slots.contains(card.slot) { slots.insert(card.slot, i) }
+            }
+            let changed = false
+            for idx in previous {
+                for link in cards[idx].links {
+                    if ids.contains(link) { continue }
+                    let target = candidates.get(link) ?? { continue }
+                    let slot = cards[target].slot
+                    let pos = slots.get(slot) ?? selected.len()
+                    if pos == selected.len() {
+                        slots.insert(slot, pos)
+                        selected.push(target)
+                    } else {
+                        let old = cards[selected[pos]]
+                        if old.id != link && !old.links.is_empty() { return PromptEntry {} }
+                        selected[pos] = target
+                    }
+                    ids.insert(link.clone())
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+    }
+    let blocked: Set<str> = Set.new()
+    for idx in selected {
+        for id in cards[idx].blocks { blocked.insert(id.clone()) }
+    }
+    selected.sort_by { a, b => cards[a].slot.cmp(cards[b].slot) }
+    let parts: Vec<str> = []
+    let result = PromptEntry {}
+    for idx in selected {
+        let card = cards[idx]
+        if blocked.contains(card.id) { continue }
+        if !card.clean.is_empty() { parts.push(card.clean.clone()) }
+        result.cards.push(idx)
+        result.rerolls = std.num.max(result.rerolls, card.rerolls)
+    }
+    result.prompt = std.text.join(parts, ", ")
+    move result
+}
+
+priv fn prompt_single(req: PromptBuild) -> PromptEntry {
+    let selected: Vec<u64> = []
+    let used: Set<u64> = Set.new()
+    for i in 0..req.cards.len() {
+        let card = req.cards[i]
+        if card.text.is_empty() || used.contains(card.slot) { continue }
+        for m in card.sets {
+            if m.id == req.active {
+                selected.push(i)
+                used.insert(card.slot)
+                break
+            }
+        }
+    }
+    prompt_resolve(req.cards, move selected, Map.new())
+}
+
+// Carry the last traversal slot first. Prompt display order remains the
+// original slot order and is restored only after links and blocking.
+priv fn prompt_next_base(cards: Vec<PromptCard>, mut grid: PromptGrid) -> PromptEntry {
+    let input: Vec<u64> = []
+    for i in 0..grid.slots.len() { input.push(grid.slots[i][grid.digits[i]]) }
+    let i = grid.slots.len()
+    while i > 0 {
+        i -= 1
+        grid.digits[i] += 1
+        if grid.digits[i] < grid.slots[i].len() { break }
+        grid.digits[i] = 0
+        if i == 0 { grid.exhausted = true }
+    }
+    prompt_resolve(cards, move input, grid.candidates)
+}
+
+priv struct PromptRun {
+    budgets: Vec<PromptBudget>
+    grid: PromptGrid
+    salt: u32 = 2166136261
+    index: u64 = 0
+    started: bool = false
+    truncated: bool = false
+    folder: str = ""
+    collapse: bool = true
+    pending: PromptEntry = PromptEntry {}
+    reroll: u64 = 0
+    seed: str = ""
+    style_name: str = ""
+    style_folder: str = ""
+}
+
+priv fn prompt_style(cards: Vec<PromptCard>, plan: PromptBudget, same: bool, mut run: PromptRun) {
+    let pos = run.grid.style_pos
+    let pick = run.grid.styles[pos]
+    let style = cards[pick.card]
+    let base = run.grid.bases - 1
+    let set = plan.id
+    let seed = "$set:base:$base"
+    if !same { seed = "$seed:style:${style.id}" }
+    run.seed = move seed
+    run.style_name = ""
+    run.style_folder = ""
+    if !style.text.is_empty() {
+        let number = if pick.ordinal == 0 { pos + 1 } else { pick.ordinal + 1 }
+        run.style_name = if style.name.is_empty() { "Style $number" } else { style.name.clone() }
+        run.style_folder = if style.name.is_empty() { run.style_name.clone() } else { style.folder.clone() }
+    }
+    let selected: Vec<u64> = []
+    let inserted = false
+    for idx in run.grid.current {
+        if !inserted && cards[idx].slot >= run.grid.first_style {
+            selected.push(pick.card)
+            inserted = true
+        }
+        selected.push(idx)
+    }
+    if !inserted { selected.push(pick.card) }
+    run.pending = prompt_resolve(cards, move selected, run.grid.styled)
+    run.grid.style_pos += 1
+    if run.grid.style_pos >= run.grid.styles.len() { run.grid.styling = false }
+}
+
+priv fn prompt_emit(mut run: PromptRun, mut page: BuildPromptPage, plan: PromptBudget) -> u64 {
+    if run.grid.emitted >= plan.limit {
+        run.truncated = true
+        run.pending = PromptEntry {}
+        run.grid.exhausted = true
+        run.grid.styling = false
+        return 0
+    }
+    let entry = run.pending
+    let seed = if entry.rerolls > 1 { "${run.seed}:wildcard-reroll:${run.reroll}" } else { run.seed.clone() }
+    let bytes = entry.prompt.len() + entry.cards.len() * 10 + seed.len() + run.style_name.len() + run.style_folder.len() + 128
+    page.rows.push(BuildPromptRow { prompt: entry.prompt.clone(), cards: entry.cards.clone(), set: plan.id,
+        seed: move seed, name: run.style_name.clone(), folder: run.style_folder.clone() })
+    if !run.style_folder.is_empty() {
+        if run.folder.is_empty() { run.folder = run.style_folder.clone() }
+        else if run.folder != run.style_folder { run.collapse = false }
+    }
+    run.grid.emitted += 1
+    run.reroll += 1
+    if run.reroll >= entry.rerolls {
+        run.reroll = 0
+        run.pending = PromptEntry {}
+    }
+    bytes
+}
+
+priv fn prompt_begin_set(req: PromptBuild, plan: PromptBudget, mut run: PromptRun) {
+    run.started = true
+    run.style_name = ""
+    run.style_folder = ""
+    run.reroll = 0
+    if req.mode == "prompt" {
+        run.grid.exhausted = true
+        run.pending = prompt_single(req)
+        run.seed = "${plan.id}:prompt:0"
+    } else if plan.limit == 0 {
+        run.grid = prompt_empty()
+        run.grid.exhausted = true
+        run.truncated = true
+    } else {
+        run.grid = prompt_grid(req, plan, run.salt)
+    }
+}
+
+// Limit inspected combinations even when every combination collides or is
+// rejected. Each next page requires host acknowledgement after cancellation.
+priv fn prompt_build_page(req: PromptBuild, mut run: PromptRun) -> str {
+    let page = BuildPromptPage {}
+    let visits: u64 = 0
+    let slots: u64 = 0
+    let bytes: u64 = 0
+    while run.index < run.budgets.len() && visits < 2048 && slots < 32768 && page.rows.len() < 256 && bytes < 1048576 {
+        let plan = run.budgets[run.index]
+        visits += 1
+        if !run.started { prompt_begin_set(req, plan, mut run) }
+        if !run.pending.prompt.is_empty() {
+            bytes += prompt_emit(mut run, mut page, plan)
+        } else if run.grid.styling {
+            slots += run.grid.current.len()
+            prompt_style(req.cards, plan, req.same, mut run)
+        } else if !run.grid.exhausted {
+            slots += run.grid.slots.len()
+            let base = prompt_next_base(req.cards, mut run.grid)
+            if base.prompt.is_empty() || run.grid.seen.contains(base.prompt) { continue }
+            run.grid.seen.insert(base.prompt.clone())
+            let ordinal = run.grid.bases
+            run.grid.bases += 1
+            // Existing build mode marks hitting the base limit as truncated,
+            // even at an exact boundary. Count-only uses strict overflow.
+            if run.grid.bases >= run.grid.base_limit {
+                run.grid.exhausted = true
+                run.truncated = true
+            }
+            if run.grid.styles.is_empty() {
+                run.pending = move base
+                run.seed = "${plan.id}:base:$ordinal"
+            } else {
+                run.grid.current = base.cards.clone()
+                run.grid.style_pos = 0
+                run.grid.styling = true
+            }
+        } else if run.grid.bases == 0 && !run.grid.styles.is_empty() {
+            run.grid.bases = 1
+            run.grid.styling = true
+        } else {
+            run.started = false
+            run.index += 1
+        }
+    }
+    page.done = run.index == run.budgets.len()
+    page.collapse = run.collapse
+    page.truncated = run.truncated
+    std.json.encode(page)
+}
+
+priv fn prompt_build_counts(req: PromptBuild, plans: Vec<PromptBudget>) -> str {
+    let page = BuildPromptPage { done: true }
+    for plan in plans {
+        let n = plan.available
+        if req.mode == "prompt" {
+            let single = prompt_single(req)
+            n = if single.prompt.is_empty() { 0 } else { single.rerolls }
+        }
+        page.count += std.num.min(n, plan.limit).to_f64()
+        if n > plan.limit { page.truncated = true }
+    }
+    std.json.encode(page)
+}
+
+priv fn serve_prompt_build() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = read_session_request()? ?? { return 0 }
+    let req = std.json.decode<PromptBuild>(line) ?? {
+        write_session_reply(failure("request", "Invalid queue prompt request."))?
+        return 0
+    }
+    let valid = req.maximum > 0 && req.maximum <= 100 && req.active > 0 && req.active <= req.maximum && req.limit <= 9007199254740991
+    for c in req.cards {
+        if c.rerolls < 1 || c.rerolls > 1000 { valid = false }
+        for m in c.sets { if m.weight < 1 || m.weight > 99 { valid = false } }
+    }
+    if !valid {
+        write_session_reply(failure("request", "Invalid queue prompt settings."))?
+        return 0
+    }
+    let plans = prompt_budgets(req)
+    if req.countOnly {
+        write_session_reply(prompt_build_counts(req, plans))?
+        return 0
+    }
+    let run = PromptRun { budgets: move plans, grid: prompt_empty() }
+    wild_hash(mut run.salt, req.salt)
+    loop {
+        write_session_reply(prompt_build_page(req, mut run))?
+        if run.index == run.budgets.len() { return 0 }
+        let next = read_session_request()? ?? { return 0 }
+        if next.trim() != r#"{"next":true}"# { return 0 }
+    }
+}
+

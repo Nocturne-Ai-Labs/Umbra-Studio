@@ -1,0 +1,331 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct MetadataRequest {
+    path: str = ""
+    strict: bool = false
+    extension: str = ".png"
+    sidecar: str = ""
+    chunks: std.json.Value = .Null
+    recover: bool = false
+}
+
+@derive(std.Json)
+priv struct GenerationTags {
+    @std.Json(omit_empty) positive_prompt: Option<str> = .None
+    @std.Json(omit_empty) negative_prompt: Option<str> = .None
+    @std.Json(omit_empty) seed: Option<f64> = .None
+    @std.Json(omit_empty) steps: Option<f64> = .None
+    @std.Json(omit_empty) cfg: Option<f64> = .None
+    @std.Json(omit_empty) model: Option<str> = .None
+    @std.Json(omit_empty) sampler: Option<str> = .None
+    @std.Json(omit_empty) scheduler: Option<str> = .None
+    @std.Json(omit_empty) width: Option<f64> = .None
+    @std.Json(omit_empty) height: Option<f64> = .None
+    @std.Json(omit_empty) source_file: Option<str> = .None
+    @std.Json(omit_empty) sourceFile: Option<str> = .None
+    @std.Json(omit_empty) format: Option<str> = .None
+    @std.Json(omit_empty) prompt: Option<std.json.Value> = .None
+    @std.Json(omit_empty) workflow: Option<std.json.Value> = .None
+    @std.Json(omit_empty) umbra_api_workflow: Option<std.json.Value> = .None
+    @std.Json(omit_empty) umbra_power_prompter: Option<std.json.Value> = .None
+    @std.Json(omit_empty) umbra_inpaint: Option<std.json.Value> = .None
+    @std.Json(omit_empty) umbra_metadata: Option<std.json.Value> = .None
+}
+
+priv fn tag_empty(field: Option<str>) -> bool {
+    if field is .Some(s) { return s.is_empty() }
+    true
+}
+
+priv fn tag_str(obj: std.json.Value, field: str) -> Option<str> {
+    let .Some(value) = obj.get_view(field) else { return .None }
+    value.as_str()
+}
+
+priv fn tag_numeric(value: str) -> Option<f64> {
+    let n = std.num.parse_f64(std.text.trim(value)) ?? { return .None }
+    if std.f64.is_finite(n) { return .Some(n) }
+    .None
+}
+
+priv fn tag_num(obj: std.json.Value, field: str) -> Option<f64> {
+    let .Some(raw) = obj.get_view(field) else { return .None }
+    if raw.is_null() { return .Some(0.0) }
+    if raw.as_bool() is .Some(flag) { return .Some(if flag { 1.0 } else { 0.0 }) }
+    if raw.as_str() is .Some(text) {
+        if std.text.trim(text).is_empty() { return .Some(0.0) }
+        return tag_numeric(text)
+    }
+    raw.as_f64()
+}
+
+priv fn tag_numbers(mut meta: GenerationTags, obj: std.json.Value, overwrite: bool) {
+    if tag_num(obj, "seed") is .Some(n) && (overwrite || meta.seed is .None) { meta.seed = .Some(n) }
+    if tag_num(obj, "steps") is .Some(n) && (overwrite || meta.steps is .None) { meta.steps = .Some(n) }
+    if tag_num(obj, "cfg") is .Some(n) && (overwrite || meta.cfg is .None) { meta.cfg = .Some(n) }
+}
+
+priv fn tag_dimensions(mut meta: GenerationTags, obj: std.json.Value, overwrite: bool) {
+    if tag_num(obj, "width") is .Some(n) && (overwrite || (meta.width ?? 0.0) == 0.0) { meta.width = .Some(n) }
+    if tag_num(obj, "height") is .Some(n) && (overwrite || (meta.height ?? 0.0) == 0.0) { meta.height = .Some(n) }
+}
+
+priv fn tag_source(mut meta: GenerationTags, source: str) {
+    let clean = std.text.trim(source)
+    if clean.is_empty() { return }
+    meta.source_file = .Some(clean.clone())
+    meta.sourceFile = .Some(move clean)
+}
+
+priv fn tag_source_field(mut meta: GenerationTags, obj: std.json.Value) {
+    let source = tag_str(obj, "source_file") ?? ""
+    if source.is_empty() { tag_source(mut meta, tag_str(obj, "sourceFile") ?? "") }
+    else { tag_source(mut meta, source) }
+}
+
+priv struct TagNames { positive: str, negative: str, model: str, sampler: str }
+
+priv fn tag_fallback(mut meta: GenerationTags, obj: std.json.Value, names: TagNames) {
+    if tag_empty(meta.positive_prompt) { meta.positive_prompt = tag_str(obj, names.positive) }
+    if tag_empty(meta.negative_prompt) { meta.negative_prompt = tag_str(obj, names.negative) }
+    if tag_empty(meta.model) { meta.model = tag_str(obj, names.model) }
+    if tag_empty(meta.sampler) { meta.sampler = tag_str(obj, names.sampler) }
+    if tag_empty(meta.scheduler) { meta.scheduler = tag_str(obj, "scheduler") }
+    tag_numbers(mut meta, obj, false)
+}
+
+priv fn tag_negative(text: str) -> bool {
+    let lower = std.text.lower(text)
+    for term in ["negative", "bad", "worst", "blurry", "deformed", "ugly", "lowres", "artifact", "watermark"] {
+        if lower.contains(term) { return true }
+    }
+    false
+}
+
+priv fn tag_node(mut meta: GenerationTags, node: std.json.Value) {
+    let name = tag_str(node, "class_type") ?? { return }
+    let .Some(inputs) = node.get_view("inputs") else { return }
+    if name == "KSampler" || name == "KSamplerAdvanced" || name == "UmbraKSampler" {
+        tag_numbers(mut meta, inputs, true)
+        if tag_str(inputs, "sampler_name") is .Some(s) && !s.is_empty() { meta.sampler = .Some(s.clone()) }
+        if tag_str(inputs, "scheduler") is .Some(s) { meta.scheduler = .Some(s.clone()) }
+    } else if name == "CheckpointLoaderSimple" {
+        if tag_str(inputs, "ckpt_name") is .Some(s) && !s.is_empty() { meta.model = .Some(s.clone()) }
+    } else if name == "UNETLoader" && tag_empty(meta.model) {
+        meta.model = tag_str(inputs, "unet_name")
+    } else if (name == "MiniMaxH3ImageToVideo" || name == "MiniMaxH3ReferenceToVideo") && tag_empty(meta.positive_prompt) {
+        meta.positive_prompt = tag_str(inputs, "prompt")
+    } else if name == "EmptyLatentImage" { tag_dimensions(mut meta, inputs, true) }
+    else if name == "CLIPTextEncode" {
+        let text = tag_str(inputs, "text") ?? { return }
+        if tag_negative(text) {
+            if tag_empty(meta.negative_prompt) { meta.negative_prompt = .Some(move text) }
+        } else if tag_empty(meta.positive_prompt) { meta.positive_prompt = .Some(move text) }
+    } else if name == "UmbraLabSaveImage" || name == "UmbraLabSaveImageSimple" {
+        tag_fallback(mut meta, inputs, TagNames { positive: "positive_prompt", negative: "negative_prompt", model: "model_name", sampler: "sampler_name" })
+    }
+}
+
+// ComfyUI graph keys often arrive in arbitrary serialization order. Preserve
+// JS enumeration order for index-like keys before evaluating node precedence.
+@derive(Copy)
+priv struct TagIndex { rank: u64, slot: u64 }
+
+priv fn tag_graph(mut meta: GenerationTags, graph: std.json.Value) {
+    if graph is .Object { keys, values } {
+        let order: Vec<TagIndex> = []
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let number = std.num.parse_u64(key) ?? 4294967295
+            let rank = if number < 4294967295 && "$number" == key { number } else { 4294967295 + i }
+            order.push(TagIndex { rank: rank, slot: i })
+        }
+        order.sort_by { a, b => a.rank.cmp(b.rank) }
+        for item in order { tag_node(mut meta, values.get(item.slot)) }
+    } else if graph is .List { items } {
+        for i in 0..items.len() { tag_node(mut meta, items.get(i)) }
+    }
+}
+
+// A1111 settings are a comma-separated list after a multiline prompt.
+// Match the original integer-prefix behavior for seed and step values.
+priv fn tag_integer(value: str) -> Option<f64> {
+    let text = std.text.trim(value)
+    let end: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+    tag_numeric(text[0..end])
+}
+
+priv fn tag_parameters(mut meta: GenerationTags, raw: str) {
+    let positive = std.bytes.Bytes.new()
+    let negative = std.bytes.Bytes.new()
+    let mode: u8 = 0
+    let settings = ""
+    for line in raw.split("\n") {
+        if line.starts_with("Negative prompt:") {
+            mode = 1
+            negative.push_str(std.text.trim(line[16..line.len()]))
+        } else if line.starts_with("Steps: ") {
+            mode = 2
+            settings = line.clone()
+        } else if mode == 0 { positive.push_str(line); positive.push_str("\n") }
+        else if mode == 1 { negative.push_str(line); negative.push_str("\n") }
+    }
+    if tag_empty(meta.positive_prompt) {
+        let text = std.text.trim(positive.to_str() ?? "")
+        if !text.is_empty() { meta.positive_prompt = .Some(move text) }
+    }
+    if tag_empty(meta.negative_prompt) {
+        let text = std.text.trim(negative.to_str() ?? "")
+        if !text.is_empty() { meta.negative_prompt = .Some(move text) }
+    }
+    for entry in settings.split(", ") {
+        let pair = entry.split(": ")
+        if pair.len() < 2 || pair[1].is_empty() { continue }
+        let key = pair[0]
+        let value = pair[1]
+        if key == "Steps" && meta.steps is .None { meta.steps = tag_integer(value) }
+        else if key == "Seed" && meta.seed is .None { meta.seed = tag_integer(value) }
+        else if key == "CFG scale" && meta.cfg is .None { meta.cfg = tag_numeric(value) }
+        else if key == "Sampler" && tag_empty(meta.sampler) { meta.sampler = .Some(value.clone()) }
+        else if key == "Model" && tag_empty(meta.model) { meta.model = .Some(value.clone()) }
+        else if key == "Size" {
+            let dimensions = value.split("x")
+            if dimensions.len() >= 2 {
+                if (meta.width ?? 0.0) == 0.0 { meta.width = tag_numeric(dimensions[0]) }
+                if (meta.height ?? 0.0) == 0.0 { meta.height = tag_numeric(dimensions[1]) }
+            }
+        }
+    }
+}
+
+priv fn tag_document(chunks: Map<str, str>, key: str) -> Option<std.json.Value> {
+    let raw = chunks.get(key) ?? { return .None }
+    let parsed = std.json.decode<std.json.Value>(raw) ?? { return .None }
+    .Some(move parsed)
+}
+
+priv fn tag_fields(chunks: Map<str, str>) -> GenerationTags {
+    let meta = GenerationTags {}
+    if tag_document(chunks, "prompt") is .Some(prompt) {
+        tag_graph(mut meta, prompt)
+        meta.prompt = .Some(move prompt)
+        meta.format = .Some("comfyui")
+    }
+    meta.workflow = tag_document(chunks, "workflow")
+    meta.umbra_api_workflow = tag_document(chunks, "umbra_api_workflow")
+    if meta.workflow is .Some(_) || meta.umbra_api_workflow is .Some(_) { meta.format = .Some("comfyui") }
+    if tag_document(chunks, "umbra_power_prompter") is .Some(doc) && doc.is_object() {
+        tag_source_field(mut meta, doc)
+        meta.umbra_power_prompter = .Some(move doc)
+    }
+    if tag_document(chunks, "umbra_inpaint") is .Some(doc) && doc.is_object() {
+        tag_fallback(mut meta, doc, TagNames { positive: "prompt", negative: "negativePrompt", model: "checkpointName", sampler: "samplerName" })
+        if doc.get_view("generationRegion") is .Some(area) { tag_dimensions(mut meta, area, false) }
+        meta.umbra_inpaint = .Some(move doc)
+        meta.format = .Some("comfyui")
+    }
+    if (try chunks.get("source_file")) is .Ok(source) { tag_source(mut meta, source) }
+    if tag_document(chunks, "umbra_metadata") is .Some(doc) && doc.is_object() {
+        tag_fallback(mut meta, doc, TagNames { positive: "positive_prompt", negative: "negative_prompt", model: "model", sampler: "sampler" })
+        tag_dimensions(mut meta, doc, false)
+        tag_source_field(mut meta, doc)
+        meta.umbra_metadata = .Some(move doc)
+        meta.format = .Some("comfyui")
+    }
+    if (try chunks.get("parameters")) is .Ok(parameters) {
+        tag_parameters(mut meta, parameters)
+        if meta.format is .None { meta.format = .Some("a1111") }
+    }
+    if tag_document(chunks, "cozyui") is .Some(doc) {
+        tag_fallback(mut meta, doc, TagNames { positive: "positive", negative: "negative", model: "model", sampler: "sampler" })
+        tag_dimensions(mut meta, doc, false)
+        if meta.format is .None { meta.format = .Some("cozyui") }
+    }
+    // Explicit saved captions override inferred graph inputs.
+    if (try chunks.get("positive_prompt")) is .Ok(text) { meta.positive_prompt = .Some(text.clone()) }
+    if (try chunks.get("negative_prompt")) is .Ok(text) { meta.negative_prompt = .Some(text.clone()) }
+    if meta.format is .None && (meta.positive_prompt is .Some(_) || meta.negative_prompt is .Some(_)) {
+        meta.format = .Some("a1111")
+    }
+    move meta
+}
+
+priv fn metadata_png_file(path: str, strict: bool, required: bool) -> str needs { std.sys.Fs } {
+    let chunks: Map<str, str> = Map.new()
+    let issue = png_scan(path, required, mut chunks)
+    if strict && !issue.is_empty() { return failure("io", issue) }
+    std.json.encode(tag_fields(chunks))
+}
+
+priv fn metadata_sidecar(request: MetadataRequest) -> str needs { std.sys.Fs } {
+    if request.sidecar.is_empty() || !(std.sys.Fs.exists(request.sidecar) ?? true) { return "{}" }
+    metadata_png_file(request.sidecar, request.strict, true)
+}
+
+// A malformed ffmpeg comment can still contain A1111 parameters.
+// Keep explicit captions, zero-valued seeds and scales. Ignore zero
+// dimensions, which cannot describe an image, and empty recoveries.
+priv fn tag_recover(chunks: Map<str, str>) -> GenerationTags {
+    let meta = GenerationTags {}
+    if (try chunks.get("positive_prompt")) is .Ok(text) { meta.positive_prompt = .Some(text.clone()) }
+    if (try chunks.get("negative_prompt")) is .Ok(text) { meta.negative_prompt = .Some(text.clone()) }
+    if (try chunks.get("parameters")) is .Ok(parameters) {
+        tag_parameters(mut meta, parameters.replace("\\n", "\n"))
+        if meta.width == .Some(0.0) { meta.width = .None }
+        if meta.height == .Some(0.0) { meta.height = .None }
+    }
+    if meta.positive_prompt is .Some(_) || meta.negative_prompt is .Some(_) || meta.width is .Some(_) || meta.height is .Some(_)
+        || meta.steps is .Some(_) || meta.cfg is .Some(_) || meta.seed is .Some(_) || meta.sampler is .Some(_) || meta.model is .Some(_) {
+        meta.format = .Some("a1111")
+    }
+    move meta
+}
+
+priv fn metadata_command(input: str) -> str needs { std.sys.Fs } {
+    let request = std.json.decode<MetadataRequest>(input) ?? { return failure("request", "Invalid metadata request.") }
+    if !request.path.is_empty() {
+        if request.extension == ".jpg" || request.extension == ".jpeg" { return jpeg_metadata_command(request) }
+        if request.extension == ".png" { return metadata_png_file(request.path, request.strict, true) }
+        // Some exporters write PNG bytes without changing the suffix.
+        // For these formats a non-empty sidecar is authoritative. A strict
+        // sidecar failure must not fall through to a more permissive scan.
+        let sidecar = metadata_sidecar(request)
+        if sidecar != "{}" { return move sidecar }
+        return metadata_png_file(request.path, request.strict, false)
+    }
+    if !request.sidecar.is_empty() { return metadata_sidecar(request) }
+    let chunks: Map<str, str> = Map.new()
+    if request.chunks is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !metadata_keyword(keys.get(i)) { continue }
+            let .Some(text) = values.get(i).as_str() else { continue }
+            if !text.is_empty() { chunks.insert(keys.get(i).clone(), move text) }
+        }
+    }
+    if request.recover { return std.json.encode(tag_recover(chunks)) }
+    std.json.encode(tag_fields(chunks))
+}
+
+test "metadata omits absent values and preserves seed zero" {
+    let chunks: Map<str, str> = Map.new()
+    assert std.json.encode(tag_fields(chunks)) == "{}"
+    chunks.insert("parameters", "mist\nNegative prompt: blur\nSteps: 15, Seed: 0, Size: 640x480")
+    let tags = tag_fields(chunks)
+    assert tags.seed == .Some(0.0) && tags.width == .Some(640.0)
+    assert tags.negative_prompt == .Some("blur")
+}
+
+
+test "malformed video comments recover explicit captions and real settings only" {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("parameters", "Steps: ?, Size: 0x0")
+    assert std.json.encode(tag_recover(fields)) == "{}"
+    fields.insert("positive_prompt", "original")
+    fields.insert("parameters", "other\\nNegative prompt: blur\\nSteps: 0, Seed: 0, CFG scale: 0, Size: 0x720")
+    let result = tag_recover(fields)
+    assert result.positive_prompt == .Some("original") && result.negative_prompt == .Some("blur")
+    assert result.steps == .Some(0.0) && result.seed == .Some(0.0) && result.cfg == .Some(0.0)
+    assert result.width is .None && result.height == .Some(720.0)
+}

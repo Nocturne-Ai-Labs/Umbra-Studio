@@ -1,5 +1,6 @@
 import type { PowerPrompterGenerationControls } from '@/types/powerPrompter';
-import { buildPowerPrompterResolutionSplitPlan } from '../../../../../shared/power-prompter/resolutionSplit';
+import { buildPowerPrompterResolutionSplitPlan, type PowerPrompterResolutionSplitPlanEntry } from '../../../../../shared/power-prompter/resolutionSplit';
+import { loadResolutionPlan } from '../../../../../shared/power-prompter/resolutionPlan';
 
 export interface PowerPrompterResolutionSplitQueue<TPromptEntry> {
   prompts: string[];
@@ -14,6 +15,16 @@ export interface PowerPrompterResolutionSplitQueue<TPromptEntry> {
   splitApplied: boolean;
 }
 
+type QueueInput<T> = Omit<PowerPrompterResolutionSplitQueue<T>, 'logicalPromptCount' | 'imageCount' | 'splitApplied'>;
+
+// Only numeric split controls go to the planner. Keep seeds, styles, folders
+// and prompt entries attached to the original local snapshot.
+export async function planPowerPrompterQueue<T>(queue: QueueInput<T>): Promise<PowerPrompterResolutionSplitQueue<T>> {
+  const generation = queue.generationByPrompt[0];
+  const plan = generation ? await loadResolutionPlan(queue.prompts.length, generation) : [];
+  return expandPowerPrompterQueueForResolutionSplit(queue, plan);
+}
+
 export function expandPowerPrompterQueueForResolutionSplit<TPromptEntry>({
   prompts,
   promptEntries,
@@ -22,7 +33,7 @@ export function expandPowerPrompterQueueForResolutionSplit<TPromptEntry>({
   promptStyleNames,
   promptSeedGroupIds,
   generationByPrompt,
-}: Omit<PowerPrompterResolutionSplitQueue<TPromptEntry>, 'logicalPromptCount' | 'imageCount' | 'splitApplied'>): PowerPrompterResolutionSplitQueue<TPromptEntry> {
+}: QueueInput<TPromptEntry>, assignments?: PowerPrompterResolutionSplitPlanEntry[]): PowerPrompterResolutionSplitQueue<TPromptEntry> {
   const logicalPromptCount = prompts.length;
   const baseGeneration = generationByPrompt[0];
   if (!baseGeneration) {
@@ -40,7 +51,7 @@ export function expandPowerPrompterQueueForResolutionSplit<TPromptEntry>({
     };
   }
 
-  const plan = buildPowerPrompterResolutionSplitPlan(logicalPromptCount, baseGeneration);
+  const plan = assignments ?? buildPowerPrompterResolutionSplitPlan(logicalPromptCount, baseGeneration);
   const splitApplied = Boolean(
     baseGeneration.resolutionSplit?.enabled
     && baseGeneration.resolutionSplit.targets.filter((target) => target.enabled !== false).length >= 2

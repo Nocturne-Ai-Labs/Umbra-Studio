@@ -1,0 +1,213 @@
+namespace rules
+
+// Per-Studio launch lane. Claims are made before discovery or health I/O.
+// A successful standalone claim remains reserved until shutdown consumes it.
+// Steps and outputs correspond to SetupStage and SetupAction in SetupLaunch.ts.
+@export("setupLaunchStep")
+pub fn setup_launch_step(phase: u32, a: u32, b: u32, c: u32, d: u32, elapsed: f64) -> i32 {
+    if phase == 0 {
+        // Open can join discovery, never race the handoff to the updater.
+        if b != 0 { return 1 }
+        return if a != 0 { 2 } else { 3 }
+    }
+    if phase == 1 {
+        if a != 0 && b != 0 { return 4 }
+        if c != 0 { return 5 }
+        return if b != 0 { 6 } else { 7 }
+    }
+    if phase == 2 { return if a != 0 { 8 } else { 9 } }
+    if phase == 3 {
+        // Dev health is advisory if the observed owner changed in flight.
+        if a != 0 && b != 0 && c != 0 { return 8 }
+        return if d != 0 { 6 } else { 7 }
+    }
+    if phase == 4 {
+        // A packaged bootstrap may reuse another authenticated session and
+        // exit as soon as it prints readiness. Never treat it as Setup's PID.
+        // A direct app must still own its handle and the supplied token.
+        if a != 0 { return 10 }
+        if b != 0 { return 8 }
+        return if c != 0 && d != 0 { 11 } else { 10 }
+    }
+    if phase == 5 { return if a == 0 && b == 63 { 12 } else { 13 } }
+    if phase == 6 {
+        if a != 0 || b != 0 || c != 0 { return 1 }
+        return 4
+    }
+    if phase == 7 {
+        if b != 0 { return 14 }
+        return if a != 0 { 15 } else { 16 }
+    }
+    if phase == 8 {
+        if d != 0 { return 14 }
+        // Both a successful HTTP reply and a success payload are required.
+        // Any of busy, needsReopen and a running job prevents handoff.
+        return if a != 0 && b != 0 && c == 0 { 8 } else { 17 }
+    }
+    if phase == 9 {
+        if a == 0 { return 13 }
+        return if b != 0 { 5 } else { 9 }
+    }
+    if phase == 10 {
+        // Healthy only on this installation, with authenticated Setup JSON.
+        return if update_session(1,a,b,c,0,0.0,0.0) != 0 { 8 } else { 10 }
+    }
+    if phase == 11 {
+        // Observe failure of the bootstrap, not a clean bootstrap exit.
+        return update_readiness(elapsed, update_interval(6,0.0), a,b,c,d)
+    }
+    if phase == 12 {
+        // Recheck maintenance after the asynchronous file checks. Never
+        // attempt discovery for an incomplete or development installation.
+        if a == 0 { return if b != 0 { 18 } else { 13 } }
+        return if c != 0 { 14 } else { 4 }
+    }
+    if phase == 13 {
+        // Shutdown with no update can supersede ordinary discovery.
+        return if a != 0 || b != 0 { 1 } else { 4 }
+    }
+    if phase == 14 { return if a != 0 && b == 0 { 19 } else { 10 } }
+    if phase == 15 { return if a != 0 { 20 } else { 10 } }
+    if phase == 16 {
+        if a == 0 { return 15000 }
+        if a == 1 { return 1500 }
+        if a == 2 { return 2000 }
+    }
+    if phase == 17 {
+        // A clean bootstrap exit can precede readiness of its detached app.
+        return if a != 0 || (b != 0 && c == 0) { 21 } else { 10 }
+    }
+    0
+}
+
+// One argument per line. Host values are substituted only after splitting,
+// so whitespace, flag-like strings and Unicode in paths are always literal.
+// Kinds 6/7/9 correspond to the discovery actions. 22 is the post-shutdown
+// bootstrap, which must bind a known port and must never reuse another app.
+priv fn setup_launch_template(kind: u32) -> str {
+    if kind == 1 { return "portable-mode\nlauncher/UmbraUpdateWorker.js\nlauncher/UmbraUpdaterBootstrap.js\nupdater/UmbraRelaunchWorker.js\nsetup/UmbraSetupApp.js\nupdater/update-panel.html" }
+    if kind == 6 || kind == 7 { return "--root\n@root\n--source\n@source\n--port\n0\n--tab\n@tab\n--token\n@token\n--no-open" }
+    if kind == 9 { return "--root\n@root\n--source\n@source\n--port\n0\n--tab\n@tab\n--token\n@token\n--server-pid\n@pid\n--launcher-pid\n@launcher\n--app-port\n@appPort\n--no-open" }
+    if kind == 22 { return "--root\n@root\n--source\n@source\n--port\n@port\n--token\n@token\n--server-pid\n@pid\n--launcher-pid\n@launcher\n--app-port\n@appPort\n--app-host\n@host\n--no-reuse\n--no-open" }
+    if kind == 23 { return "setup/UmbraSetupApp.ts" }
+    ""
+}
+
+@export("setupLaunchText")
+pub fn setup_launch_text(kind: u32, mut out: [u8]) -> u32 {
+    let text = setup_launch_template(kind)
+    if text.len() > out.len() { return 0 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_u32()
+}
+
+priv fn setup_matches(data: [u8], at: u64, label: str) -> bool {
+    if at + label.len() > data.len() { return false }
+    for i in 0..label.len() {
+        if data[at+i] != label.byte(i) { return false }
+    }
+    true
+}
+
+// Input is exactly one newline-terminated stdout record, without CR/LF.
+// Require the literal loopback authority and the generated token-first
+// query. No credentials or pathname are accepted. Return the URL offset.
+@export("setupReadyLine")
+pub fn setup_ready_line(data: [u8]) -> u32 {
+    let prefix = "[UmbraSetup] Ready: "
+    let base = "http://127.0.0.1:"
+    let query = "/?token="
+    if data.len() > 8192 || !setup_matches(data,0,prefix) || !setup_matches(data,prefix.len(),base) { return 0 }
+    let pos = prefix.len() + base.len()
+    let port = 0u32
+    while pos < data.len() && data[pos] >= 48 && data[pos] <= 57 {
+        port = port * 10 + data[pos].to_u32() - 48
+        if port == 0 || port > 65535 { return 0 }
+        pos += 1
+    }
+    if port == 0 || !setup_matches(data,pos,query) { return 0 }
+    pos += query.len()
+    if pos >= data.len() || data[pos] == 38 { return 0 }
+    for i in pos..data.len() {
+        let c = data[i]
+        if c <= 32 || c >= 127 || c == 35 || c == 92 { return 0 }
+    }
+    prefix.len().to_u32()
+}
+
+priv fn vhs_replacement(kind: u32) -> str {
+    if kind == 1 { return "if (typeof helpDOM?.addHelp === \"function\") { helpDOM.addHelp(this, nodeType, description) }" }
+    if kind == 2 { return "url = String(url ?? '').replace('%2503d', '001')" }
+    if kind == 3 { return "options = options.map((o) => String(o ?? '').replace('.','\\0'))" }
+    if kind == 4 { return "options = options.map((o) => String(o ?? '').replace('\\0','.'))" }
+    ""
+}
+
+@export("vhsPatchText")
+pub fn vhs_patch_text(kind: u32, mut out: [u8]) -> u32 {
+    let text = vhs_replacement(kind)
+    if out.len() < text.len() { return 0 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_u32()
+}
+
+// Scan one byte page plus a 96-byte lookahead. A match crossing the page
+// advances the host past it. Skip the entire existing guard because the
+// string inside its body is itself an exact match for the first rewrite.
+// Operations are source-relative byte spans, preserving BOM, CRLF and all
+// unknown bytes. Slot zero returns the number of bytes consumed.
+@export("vhsPatchSite")
+pub fn vhs_patch_site(data: [u8], limit: u32, mut slots: [u32]) -> u32 {
+    let help = "helpDOM.addHelp(this, nodeType, description)"
+    let url = "url = url.replace('%2503d', '001')"
+    let first = "options = options.map((o) => o.replace('.','\\0'))"
+    let second = "options = options.map((o) => o.replace('\\0','.'))"
+    let guard = vhs_replacement(1)
+    if slots.len() < 4 || limit == 0 || limit.to_u64() > data.len() { return 0 }
+    let next = 1u64
+    let pos = 0u64
+    while pos < limit.to_u64() {
+        let c = data[pos]
+        if c == 105 && setup_matches(data,pos,guard) { pos += guard.len(); continue }
+        let kind = 0u32
+        let width = 0u64
+        if c == 104 && setup_matches(data,pos,help) { kind = 1; width = help.len() }
+        else if c == 117 && setup_matches(data,pos,url) { kind = 2; width = url.len() }
+        else if c == 111 && setup_matches(data,pos,first) { kind = 3; width = first.len() }
+        else if c == 111 && setup_matches(data,pos,second) { kind = 4; width = second.len() }
+        if kind == 0 { pos += 1; continue }
+        if next + 3 > slots.len() { break }
+        slots[next] = pos.to_u32()
+        slots[next+1] = width.to_u32()
+        slots[next+2] = kind
+        next += 3
+        pos += width
+    }
+    slots[0] = pos.to_u32()
+    next.to_u32()
+}
+
+test "setup admission, authenticated readiness and standalone polling" {
+    assert setup_launch_step(0,1,0,0,0,0.0) == 2
+    assert setup_launch_step(6,0,1,0,0,0.0) == 1
+    assert setup_launch_step(8,1,1,0,0,0.0) == 8
+    assert setup_launch_step(8,1,1,2,0,0.0) == 17
+    assert setup_launch_step(4,1,1,1,1,0.0) == 10
+    assert setup_launch_step(4,0,0,1,1,0.0) == 11
+    assert setup_launch_step(4,0,1,0,0,0.0) == 8
+    assert setup_launch_step(11,0,0,0,0,19990.0) == 10
+    assert setup_launch_step(11,0,0,0,1,20000.0) == -3
+}
+
+test "setup handoff ownership and process outcomes" {
+    assert setup_launch_step(6,0,0,1,0,0.0) == 1
+    assert setup_launch_step(12,0,1,1,0,0.0) == 18
+    assert setup_launch_step(12,1,0,1,0,0.0) == 14
+    assert setup_launch_step(13,0,1,0,0,0.0) == 1
+    assert setup_launch_step(14,1,0,0,0,0.0) == 19
+    assert setup_launch_step(14,1,1,0,0,0.0) == 10
+    assert setup_launch_step(15,0,0,0,0,0.0) == 10
+    assert setup_launch_step(17,0,1,1,0,0.0) == 10
+    assert setup_launch_step(17,1,0,0,0,0.0) == 21
+    assert setup_launch_step(17,0,1,0,0,0.0) == 21
+}

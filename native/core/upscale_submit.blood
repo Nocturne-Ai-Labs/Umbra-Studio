@@ -1,0 +1,136 @@
+namespace umbra
+
+// Decode the textual multipart fields once on a worker. File objects and
+// all filesystem authorization stay with the request owner.
+@derive(std.Json, Copy)
+priv struct UpFile { named: bool, readable: bool, size: f64 }
+
+@derive(std.Json)
+priv struct UpForm {
+    paths: str, folders: str, staged: str, sourceIds: str
+    modelName: str, outputFormat: str, queuePlacement: str
+    files: Vec<UpFile>
+}
+
+@derive(std.Json)
+priv struct UpPath { path: str, clientSourceId: str = "", name: str = "" }
+
+@derive(std.Json)
+priv struct UpSubmission {
+    modelName: str, outputFormat: str, queuePlacement: str
+    paths: Vec<UpPath> = [], folders: Vec<str> = [], staged: Vec<UpPath> = [], files: Vec<u64> = []
+}
+
+priv fn up_value(value: std.json.Value) -> str {
+    if value.is_null() || value.as_bool() == .Some(false) || value.as_f64() == .Some(0.0) { return "" }
+    canvas_scalar(value)
+}
+
+priv fn up_array(raw: str) -> Option<std.json.Value> {
+    let text = js_trim(raw)
+    let value = if text.is_empty() { "[]" } else { text.clone() }
+    .Some(std.json.decode<std.json.Value>(value) ?? { return .None })
+}
+
+// The caller can reproduce the runtime-specific JSON syntax diagnostic
+// for exactly one invalid field. Keep validation in original field order.
+priv fn upscale_submit_command(input: str) -> str {
+    let req = std.json.decode<UpForm>(input) ?? { return failure("request", "Invalid upscale submission.") }
+    let paths = up_array(req.paths) ?? { return "{\"syntax\":\"paths\"}" }
+    let .List { items: direct } = paths else { return failure("request", "Upscale paths must be a JSON array.") }
+    let folders = up_array(req.folders) ?? { return "{\"syntax\":\"folders\"}" }
+    let .List { items: directories } = folders else { return failure("request", "Upscale folders must be a JSON array.") }
+    let ids = std.json.decode<std.json.Value>(req.sourceIds) ?? { return "{\"syntax\":\"sourceIds\"}" }
+    let .Object { keys, values } = ids else { return failure("request", "Upscale source IDs must be an object.") }
+    let staged = up_array(req.staged) ?? { return "{\"syntax\":\"staged\"}" }
+    let .List { items: uploads } = staged else { return failure("request", "Staged upscale files must be a JSON array.") }
+    if !json_valid_unicode(req.paths) || !json_valid_unicode(req.folders) || !json_valid_unicode(req.sourceIds) || !json_valid_unicode(req.staged) {
+        return failure("request", "Invalid Unicode in upscale source data.")
+    }
+    let plan = UpSubmission {
+        modelName: js_trim(req.modelName),
+        outputFormat: std.text.ascii_lower_str(js_trim(req.outputFormat)),
+        queuePlacement: js_trim(req.queuePlacement)
+    }
+    // Explicit source properties only, with last-key wins on duplicates.
+    let clients: Map<str, str> = Map.new()
+    for i in 0..keys.len() {
+        clients.insert(keys.get(i).clone(), canvas_limit(up_value(values.get(i)), 200))
+    }
+    for i in 0..direct.len() {
+        let path = js_trim(up_value(direct.get(i)))
+        if path.is_empty() { continue }
+        let client = clients.get(path) ?? ""
+        plan.paths.push(UpPath { path: move path, clientSourceId: move client })
+    }
+    for i in 0..directories.len() {
+        let path = js_trim(up_value(directories.get(i)))
+        if !path.is_empty() { plan.folders.push(move path) }
+    }
+    for i in 0..uploads.len() {
+        let row = uploads.get(i)
+        let path = js_trim(canvas_string(row, "path"))
+        if path.is_empty() { continue }
+        plan.staged.push(UpPath {
+            path: move path, name: js_trim(canvas_string(row, "name")),
+            clientSourceId: canvas_limit(canvas_string(row, "clientSourceId"), 200)
+        })
+    }
+    for i in 0..req.files.len() {
+        let file = req.files[i]
+        if file.named && file.readable && file.size > 0.0 { plan.files.push(i) }
+    }
+    std.json.encode(plan)
+}
+
+@derive(std.Json)
+priv struct UpJobItem {
+    id: str, clientSourceId: str, name: str, sourcePath: str
+    status: str = "staging", promptId: str = "", outputs: Vec<str> = [], error: str = ""
+}
+
+@derive(std.Json)
+priv struct UpJob {
+    id: str, status: str = "queued", modelName: str, maxDimension: u64, outputFormat: str
+    quality: u64, outputFolder: str, queuePlacement: str
+    total: u64, completed: u64 = 0, failed: u64 = 0, createdAt: u64, updatedAt: u64
+    items: Vec<UpJobItem> = []
+}
+
+@derive(std.Json)
+priv struct UpDispatch { job: UpJob, uploads: Vec<str> }
+
+// Enter the queue with the same source order, sanitized names and settings
+// used by Extras. Keep internal upload names out of the client job snapshot.
+priv fn up_queue(req: ExtrasRequest, plan: ExtrasPlan) -> str {
+    let total = req.sources.len()
+    if total == 0 { return failure("request", "Choose at least one image to upscale.") }
+    if total > 512 { return failure("request", "Upscale batches are limited to 512 images per job.") }
+    let job = UpJob {
+        id: req.jobId.clone(), modelName: plan.modelName.clone(), maxDimension: plan.maxDimension,
+        outputFormat: plan.outputFormat.clone(), quality: plan.quality,
+        outputFolder: js_trim(req.outputFolder), queuePlacement: plan.queuePlacement.clone(),
+        total, createdAt: req.createdAt, updatedAt: req.createdAt
+    }
+    let uploads: Vec<str> = []
+    for i in 0..total {
+        let source = req.sources[i]
+        let slot = i + 1
+        let item = extras_item(source, slot)
+        uploads.push(item.uploadName.clone())
+        job.items.push(UpJobItem {
+            id: "$slot", name: item.name.clone(), clientSourceId: source.clientSourceId.clone(),
+            sourcePath: js_trim(source.sourcePath)
+        })
+    }
+    std.json.encode(UpDispatch { job: move job, uploads: move uploads })
+}
+
+test "upscale multipart validation preserves error precedence and job boundaries" {
+    let bad = r#"{"paths":"{}","folders":"[","staged":"[","sourceIds":"1","files":[],"modelName":"","outputFormat":"","queuePlacement":""}"#
+    assert upscale_submit_command(bad) == failure("request", "Upscale paths must be a JSON array.")
+    let job = r#"{"action":"job","jobId":"id","modelName":"x","sources":[{"stem":"x","extension":".jpg","sourcePath":"  a.jpg "}]}"#
+    let result = std.json.decode<UpDispatch>(extras_graph_command(job))?
+    assert result.job.items[0].sourcePath == "a.jpg"
+    assert result.uploads[0] == "0001_x.jpg"
+}

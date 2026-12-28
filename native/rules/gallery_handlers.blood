@@ -1,0 +1,282 @@
+namespace rules
+
+// Foreground subscribers can promote queued speculative work. At capacity,
+// replace the newest prefetch, preserving the order of all other jobs.
+// 0 busy, 1 admit, 2 replace, 3 share, 4 promote.
+@export("galleryWorkAdmission")
+pub fn gallery_work_admission(known: u32, background: u32, queued: f64, maximum: f64) -> u32 {
+    if known != 0 { return if background == 0 { 4 } else { 3 } }
+    if queued >= maximum { return if background == 0 { 2 } else { 0 } }
+    1
+}
+
+// Visible work goes first. A single background decode may use a spare
+// slot, but speculative jobs cannot consume the entire worker pool.
+@export("galleryWorkNext")
+pub fn gallery_work_next(active: f64, capacity: f64, queued: u32, visible: i32, prefetch: u32) -> i32 {
+    if queued == 0 || !(active < capacity) { return -1 }
+    if visible >= 0 { return visible }
+    if prefetch > 0 { return -1 }
+    0
+}
+
+test "Gallery work shares running requests and prioritizes visible jobs" {
+    assert gallery_work_admission(0,0,4.0,4.0) == 2
+    assert gallery_work_admission(0,1,4.0,4.0) == 0
+    assert gallery_work_admission(1,0,4.0,4.0) == 4
+    assert gallery_work_admission(1,1,4.0,4.0) == 3
+    assert gallery_work_next(1.0,2.0,4,3,1) == 3
+    assert gallery_work_next(1.0,2.0,4,-1,1) == -1
+    assert gallery_work_next(2.0,2.0,4,3,0) == -1
+    assert gallery_work_next(1.0,2.0,4,-1,0) == 0
+}
+
+// A present Origin always wins. A token cannot override an untrusted
+// browser Origin or a non-loopback Host. An OPTIONS grant requires Origin.
+@export("galleryOrigin")
+pub fn gallery_origin(web: u32, local: u32, bridge_local: u32, port: f64, worker: f64, bridge: f64) -> u32 {
+    if web == 0 || local == 0 { return 0 }
+    if worker == port || (bridge_local != 0 && bridge == port) { 1 } else { 0 }
+}
+
+@export("galleryAdmission")
+pub fn gallery_admission(loopback: u32, origin: u32, trusted: u32, token_ok: u32,
+    referer: u32, fetch_site: u32, options: u32) -> u32 {
+    if loopback == 0 { return 0 }
+    if origin != 0 { return if trusted == 0 { 0 } else if options != 0 { 2 } else { 1 } }
+    if options != 0 { return 0 }
+    if token_ok != 0 || referer != 0 || fetch_site != 0 { 1 } else { 0 }
+}
+
+// The bridge token bypasses direct authorization. Multipart uploads are
+// streamed to Studio. Local mutations always use the same body for path
+// checks and execution, even with a misleading Content-Type.
+@export("galleryScope")
+pub fn gallery_scope(direct: u32, delegated: u32, get: u32, post: u32, route: u32, multipart: u32) -> u32 {
+    if direct == 0 || delegated != 0 { return 0 }
+    if get != 0 {
+        if route == 1 { return 2 }
+        if route == 2 { return 3 }
+        return 1
+    }
+    if post != 0 {
+        if route == 3 { return 4 }
+        if multipart == 0 { return 5 }
+    }
+    0
+}
+
+// Mode 0 preserves raw strings, including blank placeholders. Gallery add
+// accepts duplicate IDs. Gallery set/reorder and Studio edits (4) use
+// first occurrences only. Studio trims paths before its resolver, Gallery
+// normalizes slashes before trimming. Bits 1 trim, 2 unique, 4 keep blanks.
+@export("galleryInputPolicy")
+pub fn gallery_input_policy(mode: u32, path: u32) -> u32 {
+    if mode == 0 { return 4 }
+    if mode == 1 { return 1 }
+    if path != 0 && mode != 4 { return 2 }
+    3
+}
+
+test "Gallery raw fields and local and Studio mutation input modes" {
+    assert gallery_input_policy(0, 0) == 4
+    assert gallery_input_policy(1, 0) == 1
+    assert gallery_input_policy(2, 0) == 3
+    assert gallery_input_policy(3, 1) == 2
+    assert gallery_input_policy(4, 1) == 3
+}
+
+// Add preserves duplicate UIDs. Set combines explicit IDs with path hits,
+// including empty replacements. Reorder prefers a nonempty path result
+// over the entire ordered UID fallback. No write is attempted on failure.
+@export("galleryMutation")
+pub fn gallery_mutation(kind: u32, direct: u32, resolved: u32, tags: u32) -> u32 {
+    if kind == 1 {
+        if direct == 0 { return 1 }
+        if tags == 0 { return 2 }
+        return 5
+    }
+    if kind == 2 {
+        if direct == 0 && resolved == 0 { return 3 }
+        return 6
+    }
+    if resolved != 0 { return 7 }
+    if direct != 0 { return 8 }
+    4
+}
+
+// Stable first-seen folder grouping. Keys are interned by the host using
+// exact client spelling. Return one-based chains without allocating lists
+// per file or rescanning results for each winner.
+@export("galleryRows")
+pub fn gallery_rows(mut words: [u32], size: u32) -> u32 {
+    let n = size.to_u64()
+    if n == 0 || words.len() != n * 4 { return 0 }
+    for i in n..words.len() { words[i] = 0 }
+    let groups = 0u64
+    for i in 0..n {
+        let id = words[i].to_u64()
+        if id >= n { return 0 }
+        let prior = words[n + id]
+        if prior == 0 {
+            words[2 * n + groups] = i.to_u32() + 1
+            groups += 1
+        } else { words[3 * n + prior.to_u64() - 1] = i.to_u32() + 1 }
+        words[n + id] = i.to_u32() + 1
+    }
+    groups.to_u32()
+}
+
+// Index rows use last-match-wins path lookup. A missing candidate is
+// stale only when that exact authorized batch has no live spelling.
+// Unapproved paths never participate in removal.
+@export("galleryReconcile")
+pub fn gallery_reconcile(mut words: [u32], count: u32, authorized: u32, keys: u32) -> u32 {
+    let n = count.to_u64()
+    let end = n + authorized.to_u64()
+    let base = words.len() - std.num.min(words.len(), keys.to_u64())
+    if end > base || n > 65535 || keys.to_u64() > words.len() { return 0 }
+    for i in base..words.len() { words[i] = 0 }
+    for i in 0..base {
+        let at = base + words[i].to_u64()
+        if at >= words.len() { return 0 }
+        if i < n { words[at] = i.to_u32() + 1 }
+        else if i >= end {
+            words[at] |= 65536
+            words[i] = words[at] & 65535
+        }
+    }
+    for i in n..end {
+        words[i] = if words[base + words[i].to_u64()] >= 65536 { 0 } else { 1 }
+    }
+    1
+}
+
+// Exact SQL paths are interned per batch. The four columns contain path IDs,
+// UTF-16 costs, one-based slots by ID and selected input indexes. Overflow
+// switches to a single exact resume hit for the rest of this traversal.
+// 0 = no new usable hit, 1 = resume, otherwise retry count plus one.
+@export("galleryRetry")
+pub fn gallery_retry(mut words: [u32], prior: u32, resume: u32) -> u32 {
+    let n = words.len() / 4
+    if n * 4 != words.len() || prior.to_u64() >= n { return 0 }
+    for i in 2 * n..3 * n { words[i] = 0 }
+    let used = 0u32
+    let size = 0u32
+    let single = resume != 0
+    let changed = false
+    for i in 0..n {
+        let id = words[i].to_u64()
+        if id >= n { return 0 }
+        let cost = words[n + i]
+        if cost > 65536 { continue }
+        if i >= prior.to_u64() { changed = true }
+        let slot = words[2 * n + id]
+        if !single && slot != 0 {
+            let index = words[3 * n + slot.to_u64() - 1]
+            used -= words[n + index.to_u64()]
+        }
+        if single || (slot == 0 && size >= 512) || used + cost > 65536 {
+            single = true
+            words[3 * n] = i.to_u32()
+            continue
+        }
+        if slot == 0 {
+            size += 1
+            slot = size
+            words[2 * n + id] = slot
+        }
+        used += cost
+        words[3 * n + slot.to_u64() - 1] = i.to_u32()
+    }
+    if !changed { return 0 }
+    if single { 1 } else { size + 1 }
+}
+
+@export("galleryStat")
+pub fn gallery_stat(field: u32, birth: f64, change: f64, modified: f64, size: f64) -> f64 {
+    if field == 2 { return if std.f64.is_finite(size) { size } else { 0.0 } }
+    if field == 1 && std.f64.is_finite(modified) { return modified }
+    if std.f64.is_finite(birth) && birth > 0.0 { return birth }
+    if std.f64.is_finite(change) && change > 0.0 { return change }
+    modified
+}
+
+// The first four worker pools scale independently with logical CPUs.
+@export("galleryCapacity")
+pub fn gallery_capacity(lane: u32, threads: f64) -> f64 {
+    // Bit 4 asks for the pending request limit of the same pool.
+    if (lane & 16) != 0 {
+        if lane == 16 || lane == 24 { return 256.0 }
+        if lane == 18 { return 160.0 }
+        if lane == 23 { return 64.0 }
+        return 128.0
+    }
+    if lane == 0 { return std.num.clamp(std.f64.floor(threads / 3.0), 2.0, 4.0) }
+    if lane == 1 { return std.num.clamp(std.f64.floor(threads / 6.0), 1.0, 2.0) }
+    if lane == 2 {
+        let slots = std.f64.floor(threads / 4.0)
+        return if slots < 1.0 { 2.0 } else { std.num.min(3.0, slots) }
+    }
+    if lane == 3 { return std.num.clamp(std.f64.floor(threads / 5.0), 1.0, 2.0) }
+    if lane == 4 { return 16.0 }
+    if lane == 5 { return 32.0 }
+    if lane == 7 { return 1.0 }
+    if lane == 8 { return 2.0 }
+    8.0
+}
+
+@export("galleryFolder")
+pub fn gallery_folder(action: u32, empty: u32, invalid: u32, missing: u32, managed: u32, failures: u32) -> u32 {
+    if action == 0 { return if managed != 0 && missing != 0 { 1 } else { 0 } }
+    if action == 1 {
+        if empty != 0 { return 2 }
+        if invalid != 0 { return 3 }
+        return 1
+    }
+    if failures != 0 { 207 } else { 200 }
+}
+
+// Cancellation has priority over storage busy, then native validation.
+@export("galleryResult")
+pub fn gallery_result(cancelled: u32, busy: u32, status: u32) -> u32 {
+    if cancelled != 0 { return 499 }
+    if busy != 0 { return 503 }
+    if status != 0 { status } else { 400 }
+}
+
+test "Gallery request separation and mutation policy" {
+    assert gallery_admission(1, 1, 0, 1, 1, 1, 0) == 0
+    assert gallery_admission(1, 0, 0, 1, 1, 1, 1) == 0
+    assert gallery_scope(1, 0, 0, 1, 3, 1) == 4
+    assert gallery_mutation(3, 3, 2, 0) == 7 && gallery_mutation(2, 0, 0, 0) == 3
+    assert gallery_stat(0, 0.0, 2.0, 3.0, 1.0) == 2.0
+    assert gallery_capacity(2, 2.0) == 2.0 && gallery_capacity(2, 4.0) == 1.0
+    assert gallery_capacity(23, 32.0) == 64.0 && gallery_capacity(7, 32.0) == 1.0
+    assert gallery_capacity(24, 1.0) == 256.0 && gallery_capacity(8, 1.0) == 2.0
+    assert gallery_result(1, 1, 404) == 499
+}
+
+@export("galleryTagEdit")
+pub fn gallery_tag_edit(mode: u32, valid: u32, allowed: u32, ids: u32, raw: u32, tags: u32) -> u32 {
+    if valid == 0 || mode > 2 { return 1 }
+    if allowed == 0 { return 2 }
+    if ids == 0 { return 3 }
+    if tags == 0 {
+        if mode != 2 { return 4 }
+        if raw != 0 { return 5 }
+    }
+    6 + mode
+}
+
+@export("galleryTagLimit")
+pub fn gallery_tag_limit(kind: u32) -> u32 {
+    if kind == 0 { 48 } else { 32 }
+}
+
+test "remote tag permissions precede target and value errors" {
+    assert gallery_tag_edit(1, 1, 0, 0, 0, 0) == 2
+    assert gallery_tag_edit(2, 1, 1, 5, 1, 0) == 5
+    assert gallery_tag_edit(2, 1, 1, 5, 0, 0) == 8
+    assert gallery_tag_edit(0, 1, 1, 0, 1, 1) == 3
+}

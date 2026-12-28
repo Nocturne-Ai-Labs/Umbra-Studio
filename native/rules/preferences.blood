@@ -1,0 +1,288 @@
+namespace rules
+
+// Only bounded, normalized ASCII option names cross this interface.
+// Compare the original byte count, so long inputs cannot match a prefix.
+priv fn token(value: [u8], option: str) -> bool {
+    if value.len() != option.len() { return false }
+    for i in 0..value.len() {
+        if value[i] != option.byte(i) { return false }
+    }
+    true
+}
+
+@export("pickSeedMode")
+pub fn pick_seed_mode(value: [u8]) -> u32 {
+    if token(value, "increment") { return 1 }
+    if token(value, "decrement") { return 2 }
+    if token(value, "randomize") { return 3 }
+    0
+}
+
+@export("pickModelType")
+pub fn pick_model_type(value: [u8]) -> u32 {
+    if token(value, "diffusers") || token(value, "diffuser") || token(value, "diffusers_model") { return 1 }
+    if token(value, "diffusion_model") || token(value, "diffusion_models") { return 2 }
+    if token(value, "unet") || token(value, "unets") || token(value, "unet_model") { return 3 }
+    if token(value, "gguf") { return 4 }
+    0
+}
+
+@export("pickFamily")
+pub fn pick_family(value: [u8]) -> u32 {
+    if token(value, "ltx23") { return 1 }
+    if token(value, "ltx25") { return 2 }
+    if token(value, "minimax_h3") { return 3 }
+    0
+}
+
+@export("pickMode")
+pub fn pick_mode(value: [u8]) -> u32 {
+    if token(value, "image_to_video") { return 1 }
+    if token(value, "reference_to_video") { return 2 }
+    if token(value, "video_to_video") { return 3 }
+    0
+}
+
+@export("pickGuide")
+pub fn pick_guide(value: [u8]) -> u32 {
+    if token(value, "first_last") { return 1 }
+    if token(value, "first_middle_last") { return 2 }
+    0
+}
+
+@export("pickDecode")
+pub fn pick_decode(value: [u8]) -> u32 {
+    if token(value, "full") { return 1 }
+    if token(value, "tiled") { return 2 }
+    0
+}
+
+@export("pickUpscale")
+pub fn pick_upscale(value: [u8]) -> u32 {
+    if token(value, "lanczos") { return 1 }
+    if token(value, "model") { return 2 }
+    if token(value, "rtx") { return 3 }
+    0
+}
+
+@export("pickQuality")
+pub fn pick_quality(value: [u8]) -> u32 {
+    if token(value, "LOW") { return 1 }
+    if token(value, "MEDIUM") { return 2 }
+    if token(value, "HIGH") { return 3 }
+    0
+}
+
+@export("pickFormat")
+pub fn pick_format(value: [u8]) -> u32 {
+    if token(value, "mp4") { return 1 }
+    0
+}
+
+@export("pickCodec")
+pub fn pick_codec(value: [u8]) -> u32 {
+    if token(value, "h264") { return 1 }
+    0
+}
+
+@export("pickRefSize")
+pub fn pick_ref_size(value: [u8]) -> u32 {
+    if token(value, "max") { return 1 }
+    0
+}
+
+@export("pickAttention")
+pub fn pick_attention(value: [u8]) -> u32 {
+    if token(value, "auto") { return 1 }
+    0
+}
+
+@export("pickSamDevice")
+pub fn pick_sam_device(value: [u8]) -> u32 {
+    if token(value, "CPU") { return 1 }
+    if token(value, "Prefer GPU") { return 2 }
+    0
+}
+
+@export("pickSamNegative")
+pub fn pick_sam_negative(value: [u8]) -> u32 {
+    if token(value, "Small") { return 1 }
+    if token(value, "Outter") { return 2 }
+    0
+}
+
+@export("pickSamHint")
+pub fn pick_sam_hint(value: [u8]) -> u32 {
+    if token(value, "center-1") { return 1 }
+    if token(value, "horizontal-2") { return 2 }
+    if token(value, "vertical-2") { return 3 }
+    if token(value, "rect-4") { return 4 }
+    if token(value, "diamond-4") { return 5 }
+    if token(value, "mask-area") { return 6 }
+    if token(value, "mask-points") { return 7 }
+    if token(value, "mask-point-bbox") { return 8 }
+    if token(value, "none") { return 9 }
+    0
+}
+
+@export("pickGuideFor")
+pub fn pick_guide_for(value: [u8]) -> u32 {
+    if token(value, "crop_region") { return 1 }
+    0
+}
+
+@export("pickOutputMode")
+pub fn pick_output_mode(value: [u8]) -> u32 {
+    if token(value, "img2img") { return 1 }
+    if token(value, "ref2img") { return 2 }
+    if token(value, "img2vid") { return 3 }
+    if token(value, "ref2vid") { return 4 }
+    if token(value, "txt2vid") { return 5 }
+    if token(value, "vid2vid") { return 6 }
+    if token(value, "inpainting") { return 7 }
+    if token(value, "extras") { return 8 }
+    0
+}
+
+@export("pickMediaType")
+pub fn pick_media_type(value: [u8]) -> u32 {
+    if token(value, "video") { return 1 }
+    0
+}
+
+@export("pickOutputOwner")
+pub fn pick_output_owner(value: [u8]) -> u32 {
+    if token(value, "umbra_ui") { return 1 }
+    0
+}
+
+@export("pickResize")
+pub fn pick_resize(value: [u8]) -> u32 {
+    if token(value, "dimensions") { return 1 }
+    0
+}
+
+@export("pickDetailFlag")
+pub fn pick_detail_flag(value: [u8]) -> u32 {
+    if token(value, "true") || token(value, "on") || token(value, "enabled") { return 1 }
+    0
+}
+
+@export("pickDetector")
+pub fn pick_detector(value: [u8]) -> u32 {
+    if token(value, "segm/person_yolov8m-seg.pt") { return 1 }
+    if token(value, "bbox/face_yolov8m.pt") { return 2 }
+    if token(value, "bbox/eyes.pt") { return 3 }
+    if token(value, "bbox/hand_yolov8s.pt") { return 4 }
+    0
+}
+
+@export("pickDetailLabel")
+pub fn pick_detail_label(value: [u8]) -> u32 {
+    if token(value, "person") { return 1 }
+    if token(value, "face") { return 2 }
+    if token(value, "eyes (optional)") { return 3 }
+    if token(value, "hands") { return 4 }
+    if token(value, "eyes") { return 5 }
+    0
+}
+
+@export("aspectAllowed")
+pub fn aspect_allowed(value: [u8]) -> u32 {
+    if token(value, "custom") { return 1 }
+    if token(value, "SD1.5 - 1:1 square 512x512") { return 1 }
+    if token(value, "SD1.5 - 2:3 portrait 512x768") { return 1 }
+    if token(value, "SD1.5 - 3:4 portrait 512x682") { return 1 }
+    if token(value, "SD1.5 - 3:2 landscape 768x512") { return 1 }
+    if token(value, "SD1.5 - 4:3 landscape 682x512") { return 1 }
+    if token(value, "SD1.5 - 16:9 cinema 910x512") { return 1 }
+    if token(value, "SD1.5 - 1.85:1 cinema 952x512") { return 1 }
+    if token(value, "SD1.5 - 2:1 cinema 1024x512") { return 1 }
+    if token(value, "SD1.5 - 2.39:1 anamorphic 1224x512") { return 1 }
+    if token(value, "SDXL - 1:1 square 1024x1024") { return 1 }
+    if token(value, "SDXL - 3:4 portrait 896x1152") { return 1 }
+    if token(value, "SDXL - 5:8 portrait 832x1216") { return 1 }
+    if token(value, "SDXL - 9:16 portrait 768x1344") { return 1 }
+    if token(value, "SDXL - 9:21 portrait 640x1536") { return 1 }
+    if token(value, "SDXL - 4:3 landscape 1152x896") { return 1 }
+    if token(value, "SDXL - 3:2 landscape 1216x832") { return 1 }
+    if token(value, "SDXL - 16:9 landscape 1344x768") { return 1 }
+    if token(value, "SDXL - 21:9 landscape 1536x640") { return 1 }
+    if token(value, "1536 - 1:1 square 1536x1536") { return 1 }
+    if token(value, "1536 - 2:3 portrait 1024x1536") { return 1 }
+    if token(value, "1536 - 3:4 portrait 1152x1536") { return 1 }
+    if token(value, "1536 - 5:8 portrait 960x1536") { return 1 }
+    if token(value, "1536 - 9:16 portrait 864x1536") { return 1 }
+    if token(value, "1536 - 9:21 portrait 656x1536") { return 1 }
+    if token(value, "1536 - 3:2 landscape 1536x1024") { return 1 }
+    if token(value, "1536 - 4:3 landscape 1536x1152") { return 1 }
+    if token(value, "1536 - 8:5 landscape 1536x960") { return 1 }
+    if token(value, "1536 - 16:9 landscape 1536x864") { return 1 }
+    if token(value, "1536 - 1.85:1 cinema 1536x832") { return 1 }
+    if token(value, "1536 - 2:1 cinema 1536x768") { return 1 }
+    if token(value, "1536 - 2.39:1 anamorphic 1536x640") { return 1 }
+    if token(value, "1536 - 21:9 landscape 1536x656") { return 1 }
+    0
+}
+
+// The family codes are also used by video_frames and video_fps.
+// LTX director takes priority over storyboard and extended mode. Keep
+// dormant storyboard preferences on other families, as the editor does.
+@export("videoFeatures")
+pub fn video_features(family: u32, omni: i32, board: i32, extended: i32) -> u32 {
+    if family == 1 && omni != 0 { return 1 }
+    if board != 0 { return 2 }
+    if family == 1 && extended != 0 { return 4 }
+    0
+}
+
+@export("videoSelection")
+pub fn video_selection(family: u32, mode: u32, guide: u32, timeline: i32, director: i32) -> u32 {
+    let board = family == 1 && timeline != 0
+    let h3 = family == 3
+    let output = if board || (h3 && mode == 3) { 0 } else { mode }
+    let frames = if h3 && guide == 2 { 1 } else { guide }
+    let source: u32 = if output == 0 || (h3 && director != 0) { 0 } else { 16 }
+    output + frames * 4 + source + (if board { 32 } else { 0 })
+}
+
+// Use the first matching detector OR label in preset order. Old "Eyes"
+// stages used the optional eye detector without explicitly opting in.
+@export("detailPreset")
+pub fn detail_preset(detector: u32, label: u32) -> u32 {
+    if detector == 3 && label == 5 { return 6 }
+    if label > 0 && label <= 4 && (detector == 0 || label < detector) { return label - 1 }
+    if detector > 0 { return detector - 1 }
+    1
+}
+
+@export("seedIncrement")
+pub fn seed_increment(value: f64) -> u32 {
+    if value == 100.0 { return 100 }
+    if value == 1000.0 { return 1000 }
+    1
+}
+
+@export("keyframeIndex")
+pub fn keyframe_index(value: f64, frames: f64, newer: i32) -> f64 {
+    let upper = frames - 1.0
+    let middle = if newer != 0 || upper <= 0.0 { 0.0 } else { std.f64.floor(frames / 2.0) }
+    integer(value, middle, 0.0, upper)
+}
+
+@export("keyframeStrength")
+pub fn keyframe_strength(value: f64, newer: i32) -> f64 {
+    if !std.f64.is_finite(value) { return 1.0 }
+    if value <= 0.0 { return 0.0 }
+    std.num.clamp(value, 0.0, if newer != 0 { 10.0 } else { 1.0 })
+}
+
+test "video exclusions, frame guides and legacy detailer stages" {
+    assert video_features(1, 1, 1, 1) == 1
+    assert video_features(0, 1, 1, 1) == 2
+    assert video_selection(3, 3, 2, 0, 1) == 4
+    assert video_selection(1, 2, 0, 1, 0) == 32
+    assert detail_preset(3, 5) == 6
+    assert detail_preset(4, 1) == 0
+    assert detail_preset(0, 0) == 1
+}

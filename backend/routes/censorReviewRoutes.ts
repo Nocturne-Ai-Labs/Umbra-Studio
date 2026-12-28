@@ -1,20 +1,24 @@
 import { basename } from 'path';
-import { CensorReviewError, UmbraUiCensorReviewService } from '../UmbraUiCensorReviewService';
+import type { UmbraUiCensorReviewService } from '../UmbraUiCensorReviewService';
+import { CensorReviewError } from '../native/ReviewProject';
+import {
+  exceedsReviewBudget, reviewImport, reviewLinkStatus, reviewObject, reviewReceipt, reviewRoute, type ReviewRoutePlan,
+} from '../native/ReviewRoutes';
 
 interface Context {
   service: UmbraUiCensorReviewService;
-  source: (path: unknown) => string;
-  overlay: (path: string) => string;
-  tags: (path: string) => string[];
-  output: (source: string, folder: unknown, pinned: unknown) => string;
+  source: (path: unknown) => string | Promise<string>;
+  overlay: (path: string) => string | Promise<string>;
+  tags: (path: string) => string[] | Promise<string[]>;
+  output: (source: string, folder: unknown, pinned: unknown) => string | Promise<string>;
   links: (path: string) => Promise<{ previewUrl?: string; downloadUrl?: string }>;
   register: (path: string, censored: boolean, protectedMedia: boolean) => Promise<void>;
 }
 const json = (data: unknown, status = 200) =>
   Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
-async function readLimited(req: Request, limit: number, message: string): Promise<Uint8Array> {
-  if (Number(req.headers.get('content-length')) > limit)
-    throw new CensorReviewError(message, 413);
+async function readLimited(req: Request, plan: ReviewRoutePlan): Promise<Uint8Array> {
+  if (exceedsReviewBudget(Number(req.headers.get('content-length')), plan))
+    throw new CensorReviewError(plan.message, 413);
   const reader = req.body?.getReader();
   if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
@@ -24,9 +28,9 @@ async function readLimited(req: Request, limit: number, message: string): Promis
       const next = await reader.read();
       if (next.done) break;
       size += next.value.byteLength;
-      if (size > limit) {
+      if (exceedsReviewBudget(size, plan)) {
         await reader.cancel();
-        throw new CensorReviewError(message, 413);
+        throw new CensorReviewError(plan.message, 413);
       }
       chunks.push(next.value);
     }
@@ -41,104 +45,88 @@ async function readLimited(req: Request, limit: number, message: string): Promis
   }
   return bytes;
 }
-async function body(req: Request): Promise<Record<string, any>> {
-  const bytes = await readLimited(req, 16 * 1024 * 1024, 'Review edits exceed the 16 MB limit.');
+async function body(req: Request, plan: ReviewRoutePlan): Promise<Record<string, any>> {
+  const bytes = await readLimited(req, plan);
   const data = JSON.parse(new TextDecoder().decode(bytes));
-  if (!data || typeof data !== 'object' || Array.isArray(data))
-    throw new CensorReviewError('Invalid review request.');
+  if (!reviewObject(data)) throw new CensorReviewError('Invalid review request.');
   return data;
 }
+
+async function importImage(req: Request, plan: ReviewRoutePlan, context: Context, project: string) {
+  const bytes = await readLimited(req, plan);
+  const form = await new Response(bytes.buffer as ArrayBuffer, {
+    headers: { 'Content-Type': req.headers.get('content-type') || '' },
+  }).formData();
+  const file = form.get('file');
+  const path = await context.source(form.get('path'));
+  const initial = JSON.parse(String(form.get('settings') || '{}'));
+  if (initial.overlayPath) initial.overlayPath = await context.overlay(initial.overlayPath);
+  switch (reviewImport(path, file)) {
+    case 1:
+      return context.service.importImage(project, { path, name: basename(path), tags: await context.tags(path) }, initial);
+    case 2: {
+      const upload = file as File;
+      return context.service.importImage(project, {
+        name: upload.name, bytes: new Uint8Array(await upload.arrayBuffer()),
+      }, initial);
+    }
+    default:
+      throw new CensorReviewError('Choose an upload up to 120 MB, or import a local image up to 256 MB.');
+  }
+}
+
+async function currentLinks(context: Context, project: string, id: string) {
+  const { service } = context;
+  const item = await service.getItem(project, id);
+  const receipt = reviewReceipt(item);
+  const unavailable = () => json({ error: 'The current export is unavailable.' }, 404);
+  if (!receipt || !await Bun.file(receipt.path).exists()) return unavailable();
+  const links = await context.links(receipt.path).catch(() => ({}));
+  // A user may edit, unapprove or detach the image while Gallery resolves
+  // the file. Never send links for the old receipt in that case.
+  const current = await service.getItem(project, id).catch(() => null);
+  switch (reviewLinkStatus(item, current, links)) {
+    case 200: return json({ path: receipt.path, ...links });
+    case 403: return json({ error: 'The current export cannot be opened from this device.' }, 403);
+    default: return unavailable();
+  }
+}
+
 export async function handleCensorReviewRoute(req: Request, context: Context): Promise<Response> {
   try {
-    const parts = new URL(req.url).pathname
-      .slice('/api/umbra-ui/censor-review/projects'.length)
-      .split('/')
-      .filter(Boolean)
-      .map(decodeURIComponent);
-    const [projectId, segment, itemId, action, filename] = parts;
+    const { project, item, filename, plan } = await reviewRoute(req);
     const { service } = context;
-    if (!projectId) {
-      if (req.method === 'GET') return json(await service.list());
-      if (req.method === 'POST')
-        return json(await service.create(String((await body(req)).name || 'Censor review')));
-    }
-    if (parts.length === 1) {
-      if (req.method === 'GET') return json(await service.getProject(projectId));
-      if (req.method === 'PATCH')
-        return json(await service.rename(projectId, String((await body(req)).name || '')));
-    }
-    if (segment === 'items') {
-      if (!itemId && req.method === 'POST') {
-        // Stay below Bun's default request limit; local-file imports allow larger sources.
-        const bytes = await readLimited(req, 121 * 1024 * 1024, 'Review uploads exceed the 120 MB limit.');
-        const form = await new Response(bytes.buffer as ArrayBuffer, { headers: { 'Content-Type': req.headers.get('content-type') || '' } }).formData();
-        const upload = form.get('file');
-        const path = context.source(form.get('path'));
-        const initial = JSON.parse(String(form.get('settings') || '{}'));
-        if (initial.overlayPath) initial.overlayPath = context.overlay(initial.overlayPath);
-        if (path)
-          return json(
-            await service.importImage(
-              projectId,
-              { path, name: basename(path), tags: context.tags(path) },
-              initial,
-            ),
-          );
-        if (!(upload instanceof File) || upload.size > 120 * 1024 * 1024 || !upload.size)
-          throw new CensorReviewError('Choose an upload up to 120 MB, or import a local image up to 256 MB.');
-        return json(
-          await service.importImage(
-            projectId,
-            { name: upload.name, bytes: new Uint8Array(await upload.arrayBuffer()) },
-            initial,
-          ),
-        );
-      }
-      if (itemId && !action) {
-        if (req.method === 'GET') return json(await service.getItem(projectId, itemId));
-        if (req.method === 'DELETE')
-          return json(await service.removeItem(projectId, itemId, (await body(req)).revision));
-        if (req.method === 'PUT')
-          return json(await service.saveEdits(projectId, itemId, await body(req), context.overlay));
-      }
-      if (itemId && action === 'assets' && filename && req.method === 'GET') {
-        return new Response(Bun.file(await service.asset(projectId, itemId, filename)), {
+    const data = plan.body === 'json' ? await body(req, plan) : {};
+    switch (plan.operation) {
+      case 'list': return json(await service.list());
+      case 'create': return json(await service.create(String(data.name || 'Censor review')));
+      case 'project': return json(await service.getProject(project));
+      case 'rename': return json(await service.rename(project, String(data.name || '')));
+      case 'import': return json(await importImage(req, plan, context, project));
+      case 'item': return json(await service.getItem(project, item));
+      case 'remove': return json(await service.removeItem(project, item, data.revision));
+      case 'edit': return json(await service.saveEdits(project, item, data, context.overlay));
+      case 'asset':
+        return new Response(Bun.file(await service.asset(project, item, filename)), {
           headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
         });
+      case 'links': return await currentLinks(context, project, item);
+      case 'detect': return json(await service.detect(project, item, data.revision));
+      case 'render': return json(await service.render(project, item, data.revision));
+      case 'approve-uncensored': return json(await service.approveUncensored(project, item, data.revision));
+      case 'review': return json(await service.review(project, item, data.revision, data.approve === true));
+      case 'export': {
+        const exported = await service.exportItem(project, item, data.revision,
+          source => context.output(source, data.outputFolder, data.pinnedOutputFolder), context.register);
+        const links = await context.links(exported.path).catch(() => ({}));
+        const current = await service.getItem(project, item).catch(() => null);
+        // A successful export stays successful even if its receipt changed
+        // before the optional links were ready.
+        if (reviewLinkStatus(exported.item, current, links) === 404) return json(exported);
+        return json({ ...exported, ...links });
       }
-      if (itemId && action === 'export-links' && req.method === 'GET') {
-        const item = await service.getItem(projectId, itemId);
-        const receipt = item.lastExport;
-        if (item.status !== 'approved' || !receipt?.registered || receipt.editRevision !== item.editRevision
-          || !receipt.path || !await Bun.file(receipt.path).exists()) {
-          return json({ error: 'The current export is unavailable.' }, 404);
-        }
-        const links: { previewUrl?: string; downloadUrl?: string } = await context.links(receipt.path).catch(() => ({}));
-        if (!links.previewUrl || !links.downloadUrl) return json({ error: 'The current export cannot be opened from this device.' }, 403);
-        return json({ path: receipt.path, ...links });
-      }
-      if (itemId && req.method === 'POST') {
-        const data = await body(req);
-        if (action === 'detect') return json(await service.detect(projectId, itemId, data.revision));
-        if (action === 'render') return json(await service.render(projectId, itemId, data.revision));
-        if (action === 'approve-uncensored')
-          return json(await service.approveUncensored(projectId, itemId, data.revision));
-        if (action === 'review')
-          return json(await service.review(projectId, itemId, data.revision, data.approve === true));
-        if (action === 'export') {
-          const exported = await service.exportItem(
-            projectId,
-            itemId,
-            data.revision,
-            (source) => context.output(source, data.outputFolder, data.pinnedOutputFolder),
-            context.register,
-          );
-          const links = await context.links(exported.path).catch(() => ({}));
-          return json({ ...exported, ...links });
-        }
-      }
+      default: return json({ error: 'Review route not found.' }, 404);
     }
-    return json({ error: 'Review route not found.' }, 404);
   } catch (error) {
     return json(
       { error: error instanceof Error ? error.message : 'Review operation failed.' },

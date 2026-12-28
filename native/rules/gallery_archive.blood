@@ -1,0 +1,274 @@
+namespace rules
+
+priv fn gallery_queue_terminal(slot: u8) -> bool {
+    let phase = slot & 7
+    phase == 4 || phase == 5
+}
+
+// The folder ZIP queue is independent of download-selection limits.
+// Each byte records the observed phase (queued, scanning, packing, saving,
+// completed, failed) plus bit 3 for an exact match of the client folder.
+// An active match wins before any pruning. Return its 1-based ordinal,
+// 0 to admit unchanged, or a removal mask with -2 admit / -1 still full.
+@export("galleryArchiveQueue")
+pub fn gallery_archive_queue(mut slots: [u8]) -> i32 {
+    let count = slots.len()
+    for i in 0..count {
+        if slots[i] & 8 != 0 && !gallery_queue_terminal(slots[i]) { return i.to_i32()+1 }
+    }
+    if count < 100 { return 0 }
+    let remaining = count
+    for i in 0..count {
+        let remove = remaining >= 100 && gallery_queue_terminal(slots[i])
+        slots[i] = if remove { 1 } else { 0 }
+        if remove { remaining -= 1 }
+    }
+    if remaining >= 100 { -1 } else { -2 }
+}
+
+test "Gallery folder queue reuses active jobs before evicting terminal slots" {
+    let slots: Vec<u8> = [12,1,5,10]
+    for _ in 0..96 { slots.push(0) }
+    assert gallery_archive_queue(mut slots) == 4
+    assert slots[0] == 12 && slots[2] == 5
+    slots[3] = 2
+    assert gallery_archive_queue(mut slots) == -2
+    assert slots[0] == 1 && slots[1] == 0 && slots[2] == 0
+    assert gallery_archive_queue(mut slots) == -1
+    slots.push(5)
+    slots[1] = 4
+    assert gallery_archive_queue(mut slots) == -2
+    assert slots[1] == 1 && slots[100] == 1
+}
+
+// Kinds: original files, JPEG encodes, posted blobs. First check the
+// requested count. After authorization, directories and unsupported JPEG
+// sources may have disappeared from the selection. A successful admission
+// returns the maximum number of outstanding metadata probes, never encoders.
+@export("galleryArchiveAdmission")
+pub fn gallery_archive_admission(kind: u32, count: u32, flags: u32) -> u32 {
+    if kind == 2 {
+        if count == 0 { return 5 }
+        if count > 1000 || flags & 2 != 0 { return 6 }
+    } else if flags & 1 != 0 {
+        if kind == 0 && count < 2 { return 7 }
+        if kind == 1 && count == 0 { return 8 }
+    } else if kind == 0 {
+        if count < 2 { return 1 }
+        if count > 1000 { return 2 }
+    } else {
+        if count == 0 { return 3 }
+        if count > 1000 { return 4 }
+    }
+    16
+}
+
+// Original files use the authorized physical extension and Studio's shared
+// media policy. JPEG eligibility follows the logical filename. Neither can
+// override a failed path authorization or admit a non-file.
+@export("galleryArchiveMember")
+pub fn gallery_archive_member(ext: [u16], jpeg: u32, facts: u32) -> u32 {
+    if facts & 1 == 0 { return 1 }
+    if facts & 2 == 0 { return 2 }
+    if facts & 4 == 0 { return 0 }
+    if jpeg == 0 {
+        return if facts & 8 != 0 || boot_path(ext, ".zip") { 4 } else { 3 }
+    }
+    if boot_path(ext, ".png") || boot_path(ext, ".jpg") || boot_path(ext, ".jpeg")
+        || boot_path(ext, ".webp") || boot_path(ext, ".bmp") || boot_path(ext, ".gif")
+        || boot_path(ext, ".avif") || boot_path(ext, ".tif") || boot_path(ext, ".tiff") { return 5 }
+    0
+}
+
+priv fn gallery_archive_illegal(c: u16) -> bool {
+    c < 32 || c == 60 || c == 62 || c == 58 || c == 34 || c == 92 || c == 124 || c == 63 || c == 42 || c == 47
+}
+
+// Host basename semantics differ for Windows drives. Consume its leaf in
+// UTF-16. Replace invalid runs before trimming, so tabs still become '_'
+// at either edge. Canonicalize unpaired surrogates before reserving the
+// names that will actually appear on the UTF-8 wire.
+priv fn gallery_archive_clean(mut text: [u16]) -> u32 {
+    let n = text.len()
+    let width = 0u64
+    let last = 0u64
+    let bad = false
+    let i = 0u64
+    while i < n {
+        let c = text[i]
+        i += 1
+        if gallery_archive_illegal(c) {
+            if bad { continue }
+            c = 95
+            bad = true
+        } else { bad = false }
+        if width == 0 && migration_trim(c) { continue }
+        if c >= 55296 && c <= 57343 {
+            if c < 56320 && i < n && text[i] >= 56320 && text[i] <= 57343 {
+                text[width] = c
+                width += 1
+                c = text[i]
+                i += 1
+            } else { c = 65533 }
+        }
+        text[width] = c
+        width += 1
+        if !migration_trim(c) { last = width }
+    }
+    if (last == 1 && text[0] == 46) || (last == 2 && text[0] == 46 && text[1] == 46) { return 0 }
+    return last.to_u32()
+}
+
+priv fn gallery_archive_boundary(text: [u16]) -> u32 {
+    let n = text.len()
+    // A generated suffix can collide with a later literal, or vice versa.
+    // Only decimal ordinals 2..1000 are reachable in an admitted selection.
+    let split = n
+    while split > 0 {
+        split -= 1
+        if text[split] == 46 { break }
+    }
+    if split == 0 { split = n }
+    let end = split.to_u32()
+    if split < 5 || text[split - 1] != 41 { return end }
+    let start = split - 1
+    while start > 0 && text[start - 1] >= 48 && text[start - 1] <= 57 { start -= 1 }
+    if start < 3 || start + 5 < split || text[start] == 48
+        || text[start - 1] != 40 || text[start - 2] != 32 { return end }
+    let ordinal = 0u32
+    for i in start..split - 1 { ordinal = ordinal * 10 + text[i].to_u32() - 48 }
+    if ordinal < 2 || ordinal > 1000 { return end }
+    end | (ordinal << 16)
+}
+
+priv fn gallery_archive_suffix(ordinal: u32) -> u32 {
+    if ordinal >= 1000 { return 7 }
+    if ordinal >= 100 { return 6 }
+    if ordinal >= 10 { return 5 }
+    4
+}
+
+// Bounded UTF-16 frames. Keep each original span intact so shortening
+// earlier names never changes the address of later names. Five header
+// units: original width, clean width, extension start, ordinal, parent end.
+@export("galleryArchiveLeaf")
+pub fn gallery_archive_leaf(mut frame: [u16], count: u32) -> u32 {
+    let at = 0u64
+    for _ in 0..count {
+        let start = at + 5
+        if start > frame.len() { return 0 }
+        let end = start + frame[at].to_u64()
+        if end > frame.len() { return 0 }
+        let width = gallery_archive_clean(mut frame[start..end])
+        let boundary = gallery_archive_boundary(frame[start..start + width.to_u64()])
+        let split = boundary & 65535
+        let ordinal = boundary >> 16
+        frame[at + 1] = width.to_u16()
+        frame[at + 2] = split.to_u16()
+        frame[at + 3] = ordinal.to_u16()
+        frame[at + 4] = if ordinal == 0 { 0 } else { (split - gallery_archive_suffix(ordinal)).to_u16() }
+        at = end
+    }
+    if at == frame.len() { count } else { 0 }
+}
+
+// All keys are positive. At most one is inserted for each output entry,
+// so even a collision-heavy selection cannot fill the 4096-slot table.
+priv fn gallery_archive_claim(mut slots: [u32], series: u32, ordinal: u32) -> bool {
+    let key = (series << 10) | ordinal
+    let index = ((series * 127 + ordinal) & 4095).to_u64()
+    while slots[index] != 0 {
+        if slots[index] == key { return false }
+        index = (index + 1) & 4095
+    }
+    slots[index] = key
+    true
+}
+
+// Use host-interned Unicode folds for exact literal and (stem, extension)
+// equality. Do not reserve future entries. Each series advances once past
+// each taken ordinal, instead of regenerating and folding its entire prefix.
+// Layout: n rows of five words (literal, series, parent, ordinal, UTF-8 bytes), n seen
+// flags, 2n cursors, then the open-addressed suffix set. Return ordinals in
+// the first word of each row. Zero means retain the literal spelling.
+@export("galleryArchiveReserve")
+pub fn gallery_archive_reserve(mut words: [u32], count: u32) -> i32 {
+    let n = count.to_u64()
+    let slots = n * 8
+    if count > 1000 || words.len() != slots + 4096 { return 0 }
+    for i in n * 5..words.len() { words[i] = 0 }
+    for i in 0..n {
+        let row = 5 * i
+        let literal = words[row].to_u64()
+        let series = words[row + 1]
+        let parent = words[row + 2]
+        let ordinal = words[row + 3]
+        let bytes = words[row + 4]
+        if bytes > 65535 { return -1 }
+        if literal >= n || series >= 2 * count || parent >= 2 * count || ordinal > 1000 { return 0 }
+        let fresh = words[n * 5 + literal] == 0
+        words[n * 5 + literal] = 1
+        if fresh && (ordinal == 0 || gallery_archive_claim(mut words[slots..slots + 4096], parent, ordinal)) {
+            words[row] = 0
+            continue
+        }
+        let cursor = n * 6 + series.to_u64()
+        let next = std.num.max(words[cursor], 2u32)
+        while next <= count && !gallery_archive_claim(mut words[slots..slots + 4096], series, next) { next += 1 }
+        if next > count { return 0 }
+        if bytes + gallery_archive_suffix(next) > 65535 { return -1 }
+        words[cursor] = next + 1
+        words[row] = next
+    }
+    count.to_i32()
+}
+
+// Time in milliseconds. A delayed timer cannot revive an expired receipt.
+// Missing and superseded files are terminal. Retry only a transient Windows
+// sharing denial and require another identity check before every retry.
+@export("galleryArchiveLifetime")
+pub fn gallery_archive_lifetime(event: u32, elapsed: f64, attempts: u32, flags: u32) -> i32 {
+    if event == 0 {
+        if !(elapsed < 1800000.0) { return 0 }
+        return 1800000 - std.num.max(0.0, std.f64.floor(elapsed)).to_i32()
+    }
+    if event == 1 {
+        if flags & 1 != 0 { return 0 }
+        if flags & 2 != 0 && attempts < 144 { return 600000 }
+        return -1
+    }
+    // The output inode is pinned even for interrupted writes. Once sealed,
+    // require the full stamp as well. Never remove or deliver a new owner.
+    if event == 2 {
+        if flags & 3 != 3 || (flags & 4 != 0 && flags & 8 == 0) { return 0 }
+        return 1
+    }
+    0
+}
+
+test "Gallery ZIP admission, leaf boundaries and expiry" {
+    let leaf: Vec<u16> = [13,0,0,0,0,32,97,58,63,32,40,50,41,46,106,112,103,32, 1,0,0,0,0,46]
+    assert gallery_archive_leaf(mut leaf, 2) == 2
+    assert leaf[1] == 10 && leaf[2] == 6 && leaf[3] == 2 && leaf[4] == 2
+    assert leaf[5] == 97 && leaf[6] == 95 && leaf[19] == 0
+    assert gallery_archive_leaf(mut leaf[0..23], 2) == 0
+    assert gallery_archive_admission(0,1,1) == 7 && gallery_archive_admission(1,1000,0) == 16
+    assert gallery_archive_lifetime(0,1799999.5,0,0) == 1
+    assert gallery_archive_lifetime(0,1800000.0,0,0) == 0
+    assert gallery_archive_lifetime(1,0.0,143,2) == 600000
+    assert gallery_archive_lifetime(1,0.0,144,2) == -1
+    assert gallery_archive_lifetime(2,0.0,0,7) == 0
+}
+
+test "Gallery ZIP reservations retain order across literal and generated suffixes" {
+    let words: Vec<u32> = [0,0,0,0,1, 1,1,0,2,5, 0,0,0,0,1, 2,2,0,3,5, 0,0,0,0,1]
+    for _ in 0..4111 { words.push(0) }
+    assert gallery_archive_reserve(mut words, 5) == 5
+    assert words[0] == 0 && words[5] == 0 && words[10] == 3 && words[15] == 2 && words[20] == 4
+    let long: Vec<u32> = [0,0,0,0,65531, 0,0,0,0,65532]
+    for _ in 0..4102 { long.push(0) }
+    assert gallery_archive_reserve(mut long, 2) == -1
+}
+
+// Stored download ZIPs may exceed 4 GiB. Keep all disk positions exact
+// across the host boundary, reserving 0xffffffff for ZIP64 markers.

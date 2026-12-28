@@ -1,0 +1,132 @@
+namespace umbra
+
+// The HTTP client supplies a logical prompt key or favorite, never a
+// destination filename. Serialize the entire read/modify/replace cycle.
+@derive(std.Json)
+priv struct PrompterListRequest {
+    directory: str
+    action: str
+    file: str = ""
+    value: std.json.Value = .Null
+}
+
+priv fn prompt_key(file: str) -> str {
+    let path = std.text.trim(std.text.replace(file, "\\", "/"))
+    let prefix = "User/PowerPrompter/Prompts/"
+    let marker = "/$prefix"
+    let offset: u64 = 0
+    if (try std.text.rfind(path, marker)) is .Ok(pos) { offset = pos + marker.len() }
+    else if std.text.starts_with(path, prefix) { offset = prefix.len() }
+    while offset < path.len() && path.byte(offset) == 47 { offset += 1 }
+    std.text.trim(path[offset..path.len()])
+}
+
+priv fn prompt_indices(input: std.json.Value) -> Vec<u64> {
+    let known = Set.new<u64>()
+    let indices = Vec.new<u64>()
+    if !input.is_array() { return move indices }
+    for i in 0..input.len() {
+        let field = input.at(i) ?? { continue }
+        let n = field.as_f64() ?? -1.0
+        if field.as_str() is .Some(s) {
+            let text = std.text.trim(s)
+            n = if text.is_empty() { 0.0 } else { std.num.parse_f64(text) ?? -1.0 }
+        }
+        if field.as_bool() is .Some(b) { n = if b { 1.0 } else { 0.0 } }
+        if field is .Null { n = 0.0 }
+        if !(n >= 0.0 && n <= 9007199254740991.0) { continue }
+        let index = n.to_u64()
+        if known.contains(index) { continue }
+        known.insert(index)
+        indices.push(index)
+    }
+    indices.sort_by { a, b => a.cmp(b) }
+    move indices
+}
+
+priv fn prompt_selections(req: PrompterListRequest, path: str, doc: std.json.Value) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = prompt_key(req.file)
+    if file.is_empty() { return failure("request", "file is required") }
+    let rows = Map.new<str, str>()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = prompt_key(keys.get(i))
+            if !key.is_empty() { rows.insert(key.clone(), std.json.encode(prompt_indices(values.get(i)))) }
+        }
+    } else { return failure("damaged", "Invalid PowerPrompter selections. The original file was preserved.") }
+    if req.action == "select" {
+        rows.insert(file.clone(), std.json.encode(prompt_indices(req.value)))
+        let entries = Vec.new<str>()
+        for key in rows.keys_view() {
+            let indices = rows.get(key) ?? "[]"
+            entries.push("${std.json.encode(key)}:$indices")
+        }
+        let content = std.text.join(entries, ",")
+        let data = "{$content}"
+        if data.len() > 67108864 { return failure("large", "Selections exceed 64 MiB.") }
+        std.sys.Fs.write_durable(path, data, .Stable)?
+    }
+    let found = rows.contains(file)
+    let active = rows.get(file) ?? "[]"
+    "{\"file\":${std.json.encode(file)},\"activeIndices\":$active,\"hasStoredSelection\":$found}"
+}
+
+priv fn favorite_field(value: std.json.Value, key: str) -> str {
+    let field = value.get(key) ?? { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn prompt_favorites(req: PrompterListRequest, path: str, doc: std.json.Value) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !doc.is_array() { return failure("damaged", "Invalid PowerPrompter favorites. The original file was preserved.") }
+    if req.action == "favorites" { return "{\"favorites\":${std.json.encode(doc)}}" }
+    let tag = favorite_field(req.value, "tag")
+    let kind = favorite_field(req.value, "type")
+    if tag.is_empty() || (kind != "character" && kind != "tag") { return failure("request", "Invalid favorite.") }
+    let next = Vec.new<std.json.Value>()
+    for i in 0..doc.len() {
+        let item = doc.at(i) ?? { return failure("damaged", "Invalid favorite entry.") }
+        if favorite_field(item, "tag") == tag && favorite_field(item, "type") == kind {
+            if req.action == "add" { return "{\"success\":false,\"error\":\"Already favorited\",\"code\":\"request\"}" }
+        } else { next.push(move item) }
+    }
+    if req.action == "add" { next.push(req.value.clone()) }
+    let data = std.json.encode(next)
+    let response = "{\"success\":true,\"favorites\":$data}"
+    if response.len() > 67108864 { return failure("large", "Favorites exceed 64 MiB.") }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    move response
+}
+
+priv fn prompt_list_access(req: PrompterListRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let selections = req.action == "selection" || req.action == "select"
+    if !selections && req.action != "favorites" && req.action != "add" && req.action != "remove" {
+        return failure("request", "Invalid list operation.")
+    }
+    let filename = if selections { "powerprompter-selections.json" } else { "powerprompter-favorites.json" }
+    let path = std.path.join(req.directory, filename)
+    if !std.sys.Fs.exists(req.directory)? { std.sys.Fs.make_dir_all(req.directory)? }
+    let lock = portable_lock(path)? ?? { return failure("busy", "Power Prompter lists are busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let doc = if std.sys.Fs.exists(path)? {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?
+        std.json.decode_bytes<std.json.Value>(data) ?? { return failure("damaged", "Invalid PowerPrompter list. The original file was preserved.") }
+    } else {
+        std.json.decode<std.json.Value>(if selections { "{}" } else { "[]" }) ?? { return failure("io", "Invalid list defaults.") }
+    }
+    if selections { return prompt_selections(req, path, doc)? }
+    prompt_favorites(req, path, doc)?
+}
+
+priv fn prompt_list_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<PrompterListRequest>(input) ?? { return failure("request", "Invalid PowerPrompter list request.") }
+    prompt_list_access(req) ?? failure("io", "Could not access PowerPrompter lists.")
+}
+
+test "prompt paths and card index normalization" {
+    assert prompt_key("C:\\Studio\\User\\PowerPrompter\\Prompts\\Sets\\list.csv") == "Sets/list.csv"
+    assert prompt_key(" /User/PowerPrompter/Prompts//list.csv ") == "list.csv"
+    let values = std.json.decode<std.json.Value>(r#"[3,4,0,"2",2,3.8,-1,"bad"]"#)?
+    assert std.json.encode(prompt_indices(values)) == "[0,2,3,4]"
+}

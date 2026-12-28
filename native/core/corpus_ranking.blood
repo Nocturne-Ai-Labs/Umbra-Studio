@@ -1,0 +1,128 @@
+namespace umbra
+
+// Compile the same catalog as Data Forge once per reader. The query pipe
+// only asks Bun for ICU permutation indices, never for labels or support.
+@derive(std.Json)
+priv struct CorpusCatalogSource {
+    ids: Vec<str> = []
+    explicitMask: u64 = 0
+    rules: Vec<ForgePatternRule> = []
+}
+
+priv struct CorpusCatalog {
+    ids: Vec<str>
+    explicitMask: u64
+    rules: Vec<TagRule>
+}
+
+priv fn corpus_catalog(source: CorpusCatalogSource) -> Option<CorpusCatalog> {
+    if source.ids.is_empty() || source.ids.len() > 32 || source.rules.is_empty() { return .None }
+    let compiled = forge_compile(source.rules)
+    let rules = std.json.decode<Vec<TagRule>>(compiled) ?? { return .None }
+    .Some(CorpusCatalog { ids: source.ids.clone(), explicitMask: source.explicitMask, rules: move rules })
+}
+
+priv fn corpus_mask(catalog: CorpusCatalog, tag: str) -> u64 {
+    let mask = 0u64
+    for rule in catalog.rules {
+        if rule.categories.contains(0.0) && tag_rule_matches(tag, rule) { mask |= rule.mask }
+    }
+    mask
+}
+
+priv fn corpus_labels(catalog: CorpusCatalog, mask: u64) -> Vec<str> {
+    let names = Vec.new<str>()
+    let bit = 1u64
+    for id in catalog.ids {
+        if (mask & bit) != 0 { names.push(id.clone()) }
+        bit *= 2
+    }
+    move names
+}
+
+priv fn corpus_filter(catalog: CorpusCatalog, query: CorpusQuery) -> u64 {
+    if query.classifier == "all" { return 0 }
+    if query.classifier == "smart" {
+        let mask = 0u64
+        for tag in query.tags { mask |= corpus_mask(catalog, tag) }
+        return mask
+    }
+    let bit = 1u64
+    for id in catalog.ids {
+        if id == query.classifier { return bit }
+        bit *= 2
+    }
+    bit // Unknown classifier never matches a catalog bit.
+}
+
+@derive(std.Json)
+priv struct CorpusOrder { order: Vec<u64> }
+
+priv fn corpus_permutation(frame: str, n: u64) -> Vec<u64> fails { DbError } {
+    let response = std.json.decode<CorpusOrder>(frame) ?? { fail DbError { code: 20 } }
+    if response.order.len() != n { fail DbError { code: 20 } }
+    let seen = Set.new<u64>()
+    for position in response.order {
+        if position >= n || seen.contains(position) { fail DbError { code: 20 } }
+        seen.insert(position)
+    }
+    response.order.clone()
+}
+
+// An equal-support run can span the entire vocabulary. Send only retained
+// indices and one incoming page, with old entries first for stable ties.
+// Each round trip also gives the event loop a cancellation point.
+priv fn order_corpus_tie(id: str, candidates: Vec<CorpusCandidate>, mut tied: Vec<u64>, free: u64, matrix: bool)
+    needs { std.sys.Stdio } fails { DbError, std.sys.IoError } {
+    if tied.len() < 2 { return }
+    let names = Vec.new<str>()
+    for index in tied { names.push(candidates[index].tag.clone()) }
+    let page = std.json.encode(names)
+    let message = "{\"id\":$id,\"locale\":$page}"
+    if matrix { write_session_reply(message)? } else { journal_reply(message)? }
+    let input = if matrix { read_session_request()? } else { journal_line()? }
+    let line = input ?? { fail DbError { code: 4 } }
+    let permutation = corpus_permutation(line, tied.len())?
+    let ranked = Vec.new<u64>()
+    for index in permutation {
+        ranked.push(tied[index])
+        if ranked.len() == free { break }
+    }
+    tied = move ranked
+}
+
+priv fn corpus_classify(id: str, candidates: Vec<CorpusCandidate>, capacity: u64, catalog: CorpusCatalog,
+        filter: u64, include: bool, matrix: bool) -> Vec<ClassifiedTag>
+    needs { std.sys.Stdio } fails { DbError, std.sys.IoError } {
+    let selected = Vec.new<ClassifiedTag>()
+    let i = 0u64
+    while i < candidates.len() && selected.len() < capacity {
+        let support = candidates[i].cooccurrenceCount
+        let free = capacity - selected.len()
+        let tied = Vec.new<u64>()
+        while i < candidates.len() && candidates[i].cooccurrenceCount == support {
+            let mask = if filter == 0 && include { 0u64 } else { corpus_mask(catalog, candidates[i].tag) }
+            if (include || (mask & catalog.explicitMask) == 0) && (filter == 0 || (mask & filter) != 0) {
+                tied.push(i)
+                if tied.len() == free + 256 { order_corpus_tie(id, candidates, mut tied, free, matrix)? }
+            }
+            i += 1
+        }
+        order_corpus_tie(id, candidates, mut tied, free, matrix)?
+        for index in tied {
+            let mask = corpus_mask(catalog, candidates[index].tag)
+            selected.push(ClassifiedTag {
+                tag: candidates[index].tag.clone(), cooccurrenceCount: support,
+                classifiers: corpus_labels(catalog, mask), explicit: (mask & catalog.explicitMask) != 0
+            })
+        }
+    }
+    move selected
+}
+
+test "corpus locale observations must cover the exact page once" {
+    assert (try corpus_permutation("{\"order\":[1,0]}", 2)) is .Ok(_)
+    assert (try corpus_permutation("{\"order\":[1,1]}", 2)) is .Err(_)
+    assert (try corpus_permutation("{\"order\":[0]}", 2)) is .Err(_)
+    assert (try corpus_permutation("{\"order\":[2,0]}", 2)) is .Err(_)
+}

@@ -1,0 +1,229 @@
+namespace umbra
+
+// The coordinator verifies the live queue version and resolves pipeline
+// capabilities. Blood projects pending rows and keeps their parallel arrays
+// aligned, including non-contiguous prompts from earlier queue revisions.
+@derive(std.Json)
+priv struct QueueCapturePrompt {
+    status: str
+    prompt: str
+    promptIndex: u64
+    setId: u64
+    outputSubfolder: str
+    styleName: str
+    generation: std.json.Value
+    seed: std.json.Value
+}
+
+@derive(std.Json)
+priv struct QueueCaptureRequest {
+    requestId: str
+    origin: str
+    mode: str
+    pipelineId: str
+    activeSetId: u64
+    dispatchDelayMs: Option<f64> = .None
+    prompts: Vec<QueueCapturePrompt>
+    source: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct QueueCaptureGroup {
+    id: str
+    requestId: str
+    mode: str
+    activeSetId: u64
+    promptStartIndex: u64
+    promptCount: u64
+    promptIndices: Vec<u64>
+    targetBridgeId: str
+    file: std.json.Value
+    dispatchDelayMs: f64
+    editorSnapshot: std.json.Value
+}
+
+@derive(std.Json)
+priv struct QueueCapture {
+    version: u64 = 1
+    snapshotSchemaVersion: u64 = 3
+    savedAt: u64
+    paused: bool = true
+    queueTargetType: str = "pipeline"
+    randomApplied: bool = true
+    file: std.json.Value = .Null
+    mode: str = ""
+    activeSetId: u64 = 1
+    targetBridgeId: str = ""
+    dispatchDelayMs: f64 = 0.0
+    generation: std.json.Value = .Null
+    requestIds: Vec<str> = []
+    prompts: Vec<str> = []
+    promptEntries: Vec<std.json.Value> = []
+    promptSetIds: Vec<u64> = []
+    promptOutputSubfolders: Vec<str> = []
+    promptStyleNames: Vec<str> = []
+    promptSeedGroupIds: Vec<str> = []
+    generationByPrompt: Vec<std.json.Value> = []
+    groupSnapshots: Vec<QueueCaptureGroup> = []
+}
+
+priv fn queue_value_at(obj: std.json.Value, key: str, i: u64) -> std.json.Value {
+    let .Some(column) = obj.get_view(key) else { return .Null }
+    column.at(i) ?? .Null
+}
+
+priv fn queue_group_for(obj: std.json.Value, id: str) -> std.json.Value {
+    let .Some(groups) = obj.get_view("groupSnapshots") else { return .Null }
+    if groups is .List { items } {
+        for i in 0..items.len() {
+            let group = items.get(i)
+            if saved_queue_text(group, "requestId") == id { return group.clone() }
+        }
+    }
+    .Null
+}
+
+// Opaque generation and editor metadata may contain fields added by newer
+// Studio versions. Override only the live seed and edited prompt text.
+priv fn queue_override(obj: std.json.Value, key: str, move replacement: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    if obj is .Object { keys: names, values: fields } {
+        for i in 0..names.len() {
+            if names.get(i) == key { continue }
+            keys.push(names.get(i).clone())
+            values.push(fields.get(i).clone())
+        }
+    }
+    keys.push(key.clone())
+    values.push(move replacement)
+    .Object { keys: move keys, values: move values }
+}
+
+priv fn capture_saved_queue(req: SavedQueueRequest, now: u64) -> str {
+    if !req.paused { return failure("conflict", "Pause Power Prompter before saving.") }
+    let result = QueueCapture { savedAt: now }
+    for request in req.requests {
+        if request.origin != "power_prompter" { continue }
+        let id = request.requestId.clone()
+        let start = result.prompts.len()
+        let indices: Vec<u64> = []
+        for prompt in request.prompts {
+            if prompt.status == "running" || prompt.status == "submitting" {
+                return failure("conflict", "Waiting for the current image to finish.")
+            }
+            if prompt.status != "pending" { continue }
+            if !request.source.is_object() {
+                return failure("conflict", "Power Prompter queue metadata is unavailable. The queue was not saved.")
+            }
+            let index = prompt.promptIndex
+            let entry = queue_value_at(request.source, "promptEntries", index)
+            if entry.is_null() {
+                entry = queue_override(.Null, "tokens", .List { items: std.buf.new<std.json.Value>() })
+            }
+            let seed = queue_value_at(request.source, "promptSeedGroupIds", index).as_str() ?? ""
+            indices.push(result.prompts.len())
+            result.requestIds.push(id.clone())
+            result.prompts.push(prompt.prompt.clone())
+            result.promptEntries.push(queue_override(entry, "prompt", .Str { value: prompt.prompt.clone() }))
+            result.promptSetIds.push(prompt.setId)
+            result.promptOutputSubfolders.push(prompt.outputSubfolder.clone())
+            result.promptStyleNames.push(prompt.styleName.clone())
+            result.promptSeedGroupIds.push(if seed.is_empty() { "$id:$index" } else { move seed })
+            result.generationByPrompt.push(queue_override(prompt.generation, "seed", prompt.seed.clone()))
+        }
+        if indices.len() == 0 { continue }
+        let delay = request.dispatchDelayMs ?? saved_queue_number(request.source, "dispatchDelayMs")
+        let group = queue_group_for(request.source, id)
+        let file = request.source.get("file") ?? .Null
+        if start == 0 {
+            result.file = file.clone()
+            result.mode = request.mode.clone()
+            result.activeSetId = request.activeSetId
+            result.targetBridgeId = request.pipelineId.clone()
+            result.dispatchDelayMs = delay
+            result.generation = result.generationByPrompt[0].clone()
+        }
+        result.groupSnapshots.push(QueueCaptureGroup {
+            id: id.clone(), requestId: move id, mode: request.mode.clone(), activeSetId: request.activeSetId,
+            promptStartIndex: start, promptCount: indices.len(), promptIndices: move indices,
+            targetBridgeId: request.pipelineId.clone(), file: move file, dispatchDelayMs: delay,
+            editorSnapshot: group.get("editorSnapshot") ?? .Null
+        })
+    }
+    if result.prompts.is_empty() { return failure("conflict", "No remaining Power Prompter prompts to save.") }
+    std.json.encode(result)
+}
+
+@derive(std.Json)
+priv struct RestoredQueueGroup {
+    mode: str
+    targetBridgeId: str
+    file: std.json.Value
+    activeSetId: u64
+    prompts: Vec<str> = []
+    generationByPrompt: Vec<std.json.Value> = []
+    promptSetIds: Vec<std.json.Value> = []
+    promptOutputSubfolders: Vec<std.json.Value> = []
+    promptStyleNames: Vec<std.json.Value> = []
+    promptSeedGroupIds: Vec<std.json.Value> = []
+    promptEntries: Vec<std.json.Value> = []
+    editorSnapshot: std.json.Value
+    dispatchDelayMs: f64
+}
+
+priv fn restored_queue_group(snapshot: std.json.Value, group: std.json.Value) -> RestoredQueueGroup {
+    let file = group.get("file") ?? .Null
+    let mode = saved_queue_text(group, "mode")
+    let target = saved_queue_text(group, "targetBridgeId")
+    let set = saved_queue_number(group, "activeSetId")
+    let delay = group.get("dispatchDelayMs") ?? .Null
+    RestoredQueueGroup {
+        mode: if mode.is_empty() { saved_queue_text(snapshot, "mode") } else { move mode },
+        targetBridgeId: if target.is_empty() { saved_queue_text(snapshot, "targetBridgeId") } else { move target },
+        file: if file.is_null() { snapshot.get("file") ?? .Null } else { move file },
+        activeSetId: if set < 1.0 { saved_queue_number(snapshot, "activeSetId").to_u64() } else { set.to_u64() },
+        editorSnapshot: group.get("editorSnapshot") ?? .Null,
+        dispatchDelayMs: delay.as_f64() ?? saved_queue_number(snapshot, "dispatchDelayMs")
+    }
+}
+
+priv fn split_saved_queue(snapshot: std.json.Value) -> str {
+    let invalid = failure("request", "Invalid saved queue prompts.")
+    let .Some(prompts) = snapshot.get_view("prompts") else { return invalid }
+    if !prompts.is_array() || prompts.len() == 0 { return invalid }
+    let groups: Vec<RestoredQueueGroup> = []
+    let positions: Map<str, u64> = Map.new()
+    let metadata: Map<str, u64> = Map.new()
+    if snapshot.get_view("groupSnapshots") is .Some(records) {
+        if records is .List { items } {
+            for i in 0..items.len() {
+                let id = saved_queue_text(items.get(i), "requestId")
+                if !id.is_empty() && !metadata.contains(id) { metadata.insert(move id, i) }
+            }
+        }
+    }
+    for i in 0..prompts.len() {
+        let raw_id = queue_value_at(snapshot, "requestIds", i).as_str() ?? ""
+        let id = if raw_id.is_empty() { "saved" } else { move raw_id }
+        let index = positions.get(id) ?? {
+            let next = groups.len()
+            let group = std.json.Value.Null
+            if (try metadata.get(id)) is .Ok(j) { group = queue_value_at(snapshot, "groupSnapshots", j) }
+            groups.push(restored_queue_group(snapshot, group))
+            positions.insert(id.clone(), next)
+            next
+        }
+        let .Some(value) = prompts.at_view(i) else { return invalid }
+        let prompt = value.as_str() ?? { return invalid }
+        let generation = queue_value_at(snapshot, "generationByPrompt", i)
+        groups[index].prompts.push(move prompt)
+        groups[index].generationByPrompt.push(if generation.is_null() { snapshot.get("generation") ?? .Null } else { move generation })
+        groups[index].promptSetIds.push(queue_value_at(snapshot, "promptSetIds", i))
+        groups[index].promptOutputSubfolders.push(queue_value_at(snapshot, "promptOutputSubfolders", i))
+        groups[index].promptStyleNames.push(queue_value_at(snapshot, "promptStyleNames", i))
+        groups[index].promptSeedGroupIds.push(queue_value_at(snapshot, "promptSeedGroupIds", i))
+        groups[index].promptEntries.push(queue_value_at(snapshot, "promptEntries", i))
+    }
+    std.json.encode(groups)
+}

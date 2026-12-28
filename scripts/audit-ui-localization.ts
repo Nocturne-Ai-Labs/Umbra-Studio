@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { collectSourceUiLocalizationPhrases, collectUiLocalizationPhrases } from './ui-localization-phrases';
-import { hasLegacyUiTranslation, translateLegacyUiText } from '../frontend/src/i18n/legacyUiLocalization';
+import { hasLegacyUiTranslation, loadLegacyUiCatalog, translateLegacyUiText } from '../frontend/src/i18n/legacyUiLocalization';
 import type { AppLanguage } from '../frontend/src/lib/appSettings';
 
-export function auditUiLocalization(language: AppLanguage, minimumCoverage: number) {
+export async function auditUiLocalization(language: AppLanguage, minimumCoverage: number) {
+  await loadLegacyUiCatalog(language);
   const sourceRoot = path.resolve('frontend/src');
   const untranslated = (values: Set<string>) => [...values]
     .filter(value => !hasLegacyUiTranslation(language, value) && translateLegacyUiText(language, value) === value)

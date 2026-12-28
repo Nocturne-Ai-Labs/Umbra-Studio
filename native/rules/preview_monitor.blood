@@ -1,0 +1,130 @@
+namespace rules
+
+// Observe task, queued reconnect, socket and execution target independently.
+// Stage 0 selects a new connection, 1 accepts events, 2 returns a reconnect
+// delay, 3 checks the fired timer still owns this attempt.
+@export("previewMonitorState")
+pub fn preview_monitor_state(stage: u32, owner: u32, closed: u32, canceled: u32, aborted: u32,
+    connected: u32, current: u32, target: u32, pending: u32, attempts: f64) -> u32 {
+    if owner == 0 || target == 0 { return 0 }
+    if stage == 2 { return preview_delay(current,closed,canceled,aborted,pending,attempts) }
+    if closed != 0 || canceled != 0 || aborted != 0 { return 0 }
+    if stage == 1 { return current }
+    if connected != 0 { return 0 }
+    if stage == 3 { return pending }
+    if pending != 0 { return 2 }
+    1
+}
+
+// Bit 0 wakes the drain waiter, bit 1 accepts progress, bits 2/3 bind or
+// invalidate binary context, bit 4 permits a frame. A late named event for
+// a different prompt must never move the runner's active prompt backwards.
+@export("previewMessage")
+pub fn preview_message(action: u32, valid: u32, named: u32, matches: u32, blocked: u32, frame: u32) -> u32 {
+    if frame != 0 {
+        return if valid != 0 && matches != 0 && blocked == 0 { 16 } else { 0 }
+    }
+    let effects = if action == 1 || action == 4 { 1u32 } else { 0u32 }
+    if valid == 0 || (named != 0 && matches == 0) { return effects | 8 }
+    if named != 0 { effects |= 4 }
+    if action == 2 && (named != 0 || blocked == 0) { effects |= 2 }
+    effects
+}
+
+// Field priority follows Comfy and legacy bridges. Return the one-based
+// positions of value and maximum packed into nibbles. With no field mask,
+// test normalized progress against the last transmitted pair.
+@export("previewProgress")
+pub fn preview_progress(fields: u32, step: f64, limit: f64, prior: f64, prior_limit: f64) -> u32 {
+    if fields != 0 {
+        let selected = 0u32
+        for i in 0u32..6u32 {
+            if fields & (1u32 << i) != 0 { selected = i + 1; break }
+        }
+        if selected == 0 { return 0 }
+        for i in 6u32..13u32 {
+            if fields & (1u32 << i) != 0 { selected |= (i + 1) << 4; break }
+        }
+        return selected
+    }
+    if !std.f64.is_finite(step) { return 0 }
+    if preview_step(step) == prior && preview_step(limit) == prior_limit { return 0 }
+    1
+}
+
+@export("previewGeneration")
+pub fn preview_generation(mode: [u16], media: u32, h3: u32, inpaint: u32) -> u32 {
+    if h3 != 0 && inpaint != 0 { return 1 }
+    if media == 2 || boot_path(mode,"txt2vid") || boot_path(mode,"img2vid")
+        || boot_path(mode,"ref2vid") || boot_path(mode,"vid2vid") { return 2 }
+    if media == 1 { 1 } else { 0 }
+}
+
+@export("previewSavedState")
+pub fn preview_saved_state(owner: u32, canceled: u32, aborted: u32, removed: u32,
+    interrupted: u32, same_prompt: u32, same_target: u32, same_request: u32) -> u32 {
+    if owner == 0 || canceled != 0 || aborted != 0 || removed != 0 || interrupted != 0
+        || same_prompt == 0 || same_target == 0 || same_request == 0 { return 0 }
+    1
+}
+
+// The next effect is selected again after each asynchronous operation.
+// 1 copy, 2 rewind for frames, 3 export, 4 advance, 5 persist PPUIDs,
+// 6 image history, 7 Latest, 8 image-to-image completion, 9 notify.
+// Once routing began, preserve durable receipts even for a superseded task.
+// Do not start another copy, frame or delivery on behalf of a stale owner.
+@export("previewSavedStep")
+pub fn preview_saved_step(prior: u32, index: u32, total: u32, live: u32, route: u32,
+    video: u32, image: u32, completion: u32, claimed: u32) -> u32 {
+    if prior < 5 {
+        if live == 0 { return 5 }
+        if prior < 2 {
+            if route & 1 != 0 && index < total { return 1 }
+            return if route & 2 != 0 && total != 0 { 2 } else { 5 }
+        }
+        if index >= total { return 5 }
+        return if runner_output(3,0,0,0,0,route & 2,video,0) == 8 { 3 } else { 4 }
+    }
+    if live == 0 || prior >= 9 { return 0 }
+    if prior == 5 && image != 0 { return 6 }
+    if prior <= 6 { return 7 }
+    if completion != 0 && claimed == 0 && index < total { return 8 }
+    9
+}
+
+// The most restrictive privacy source wins. A review row must match both
+// prompt slot and ID. A missing review still allows the ordinary UI event.
+@export("previewReceipt")
+pub fn preview_receipt(stage: u32, a: u32, b: u32, c: u32) -> u32 {
+    if stage == 0 { return if a != 0 || b != 0 || c != 0 { 1 } else { 0 } }
+    if stage == 1 {
+        if a != 0 && (b == 0 || c == 0) { return 0 }
+        return runner_output(4,0,0,0,0,0,0,a)
+    }
+    // Embed a submitted prompt's generated text only when present.
+    if stage == 2 && a != 0 {
+        return if b != 0 && c != 0 { 2 } else { 1 }
+    }
+    0
+}
+
+test "preview disconnect, prompt identity, aliases and staged output retirement" {
+    assert preview_monitor_state(2,1,0,0,0,0,1,1,0,2.0) == 3000
+    assert preview_monitor_state(2,0,0,0,0,0,1,1,0,2.0) == 0
+    assert preview_monitor_state(3,1,0,0,0,0,0,1,0,2.0) == 0
+    assert preview_message(2,1,1,0,0,0) == 8
+    assert preview_message(4,1,1,1,0,0) == 5
+    assert preview_message(2,1,1,1,1,0) == 6
+    assert preview_message(0,1,0,1,1,1) == 0
+    assert preview_progress(67,0.0,0.0,0.0,0.0) == 113
+    assert preview_progress(0,4.1,17.5,4.0,17.0) == 0
+    assert preview_saved_step(0,0,2,1,3,0,0,0,0) == 1
+    assert preview_saved_step(1,2,2,1,3,0,0,0,0) == 2
+    assert preview_saved_step(2,0,2,1,3,1,0,0,0) == 3
+    assert preview_saved_step(3,1,2,0,3,1,0,0,0) == 5
+    assert preview_saved_step(5,0,2,0,3,1,1,1,0) == 0
+    assert preview_saved_step(5,0,2,1,3,1,1,1,0) == 6
+    assert preview_saved_step(7,0,2,1,3,1,1,1,0) == 8
+    assert preview_saved_step(8,1,2,1,3,1,1,1,1) == 9
+    assert preview_receipt(1,1,0,1) == 0
+}

@@ -1,0 +1,56 @@
+namespace rules
+
+priv const CONTINUITY_ID: u64 = 80
+priv const CONTINUITY_CLIPS: u64 = 201
+
+// The list bound applies to the input window, before we discard invalid
+// entries. Keep file-handle pressure independent of the size of that list.
+@export("continuityLimits")
+pub fn continuity_limits(key: u32, requested: f64) -> u32 {
+    if key == 0 { return CONTINUITY_ID.to_u32() }
+    if key == 1 { return CONTINUITY_CLIPS.to_u32() }
+    if key == 2 {
+        // Grow a single bounded response buffer. Never retain one host
+        // allocation per incoming fragment, even for byte-at-a-time data.
+        if !(requested > 0.0 && requested <= 16777216.0) { return 0 }
+        let capacity = 4096u32
+        while capacity.to_f64() < requested { capacity *= 2 }
+        return capacity
+    }
+    if key == 3 { return 16 }
+    if key == 4 { return 8000 }
+    0
+}
+
+priv fn continuity_id(value: [u8]) -> bool {
+    if value.is_empty() || value.len() > CONTINUITY_ID { return false }
+    for c in value {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+// 0 validates a standalone checkpoint, 1 a session, 2 both request IDs.
+// The special import directory may never be a session.
+@export("continuityRequest")
+pub fn continuity_request(mode: u32, session: [u8], selected: [u8]) -> u32 {
+    if mode > 2 || !continuity_id(session) { return 0 }
+    if mode > 0 && token(session, "_imports") { return 0 }
+    if mode == 2 && !continuity_id(selected) { return 0 }
+    1
+}
+
+test "continuity route IDs and HTTP response bounds" {
+    let imports: [u8; 8] = [95,105,109,112,111,114,116,115]
+    let name: [u8; 5] = [83,45,55,95,120]
+    let invalid: [u8; 3] = [97,0,98]
+    assert continuity_request(0, imports, invalid) == 1
+    assert continuity_request(1, imports, name) == 0
+    assert continuity_request(2, name, imports) == 1
+    assert continuity_request(2, name, invalid) == 0
+    assert continuity_limits(1, 0.0) == 201
+    assert continuity_limits(2, 4096.0) == 4096
+    assert continuity_limits(2, 4097.0) == 8192
+    assert continuity_limits(2, 16777216.0) == 16777216
+    assert continuity_limits(2, 16777217.0) == 0
+}

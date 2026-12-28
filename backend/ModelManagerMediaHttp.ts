@@ -1,76 +1,98 @@
-const ALLOWED_HOST = /(^|\.)civitai\.com$/i;
-const SAFE_MEDIA_TYPES = new Set([
-  'image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'image/bmp',
-  'image/x-ms-bmp', 'image/tiff', 'image/heic', 'image/heif', 'image/jxl',
-  'video/mp4', 'video/webm', 'video/quicktime', 'video/mpeg', 'video/ogg',
-]);
+import { generationRules } from './native/GenerationRules';
+import { modelMediaOrigin, modelMediaType } from './native/DownloadRules';
 
-export function isSafeModelMediaType(value: string): boolean {
-  return SAFE_MEDIA_TYPES.has(value.trim().toLowerCase());
-}
+export class ModelMediaUrlError extends Error {}
 
-export function validateModelMediaUrl(value: string): URL {
-  const url = new URL(value);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || (url.port && url.port !== '443')) {
-    throw new Error('Unsupported media URL');
-  }
-  if (!ALLOWED_HOST.test(url.hostname)) throw new Error('Unsupported media host');
-  // Older saved snapshots may contain HTTP links. Never transmit credentials over HTTP.
+function checkedMediaUrl(url: URL, redirect: boolean) {
+  const origin = modelMediaOrigin(url, redirect);
+  if (origin === 5) throw new ModelMediaUrlError('Unsupported media URL redirect');
+  if (origin === 4) throw new ModelMediaUrlError('Unsupported media host');
+  if (origin !== 1 && origin !== 2) throw new ModelMediaUrlError('Unsupported media URL');
+  // Upgrade legacy HTTP only on the initial request.
   url.protocol = 'https:';
-  return url;
+  if (url.protocol !== 'https:') throw new ModelMediaUrlError('Unsupported media URL');
+  return { url, authorize: origin === 1 };
 }
 
-export async function fetchModelMedia(
+export function validateModelMediaUrl(value: string) {
+  return checkedMediaUrl(new URL(value), false).url;
+}
+
+export function isSafeModelMediaType(value: string) {
+  return !!modelMediaType(value.trim().toLowerCase());
+}
+
+const errors = ['', '', 'Too many media redirects', '', 'Unsupported media content type',
+  'Media exceeds cache size limit', 'Empty media response', 'Incomplete media response'];
+
+type MediaFetchOptions = { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal };
+
+// Repair and download-worker thumbnails need an in-memory image. The
+// model manager uses the streaming adapter directly for larger videos.
+export async function fetchModelMedia(value: string, token = '', options: MediaFetchOptions = {}) {
+  const chunks: Uint8Array[] = [];
+  const { mimeType, sizeBytes } = await streamModelMedia(value, token, options, chunk => { chunks.push(chunk); });
+  return { bytes: Buffer.concat(chunks, sizeBytes), mimeType };
+}
+
+export async function streamModelMedia(
   value: string,
-  token = '',
-  options: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<{ bytes: Buffer; mimeType: string }> {
-  const maxBytes = options.maxBytes ?? 80 * 1024 * 1024;
-  const timeout = AbortSignal.timeout(options.timeoutMs ?? 90_000);
+  token: string,
+  options: MediaFetchOptions,
+  receive: (chunk: Uint8Array, mimeType: string) => void | Promise<void>,
+): Promise<{ sizeBytes: number; mimeType: string }> {
+  const rules = generationRules();
+  const maxBytes = options.maxBytes ?? rules.modelMediaControl(4, 0, 0, 0);
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? rules.modelMediaControl(4, 1, 0, 0));
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-  let url = validateModelMediaUrl(value);
-  for (let redirects = 0; redirects <= 5; redirects++) {
+  let request = checkedMediaUrl(new URL(value), false);
+  for (let redirects = 0; ; redirects++) {
+    signal.throwIfAborted();
+    const { url, authorize } = request;
     const headers = new Headers({ 'User-Agent': 'UmbraStudio', Accept: 'image/*,video/*;q=0.9', 'Accept-Encoding': 'identity' });
-    if (url.origin === 'https://civitai.com' && token.trim()) headers.set('Authorization', `Bearer ${token.trim()}`);
+    if (authorize && token.trim()) headers.set('Authorization', `Bearer ${token.trim()}`);
     const response = await fetch(url, { headers, signal, redirect: 'manual' });
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get('location');
-      await response.body?.cancel();
-      if (!location) throw new Error('Media redirect is missing its destination');
-      const next = new URL(location, url);
-      if (next.protocol !== 'https:') throw new Error('Unsupported media URL redirect');
-      url = validateModelMediaUrl(next.href);
-      continue;
-    }
-    const mimeType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const mimeType = (response.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
     const size = Number(response.headers.get('content-length') || 0);
-    if (!response.ok || !isSafeModelMediaType(mimeType) || size > maxBytes) {
+    const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
+    const encoded = +!!(encoding && encoding !== 'identity');
+    const kind = modelMediaType(mimeType);
+    const check = (step: number, received: number) =>
+      rules.modelMediaHttp(step, response.status, kind, redirects, size, maxBytes, received, encoded);
+    const decision = check(0, 0);
+    if (decision || signal.aborted) {
       await response.body?.cancel().catch(() => undefined);
-      if (!response.ok) throw new Error(`Media fetch failed (${response.status})`);
-      if (!isSafeModelMediaType(mimeType)) throw new Error('Unsupported media content type');
-      throw new Error('Media exceeds cache size limit');
+      signal.throwIfAborted();
+      if (decision === 1 || decision === 2) {
+        const location = response.headers.get('location');
+        if (!location) throw new Error('Media redirect is missing its destination');
+        request = checkedMediaUrl(new URL(location, url), true);
+        if (decision === 1) continue;
+      }
+      if (decision === 3) throw new Error('Media fetch failed (' + response.status + ')');
+      throw new Error(errors[decision]);
     }
     const reader = response.body?.getReader();
     if (!reader) throw new Error('Media stream unavailable');
-    const chunks: Uint8Array[] = [];
+    const cancel = () => { void reader.cancel().catch(() => undefined); };
+    signal.addEventListener('abort', cancel, { once: true });
     let bytesRead = 0;
     try {
       while (true) {
         signal.throwIfAborted();
         const next = await reader.read();
+        signal.throwIfAborted();
+        if (!next.done) bytesRead += next.value.byteLength;
+        const failure = check(next.done ? 2 : 1, bytesRead);
+        if (failure) throw new Error(errors[failure]);
         if (next.done) break;
-        bytesRead += next.value.byteLength;
-        if (bytesRead > maxBytes) throw new Error('Media exceeds cache size limit');
-        chunks.push(next.value);
+        if (next.value.byteLength) await receive(next.value, mimeType);
       }
-      if (!bytesRead) throw new Error('Empty media response');
-      const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
-      if ((!encoding || encoding === 'identity') && size > 0 && bytesRead !== size) throw new Error('Incomplete media response');
-      return { bytes: Buffer.concat(chunks, bytesRead), mimeType };
+      return { sizeBytes: bytesRead, mimeType };
     } finally {
+      signal.removeEventListener('abort', cancel);
       await reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
   }
-  throw new Error('Too many media redirects');
 }

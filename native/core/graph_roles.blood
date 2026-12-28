@@ -1,0 +1,490 @@
+namespace umbra
+
+// Edits address the ordered snapshot held by one compiler invocation. Bind
+// values by reference so seeds, prompts, paths and opaque node links never
+// undergo a second JSON round trip. Only the selected input names cross IPC.
+@derive(std.Json)
+priv struct GraphRoleNode { kind: str, exact: bool, role: str, fields: Vec<str> }
+
+@derive(std.Json)
+priv struct GraphRoleVideo {
+    enabled: bool = false
+    family: str = ""
+    mode: str = ""
+    frameGuide: str = ""
+    lastImage: bool = false
+    decode: str = ""
+    pixels: f64 = 0.0
+    high: str = ""
+    low: str = ""
+    wanClip: str = ""
+    h3: str = ""
+    h3Clip: str = ""
+    ltx: str = ""
+    ltxClip: str = ""
+    enhancer: str = ""
+    enhanceSampling: bool = false
+    ltxAudio: bool = false
+}
+
+@derive(std.Json)
+priv struct GraphRolePolicy {
+    nodes: Vec<GraphRoleNode>
+    model: str
+    hasModel: bool
+    freeze: bool
+    swap: bool
+    imageMode: str
+    layout: bool
+    pinned: bool
+    restricted: bool
+    guidance: str
+    clipSkip: bool
+    hires: str
+    controls: Vec<str>
+    resize: str
+    sameSampler: bool
+    sameScheduler: bool
+    custom: bool
+    detail: str
+    supported: Vec<str>
+    enabled: Vec<str>
+    upscale: str
+    selectModel: bool
+    selectSize: bool
+    video: GraphRoleVideo = GraphRoleVideo {}
+}
+
+@derive(std.Json)
+priv struct GraphRoleWrite { field: str, source: str = "", value: std.json.Value = .Null }
+
+@derive(std.Json)
+priv struct GraphRoleEdit {
+    index: u64
+    kind: str = ""
+    replace: bool = false
+    writes: Vec<GraphRoleWrite> = []
+    remove: Vec<str> = []
+    host: str = ""
+}
+
+priv fn gr_bind(mut edit: GraphRoleEdit, field: str, source: str) {
+    edit.writes.push(GraphRoleWrite { field: field.clone(), source: source.clone() })
+}
+
+priv fn gr_text(mut edit: GraphRoleEdit, field: str, value: str) {
+    edit.writes.push(GraphRoleWrite { field: field.clone(), value: .Str { value: value.clone() } })
+}
+
+priv fn gr_flag(mut edit: GraphRoleEdit, field: str, value: bool) {
+    edit.writes.push(GraphRoleWrite { field: field.clone(), value: .Bool { value } })
+}
+
+priv fn gr_num(mut edit: GraphRoleEdit, field: str, value: u64) {
+    edit.writes.push(GraphRoleWrite { field: field.clone(), value: std.json.Value.from_u64(value) })
+}
+
+priv fn gr_sampler(cfg: bool, mut edit: GraphRoleEdit) {
+    gr_bind(mut edit, "steps", "generation.steps")
+    if cfg { gr_bind(mut edit, "cfg", "generation.cfg") }
+    gr_bind(mut edit, "sampler_name", "generation.samplerName")
+    gr_bind(mut edit, "scheduler", "generation.scheduler")
+}
+
+priv fn gr_denoise(req: GraphRolePolicy, mut edit: GraphRoleEdit) {
+    if req.imageMode == "img2img" { gr_bind(mut edit, "denoise", "image.denoise") }
+    else { gr_num(mut edit, "denoise", 1) }
+}
+
+priv fn gr_hires(req: GraphRolePolicy, node: GraphRoleNode, mut edit: GraphRoleEdit) {
+    let legacy = req.hires.is_empty()
+    if legacy { gr_bind(mut edit, "enabled", "hires.enabled") }
+    else if node.fields.contains("enabled") { gr_bind(mut edit, "enabled", "hiresPolicy.enabled") }
+    if !legacy && req.hires != "adjustable" { return }
+    if legacy || (req.controls.contains("upscaler") && node.fields.contains("upscaler")) {
+        gr_bind(mut edit, "upscaler", "hires.upscaler")
+    }
+    if legacy || (!req.resize.is_empty() && node.fields.contains("resize_mode")) {
+        gr_text(mut edit, "resize_mode", if req.resize == "dimensions" { "resize to" } else { "upscale by" })
+    }
+    if legacy || (req.resize == "scale" && node.fields.contains("scale_by")) {
+        gr_bind(mut edit, "scale_by", "hires.scaleBy")
+    }
+    if legacy || (req.resize == "dimensions" && node.fields.contains("resize_width")) {
+        gr_bind(mut edit, "resize_width", "hires.targetWidth")
+    }
+    if legacy || (req.resize == "dimensions" && node.fields.contains("resize_height")) {
+        gr_bind(mut edit, "resize_height", "hires.targetHeight")
+    }
+    if legacy || (req.controls.contains("steps") && node.fields.contains("hires_steps")) {
+        gr_bind(mut edit, "hires_steps", "hires.steps")
+    }
+    if legacy || (req.controls.contains("cfg") && node.fields.contains("hires_cfg")) {
+        gr_bind(mut edit, "hires_cfg", "hires.cfg")
+    }
+    if legacy || (req.controls.contains("sampler") && node.fields.contains("hires_sampler_name")) {
+        if req.sameSampler { gr_text(mut edit, "hires_sampler_name", "Use same") }
+        else { gr_bind(mut edit, "hires_sampler_name", "hires.samplerName") }
+    }
+    if legacy || (req.controls.contains("scheduler") && node.fields.contains("hires_scheduler")) {
+        if req.sameScheduler { gr_text(mut edit, "hires_scheduler", "Use same") }
+        else { gr_bind(mut edit, "hires_scheduler", "hires.scheduler") }
+    }
+    if legacy || (req.controls.contains("denoise") && node.fields.contains("hires_denoise")) {
+        gr_bind(mut edit, "hires_denoise", "hires.denoise")
+    }
+}
+
+priv fn gr_detail(req: GraphRolePolicy, node: GraphRoleNode, mut edit: GraphRoleEdit) {
+    let adjustable = req.detail == "adjustable"
+    if !req.restricted || node.fields.contains("pipeline_json") {
+        if !req.restricted || (adjustable && req.custom) { gr_bind(mut edit, "pipeline_json", "local.pipeline") }
+        else { gr_text(mut edit, "pipeline_json", "[]") }
+    }
+    let fields: Vec<str> = ["person_detail", "face_detail", "eye_detail", "hand_detail"]
+    let labels: Vec<str> = ["person", "face", "eyes", "hands"]
+    for i in 0..fields.len() {
+        if req.restricted && !node.fields.contains(fields[i]) { continue }
+        let allowed = !req.restricted || (adjustable && req.supported.contains(labels[i]))
+        gr_flag(mut edit, fields[i], allowed && req.enabled.contains(labels[i]))
+    }
+}
+
+priv fn gr_upscale(req: GraphRolePolicy, node: GraphRoleNode, mut edit: GraphRoleEdit) {
+    let adjustable = req.upscale == "adjustable"
+    if !req.restricted { gr_bind(mut edit, "enabled", "upscale.enabled") }
+    else if node.fields.contains("enabled") { gr_bind(mut edit, "enabled", "upscalePolicy.enabled") }
+    if !req.restricted || (adjustable && req.selectModel && node.fields.contains("upscale_model")) {
+        gr_bind(mut edit, "upscale_model", "upscale.modelName")
+    }
+    if !req.restricted || (adjustable && req.selectSize && node.fields.contains("max_dimension")) {
+        gr_bind(mut edit, "max_dimension", "upscale.maxDimension")
+    }
+}
+
+priv fn gr_output(req: GraphRolePolicy, node: GraphRoleNode, mut edit: GraphRoleEdit) {
+    if node.kind == "SaveImage" {
+        if req.layout {
+            if req.pinned { edit.host = "unsupportedPinned" }
+            else { gr_bind(mut edit, "filename_prefix", "layout.saveImageFilenamePrefix") }
+        }
+        else if !req.imageMode.is_empty() { gr_bind(mut edit, "filename_prefix", "local.savePrefix") }
+        return
+    }
+    gr_bind(mut edit, "model_name", "generation.checkpointName")
+    gr_bind(mut edit, "seed", "generation.seed")
+    gr_sampler(true, mut edit)
+    if req.layout {
+        gr_bind(mut edit, "output_folder", "layout.outputFolder")
+        gr_bind(mut edit, "save_to_yyyy_mm_dd_folder", "layout.saveToDateFolder")
+        gr_bind(mut edit, "save_to_set_subfolder", "layout.saveToSetSubfolder")
+        gr_bind(mut edit, "set_subfolder", "layout.setSubfolder")
+        gr_bind(mut edit, "save_set_to_style_subfolder", "layout.styleSubfolder")
+    }
+    else if !req.imageMode.is_empty() {
+        gr_bind(mut edit, "output_folder", "local.outputFolder")
+        gr_flag(mut edit, "save_to_yyyy_mm_dd_folder", true)
+        gr_flag(mut edit, "save_to_set_subfolder", false)
+        gr_text(mut edit, "set_subfolder", "")
+        gr_text(mut edit, "save_set_to_style_subfolder", "")
+        gr_text(mut edit, "filename_prefix", "UmbraUI_${req.imageMode}_%date%")
+    } else {
+        gr_flag(mut edit, "save_to_yyyy_mm_dd_folder", true)
+        gr_flag(mut edit, "save_to_set_subfolder", true)
+        gr_bind(mut edit, "set_subfolder", "local.setLabel")
+        gr_bind(mut edit, "save_set_to_style_subfolder", "local.subfolder")
+    }
+}
+
+priv fn gr_image(req: GraphRolePolicy, node: GraphRoleNode, mut edit: GraphRoleEdit) {
+    let kind = node.kind
+    let role = node.role
+    let cfg = !req.restricted || req.guidance == "cfg"
+    let behavior = if req.freeze { "same_seed_style_cycle" } else { "normal" }
+    if (req.imageMode == "ref2img" && role == "reference_image") || (req.imageMode == "img2img" && role == "img2img_source") {
+        gr_bind(mut edit, "image", "image.sourceImageName")
+    } else if req.imageMode == "img2img" && role == "img2img_resize" {
+        gr_bind(mut edit, "width", "generation.width")
+        gr_bind(mut edit, "height", "generation.height")
+    } else if kind == "UmbraPowerPrompter" || kind == "UmbraPowerPrompterReader" {
+        let writer = kind == "UmbraPowerPrompter"
+        gr_bind(mut edit, "prompt_text", if writer { "local.prompt" } else { "local.modelPrompt" })
+        gr_bind(mut edit, "negative_prompt", "local.negative")
+        if writer { gr_bind(mut edit, "", "modelInputs") }
+        gr_bind(mut edit, "seed", "generation.seed")
+        gr_bind(mut edit, "control_after_generate", "local.after")
+        gr_text(mut edit, "style_seed_behavior", behavior)
+        gr_bind(mut edit, "aspect_ratio", "generation.aspectRatio")
+        gr_text(mut edit, "swap_dimensions", if req.swap { "On" } else { "Off" })
+        gr_bind(mut edit, "width", "generation.width")
+        gr_bind(mut edit, "height", "generation.height")
+        gr_bind(mut edit, "batch_size", "generation.batchSize")
+        if writer {
+            gr_bind(mut edit, "steps", "generation.steps")
+            if cfg { gr_bind(mut edit, "cfg", "generation.cfg") }
+            if req.clipSkip { gr_bind(mut edit, "clip_skip", "local.clipSkip") }
+            gr_bind(mut edit, "sampler_name", "generation.samplerName")
+            gr_bind(mut edit, "scheduler", "generation.scheduler")
+            if node.fields.contains("denoise") { gr_denoise(req, mut edit) }
+        }
+    } else if kind == "UmbraKSamplerHiResFix" {
+        gr_bind(mut edit, "seed", "generation.seed")
+        gr_sampler(cfg, mut edit)
+        gr_denoise(req, mut edit)
+        gr_hires(req, node, mut edit)
+    } else if kind == "RandomNoise" || kind == "SamplerCustom" {
+        gr_bind(mut edit, "noise_seed", "generation.seed")
+        if kind == "SamplerCustom" && cfg { gr_bind(mut edit, "cfg", "generation.cfg") }
+    } else if kind == "BasicScheduler" {
+        gr_bind(mut edit, "steps", "generation.steps")
+        gr_bind(mut edit, "scheduler", "generation.scheduler")
+        gr_denoise(req, mut edit)
+    } else if kind == "Ideogram4Scheduler" || kind == "Flux2Scheduler" {
+        gr_bind(mut edit, "steps", "generation.steps")
+        gr_bind(mut edit, "width", "generation.width")
+        gr_bind(mut edit, "height", "generation.height")
+    } else if kind == "FluxGuidance" || kind == "CLIPTextEncodeFlux" {
+        if !req.restricted || req.guidance == "guidance" { gr_bind(mut edit, "guidance", "generation.cfg") }
+    } else if kind == "CFGGuider" || kind == "DualModelGuider" || kind == "DualCFGGuider" {
+        if cfg { gr_bind(mut edit, if kind == "DualCFGGuider" { "cfg_conds" } else { "cfg" }, "generation.cfg") }
+    } else if kind == "KSamplerSelect" || kind == "UmbraFlux2DetailerSamplingProvider" || kind == "UmbraIdeogram4DetailerSamplingProvider" {
+        gr_bind(mut edit, "sampler_name", "generation.samplerName")
+    } else if kind == "UmbraHiDreamO1DetailerSamplingProvider" {
+        gr_bind(mut edit, "scheduler", "generation.scheduler")
+    } else if kind == "UmbraOmniGen2DetailerSamplingProvider" {
+        if cfg { gr_bind(mut edit, "cfg_conds", "generation.cfg") }
+        gr_bind(mut edit, "sampler_name", "generation.samplerName")
+        gr_bind(mut edit, "scheduler", "generation.scheduler")
+    } else if kind == "UmbraKSampler" || kind == "UmbraKSamplerNormal" || kind == "KSampler" || kind == "KSamplerAdvanced" {
+        gr_bind(mut edit, if kind == "KSamplerAdvanced" { "noise_seed" } else { "seed" }, "generation.seed")
+        gr_sampler(cfg, mut edit)
+        if node.fields.contains("denoise") { gr_denoise(req, mut edit) }
+        if req.freeze { gr_text(mut edit, "repeat_behavior", "none") }
+        gr_text(mut edit, "style_seed_behavior", behavior)
+    } else if kind == "UmbraSeedValue" {
+        gr_bind(mut edit, "seed", "generation.seed")
+        gr_text(mut edit, "style_seed_behavior", behavior)
+        if req.freeze { gr_text(mut edit, "repeat_behavior", "none") }
+    } else if kind == "UmbraLoadCheckpoint" {
+        gr_bind(mut edit, "", "modelInputs")
+    } else if kind == "Anima38BV2Loader" {
+        if req.model == "diffusion_model" && req.hasModel { gr_bind(mut edit, "model_name", "generation.checkpointName") }
+    } else if kind == "UmbraImageDetailer" || kind == "NativeDetailerProvider" || kind == "UmbraNativeDetailerProvider"
+        || kind == "UmbraImageDetailerProvider" || role == "detailer" || role == "native_detailer_provider" || role == "detailer_provider" {
+        gr_detail(req, node, mut edit)
+    } else if kind == "UmbraImageUpscale" || role == "final_upscale" {
+        gr_upscale(req, node, mut edit)
+    } else if kind == "CheckpointLoaderSimple" && req.model == "checkpoint" && req.hasModel {
+        gr_bind(mut edit, "ckpt_name", "generation.checkpointName")
+    } else if kind == "UmbraA1111LoraSyntax" {
+        edit.host = "fluxPrompt"
+    } else if kind == "UmbraLabSaveImage" || kind == "UmbraLabSaveImageSimple" || kind == "SaveImage" {
+        gr_output(req, node, mut edit)
+    }
+}
+
+priv fn gr_model(mut edit: GraphRoleEdit, name: str, source: str, encoder: str = "") {
+    let gguf = std.text.ascii_lower_str(name).ends_with(".gguf")
+    edit.replace = true
+    if encoder.is_empty() {
+        edit.kind = if gguf { "UnetLoaderGGUF" } else { "UNETLoader" }
+        gr_bind(mut edit, "unet_name", source)
+        if !gguf { gr_text(mut edit, "weight_dtype", "default") }
+    } else {
+        edit.kind = if gguf { "CLIPLoaderGGUF" } else { "CLIPLoader" }
+        gr_bind(mut edit, "clip_name", source)
+        gr_text(mut edit, "type", encoder)
+        if !gguf { gr_text(mut edit, "device", "default") }
+    }
+}
+
+priv fn gr_video_dimensions(mut edit: GraphRoleEdit) {
+    gr_bind(mut edit, "width", "sizing.samplingWidth")
+    gr_bind(mut edit, "height", "sizing.samplingHeight")
+}
+
+priv fn gr_video_decode(video: GraphRoleVideo, mut edit: GraphRoleEdit) {
+    edit.kind = "VAEDecode"
+    if video.family == "minimax_h3" { return }
+    edit.replace = true
+    gr_bind(mut edit, "samples", "previous.samples")
+    gr_bind(mut edit, "vae", "previous.vae")
+    if video.decode == "tiled" || (video.decode == "auto" && video.pixels >= 40000000.0) {
+        edit.kind = "VAEDecodeTiled"
+        gr_bind(mut edit, "tile_size", "video.decodeTileSize")
+        gr_bind(mut edit, "overlap", "video.decodeOverlap")
+        gr_bind(mut edit, "temporal_size", "video.temporalTileSize")
+        gr_bind(mut edit, "temporal_overlap", "video.temporalOverlap")
+    }
+}
+
+priv fn gr_wan_sampler(high: bool, mut edit: GraphRoleEdit) {
+    let toggle = if high { "enable" } else { "disable" }
+    gr_bind(mut edit, "noise_seed", "local.activeSeed")
+    gr_bind(mut edit, "steps", "wan.steps")
+    gr_bind(mut edit, "cfg", "wan.cfg")
+    gr_bind(mut edit, "sampler_name", if high { "wan.highSamplerName" } else { "wan.lowSamplerName" })
+    gr_bind(mut edit, "scheduler", if high { "wan.highScheduler" } else { "wan.lowScheduler" })
+    gr_text(mut edit, "add_noise", toggle)
+    if high { gr_num(mut edit, "start_at_step", 0) }
+    else { gr_bind(mut edit, "start_at_step", "wan.splitStep") }
+    gr_bind(mut edit, "end_at_step", if high { "wan.splitStep" } else { "wan.steps" })
+    gr_text(mut edit, "return_with_leftover_noise", toggle)
+}
+
+// A handled role consumes the node, including roles which intentionally
+// leave all inputs intact. Only unrecognized roles fall through by class.
+// TextGenerateLTX2Prompt uses a dynamic combo. Clear legacy flat keys
+// and the previous branch before binding the selected sampling fields.
+priv fn gr_enhancer(sampling: bool, mut edit: GraphRoleEdit) {
+    gr_bind(mut edit, "prompt", "local.prompt")
+    gr_bind(mut edit, "max_length", "ltx25.promptEnhanceMaxLength")
+    gr_text(mut edit, "sampling_mode", if sampling { "on" } else { "off" })
+    gr_bind(mut edit, "thinking", "ltx25.promptEnhanceThinking")
+    gr_flag(mut edit, "use_default_template", true)
+    let fields: Vec<str> = ["temperature", "top_k", "top_p", "min_p", "repetition_penalty", "seed", "presence_penalty"]
+    let sources: Vec<str> = [
+        "ltx25.promptEnhanceTemperature", "ltx25.promptEnhanceTopK", "ltx25.promptEnhanceTopP",
+        "ltx25.promptEnhanceMinP", "ltx25.promptEnhanceRepetitionPenalty", "local.activeSeed",
+        "ltx25.promptEnhancePresencePenalty"
+    ]
+    for i in 0..fields.len() {
+        let name = fields[i].clone()
+        edit.remove.push(name.clone())
+        if sampling { gr_bind(mut edit, "sampling_mode.$name", sources[i]) }
+        else { edit.remove.push("sampling_mode.$name") }
+    }
+}
+
+priv fn gr_video(v: GraphRoleVideo, node: GraphRoleNode, mut edit: GraphRoleEdit) -> bool {
+    let role = node.role
+    let kind = if node.exact { node.kind.clone() } else { "" }
+    if role == "positive_prompt" || role == "negative_prompt" {
+        let field = if kind == "PrimitiveStringMultiline" { "value" } else { "text" }
+        gr_bind(mut edit, field, if role == "positive_prompt" { "local.prompt" } else { "local.negative" })
+    } else if role == "source_image" { gr_bind(mut edit, "image", "local.sourceImage") }
+    else if role == "last_image" { gr_bind(mut edit, "image", "local.lastImage") }
+    else if role == "reference_image_0" { gr_bind(mut edit, "image", "local.reference0") }
+    else if role == "reference_image_1" { gr_bind(mut edit, "image", "local.reference1") }
+    else if role == "reference_image_2" { gr_bind(mut edit, "image", "local.reference2") }
+    else if role == "source_video" { gr_bind(mut edit, "file", "local.sourceVideo") }
+    else if role == "source_video_components" || role == "source_video_frame_components" || role == "source_video_encode"
+        || role == "minimax_h3_sage_attention" || role == "minimax_h3_easycache" { return true }
+    else if role == "source_video_slice" {
+        gr_num(mut edit, "start_time", 0)
+        gr_bind(mut edit, "duration", "local.duration")
+        gr_flag(mut edit, "strict_duration", false)
+    } else if role == "source_video_frame_sample" {
+        gr_bind(mut edit, "num_frames", "video.frames")
+        gr_text(mut edit, "strategy", "uniform")
+        gr_bind(mut edit, "seed", "generation.seed")
+    } else if role == "source_video_frames" {
+        gr_num(mut edit, "batch_index", 0)
+        gr_bind(mut edit, "length", "video.frames")
+    } else if role == "source_video_scale" || role == "source_image_scale" {
+        gr_video_dimensions(mut edit)
+        gr_text(mut edit, "upscale_method", "lanczos")
+        gr_text(mut edit, "crop", "center")
+    } else if role == "video_output" { edit.host = "videoOutput" }
+    else if role == "video_create" { gr_bind(mut edit, "fps", "video.fps") }
+    else if role == "video_decode" { gr_video_decode(v, mut edit) }
+    else if role == "wan_high_model" { gr_model(mut edit, v.high, "wan.highModel") }
+    else if role == "wan_low_model" { gr_model(mut edit, v.low, "wan.lowModel") }
+    else if role == "wan_high_lora" || role == "wan_low_lora" {
+        let high = role == "wan_high_lora"
+        gr_bind(mut edit, "lora_name", if high { "wan.highLora" } else { "wan.lowLora" })
+        gr_bind(mut edit, "strength_model", if high { "wan.highLoraStrength" } else { "wan.lowLoraStrength" })
+    } else if role == "wan_text_encoder" { gr_model(mut edit, v.wanClip, "wan.textEncoder", "wan") }
+    else if role == "wan_vae" { gr_bind(mut edit, "vae_name", "wan.vae") }
+    else if role == "wan_clip_vision" { gr_bind(mut edit, "clip_name", "wan.clipVision") }
+    else if role == "wan_high_shift" || role == "wan_low_shift" { gr_bind(mut edit, "shift", "wan.shift") }
+    else if role == "wan_video_latent" {
+        gr_video_dimensions(mut edit)
+        gr_bind(mut edit, "length", "video.frames")
+        gr_num(mut edit, "batch_size", 1)
+    } else if role == "wan_high_sampler" || role == "wan_low_sampler" { gr_wan_sampler(role == "wan_high_sampler", mut edit) }
+    else if role == "minimax_h3_model" { gr_model(mut edit, v.h3, "h3.model") }
+    else if role == "minimax_h3_text_encoder" { gr_model(mut edit, v.h3Clip, "h3.textEncoder", "minimax") }
+    else if role == "minimax_h3_video_vae" { gr_bind(mut edit, "vae_name", "h3.videoVae") }
+    else if role == "minimax_h3_audio_vae" { gr_bind(mut edit, "vae_name", "h3.audioVae") }
+    else if role == "minimax_h3_conditioning" {
+        if kind == "MiniMaxH3DirectorGuide" { return true }
+        gr_bind(mut edit, "prompt", "local.prompt")
+        gr_video_dimensions(mut edit)
+        gr_bind(mut edit, "length", "local.h3Frames")
+        if v.mode == "reference_to_video" { gr_bind(mut edit, "ref_image_size", "h3.referenceImageSize") }
+        if v.mode == "image_to_video" && (v.frameGuide != "first_last" || !v.lastImage) { edit.remove.push("last_frame") }
+    } else if role == "minimax_h3_director" { edit.host = "director" }
+    else if role == "minimax_h3_noise" || role == "ltx_base_noise" || role == "ltx_refine_noise" {
+        gr_bind(mut edit, "noise_seed", "local.activeSeed")
+    } else if role == "minimax_h3_sampler" { gr_bind(mut edit, "sampler_name", "h3.samplerName") }
+    else if role == "minimax_h3_scheduler" {
+        gr_bind(mut edit, "scheduler", "h3.scheduler")
+        gr_bind(mut edit, "steps", "h3.steps")
+        gr_num(mut edit, "denoise", 1)
+    } else if role == "ltx_checkpoint" { gr_bind(mut edit, "ckpt_name", "ltx.checkpoint") }
+    else if role == "ltx25_model" { gr_model(mut edit, v.ltx, "ltx25.model") }
+    else if role == "ltx25_text_encoder" { gr_model(mut edit, v.ltxClip, "ltx25.textEncoder", "ltxv") }
+    else if role == "ltx25_video_vae" { gr_bind(mut edit, "vae_name", "ltx25.videoVae") }
+    else if role == "ltx_prompt_enhance_model" { gr_model(mut edit, v.enhancer, "ltx25.promptEnhanceModel", "ltxv") }
+    else if role == "ltx_prompt_enhance" { gr_enhancer(v.enhanceSampling, mut edit) }
+    else if role == "ltx_text_encoder" {
+        gr_bind(mut edit, "text_encoder", "ltx.textEncoder")
+        gr_bind(mut edit, "ckpt_name", "ltx.checkpoint")
+        gr_text(mut edit, "device", "default")
+    } else if role == "ltx_conditioning" { gr_bind(mut edit, "frame_rate", "video.fps") }
+    else if role == "ltx_preprocess" { gr_bind(mut edit, "img_compression", "active.imageCompression") }
+    else if role == "ltx_distilled_lora" {
+        gr_bind(mut edit, "lora_name", "ltx.distilledLora")
+        gr_bind(mut edit, "strength_model", "ltx.distilledLoraStrength")
+    } else if role == "ltx_prompt_lora" {
+        gr_bind(mut edit, "lora_name", "ltx.promptLora")
+        gr_bind(mut edit, "strength_model", "ltx.promptLoraStrength")
+        gr_bind(mut edit, "strength_clip", "ltx.promptLoraStrength")
+    } else if role == "ltx_empty_video_latent" || role == "ltx_base_video_latent" {
+        if kind == "EmptyLTXVLatentVideo" {
+            gr_video_dimensions(mut edit)
+            gr_bind(mut edit, "length", "video.frames")
+            gr_num(mut edit, "batch_size", 1)
+        } else if kind == "LTXVImgToVideoInplace" { gr_bind(mut edit, "strength", "active.imageStrength") }
+    } else if role == "ltx_refine_video_latent" {
+        if kind == "LTXVImgToVideoInplace" { gr_num(mut edit, "strength", 1) }
+    } else if role == "ltx_base_cfg" || role == "ltx_refine_cfg" {
+        let source = if role == "ltx_base_cfg" { "active.baseCfg" } else { "active.refineCfg" }
+        if kind == "LTXVDualCFGGuider" {
+            gr_bind(mut edit, "video_cfg", source)
+            gr_num(mut edit, "audio_cfg", 1)
+        } else { gr_bind(mut edit, "cfg", source) }
+    } else if role == "ltx_base_sampler" { gr_bind(mut edit, "sampler_name", "active.baseSamplerName") }
+    else if role == "ltx_refine_sampler" { gr_bind(mut edit, "sampler_name", "active.refineSamplerName") }
+    else if role == "ltx_base_sigmas" { gr_bind(mut edit, "sigmas", "active.baseSigmas") }
+    else if role == "ltx_refine_sigmas" { gr_bind(mut edit, "sigmas", "active.refineSigmas") }
+    else if role == "ltx_upscale_model" { gr_bind(mut edit, "model_name", "active.latentUpscaleModel") }
+    else if role == "ltx_audio_vae" {
+        if kind == "VAELoader" { gr_bind(mut edit, "vae_name", "active.audioVae") }
+        else { gr_bind(mut edit, "ckpt_name", if v.ltxAudio { "ltx.audioVae" } else { "ltx.checkpoint" }) }
+    } else if role == "ltx_empty_audio" {
+        gr_bind(mut edit, "frames_number", "video.frames")
+        gr_bind(mut edit, "frame_rate", "video.fps")
+        gr_num(mut edit, "batch_size", 1)
+    } else { return false }
+    true
+}
+
+priv fn graph_roles_command(input: str) -> str {
+    let req = std.json.decode<GraphRolePolicy>(input) ?? { return failure("request", "Invalid workflow node roles.") }
+    let edits: Vec<GraphRoleEdit> = []
+    for index in 0..req.nodes.len() {
+        let node = req.nodes[index]
+        if node.kind.is_empty() { continue }
+        let edit = GraphRoleEdit { index }
+        if !(req.video.enabled && !node.role.is_empty() && gr_video(req.video, node, mut edit)) {
+            gr_image(req, node, mut edit)
+        }
+        if !edit.kind.is_empty() || !edit.writes.is_empty() || !edit.host.is_empty() {
+            edits.push(move edit)
+        }
+    }
+    std.json.encode(edits)
+}
+

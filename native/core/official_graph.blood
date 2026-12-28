@@ -1,0 +1,621 @@
+namespace umbra
+
+// UI graph instances reference a shared part by index. Execution IDs use
+// the serializer's colon-separated path and inherit muted/bypassed state.
+@derive(std.Json)
+priv struct OgSocket { name: str, origin: str = "", slot: str = "", missing: bool = false }
+
+@derive(std.Json)
+priv struct OgUiNode {
+    id: str
+    kind: str
+    inactive: bool = false
+    nested: u64 = 0
+    sockets: Vec<OgSocket> = []
+}
+
+@derive(std.Json)
+priv struct OgPart { definition: str = "", allowed: bool, nodes: Vec<OgUiNode> }
+
+@derive(std.Json)
+priv struct OgPort {
+    name: str
+    link: str = ""
+    slot: str = ""
+    edge: bool = false
+    missing: bool = false
+    unsafe: bool = false
+}
+
+@derive(std.Json)
+priv struct OgNode {
+    id: str
+    kind: str
+    inputs: Vec<OgPort> = []
+    valid: bool
+    model: str = ""
+    gated: bool = false
+    gate: str = ""
+    lora: str = ""
+    unit: bool = false
+    directorMode: str = ""
+}
+
+priv struct OgLeaf { part: u64, node: u64, held: bool, prefix: str }
+
+priv struct OgExecution {
+    definitions: Map<str, u64>
+    ids: Map<str, u64>
+    leaves: Vec<OgLeaf>
+    ancestors: Vec<u64>
+    visits: u64
+}
+
+priv fn og_walk(parts: Vec<OgPart>, part: u64, prefix: str, held: bool, mut index: OgExecution) -> str {
+    if part >= parts.len() || index.ancestors.len() > 32 || index.ancestors.contains(part) {
+        return "Official subgraph nesting is recursive or unsupported."
+    }
+    index.ancestors.push(part)
+    for i in 0..parts[part].nodes.len() {
+        let node = parts[part].nodes[i]
+        let key = "$prefix${node.id}"
+        let inactive = held || node.inactive
+        let nested = if node.nested != 0 { node.nested } else { index.definitions.get(node.kind) ?? 0 }
+        // Reused definitions can expand exponentially even at low depth.
+        index.visits += 1
+        if index.visits > 131072 { return "Official subgraph nesting is recursive or unsupported." }
+        if nested != 0 {
+            let error = og_walk(parts, nested, "$key:", inactive, mut index)
+            if !error.is_empty() { return move error }
+        } else {
+            if index.ids.contains(key) { return "Official workflow contains duplicate execution IDs." }
+            index.ids.insert(move key, index.leaves.len())
+            index.leaves.push(OgLeaf { part: part, node: i, held: inactive, prefix: prefix.clone() })
+        }
+    }
+    let _last = index.ancestors.pop() ?? 0
+    ""
+}
+
+priv fn og_numbered(name: str, prefix: str) -> bool {
+    if name.len() <= prefix.len() || !name.starts_with(prefix) { return false }
+    for i in prefix.len()..name.len() {
+        if name.byte(i) < 48 || name.byte(i) > 57 { return false }
+    }
+    true
+}
+
+priv fn og_output(kind: str) -> bool {
+    if kind == "SaveVideo" || kind == "SaveAnimatedWEBP" || kind == "SaveAnimatedPNG" { return true }
+    let key = std.text.ascii_lower_str(kind)
+    key.ends_with("videocombine") || key.contains("videocombine_") || key.contains("videocombine:")
+}
+
+// Propagate reachability once per class, even on cyclic graphs with many
+// outputs. Disconnected director nodes cannot authorize an output branch.
+priv fn og_consumers(nodes: Vec<OgNode>, edges: Vec<Vec<u64>>, kind: str) -> Set<u64> {
+    let reached: Set<u64> = Set.new()
+    let pending: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if nodes[i].kind == kind { reached.insert(i); pending.push(i) }
+    }
+    loop {
+        let i = pending.pop() ?? { break }
+        for to in edges[i] {
+            if !reached.contains(to) { reached.insert(to); pending.push(to) }
+        }
+    }
+    move reached
+}
+
+priv fn og_route(nodes: Vec<OgNode>, edges: Vec<Vec<u64>>, h3: bool) -> bool {
+    let director = og_consumers(nodes, edges, "MiniMaxH3Director")
+    let guide = og_consumers(nodes, edges, "MiniMaxH3DirectorGuide")
+    let outputs: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if !og_output(nodes[i].kind) { continue }
+        if (director.contains(i) && guide.contains(i)) != h3 { return false }
+        outputs.push(i)
+    }
+    if outputs.is_empty() { return false }
+    if h3 { return true }
+    let required: Vec<str> = ["LTXDirector", "LTXDirectorGuide", "DaSiWa_LTX2LoraLoader", "DaSiWa_EnhancedVideoCombine"]
+    for kind in required {
+        let valid = og_consumers(nodes, edges, kind)
+        for output in outputs { if !valid.contains(output) { return false } }
+    }
+    true
+}
+
+priv fn og_sparse(nodes: Vec<OgNode>, ids: Map<str, u64>) -> str {
+    let invalid = "Sparse Attention requires its gate weights and four-step Turbo LoRA at strength 1."
+    let gate = nodes.len()
+    for i in 0..nodes.len() {
+        if nodes[i].kind == "Ref2VAVSAGatePatch" { gate = i; break }
+    }
+    if gate == nodes.len() || !nodes[gate].gated || nodes[gate].gate != "fasth3_vsa_gate.safetensors" { return invalid }
+    let turbo = ids.get(nodes[gate].model) ?? { return invalid }
+    if nodes[turbo].kind != "LoraLoaderModelOnly" || !nodes[turbo].unit
+        || nodes[turbo].lora != "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors" { return invalid }
+    for node in nodes {
+        if node.kind == "ModelAttentionBackend" || node.kind == "MiniMaxH3Cache" { return "Sparse Attention cannot run with attention overrides or H3 caching." }
+    }
+    for node in nodes {
+        if node.kind == "MiniMaxH3Director" {
+            if node.directorMode == "REF2VA" { return "" }
+            break
+        }
+    }
+    "The Sparse Attention experiment supports REF2VA only."
+}
+
+priv fn og_graph(parts: Vec<OgPart>, nodes: Vec<OgNode>, workflow: str) -> str {
+    let index = OgExecution { definitions: Map.new(), ids: Map.new(), leaves: [], ancestors: [], visits: 0 }
+    let allowed: Set<str> = Set.new()
+    for i in 0..parts.len() {
+        if !parts[i].definition.is_empty() { index.definitions.insert(parts[i].definition.clone(), i) }
+        if parts[i].allowed { for node in parts[i].nodes { allowed.insert(node.kind.clone()) } }
+    }
+    let error = og_walk(parts, 0, "", false, mut index)
+    if !error.is_empty() { return move error }
+    if nodes.is_empty() || nodes.len() > 1000 { return "The native serializer returned no valid API graph." }
+    let ids: Map<str, u64> = Map.new()
+    let edges: Vec<Vec<u64>> = []
+    for i in 0..nodes.len() { ids.insert(nodes[i].id.clone(), i); edges.push([]) }
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let key = node.id
+        let kind = node.kind
+        let pos = index.ids.get(key) ?? index.leaves.len()
+        if key == "__proto__" || key == "constructor" || key == "prototype" || !node.valid || !allowed.contains(kind)
+            || pos == index.leaves.len() || index.leaves[pos].held
+            || parts[index.leaves[pos].part].nodes[index.leaves[pos].node].kind != kind
+            || kind == "Note" || kind == "MarkdownNote" || kind == "Reroute" || kind == "Lable (DaSiWa)" || kind == "DaSiWa_NodeStatusSwitch" {
+            return "Official graph contains an unexpected node ($key). The API export must match this native UI snapshot; export both files together again."
+        }
+        for port in node.inputs {
+            if og_numbered(port.name, "target_") { return "The native status-switch hooks did not finish pruning the API graph. Export again after repairing the DaSiWa frontend suite." }
+            if port.unsafe && std.text.ascii_lower_str(port.name).contains("seed") { return "Native seed precision was lost. Use DaSiWa Seed Control with lossless decimal seed state and capture again." }
+            if port.missing { return "Official graph input $key.${port.name} has a missing node link." }
+            if port.edge {
+                let upstream = ids.get(port.link) ?? { continue }
+                edges[upstream].push(i)
+            }
+        }
+    }
+    // Direct executable links have no virtual transformation. Check them
+    // only after every node and API link is valid.
+    for node in nodes {
+        let pos = index.ids.get(node.id) ?? { return "The native serializer returned no valid API graph." }
+        let leaf = index.leaves[pos]
+        let ui = parts[leaf.part].nodes[leaf.node]
+        if ui.sockets.is_empty() { continue }
+        let ports: Map<str, u64> = Map.new()
+        for j in 0..node.inputs.len() { ports.insert(node.inputs[j].name.clone(), j) }
+        for socket in ui.sockets {
+            if socket.missing { return "Official native UI input has a missing connection." }
+            let origin = "${leaf.prefix}${socket.origin}"
+            let source = index.ids.get(origin) ?? { continue }
+            if index.leaves[source].held || !ids.contains(origin) { continue }
+            let actual = ports.get(socket.name) ?? node.inputs.len()
+            if actual == node.inputs.len() || !node.inputs[actual].edge
+                || node.inputs[actual].link != origin || node.inputs[actual].slot != socket.slot {
+                return "Official API connection ${node.id}.${socket.name} differs from its native UI export. Export both files together again."
+            }
+        }
+    }
+    if workflow == "h3-vsa" {
+        let issue = og_sparse(nodes, ids)
+        if !issue.is_empty() { return move issue }
+    }
+    if !og_route(nodes, edges, workflow == "h3-26" || workflow == "h3-vsa") {
+        return "The native API graph does not contain the connected official DaSiWa route. No adapted fallback is available."
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct OgBinding { id: str, name: str, kind: str, literal: bool, value: str }
+
+priv fn og_bindable(kind: str, name: str) -> bool {
+    if kind == "UNETLoader" || kind == "UnetLoaderGGUF" { return name == "unet_name" }
+    if kind == "CLIPLoader" || kind == "CLIPLoaderGGUF" { return name == "clip_name" }
+    if kind == "DualCLIPLoader" || kind == "DualCLIPLoaderGGUF" { return name == "clip_name1" || name == "clip_name2" }
+    if kind == "VAELoader" || kind == "VAELoaderKJ" { return name == "vae_name" }
+    if kind == "UpscaleModelLoader" || kind == "LatentUpscaleModelLoader" { return name == "model_name" }
+    (kind == "LoadImage" && name == "image") || (kind == "LoadAudio" && name == "audio")
+}
+
+priv fn og_bindings(bindings: Vec<OgBinding>) -> str {
+    let seen: Set<str> = Set.new()
+    for item in bindings {
+        let key = "${item.id}\0${item.name}"
+        if seen.contains(key) { return "An official workflow input was bound more than once." }
+        seen.insert(move key)
+        if !item.literal || !og_bindable(item.kind, item.name) {
+            return "Only existing literal model and staged-media inputs may be bound. Configure prompts, seeds, stages and sampling in the official ComfyUI workflow."
+        }
+        let path = std.text.replace(item.value, "\\", "/")
+        if path.is_empty() || path.contains("\0") || path.starts_with("/") || path.contains(":") || path.split("/").contains("..") {
+            return "Official workflow bindings require an installed relative resource or staged-media name."
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct OgField {
+    name: str
+    descriptor: bool
+    kind: str = ""
+    edge: bool = false
+    context: bool = false
+    slot: bool = false
+    empty: bool = false
+    unavailable: bool = false
+    text: str = ""
+    stringValue: bool = false
+    integer: bool = false
+    outside: bool = false
+    issue: str = ""
+}
+
+@derive(std.Json)
+priv struct OgLora { active: bool = false, installed: bool = false, name: str = "", issue: str = "" }
+
+@derive(std.Json)
+priv struct OgSchema {
+    id: str
+    kind: str
+    absent: bool = false
+    issue: str = ""
+    required: Vec<str> = []
+    fields: Vec<OgField> = []
+    malformed: bool = false
+    stackIssue: str = ""
+    stack: Vec<OgLora> = []
+}
+
+// Decimal seed strings can be much larger than a JS safe integer. Compare
+// significant digits directly, accepting leading zeroes without overflow.
+priv fn og_seed(text: str) -> bool {
+    if !og_numbered(text, "") { return false }
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) == 48 { i += 1 }
+    if text.len() - i != 20 { return text.len() - i < 20 }
+    text[i..text.len()] <= "18446744073709551615"
+}
+
+priv fn og_runtime(schemas: Vec<OgSchema>, unavailable: bool) -> str {
+    if unavailable { return "Official workflow readiness is blocked: managed ComfyUI node and model catalogs are unavailable. Open the ComfyUI workspace and refresh readiness." }
+    for node in schemas {
+        let kind = node.kind
+        if node.absent { return "Official workflow needs $kind. This installed runtime is missing that node; generation is held." }
+        if !node.issue.is_empty() { return node.issue.clone() }
+        let names: Set<str> = Set.new()
+        for field in node.fields { names.insert(field.name.clone()) }
+        for name in node.required {
+            if !names.contains(name) { return "Official workflow $kind requires $name. Its installed schema differs from this capture." }
+        }
+        for field in node.fields {
+            let name = field.name
+            if !field.descriptor {
+                if kind == "LTXDirector" && name == "timeline_ui" && field.empty { continue }
+                if kind != "Context Switch (rgthree)" || !og_numbered(name, "ctx_") || !field.edge || !field.context {
+                    return "Official workflow $kind no longer accepts $name. Capture again with compatible upstream nodes."
+                }
+            }
+            let key = "${node.id}.$name"
+            if field.edge {
+                if !field.slot { return "Official workflow $key has an invalid output slot." }
+                continue
+            }
+            if !field.issue.is_empty() { return field.issue.clone() }
+            if field.unavailable {
+                return "Official workflow $kind.$name: '${field.text}' is unavailable. Select an installed resource or option in the upstream workflow and capture again."
+            }
+            if field.kind == "INT" {
+                if field.stringValue && std.text.ascii_lower_str(name).contains("seed") {
+                    if !og_seed(field.text) { return "Official native seeds must be unsigned 64-bit decimal strings." }
+                } else if !field.integer {
+                    return "Official workflow $key is not a supported integer."
+                }
+            }
+            if (field.kind == "INT" || field.kind == "FLOAT") && field.outside {
+                return "Official workflow $key is outside the installed schema range."
+            }
+        }
+        if kind == "DaSiWa_LTX2LoraLoader" {
+            if !node.stackIssue.is_empty() { return node.stackIssue.clone() }
+            if node.malformed { return "The native LoRA stack is invalid. Configure it in the upstream workflow." }
+            for item in node.stack {
+                if !item.issue.is_empty() { return item.issue.clone() }
+                if item.active && !item.installed { return "Native LoRA '${item.name}' is unavailable. Select an installed LoRA in the upstream workflow." }
+            }
+        }
+    }
+    ""
+}
+
+test "official seed bounds are exact at UINT64_MAX" {
+    assert og_seed("00000018446744073709551615")
+    assert og_seed("000000")
+    assert !og_seed("18446744073709551616")
+    assert !og_seed("00000018446744073709551616")
+    assert !og_seed("")
+    assert !og_seed("1e4")
+}
+
+@derive(std.Json)
+priv struct OgMediaItem {
+    kind: str
+    name: str = ""
+    literal: bool = false
+    slot: u64 = 2
+    disabled: bool = false
+    overlaps: bool = false
+}
+
+@derive(std.Json)
+priv struct OgMedia {
+    kind: str
+    name: str = ""
+    mode: str = ""
+    v3: bool = false
+    video: bool = false
+    sourceId: bool = false
+    videoId: bool = false
+    continuing: bool = false
+    references: bool = false
+    retake: bool = false
+    audioOverride: bool = false
+    motion: bool = false
+    items: Vec<OgMediaItem> = []
+}
+
+priv struct OgFiles { names: Vec<str>, seen: Set<str> }
+
+priv fn og_add(mut files: OgFiles, name: str) {
+    if !files.seen.contains(name) {
+        files.seen.insert(name.clone())
+        files.names.push(name.clone())
+    }
+}
+
+priv fn og_h3_media(node: OgMedia, mut files: OgFiles) {
+    let mode = node.mode
+    let first = mode == "I2VA" || mode == "Image Inpaint"
+    let base = first || mode == "T2VA" || mode == "L2VA" || mode == "FL2VA"
+    let continuing = if node.v3 { if node.video { node.videoId } else { node.sourceId } } else { node.continuing }
+    if continuing && (base || !node.references) { return }
+    let last: u64 = 0
+    for item in node.items {
+        if !item.disabled && item.kind == "image" && item.slot == 1 { last = 1 }
+    }
+    for item in node.items {
+        if item.disabled || !item.literal { continue }
+        if !base {
+            if item.kind == "audio" || item.kind == "video" || item.kind == "image" { og_add(mut files, item.name) }
+        } else if item.kind == "image" && ((first && item.slot == 0) || (mode == "L2VA" && item.slot == last) || (mode == "FL2VA" && item.slot <= 1)) {
+            og_add(mut files, item.name)
+        }
+    }
+}
+
+priv fn og_media(nodes: Vec<OgMedia>) -> Vec<str> {
+    let files = OgFiles { names: [], seen: Set.new() }
+    for node in nodes {
+        if node.kind == "MiniMaxH3Director" {
+            og_h3_media(node, mut files)
+        } else if node.kind == "LTXDirector" {
+            // Native timeline flags are presentation state. Validate the
+            // consumed main track, retake or audio, then custom motion.
+            for item in node.items {
+                if item.kind == "main" && item.overlaps && !item.name.is_empty() { og_add(mut files, item.name) }
+            }
+            if node.retake {
+                if !node.name.is_empty() { og_add(mut files, node.name) }
+            } else {
+                let track = if node.audioOverride { "motion" } else { "audio" }
+                for item in node.items {
+                    if item.kind == track && !item.name.is_empty() { og_add(mut files, item.name) }
+                }
+            }
+            if node.motion {
+                for item in node.items {
+                    if item.kind == "motion" && item.overlaps && !item.name.is_empty() { og_add(mut files, item.name) }
+                }
+            }
+        } else { og_add(mut files, node.name) }
+    }
+    move files.names
+}
+
+@derive(std.Json)
+priv struct OgSegment {
+    index: u64
+    start: u64
+    length: u64
+    image: bool
+    file: str
+    pipe: bool
+}
+
+@derive(std.Json)
+priv struct OgTrack { start: u64, length: u64, trim: u64, frames: u64, file: str }
+
+@derive(std.Json)
+priv struct OgDirector {
+    duration: u64
+    main: bool
+    retake: bool
+    pipe: bool
+    file: str
+    frames: u64
+    start: u64
+    length: u64
+    audio: bool
+    customAudio: bool
+    motion: bool
+    customMotion: bool
+    audioOverride: bool
+    segments: Vec<OgSegment>
+    sounds: Vec<OgTrack>
+    videos: Vec<OgTrack>
+}
+
+@derive(std.Json)
+priv struct OgPlan {
+    issue: str = ""
+    main: bool = false
+    audio: bool = false
+    motion: bool = false
+    audioOverride: bool = false
+    order: Vec<u64> = []
+    guides: Vec<u64> = []
+    lengths: Vec<u64> = []
+    retakePosition: u64 = 0
+}
+
+priv fn og_safe_file(file: str) -> bool {
+    if file.is_empty() || file.contains("\\") || file.contains(":") || file.starts_with("/") || file.ends_with("/") || file.contains("//") { return false }
+    for i in 0..file.len() { if file.byte(i) < 32 { return false } }
+    for part in file.split("/") { if part == "." || part == ".." { return false } }
+    true
+}
+
+priv fn og_fits(start: u64, length: u64, frames: u64) -> bool {
+    start <= frames && length <= frames - start
+}
+
+priv fn og_track(items: Vec<OgTrack>, duration: u64) -> bool {
+    for item in items {
+        if !og_safe_file(item.file) || item.frames == 0 || !og_fits(item.trim, item.length, item.frames)
+            || !og_fits(item.start, item.length, duration) { return false }
+    }
+    true
+}
+
+priv fn og_director(mut req: OgDirector) -> OgPlan {
+    let duration = req.duration
+    let plan = OgPlan {
+        main: req.main && !req.retake,
+        audio: !req.retake && req.audio && req.customAudio && !req.audioOverride,
+        motion: !req.retake && req.motion && req.customMotion
+    }
+    plan.audioOverride = plan.motion && req.audioOverride
+    if plan.main {
+        req.segments.sort_by { a, b => a.start.cmp(b.start) }
+        for item in req.segments {
+            if item.image && item.file.is_empty() { return OgPlan { issue: "Upload an image for every image segment before generating." } }
+        }
+        for item in req.segments {
+            if item.image && !og_safe_file(item.file) { return OgPlan { issue: "Unsafe staged image path. Upload that image through ComfyUI before generating." } }
+        }
+        for item in req.segments {
+            if item.pipe { return OgPlan { issue: "Director prompts cannot contain the pipe delimiter (|)." } }
+        }
+        for item in req.segments {
+            if item.start >= duration || !og_fits(item.start, item.length, duration) {
+                return OgPlan { issue: "Main timeline segment exceeds the requested frame range." }
+            }
+        }
+        // Leading gap belongs to the first prompt, all others to the prior
+        // prompt. Keep guide references in chronological input order.
+        let cursor: u64 = 0
+        for item in req.segments {
+            if cursor > item.start { return OgPlan { issue: "Main timeline segments cannot overlap." } }
+            if item.image { plan.guides.push(item.index) }
+            plan.order.push(item.index)
+            let n = plan.lengths.len()
+            if n == 0 {
+                plan.lengths.push(item.start + item.length)
+            } else {
+                plan.lengths[n - 1] += item.start - cursor
+                plan.lengths.push(item.length)
+            }
+            cursor = item.start + item.length
+        }
+        let n = plan.lengths.len()
+        if n != 0 { plan.lengths[n - 1] += duration - cursor }
+    }
+    if req.retake {
+        if req.pipe { return OgPlan { issue: "Director prompts cannot contain the pipe delimiter (|)." } }
+        if !og_safe_file(req.file) || req.frames == 0 { return OgPlan { issue: "Retake needs a staged base video with a known duration." } }
+        if !og_fits(req.start, req.length, req.frames) { return OgPlan { issue: "Retake region exceeds the staged base video." } }
+        if !og_fits(req.start, req.length, duration) { return OgPlan { issue: "Retake region exceeds the requested frame range." } }
+        if req.start > 0 { plan.lengths.push(req.start) }
+        plan.retakePosition = plan.lengths.len()
+        if req.length > 0 { plan.lengths.push(req.length) }
+        let end = req.start + req.length
+        if end < duration { plan.lengths.push(duration - end) }
+    }
+    if plan.audio && req.sounds.is_empty() { return OgPlan { issue: "Add a staged audio segment or disable custom audio." } }
+    if plan.motion && req.videos.is_empty() { return OgPlan { issue: "Add a staged motion segment or disable custom motion." } }
+    if plan.audio && !og_track(req.sounds, duration) { return OgPlan { issue: "Audio segment needs a safe staged file and a trim within its duration." } }
+    if plan.motion && !og_track(req.videos, duration) { return OgPlan { issue: "Motion segment needs a safe staged file and a trim within its duration." } }
+    move plan
+}
+
+test "official director rejects traversal and unsupported staged filenames" {
+    assert og_safe_file("inputs/frame.png")
+    assert !og_safe_file("inputs/../frame.png")
+    assert !og_safe_file("inputs//frame.png")
+    assert !og_safe_file("C:\\frame.png")
+    assert !og_safe_file("file\nname")
+}
+
+test "official staged media keeps the first occurrence across nodes" {
+    let names = og_media([
+        OgMedia { kind: "LoadImage", name: "a" },
+        OgMedia { kind: "LoadImage", name: "b" },
+        OgMedia { kind: "LoadImage", name: "a" },
+    ])
+    assert names.len() == 2
+    assert names[0] == "a" && names[1] == "b"
+}
+
+// Inspect names in first-use order. An earlier missing file takes
+// precedence over a later malformed name. Follow links inside the input root.
+priv fn og_staged(root: str, names: Vec<str>, omni: bool) -> str needs { std.sys.Fs } {
+    if names.is_empty() { return "" }
+    let base = if root.is_empty() || root.contains("\0") { "" } else { std.sys.Fs.resolve(root) ?? "" }
+    for name in names {
+        if !og_safe_file(name) {
+            return "LTX Director media must be uploaded to this ComfyUI instance. Choose the media again."
+        }
+        if video_existing(base, base, name, true) is .None {
+            if omni { return "LTX Director media '$name' is unavailable in this ComfyUI instance. Select or upload that file again." }
+            return "Native Director media '$name' is unavailable in this ComfyUI instance. Upload it in the upstream workspace and capture again."
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct OgRequest {
+    action: str
+    parts: Vec<OgPart> = []
+    nodes: Vec<OgNode> = []
+    workflow: str = ""
+    bindings: Vec<OgBinding> = []
+    schemas: Vec<OgSchema> = []
+    unavailable: bool = false
+    media: Vec<OgMedia> = []
+    root: str = ""
+    manifest: Option<OmniStaged> = .None
+}
+
+priv fn official_graph_command(input: str) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Invalid official video inspection request.")
+    let req = std.json.decode<OgRequest>(input) ?? { return invalid }
+    if req.action == "graph" { return std.json.encode(og_graph(req.parts, req.nodes, req.workflow)) }
+    if req.action == "bindings" { return std.json.encode(og_bindings(req.bindings)) }
+    if req.action == "runtime" { return std.json.encode(og_runtime(req.schemas, req.unavailable)) }
+    if req.action == "staged" { return std.json.encode(og_staged(req.root, og_media(req.media), false)) }
+    if req.action == "omni-manifest" {
+        let manifest = req.manifest ?? { return invalid }
+        return std.json.encode(og_staged(req.root, omni_staged_names(manifest), true))
+    }
+    invalid
+}

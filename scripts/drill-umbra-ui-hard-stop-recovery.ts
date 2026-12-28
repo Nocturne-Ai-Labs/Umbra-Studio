@@ -113,6 +113,7 @@ function assertCheck(checks: Record<string, boolean>, name: string, value: unkno
 }
 
 async function forceKillChild(child: ReturnType<typeof Bun.spawn>): Promise<number> {
+  if (child.exitCode !== null || child.signalCode !== null) return await child.exited;
   if (process.platform === 'win32') {
     Bun.spawnSync(['taskkill', '/PID', String(child.pid), '/T', '/F'], {
       stdout: 'ignore',
@@ -315,6 +316,7 @@ async function main(): Promise<void> {
       jobStatePath: statePath,
       buildBaseWorkflow: async () => ({ promptGraph: {} }),
     });
+    await recoveredLedgerService.ready();
     const recoveredJob = recoveredLedgerService.getJob(originalJob.id);
     assertCheck(checks, 'ledgerRecoveredExactJobIdentity', recoveredJob?.id === originalJob.id);
     assertCheck(checks, 'ledgerRecoveredExactPromptIdentity', recoveredJob?.items[0]?.promptId === originalJob.items[0].promptId);
@@ -344,6 +346,7 @@ async function main(): Promise<void> {
       jobStatePath: statePath,
       buildBaseWorkflow: async () => ({ promptGraph: {} }),
     });
+    await secondLedgerService.ready();
     await secondLedgerService.flushPersistence();
     assertCheck(checks, 'ledgerRecoveryIsIdempotent', secondLedgerService.getJob(originalJob.id)?.items[0]?.promptId === originalJob.items[0].promptId
       && await hashFile(statePath) === recoveredLedgerHash

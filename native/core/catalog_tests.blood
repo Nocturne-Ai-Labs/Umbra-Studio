@@ -1,0 +1,64 @@
+namespace umbra
+
+test "image names are safe leaves with supported extensions" {
+    for name in ["a.png", "a.JPEG", "a.b.jpg", "1.webp", "2.gif", "2.BMP", "猫.avif"] {
+        assert image_stem(name).is_some()
+    }
+    for name in ["", "a.png.txt", ".png", "../../a.png", "x\\a.png", "x:a.png", "a\nb.jpg", "movie.mp4"] {
+        assert image_stem(name).is_none()
+    }
+}
+
+test "catalog excludes folders and indexes sidecars and ambiguous names once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("data/folder.png")?
+        for name in ["a.png", "a.jpg", "B.WEBP", "B.WEBP.umbra-caption.json", ".B.WEBP.booru.json", "other"] {
+            std.sys.write_text("data/$name", "")?
+        }
+        std.sys.write_text("data/B.WEBP.txt", "blue")?
+        let rows = catalog("data")?
+        assert rows.len() == 3
+        assert rows[0].filename == "B.WEBP" && rows[0].caption == "blue"
+        assert rows[0].hasRecord && rows[0].hasSource && !rows[0].ambiguous
+        assert rows[1].ambiguous && rows[2].ambiguous
+        assert rows[1].missing && !rows[0].missing
+        let request = CaptionRequest { directory: "data", filename: "a.jpg", expected: rows[1].captionRevision.clone(), caption: "new" }
+        assert caption_command(request, true)?.contains("conflict")
+        assert !std.sys.Fs.exists("data/a.txt")?
+    }
+}
+
+test "new, explicitly blank and edited captions are different revisions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("set")?
+        std.sys.write_text("set/lake.png", "synthetic")?
+        let rows = catalog("set")?
+        let request = CaptionRequest { directory: "set", filename: "lake.png", expected: rows[0].captionRevision.clone() }
+        let blank = caption_command(request, true)?
+        assert blank.contains("captionRevision")
+        let saved = catalog("set")?
+        assert !saved[0].missing && saved[0].caption.is_empty()
+        assert request.expected != saved[0].captionRevision
+        request.caption = "stale"
+        assert caption_command(request, true)?.contains("conflict")
+        request.expected = saved[0].captionRevision.clone()
+        request.caption = "雪の湖\n\n湖"
+        assert caption_command(request, true)?.contains("captionRevision")
+        assert catalog("set")?[0].caption == request.caption
+        std.sys.write_text("set/lake.txt", "external")?
+        assert caption_command(request, true)?.contains("conflict")
+        assert catalog("set")?[0].caption == "external"
+    }
+}
+
+test "image-specific captions respect the original format preference" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("set")?
+        std.sys.write_text("set/scene.png", "png")?
+        std.sys.write_text("set/scene.png.txt", "image")?
+        std.sys.write_text("set/scene.txt", "standard")?
+        assert choose_leaf("set", "scene.png", "scene", false)? == "scene.txt"
+        assert choose_leaf("set", "scene.png", "scene", true)? == "scene.png.txt"
+        assert catalog("set")?[0].caption == "standard"
+    }
+}

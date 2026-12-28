@@ -1,0 +1,611 @@
+namespace umbra
+
+// One Power Prompter admission owns a versioned library. Wildcard file persistence
+// and Data Forge combinations use separate commands. Only queue expansion
+// passes here, with no filesystem access or generation tools.
+@derive(std.Json)
+priv struct QueueRawChoice { id: Option<str> = .None, value: str, chance: f64 = 0.0 }
+
+@derive(std.Json)
+priv struct QueueLibraryPart {
+    name: str
+    values: Vec<str> = []
+    choices: Vec<QueueRawChoice> = []
+    last: bool = true
+}
+
+@derive(std.Json)
+priv struct QueueHold { name: str, id: str }
+
+@derive(std.Json)
+priv struct QueueSegment {
+    text: str
+    slot: str
+    hold: bool = false
+    context: bool = false
+    held: Vec<QueueHold> = []
+}
+
+@derive(std.Json)
+priv struct QueueFold { text: str, lower: str }
+
+@derive(std.Json)
+priv struct QueueExpansionRow {
+    prompt: str
+    base: str
+    seed: str
+    tokens: Vec<QueueSegment> = []
+    folds: Vec<QueueFold> = []
+}
+
+@derive(std.Json)
+priv struct QueueExpansionRequest {
+    action: str
+    version: str
+    offset: u64 = 0
+    library: Vec<QueueLibraryPart> = []
+    rows: Vec<QueueExpansionRow> = []
+}
+
+@derive(std.Json)
+priv struct QueueResolution { name: str, id: str, value: str }
+
+@derive(std.Json)
+priv struct QueueExpanded {
+    prompt: str = ""
+    texts: Vec<str> = []
+    resolved: Vec<QueueResolution> = []
+    missingFolds: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct QueueChoice { id: str, value: str, chance: f64 }
+
+priv struct QueueWildcard {
+    choices: Vec<QueueChoice> = []
+    ids: Map<str, u64> = Map.new()
+    total: f64 = 0.0
+}
+
+priv struct QueueDraft {
+    name: str
+    values: Vec<str> = []
+    supplied: QueueWildcard = QueueWildcard {}
+}
+
+priv struct QueueExpansion {
+    version: str = ""
+    offset: u64 = 0
+    draft: Option<QueueDraft> = .None
+    library: Map<str, QueueWildcard> = Map.new()
+}
+
+priv fn queue_uid_valid(id: str) -> bool {
+    if id.len() != 22 || !id.starts_with("WCUID-") { return false }
+    for i in 6..22 {
+        let c = id.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 70) { return false }
+    }
+    true
+}
+
+// Match createUmbraWildcardChoiceUid. wild_hash consumes UTF-16 units,
+// including both halves of a supplementary codepoint.
+priv fn queue_uid(name: str, value: str) -> str {
+    let left = 2166136261u32
+    let right = 2166136261u32
+    wild_hash(mut left, name)
+    wild_hash(mut left, "\0")
+    wild_hash(mut left, value)
+    wild_hash(mut right, value)
+    wild_hash(mut right, "\0")
+    wild_hash(mut right, name)
+    wild_hash(mut right, "\0umbra")
+    let id = "WCUID-"
+    let digits = "0123456789ABCDEF"
+    for hash in [left, right] {
+        for i in 0..8 {
+            let n = (hash.to_u64() >> (28 - 4 * i)) & 15
+            id.push(digits[n..n + 1])
+        }
+    }
+    move id
+}
+
+priv fn queue_choice_add(mut wildcard: QueueWildcard, move id: str, move value: str, weight: f64) {
+    if wildcard.ids.contains(id) { return }
+    wildcard.ids.insert(id.clone(), wildcard.choices.len())
+    wildcard.choices.push(QueueChoice { id: move id, value: move value, chance: weight })
+    wildcard.total += weight
+}
+
+priv fn queue_library_part(mut state: QueueExpansion, move part: QueueLibraryPart) -> bool {
+    let draft = move state.draft ?? QueueDraft { name: part.name.clone() }
+    state.draft = .None
+    if draft.name != part.name { return false }
+    if !part.name.is_empty() && !state.library.contains(part.name) {
+        for raw in move part.values {
+            let value = csv_trim(move raw)
+            if !value.is_empty() { draft.values.push(move value) }
+        }
+        for raw in move part.choices {
+            let value = csv_trim(move raw.value)
+            if value.is_empty() { continue }
+            let id = move raw.id ?? queue_uid(part.name, value)
+            if !queue_uid_valid(id) { continue }
+            queue_choice_add(mut draft.supplied, move id, move value, std.num.max(0.0, raw.chance))
+        }
+    }
+    if !part.last { state.draft = .Some(move draft); return true }
+    if draft.values.is_empty() { return true }
+    let wildcard = move draft.supplied
+    if wildcard.choices.is_empty() {
+        for value in move draft.values {
+            let id = queue_uid(part.name, value)
+            queue_choice_add(mut wildcard, move id, move value, 0.0)
+        }
+    }
+    let supplied = wildcard.total
+    let equal = 100.0 / wildcard.choices.len().to_f64()
+    wildcard.total = 0.0
+    for item in mut wildcard.choices {
+        item.chance = if supplied > 0.0 { item.chance / supplied * 100.0 } else { equal }
+        wildcard.total += item.chance
+    }
+    state.library.insert(move part.name, move wildcard)
+    true
+}
+
+@overflow(wrap)
+priv fn queue_next_random(value: u32) -> u32 {
+    let n = if value == 0 { 1u32 } else { value }
+    n = n ^ (n << 13)
+    n = n ^ (n >> 17)
+    n ^ (n << 5)
+}
+
+priv fn queue_pick(wildcard: QueueWildcard, random: u32, id: str) -> u64 {
+    if !id.is_empty() && (try wildcard.ids.get(id)) is .Ok(held) { return held }
+    let uniform = wildcard.total == 0.0
+    let total = if uniform { wildcard.choices.len().to_f64() } else { wildcard.total }
+    let cursor = random.to_f64() / 4294967296.0 * total
+    for i in 0..wildcard.choices.len() {
+        cursor -= if uniform { 1.0 } else { wildcard.choices[i].chance }
+        if cursor < 0.0 { return i }
+    }
+    wildcard.choices.len() - 1
+}
+
+priv struct QueueMarker { start: u64, end: u64, name: str }
+
+priv fn queue_name_start(c: u8) -> bool {
+    c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+}
+
+// Emulate the greedy /__([A-Za-z0-9][A-Za-z0-9_-]{0,127})__/g.
+// An underscore may be part of a name or the start of a closing pair.
+priv fn queue_marker(text: str, from: u64) -> Option<QueueMarker> {
+    let offset = from
+    while offset + 5 <= text.len() {
+        let start = std.text.find_from(text, "__", offset) ?? { break }
+        if start + 5 > text.len() { break }
+        offset = start + 1
+        if !queue_name_start(text.byte(start + 2)) { continue }
+        let at = start + 3
+        let close = 0u64
+        while at <= start + 130 && at + 1 < text.len() {
+            let c = text.byte(at)
+            if c == 95 && text.byte(at + 1) == 95 { close = at }
+            if !queue_name_start(c) && c != 45 && c != 95 { break }
+            at += 1
+        }
+        if close != 0 {
+            return .Some(QueueMarker {
+                start, end: close + 2, name: std.text.ascii_lower_str(text[start + 2..close].clone())
+            })
+        }
+    }
+    .None
+}
+
+// Cap work while expanding self-referential libraries. Account for each
+// resolution as it is recorded, before recursively materializing the text.
+priv const QUEUE_EXPANSION_BYTES: u64 = 67108864
+
+priv struct QueueOutput {
+    row: QueueExpanded = QueueExpanded {}
+    bytes: u64 = 0
+}
+
+priv fn queue_expand(raw: str, seed: str, state: QueueExpansion, held: Map<str, str>, mut out: QueueOutput) -> Option<str> {
+    let random = 2166136261u32
+    wild_hash(mut random, seed)
+    wild_hash(mut random, "|")
+    wild_hash(mut random, raw)
+    let text = raw.clone()
+    for _ in 0..8 {
+        let changed = false
+        let result = ""
+        let start = 0u64
+        let cursor = 0u64
+        loop {
+            let marker = queue_marker(text, cursor) ?? { break }
+            cursor = marker.end
+            let .Some(wildcard) = state.library.get_view(marker.name) else { continue }
+            random = queue_next_random(random)
+            let index = queue_pick(wildcard, random, held.get(marker.name) ?? "")
+            let choice = wildcard.choices[index]
+            out.bytes += marker.name.len() + choice.id.len() + choice.value.len() + 30
+            if out.bytes > QUEUE_EXPANSION_BYTES { return .None }
+            result.push(text[start..marker.start])
+            result.push(choice.value)
+            out.row.resolved.push(QueueResolution {
+                name: move marker.name, id: choice.id.clone(), value: choice.value.clone()
+            })
+            changed = true
+            start = cursor
+        }
+        if !changed { break }
+        result.push(text[start..text.len()])
+        text = move result
+    }
+    .Some(move text)
+}
+
+priv struct QueueDescriptors { values: Vec<str> = [], used: u64 = 0 }
+
+priv fn queue_expand_segments(row: QueueExpansionRow, state: QueueExpansion) -> Option<QueueExpanded> {
+    let out = QueueOutput {}
+    let empty: Map<str, str> = Map.new()
+    if row.tokens.is_empty() {
+        let text = queue_expand(row.prompt, row.seed, state, empty, mut out) ?? { return .None }
+        out.row.prompt = move text
+        return .Some(move out.row)
+    }
+    let names: Map<str, u64> = Map.new()
+    let queues: Vec<QueueDescriptors> = []
+    let context = row.tokens.len()
+    for token in row.tokens {
+        let held: Map<str, str> = Map.new()
+        if token.hold {
+            for item in token.held {
+                if queue_uid_valid(item.id) { held.insert(item.name.clone(), item.id.clone()) }
+            }
+        }
+        if token.context && context == row.tokens.len() { context = out.row.texts.len() }
+        let text = ""
+        let cursor = 0u64
+        let occurrence = 0u64
+        loop {
+            let marker = queue_marker(token.text, cursor) ?? { break }
+            let name = marker.name
+            let exact = false
+            if token.hold && held.get_view(name) is .Some(id) && state.library.get_view(name) is .Some(wildcard) {
+                exact = wildcard.ids.contains(id)
+            }
+            let seed = if exact { "${row.base}|wildcard-hold|${token.slot}|$occurrence" }
+                else if token.hold { "wildcard-hold-fallback|${token.slot}|$name|$occurrence" }
+                else { "${row.seed}|wildcard-reroll|${token.slot}|$occurrence" }
+            let replacement = queue_expand("__${name}__", seed, state, held, mut out) ?? { return .None }
+            if !names.contains(name) {
+                names.insert(name.clone(), queues.len())
+                queues.push(QueueDescriptors {})
+            }
+            let index = names.get(name) ?? { return .None }
+            text.push(token.text[cursor..marker.start])
+            text.push(replacement)
+            queues[index].values.push(move replacement)
+            cursor = marker.end
+            occurrence += 1
+        }
+        text.push(token.text[cursor..token.text.len()])
+        out.bytes += text.len()
+        if out.bytes > QUEUE_EXPANSION_BYTES { return .None }
+        out.row.texts.push(move text)
+    }
+
+    // Token order controls the resolution metadata. The combined prompt
+    // consumes the next descriptor for each name regardless of slot order.
+    let prompt = ""
+    let cursor = 0u64
+    loop {
+        let marker = queue_marker(row.prompt, cursor) ?? { break }
+        let name = marker.name
+        if !names.contains(name) {
+            names.insert(name.clone(), queues.len())
+            queues.push(QueueDescriptors {})
+        }
+        let index = names.get(name) ?? { return .None }
+        let offset = queues[index].used
+        queues[index].used += 1
+        prompt.push(row.prompt[cursor..marker.start])
+        if offset < queues[index].values.len() { prompt.push(queues[index].values[offset]) }
+        else {
+            let seed = "${row.seed}|wildcard-reroll|fallback|$name|$offset"
+            let raw = row.prompt[marker.start..marker.end].clone()
+            let replacement = queue_expand(raw, seed, state, empty, mut out) ?? { return .None }
+            prompt.push(replacement)
+        }
+        cursor = marker.end
+    }
+    prompt.push(row.prompt[cursor..row.prompt.len()])
+    out.row.prompt = csv_trim(move prompt)
+    if context < row.tokens.len() {
+        // Only ECMAScript final sigma needs host casing. Ask about the
+        // complete expanded segment, including any nested replacements.
+        if row.folds.is_empty() {
+            queue_missing_folds(out.row.prompt, mut out.row.missingFolds)
+            for text in out.row.texts { queue_missing_folds(text, mut out.row.missingFolds) }
+        }
+        if out.row.missingFolds.is_empty() { queue_apply_context(mut out.row, context, row.folds) }
+        else { return .Some(QueueExpanded { missingFolds: move out.row.missingFolds }) }
+    }
+    .Some(move out.row)
+}
+
+priv fn queue_missing_folds(text: str, mut missing: Vec<str>) {
+    if !text.contains("Σ") { return }
+    for part in text.split(",") {
+        if part.contains("Σ") { missing.push(csv_trim(part.clone())) }
+    }
+}
+
+// Strip the editor's parentheses and optional decimal weight before
+// comparing tags. Retain the original spelling for every kept segment.
+priv fn queue_context_tag(raw: str, ctx: QueueContext) -> str {
+    if raw.contains("Σ") && ctx.folds.get_view(raw) is .Some(lower) { return queue_simple_tag(lower) }
+    queue_simple_tag(raw)
+}
+
+priv fn queue_simple_tag(segment: str) -> str {
+    let start = 0u64
+    let end = segment.len()
+    while start < end && segment.byte(start) == 40 { start += 1 }
+    while end > start && segment.byte(end - 1) == 41 { end -= 1 }
+    let at = end
+    while at > start && segment.byte(at - 1) >= 48 && segment.byte(at - 1) <= 57 { at -= 1 }
+    if at < end {
+        if at > start && segment.byte(at - 1) == 46 {
+            at -= 1
+            let decimal = at
+            while at > start && segment.byte(at - 1) >= 48 && segment.byte(at - 1) <= 57 { at -= 1 }
+            if at == decimal { at = end }
+        }
+        if at > start && segment.byte(at - 1) == 45 { at -= 1 }
+        if at > start && segment.byte(at - 1) == 58 { end = at - 1 }
+    }
+    let lower = portable_lower(csv_trim(segment[start..end].clone()), "")
+    let result = ""
+    let spaced = false
+    for c in lower.chars() {
+        if csv_space(c) {
+            if !spaced { result.push("_") }
+            spaced = true
+        } else {
+            result.push_char(c)
+            spaced = false
+        }
+    }
+    move result
+}
+
+priv fn queue_action_family(tag: str) -> u64 {
+    if tag == "oral" || tag == "fellatio" || tag == "deepthroat" || tag == "reverse_fellatio"
+        || tag == "assisted_fellatio" || tag == "cooperative_fellatio" || tag == "cleanup_fellatio" || tag == "stealth_fellatio" { return 1 }
+    let inactive = tag.starts_with("after_") || tag.starts_with("imminent_") || tag.starts_with("implied_")
+    if !inactive && tag.ends_with("handjob") { return 2 }
+    if !inactive && !tag.starts_with("simulated_") && tag.ends_with("paizuri") { return 3 }
+    if tag == "vaginal" || tag == "double_vaginal" || tag == "multiple_vaginal" { return 4 }
+    if tag == "anal" || tag == "double_anal" || tag == "multiple_anal" { return 5 }
+    0
+}
+
+priv fn queue_angle(tag: str) -> str {
+    if tag == "close_up" { return "close-up" }
+    if tag == "over-the-shoulder_view" { return "over_shoulder" }
+    if tag.starts_with("low_angle") { return "from_below" }
+    if tag.starts_with("high_angle") { return "from_above" }
+    if tag == "from_above" || tag == "from_below" || tag == "from_side" || tag == "from_behind"
+        || tag == "pov" || tag == "close-up" || tag == "wide_shot" || tag == "dutch_angle"
+        || tag == "between_legs" || tag == "over_shoulder" || tag == "eye_level" { return tag.clone() }
+    ""
+}
+
+priv struct QueueContext {
+    folds: Map<str, str> = Map.new()
+    tags: Set<str> = Set.new()
+    removed: Set<str> = Set.new()
+    added: Vec<str> = []
+}
+
+priv fn queue_any(ctx: QueueContext, tags: Vec<str>) -> bool {
+    for tag in tags { if ctx.tags.contains(tag) { return true } }
+    false
+}
+
+priv fn queue_add(mut ctx: QueueContext, tag: str) {
+    if !ctx.tags.contains(tag) && !ctx.added.contains(tag) { ctx.added.push(tag.clone()) }
+}
+
+priv fn queue_filter(mut text: str, ctx: QueueContext, append: bool) {
+    let parts: Vec<str> = []
+    for part in text.split(",") {
+        let value = csv_trim(part.clone())
+        if !value.is_empty() && !ctx.removed.contains(queue_context_tag(value, ctx)) { parts.push(move value) }
+    }
+    if append { for tag in ctx.added { parts.push(tag.clone()) } }
+    text = std.text.join(parts, ", ")
+}
+
+priv fn queue_context_actions(tags: Vec<str>, mut ctx: QueueContext) {
+    let multiple = queue_any(ctx, ["2boys", "3boys", "multiple_boys"])
+    let paired = queue_any(ctx, ["spitroast", "reverse_spitroast", "oral_sandwich"])
+    let oral_group = paired || ctx.tags.contains("multiple_penis_fellatio")
+    let group = oral_group || queue_any(ctx, ["double_penetration", "triple_penetration", "gangbang"])
+    let selected = 0u64
+    for tag in tags {
+        let family = queue_action_family(tag)
+        if family != 0 { selected = family }
+    }
+    let single = ctx.tags.contains("1boy") && !multiple && !group
+    let oral = oral_group
+    let hands = false
+    for tag in tags {
+        let family = queue_action_family(tag)
+        if single && family != 0 && family != selected { ctx.removed.insert(tag.clone()); continue }
+        if family == 1 { oral = true }
+        if family == 2 { hands = true }
+    }
+    if oral {
+        for tag in ["clenched_teeth", "closed_mouth", "pursed_lips", "biting_lip", "biting_own_lip", "tongue_out",
+            "food_in_mouth", "gag", "ball_gag"] {
+            if ctx.tags.contains(tag) { ctx.removed.insert(tag.clone()) }
+        }
+        queue_add(mut ctx, "open_mouth")
+    }
+    if hands {
+        for tag in ["arms_behind_head", "bound_wrists"] {
+            if ctx.tags.contains(tag) { ctx.removed.insert(tag.clone()) }
+        }
+    }
+    if ctx.tags.contains("solo") && (selected != 0 || group
+        || queue_any(ctx, ["groping", "breast_grab", "grabbing_breast", "breast_groping"])) { ctx.removed.insert("solo") }
+    if paired && !multiple {
+        ctx.removed.insert("1boy")
+        queue_add(mut ctx, "2boys")
+    }
+    if queue_any(ctx, ["gangbang", "multiple_penis_fellatio"]) && !queue_any(ctx, ["3boys", "multiple_boys"]) {
+        ctx.removed.insert("1boy")
+        ctx.removed.insert("2boys")
+        queue_add(mut ctx, "multiple_boys")
+    }
+}
+
+priv fn queue_context_clothing(tags: Vec<str>, mut ctx: QueueContext) {
+    let access = false
+    let penetration = false
+    let contact = false
+    for tag in tags {
+        if ctx.removed.contains(tag) { continue }
+        let padded = "_${tag}_"
+        if padded.contains("_vaginal_") || padded.contains("_anal_") { access = true }
+        if padded.contains("_penetration_") || padded.contains("_sex_") || tag == "penetrating" { penetration = true }
+        if padded.contains("_groping_") || padded.contains("_breast_grab_")
+            || tag == "grabbing_breast" { contact = true }
+    }
+    let through = ctx.tags.contains("penetration_through_clothes")
+    let lower = queue_any(ctx, ["panties_aside", "thong_aside", "bikini_bottom_aside", "clothing_aside",
+        "panty_pull", "panties_around_one_leg", "panties_around_ankles"])
+    if access && !through {
+        for item in ["panties", "thong", "bikini_bottom"] {
+            let suffix = "_$item"
+            let found = false
+            for tag in tags {
+                if tag == item || tag.ends_with(suffix) { ctx.removed.insert(tag.clone()); found = true }
+            }
+            if found && !lower { queue_add(mut ctx, "${item}_aside") }
+        }
+    }
+    if (penetration || access) && !through && !lower {
+        if queue_any(ctx, ["skirt", "miniskirt", "pleated_skirt"]) { queue_add(mut ctx, "skirt_lift") }
+        if queue_any(ctx, ["shorts", "pants", "jeans", "pantyhose"]) { queue_add(mut ctx, "clothing_aside") }
+    }
+    if contact && !queue_any(ctx, ["hand_under_shirt", "hand_under_clothes", "shirt_lift", "clothes_lift"]) {
+        if queue_any(ctx, ["shirt", "t-shirt", "blouse", "serafuku", "sweater", "crop_top", "tank_top"]) {
+            queue_add(mut ctx, "hand_under_shirt")
+        } else if queue_any(ctx, ["dress", "lingerie", "bodysuit", "leotard"]) {
+            queue_add(mut ctx, "hand_under_clothes")
+        }
+    }
+}
+
+priv fn queue_apply_context(mut row: QueueExpanded, index: u64, folds: Vec<QueueFold>) {
+    let ctx = QueueContext {}
+    for pair in folds { ctx.folds.insert(pair.text.clone(), pair.lower.clone()) }
+    let tags: Vec<str> = []
+    for part in row.prompt.split(",") {
+        let segment = csv_trim(part.clone())
+        if segment.is_empty() { continue }
+        let tag = queue_context_tag(segment, ctx)
+        ctx.tags.insert(tag.clone())
+        tags.push(move tag)
+    }
+    queue_context_actions(tags, mut ctx)
+    queue_context_clothing(tags, mut ctx)
+    let angle = ""
+    let focus = ""
+    for tag in tags {
+        if ctx.removed.contains(tag) { continue }
+        let key = queue_angle(tag)
+        if !key.is_empty() {
+            if angle.is_empty() { angle = move key }
+            else if angle != key { ctx.removed.insert(tag.clone()); continue }
+        }
+        if tag == "focus" || tag.ends_with("_focus") {
+            if focus.is_empty() { focus = tag.clone() }
+            else if focus != tag { ctx.removed.insert(tag.clone()) }
+        }
+    }
+    queue_filter(mut row.prompt, ctx, true)
+    if !ctx.removed.is_empty() || !ctx.added.is_empty() {
+        for i in 0..row.texts.len() { queue_filter(mut row.texts[i], ctx, i == index) }
+    }
+}
+
+
+priv fn queue_expansion_request(mut state: QueueExpansion, input: str) -> str {
+    let invalid = failure("request", "Invalid wildcard expansion request.")
+    let req = std.json.decode<QueueExpansionRequest>(input) ?? { return invalid }
+    if req.version.is_empty() || req.library.len() > 256 || req.rows.len() > 128 { return invalid }
+    if req.action == "open" { state = QueueExpansion { version: req.version.clone() } }
+    if state.version != req.version || state.offset != req.offset {
+        return failure("conflict", "The wildcard expansion session is incomplete. Retry queue admission.")
+    }
+    if req.action == "open" || req.action == "append" {
+        for part in move req.library {
+            if !queue_library_part(mut state, move part) { return invalid }
+            state.offset += 1
+        }
+        return std.json.encode(state.offset)
+    }
+    if req.action != "expand" || state.draft.is_some() || req.rows.is_empty() { return invalid }
+    let oversized = failure("large", "Expanded prompt exceeds the 64 MiB session limit.")
+    let result = "["
+    for row in req.rows {
+        let expanded = queue_expand_segments(row, state) ?? { return oversized }
+        let json = std.json.encode(expanded)
+        if json.len() + 2 > QUEUE_EXPANSION_BYTES { return oversized }
+        if result.len() > 1 {
+            if result.len() + json.len() > 1048576 { break }
+            result.push(",")
+        }
+        result.push(json)
+        if result.len() >= 1048576 { break }
+    }
+    result.push("]")
+    move result
+}
+
+priv fn serve_prompt_expansion() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state = QueueExpansion {}
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(queue_expansion_request(mut state, line))?
+    }
+}
+
+test "queue wildcard metadata keeps UTF-16 choice IDs and greedy markers" {
+    assert queue_uid("fruit", "🍎") == "WCUID-3D43F199DB598E4C"
+    let marker = queue_marker("🍎__a____b__ __c__", 0) ?? QueueMarker { start: 0, end: 0, name: "" }
+    assert marker.start == 4 && marker.end == 14 && marker.name == "a____b"
+    assert queue_marker("___", 0).is_none()
+}
+
+test "queue wildcard context filters conflicts at the first active token" {
+    let row = QueueExpanded { prompt: "(from above:0.4), from_side, sky focus, leaf_focus",
+        texts: ["from_side, sky focus", "(from above:0.4), leaf_focus"] }
+    queue_apply_context(mut row, 1, [])
+    assert row.prompt == "(from above:0.4), sky focus"
+    assert row.texts[0] == "sky focus"
+    assert row.texts[1] == "(from above:0.4)"
+}

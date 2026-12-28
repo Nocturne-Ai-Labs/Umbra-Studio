@@ -3,7 +3,7 @@
 import { comfyToolActions } from '@/lib/toolActionController';
 import { openUmbraToolsSetup } from '@/lib/openUmbraSetup';
 import { UmbraSelectControl } from '@/components/ui/UmbraSelectControl';
-import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '@/store/useStore';
 import { ArrowDown, ArrowUp, Power, Zap, RefreshCw, Loader2, ExternalLink, Pencil, Globe2, Plus, Save, Trash2, FolderOpen, Clapperboard } from 'lucide-react';
 import { useComponentDebug } from '@/hooks/useComponentDebug';
@@ -32,57 +32,11 @@ import {
   type LocalServerApp,
 } from '@/lib/localServerApps';
 
-const LAZY_CHUNK_RELOAD_PREFIX = 'umbra.lazyChunkReload.';
-
-async function importWithChunkRecovery<T>(key: string, importer: () => Promise<T>): Promise<T> {
-  try {
-    if (typeof window !== 'undefined') {
-      try {
-        window.sessionStorage.removeItem(`${LAZY_CHUNK_RELOAD_PREFIX}${key}`);
-      } catch {
-        // ignore sessionStorage access failures
-      }
-    }
-    return await importer();
-  } catch (error: any) {
-    const message = String(error?.message || error || '');
-    const isChunkLoadFailure = /Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk/i.test(message);
-    if (typeof window !== 'undefined' && isChunkLoadFailure) {
-      const storageKey = `${LAZY_CHUNK_RELOAD_PREFIX}${key}`;
-      let alreadyRetried = false;
-      try {
-        alreadyRetried = window.sessionStorage.getItem(storageKey) === '1';
-      } catch {
-        alreadyRetried = false;
-      }
-      if (!alreadyRetried) {
-        try {
-          window.sessionStorage.setItem(storageKey, '1');
-        } catch {
-          // ignore sessionStorage access failures
-        }
-        window.location.reload();
-        return new Promise<T>(() => undefined);
-      }
-      try {
-        window.sessionStorage.removeItem(storageKey);
-      } catch {
-        // ignore sessionStorage access failures
-      }
-    }
-    throw error;
-  }
-}
+import { lazyWorkspace } from '@/lib/lazyWorkspace';
 
 const SUCCESS_TOAST_THRESHOLD = 3;
 const COMFY_BRIDGE_MESSAGE_TIMEOUT_MS = 4500;
 const COMFY_WORKFLOW_OPEN_TIMEOUT_MS = 30000;
-
-const loadModelManagerWorkspaceModule = () => importWithChunkRecovery('model-manager-workspace', () => import('./ModelManagerWorkspace'));
-const loadBoardBrowserModule = () => importWithChunkRecovery('board-browser', () => import('@/components/board/BoardBrowser'));
-const loadReactGalleryWorkspaceModule = () => importWithChunkRecovery('react-gallery-workspace', () => import('./ReactGalleryWorkspace'));
-const loadUmbraRemoteWorkspaceModule = () => importWithChunkRecovery('umbra-remote-workspace', () => import('./UmbraRemoteWorkspace'));
-const loadUmbraUIWorkspaceModule = () => importWithChunkRecovery('umbra-ui-workspace', () => import('./UmbraUIWorkspace'));
 
 const WORKSPACE_NAV_ORDER: WorkspaceType[] = [
   'umbraui',
@@ -101,31 +55,21 @@ function getWorkspaceNavRank(workspace: WorkspaceType): number {
   return index >= 0 ? index : WORKSPACE_NAV_ORDER.length;
 }
 
-const ModelManagerWorkspace = lazy(async () => {
-  const module = await loadModelManagerWorkspaceModule();
-  return { default: module.ModelManagerWorkspace };
-});
-
-const BoardBrowser = lazy(async () => {
-  const module = await loadBoardBrowserModule();
-  return { default: module.BoardBrowser };
-});
-
-const UmbraRemoteWorkspace = lazy(async () => {
-  const module = await loadUmbraRemoteWorkspaceModule();
-  return { default: module.default };
-});
-
-const ReactGalleryWorkspace = lazy(async () => {
-  const module = await loadReactGalleryWorkspaceModule();
-  return { default: module.ReactGalleryWorkspace };
-});
-
-const UmbraUIWorkspace = lazy(async () => {
-  const module = await loadUmbraUIWorkspaceModule();
-  return { default: module.UmbraUIWorkspace };
-});
-
+const ModelManagerWorkspace = lazyWorkspace('model-manager-workspace', async () => ({
+  default: (await import('./ModelManagerWorkspace')).ModelManagerWorkspace,
+}));
+const BoardBrowser = lazyWorkspace('board-browser', async () => ({
+  default: (await import('@/components/board/BoardBrowser')).BoardBrowser,
+}));
+const UmbraRemoteWorkspace = lazyWorkspace('umbra-remote-workspace', async () => ({
+  default: (await import('./UmbraRemoteWorkspace')).default,
+}));
+const ReactGalleryWorkspace = lazyWorkspace('react-gallery', async () => ({
+  default: (await import('./ReactGalleryWorkspace')).ReactGalleryWorkspace,
+}));
+const UmbraUIWorkspace = lazyWorkspace('umbra-ui-workspace', async () => ({
+  default: (await import('./UmbraUIWorkspace')).UmbraUIWorkspace,
+}));
 
 interface ComfyImageNodeOption {
   id: number;
@@ -2346,29 +2290,8 @@ export const Workspace = () => {
     });
   }, [activeWorkspace, isRemoteClient, remoteMode, setActiveWorkspace]);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const warmLazyWorkspaces = () => {
-      void loadModelManagerWorkspaceModule().catch(() => {});
-      if (remoteMode !== 'phone') {
-        void loadBoardBrowserModule().catch(() => {});
-      }
-      if (!isRemoteClient) {
-        void loadUmbraRemoteWorkspaceModule().catch(() => {});
-      }
-    };
-    const idleWindow = window as Window & {
-      requestIdleCallback?: (callback: IdleRequestCallback, options?: IdleRequestOptions) => number;
-      cancelIdleCallback?: (handle: number) => void;
-    };
-    if (typeof idleWindow.requestIdleCallback === 'function') {
-      const idleId = idleWindow.requestIdleCallback(warmLazyWorkspaces, { timeout: 2500 });
-      return () => idleWindow.cancelIdleCallback?.(idleId);
-    }
-    const timer = window.setTimeout(warmLazyWorkspaces, 250);
-    return () => window.clearTimeout(timer);
-  }, [isRemoteClient, remoteMode]);
-
+  // Only fetch the code for a workspace when it is first opened.
+  // Already-open layers stay mounted to preserve their state and drafts.
   const compactFilmstrip = remoteMode === 'phone' || remoteMode === 'tablet';
   const effectiveShowFilmstrip = showFilmstrip
     && (!compactFilmstrip || activeWorkspace === 'library')
@@ -2449,7 +2372,7 @@ export const Workspace = () => {
       >
         {loadedWorkspaces.board ? (
           <Suspense fallback={null}>
-            <BoardBrowser />
+            <BoardBrowser isActive={activeWorkspace === 'board'} />
           </Suspense>
         ) : null}
       </div>

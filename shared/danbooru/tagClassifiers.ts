@@ -58,7 +58,7 @@ interface ClassifierRule {
   patterns?: readonly RegExp[];
 }
 
-const CLASSIFIER_RULES: readonly ClassifierRule[] = [
+export const CLASSIFIER_RULES: readonly ClassifierRule[] = [
   {
     id: 'facial_expression',
     exact: [

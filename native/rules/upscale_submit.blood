@@ -1,0 +1,85 @@
+namespace rules
+
+// Keep authority checks close to the host's path resolution without
+// transferring absolute filesystem capabilities or admitting client claims.
+@export("upscaleGate")
+pub fn upscale_gate(event: u32, first: u32, second: u32, third: u32, fourth: u32) -> u32 {
+    if event == 0 {
+        // A resolved pin takes precedence over the untrusted custom field.
+        if first == 0 || second != 0 { return 0 }
+        if third == 0 { return 1 }
+        if fourth == 0 { return 2 }
+        return 3
+    }
+    if event == 1 {
+        // Temporary uploads can only be resolved through the staging store.
+        // Other inputs require authorization or host realpath resolution.
+        if first != 0 { return if second != 0 { 4 } else { 5 } }
+        return if third != 0 { 6 } else { 7 }
+    }
+    if event == 2 {
+        if first == 0 { return 8 }
+        if second == 0 { return 9 }
+        return 0
+    }
+    if event == 3 {
+        if first == 0 { return 10 }
+        return if first > UPSCALE_LIMIT { 11 } else { 0 }
+    }
+    if event == 4 {
+        if first != 0 { return 0 }
+        return if second != 0 { 12 } else if third != 0 && fourth != 0 { 13 } else { 0 }
+    }
+    0
+}
+
+// Checked synchronously after each host await. An old promise may refer to
+// a job, row or provider ID which has since been replaced. It cannot stop,
+// publish, fault, or delete the replacement's staged inputs.
+@export("upscaleStep")
+pub fn upscale_step(event: u32, job: u32, item: u32, current: u32, bound: u32,
+    prompt: u32, saved: u32, canceled: u32, flag: u32, count: u32) -> u32 {
+    if current == 0 || bound == 0 || !job_live(job) { return 0 }
+    if event == 0 { return if canceled == 0 { 1 } else { 0 } }
+    if event == 1 { return 2 }
+    if event == 2 { return 3 }
+    if event == 12 {
+        // Preserve the entire staging directory after an ambiguous reply.
+        return if flag == 0 { 16 } else { 17 }
+    }
+    if !job_live(item) { return 0 }
+    if event == 3 {
+        let decision = job_action(4, job, item, prompt, saved, 0, canceled, flag)
+        if decision == 7 { return 4 }
+        if decision == 4 { return 5 }
+        return if decision == 8 { 6 } else { 0 }
+    }
+    if event == 4 { return 7 }
+    if event == 5 { return if item == JOB_STAGE && prompt == 0 { 8 } else { 0 } }
+    if event == 6 { return if item == JOB_QUEUE && prompt == 0 { 9 } else { 0 } }
+    if event == 11 { return 15 }
+    if event == 10 {
+        let decision = job_action(1, job, item, prompt, saved, count, canceled, 0)
+        return if decision == 6 { 13 } else if decision == 2 { 14 } else { 0 }
+    }
+    if job_action(0, job, item, prompt, saved, 0, canceled, 0) != 1 { return 0 }
+    if event == 7 { return 10 }
+    if event == 8 {
+        return if upscale_progress(4, 0.0, flag, if item == JOB_RUN { 1 } else { 0 }) == 9 { 11 } else { 0 }
+    }
+    if event == 9 { return 12 }
+    0
+}
+
+test "upscale lifecycle prevents stale acknowledgements, reservations and cleanup" {
+    assert upscale_gate(0, 1, 1, 0, 0) == 0
+    assert upscale_gate(0, 1, 0, 0, 1) == 1
+    assert upscale_gate(1, 1, 0, 1, 0) == 5
+    assert upscale_step(3, JOB_RUN, JOB_STAGE, 1, 1, 0, 0, 1, 1, 0) == 4
+    assert upscale_step(8, JOB_RUN, JOB_RUN, 1, 1, 1, 0, 1, 1, 0) == 11
+    assert upscale_step(8, JOB_RUN, JOB_RUN, 1, 0, 1, 0, 1, 1, 0) == 0
+    assert upscale_step(10, JOB_RUN, JOB_RUN, 0, 1, 1, 0, 0, 0, 1) == 0
+    assert upscale_step(10, JOB_RUN, JOB_RUN, 1, 1, 1, 0, 1, 0, 1) == 14
+    assert upscale_step(12, JOB_RUN, JOB_FAIL, 1, 1, 1, 0, 1, 1, 0) == 17
+    assert upscale_step(12, JOB_RUN, JOB_DONE, 0, 1, 1, 1, 1, 0, 0) == 0
+}

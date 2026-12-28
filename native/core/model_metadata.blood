@@ -1,0 +1,175 @@
+namespace umbra
+
+// Inspection never needs the tensor data. Small reads share a 64 KiB window.
+// Large numeric arrays are skipped by moving the cursor after a bounds check.
+@derive(std.Json)
+priv struct ModelHeaderRequest { path: str }
+@derive(Copy)
+priv struct BadModelHeader {}
+priv struct GgufWindow {
+    bytes: std.bytes.Bytes
+    limit: u64
+    base: u64 = 0
+    pos: u64 = 0
+}
+
+priv fn gguf_take(fd: std.os.Fd, mut w: GgufWindow, n: u64) -> u64 needs { std.sys.Fs } fails { BadModelHeader } {
+    if w.pos > w.limit || n > w.limit - w.pos { fail BadModelHeader {} }
+    if w.pos + n > w.base + w.bytes.len() {
+        w.base = w.pos
+        w.bytes.clear()
+        let size = std.num.min(std.num.max(n, 65536), w.limit - w.pos)
+        let loaded = std.sys.Fs.read_at(fd, w.pos, size, mut w.bytes) ?? { fail BadModelHeader {} }
+        if loaded < n { fail BadModelHeader {} }
+    }
+    let index = w.pos - w.base
+    w.pos += n
+    index
+}
+
+priv fn gguf_u32(fd: std.os.Fd, mut w: GgufWindow) -> u64 needs { std.sys.Fs } fails { BadModelHeader } {
+    let p = gguf_take(fd, mut w, 4)?
+    std.bytes.load_u32_le(w.bytes, p).to_u64()
+}
+
+priv fn gguf_u64(fd: std.os.Fd, mut w: GgufWindow) -> u64 needs { std.sys.Fs } fails { BadModelHeader } {
+    let p = gguf_take(fd, mut w, 8)?
+    std.bytes.load_u64_le(w.bytes, p)
+}
+
+priv fn gguf_string(fd: std.os.Fd, mut w: GgufWindow) -> str needs { std.sys.Fs } fails { BadModelHeader } {
+    let n = gguf_u64(fd, mut w)?
+    if n > 33554432 { fail BadModelHeader {} }
+    let p = gguf_take(fd, mut w, n)?
+    std.text.from_utf8_slice(w.bytes.view_of()[p..p+n]) ?? { fail BadModelHeader {} }
+}
+
+priv fn gguf_size(kind: u64) -> u64 fails { BadModelHeader } {
+    if kind == 0 || kind == 1 || kind == 7 { return 1 }
+    if kind == 2 || kind == 3 { return 2 }
+    if kind >= 4 && kind <= 6 { return 4 }
+    if kind >= 10 && kind <= 12 { return 8 }
+    fail BadModelHeader {}
+}
+
+priv fn gguf_scalar(data: [u8], p: u64, kind: u64) -> str {
+    if kind == 7 { return if data[p] == 0 { "false" } else { "true" } }
+    if kind == 6 || kind == 12 {
+        let x = if kind == 6 { std.f32.from_bits(std.bytes.load_u32_le(data, p)).to_f64() }
+            else { std.f64.from_bits(std.bytes.load_u64_le(data, p)) }
+        if !std.f64.is_finite(x) { return "null" }
+        return std.json.encode(x)
+    }
+    if kind >= 10 {
+        let x = std.bytes.load_u64_le(data, p)
+        // Preserve the full decimal representation across the JS boundary.
+        if kind == 11 && x > 9223372036854775807 {
+            let signed = -((18446744073709551615 - x).to_i64()) - 1
+            return "\"$signed\""
+        }
+        return "\"$x\""
+    }
+    let raw = if kind < 2 { data[p].to_u64() }
+        else if kind < 4 { std.bytes.load_u16_le(data, p).to_u64() }
+        else { std.bytes.load_u32_le(data, p).to_u64() }
+    if kind == 1 || kind == 3 || kind == 5 {
+        let span: u64 = if kind == 1 { 256 } else if kind == 3 { 65536 } else { 4294967296 }
+        if raw >= span / 2 { return std.json.encode(raw.to_i64() - span.to_i64()) }
+    }
+    std.json.encode(raw)
+}
+
+priv fn gguf_field(fd: std.os.Fd, mut w: GgufWindow, kind: u64) -> str needs { std.sys.Fs } fails { BadModelHeader } {
+    if kind == 8 { return std.json.encode(gguf_string(fd, mut w)?) }
+    if kind != 9 {
+        let p = gguf_take(fd, mut w, gguf_size(kind)?)?
+        return gguf_scalar(w.bytes, p, kind)
+    }
+    let element = gguf_u32(fd, mut w)?
+    let count = gguf_u64(fd, mut w)?
+    if element != 8 {
+        let size = gguf_size(element)?
+        if count > (w.limit - w.pos) / size { fail BadModelHeader {} }
+        w.pos += size * count
+        return "\"[array:$count]\""
+    }
+    if count > (w.limit - w.pos) / 8 { fail BadModelHeader {} }
+    let items: Vec<str> = []
+    for index in 0..count {
+        if index < 32 { items.push(gguf_string(fd, mut w)?) }
+        else {
+            let n = gguf_u64(fd, mut w)?
+            if n > 33554432 || n > w.limit - w.pos { fail BadModelHeader {} }
+            w.pos += n
+        }
+    }
+    if count > 32 { items.push("... ${count - 32} more") }
+    std.json.encode(items)
+}
+
+priv fn gguf_header(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs } fails { BadModelHeader } {
+    let w = GgufWindow { bytes: std.bytes.Bytes.new(), limit: std.num.min(size, 134217728) }
+    if gguf_u32(fd, mut w)? != 0x46554747 { fail BadModelHeader {} }
+    let version = gguf_u32(fd, mut w)?
+    let _tensors = gguf_u64(fd, mut w)?
+    let count = gguf_u64(fd, mut w)?
+    if count > (w.limit - w.pos) / 13 { fail BadModelHeader {} }
+    let output = std.bytes.Bytes.new()
+    output.push_str("{\"ggufVersion\":$version")
+    for _ in 0..count {
+        let key = gguf_string(fd, mut w)?
+        let kind = gguf_u32(fd, mut w)?
+        let value = gguf_field(fd, mut w, kind)?
+        if key == "__proto__" { continue }
+        output.push_str(",")
+        output.push_str(std.json.encode(key))
+        output.push_str(":")
+        output.push_str(value)
+        if output.len() > 67108840 { fail BadModelHeader {} }
+    }
+    output.push_str("}")
+    output.to_str() ?? { fail BadModelHeader {} }
+}
+
+priv fn safetensors_header(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs } {
+    if size < 9 { return "null" }
+    let data = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, 0, 8, mut data) ?? 0) != 8 { return "null" }
+    let n = std.bytes.load_u64_le(data, 0)
+    if n == 0 || n > 67108864 || n > size - 8 { return "null" }
+    data.clear()
+    if (std.sys.Fs.read_at(fd, 8, n, mut data) ?? 0) != n { return "null" }
+    // Validate the whole header but avoid materializing every tensor record.
+    if !json_one_document(data) { return "null" }
+    let field = std.json.Cursor.new(data).field("__metadata__") ?? { return "null" }
+    let raw = field.raw() ?? { return "null" }
+    let meta = std.json.decode_bytes<std.json.Value>(raw) ?? { return "null" }
+    if meta is .Object { keys, values: _ } && keys.len() != 0 {
+        return std.text.from_utf8_slice(raw) ?? "null"
+    }
+    "null"
+}
+
+priv fn model_header_command(input: str) -> str needs { std.sys.Fs } {
+    let request = std.json.decode<ModelHeaderRequest>(input) ?? { return "null" }
+    let path = request.path
+    if path.is_empty() || path.contains("\0") { return "null" }
+    let lower = std.text.ascii_lower_str(path)
+    let gguf = lower.ends_with(".gguf")
+    if !gguf && !lower.ends_with(".safetensors") { return "null" }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? { return "null" }
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stat = std.sys.Fs.stat_fd(fd) ?? { return "null" }
+    if stat.kind != .File { return "null" }
+    let metadata = if gguf { gguf_header(fd, stat.len) ?? "null" } else { safetensors_header(fd, stat.len) }
+    "{\"metadata\":$metadata}"
+}
+
+test "GGUF signed numbers and exact 64-bit decimal strings" {
+    let bits: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 128]
+    assert gguf_scalar(bits, 0, 11) == "\"-9223372036854775808\""
+    assert gguf_scalar(bits, 0, 10) == "\"9223372036854775808\""
+    assert gguf_scalar(bits, 7, 1) == "-128"
+    assert gguf_scalar(bits, 6, 3) == "-32768"
+    assert gguf_scalar(bits, 4, 5) == "-2147483648"
+}

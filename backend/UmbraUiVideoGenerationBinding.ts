@@ -13,16 +13,16 @@ function asRecord(value: unknown): Record<string, unknown> {
 // Readiness and graph compilation must see the same video controls. Legacy
 // image-typed queue entries use the saved video session when a video workflow
 // is selected, so the saved LoRA stack must be validated before submission.
-export function bindPPGenerationToWorkflowVideo(
+export async function bindPPGenerationToWorkflowVideo(
   rawGeneration: unknown,
   workflow: VideoWorkflowDescriptor,
   getSavedVideoControls: () => unknown,
-): unknown {
+): Promise<unknown> {
   if (workflow.mediaType !== 'video') return rawGeneration;
   const generation = asRecord(rawGeneration);
   const video = String(generation.mediaType || '').trim().toLowerCase() === 'video'
     ? asRecord(generation.video)
-    : asRecord(getSavedVideoControls());
+    : asRecord(await getSavedVideoControls());
   return {
     ...generation,
     mediaType: 'video',

@@ -1,0 +1,147 @@
+namespace umbra
+
+// The size limits in the portable v1 format count JavaScript UTF-16
+// code units. The JSON cursor has already validated UTF-8.
+priv fn preset_fits(bytes: [u8], limit: u64) -> bool {
+    if bytes.len() <= limit { return true }
+    if bytes.len() > 3 * limit { return false }
+    let units = 0u64
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c < 128 || c >= 192 { units += if c >= 240 { 2 } else { 1 } }
+        if units > limit { return false }
+    }
+    true
+}
+
+priv fn preset_name(obj: std.json.Value, limit: u64) -> bool {
+    let .Some(field) = obj.get_view("name") else { return false }
+    let .Some(name) = field.as_str_view() else { return false }
+    if !preset_fits(name, limit) { return false }
+    // ECMAScript trim includes the BOM and excludes NEXT LINE.
+    for c in name.chars() {
+        if c != 65279 && (c == 133 || !std.text.is_whitespace(c)) { return true }
+    }
+    false
+}
+
+priv fn preset_thumbnail(obj: std.json.Value) -> bool {
+    let .Some(field) = obj.get_view("thumbnail") else { return false }
+    let .Some(text) = field.as_str_view() else { return false }
+    if text.is_empty() { return true }
+    if text.len() > 200000 { return false }
+    for prefix in ["data:image/webp;base64,", "data:image/png;base64,", "data:image/jpeg;base64,"] {
+        if !text.starts_with(prefix) { continue }
+        for i in prefix.len()..text.len() {
+            let c = text.byte(i)
+            if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 43 || c == 47 || c == 61) {
+                return false
+            }
+        }
+        return text.len() > prefix.len()
+    }
+    false
+}
+
+priv fn preset_strings(entry: std.json.Value, key: str, optional: bool) -> bool {
+    let .Some(field) = entry.get_view(key) else { return optional }
+    if field is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_str_view() is .None { return false }
+        }
+        return true
+    }
+    optional && field.is_null()
+}
+
+priv fn preset_entry(entry: std.json.Value) -> bool {
+    let .Some(enabled) = entry.get_view("enabled") else { return false }
+    if enabled.as_bool() is .None || !preset_name(entry, 2048) { return false }
+    for key in ["strengthModel", "strengthClip"] {
+        let .Some(field) = entry.get_view(key) else { return false }
+        let .Some(n) = field.as_f64() else { return false }
+        if !(n >= -10.0 && n <= 10.0) { return false }
+    }
+    preset_strings(entry, "trainedTags", false) && preset_strings(entry, "triggerWords", true)
+}
+
+priv fn preset_validate(doc: std.json.Value) -> str {
+    let invalid = "Invalid or oversized LoRA preset library."
+    let .Some(version) = doc.get_view("version") else { return invalid }
+    let .Some(value) = doc.get_view("revision") else { return invalid }
+    let .Some(revision) = value.as_f64() else { return invalid }
+    if version.as_f64() != .Some(1.0) || revision < -9007199254740991.0 || revision > 9007199254740991.0
+        || revision != std.f64.floor(revision) { return invalid }
+    let .Some(presets) = doc.get_view("presets") else { return invalid }
+    let .List { items } = presets else { return invalid }
+    if items.len() > 1000 { return invalid }
+    let ids: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let preset = items.get(i)
+        let bad = "Invalid LoRA preset."
+        let .Some(field) = preset.get_view("id") else { return bad }
+        let .Some(id) = field.as_str() else { return bad }
+        let .Some(stack) = preset.get_view("loras") else { return bad }
+        let .List { items: entries } = stack else { return bad }
+        if id.is_empty() || ids.contains(id) || !preset_name(preset, 120) || !preset_thumbnail(preset)
+            || entries.len() == 0 || entries.len() > 256 { return bad }
+        ids.insert(move id)
+        for j in 0..entries.len() {
+            if !preset_entry(entries.get(j)) { return "Invalid LoRA stack entry." }
+        }
+    }
+    ""
+}
+
+// Skip thumbnails and opaque metadata when comparing revisions under lock.
+@derive(std.Json)
+priv struct PresetRevision { revision: std.json.Value = .Null }
+
+priv fn preset_current(bytes: [u8]) -> Option<f64> {
+    let saved = std.json.decode_bytes<PresetRevision>(bytes) ?? { return .None }
+    if saved.revision.as_f64() is .Some(n) { return .Some(n) }
+    if saved.revision.as_str() is .Some(text) {
+        return .Some(std.num.parse_f64(std.text.trim(text)) ?? 0.0)
+    }
+    if saved.revision.as_bool() == .Some(true) { return .Some(1.0) }
+    .Some(0.0)
+}
+
+priv fn preset_commit(path: str, data: [u8], revision: f64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("io", "Invalid LoRA preset location.")
+    let directory = std.path.parent(path) ?? { return invalid }
+    if !std.path.OsPath.from_str(path).is_absolute() || !path.ends_with("/lora-presets.json")
+        || path.contains("/../") || path.contains("\\") || std.text.find_byte_in(path, 0, path.len(), 0) < path.len()
+        || !portable_directory(directory)? { return invalid }
+
+    // Match user-config deletion's lock. Validation is complete before
+    // acquiring it, so only compare and atomic publish serialize writers.
+    let guard = portable_lock(path)? ?? { return failure("busy", "LoRA preset library is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(directory) || !portable_leaf(path) { return invalid }
+    let current = 0.0
+    if std.sys.Fs.exists(path)? {
+        let old = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?
+        current = preset_current(old) ?? { return failure("io", "Invalid LoRA preset library. The original file was preserved.") }
+    }
+    if revision != current + 1.0 { return failure("conflict", "Preset library changed. Please retry.") }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    "true"
+}
+
+priv fn save_lora_presets(path: str, data: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let invalid = failure("request", "Invalid or oversized LoRA preset library.")
+    if !preset_fits(data, 12000000) { return invalid }
+    let doc = std.json.decode_bytes<std.json.Value>(data) ?? { return invalid }
+    let problem = preset_validate(doc)
+    if !problem.is_empty() { return failure("request", problem) }
+    let revision = (doc.get("revision") ?? { return invalid }).as_f64() ?? { return invalid }
+    preset_commit(path, data, revision) ?? failure("io", "Could not save the LoRA preset library.")
+}
+
+test "preset name lengths count UTF-16 units and reject blank names" {
+    assert preset_fits("雪🎨", 3)
+    assert !preset_fits("雪🎨", 2)
+    assert !preset_name(std.json.decode<std.json.Value>(r#"{"name":"\ufeff\u00a0"}"#)?, 120)
+    assert preset_name(std.json.decode<std.json.Value>(r#"{"name":"\u0085"}"#)?, 120)
+}

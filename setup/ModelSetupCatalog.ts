@@ -1,3 +1,4 @@
+import { classifyModel, expandSetupProfiles, ModelView } from './OnboardingPolicy';
 import { readFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute } from 'node:path';
@@ -14,8 +15,8 @@ export function sharedSupportCatalog(sourceRoot: string) {
   const requirements = readModelSetupManifest(sourceRoot, 'requirements');
   const dataForge = JSON.parse(readFileSync(join(sourceRoot, 'defaults', 'DataForge', 'model-manifest.json'), 'utf8')) as Manifest;
   const models = [
-    ...support.models.filter(model => model.installPolicy === 'automatic'),
-    ...requirements.models.filter(model => model.installPolicy === 'automatic' && model.profiles.some(profile => SHARED_VISION_PROFILES.includes(profile))),
+    ...support.models.filter(model => classifyModel(ModelView.SharedSupport, model)),
+    ...requirements.models.filter(model => classifyModel(ModelView.SharedVision, model, SHARED_VISION_PROFILES)),
     ...dataForge.models,
   ];
   const files = new Map<string, number>();
@@ -41,20 +42,7 @@ export function readModelSetupManifest(sourceRoot: string, pack: ModelSetupPack)
 
 export function modelSetupSelection(sourceRoot: string, pack: ModelSetupPack, value: unknown) {
   const manifest = readModelSetupManifest(sourceRoot, pack);
-  if (!Array.isArray(value) || value.length === 0 || value.length > Object.keys(manifest.profiles).length) throw new Error('Select at least one model family.');
-  const profiles = [...new Set(value)];
-  if (profiles.some(id => typeof id !== 'string' || !Object.hasOwn(manifest.profiles, id))) throw new Error('Unknown model family.');
-  const selected = new Set(profiles as string[]);
-  const addRequirements = (id: string) => {
-    for (const requirement of manifest.profiles[id].requiresProfiles || []) {
-      if (!Object.hasOwn(manifest.profiles, requirement)) throw new Error(`Unknown required model family: ${requirement}`);
-      if (selected.has(requirement)) continue;
-      selected.add(requirement);
-      addRequirements(requirement);
-    }
-  };
-  for (const id of selected) addRequirements(id);
-  return [...selected].filter(id => !manifest.profiles[id].noDownload);
+  return expandSetupProfiles(manifest.profiles, value);
 }
 
 export async function modelSetupCatalog(sourceRoot: string, runtimeRoot: string) {
@@ -66,7 +54,14 @@ export async function modelSetupCatalog(sourceRoot: string, runtimeRoot: string)
       present: boolean; profiles: string[];
       licenses: { label: string; url: string; notice: string }[];
     }>();
-    for (const model of manifest.models.filter(item => item.installPolicy === 'automatic')) {
+    const manualModels = [];
+    for (const model of manifest.models) {
+      const decision = classifyModel(ModelView.Catalog, model);
+      if (decision === 2) {
+        manualModels.push({ id: model.id, purpose: model.purpose || model.id, reference: model.reference,
+          destinations: model.files.map(file => file.destination) });
+      }
+      if (decision !== 1) continue;
       for (const file of model.files) {
         const target = resolve(modelsRoot, file.destination);
         const rel = relative(modelsRoot, target);
@@ -89,10 +84,6 @@ export async function modelSetupCatalog(sourceRoot: string, runtimeRoot: string)
         }
       }
     }
-    const manualModels = manifest.models.filter(model => model.installPolicy === 'manual' && model.reference).map(model => ({
-      id: model.id, purpose: model.purpose || model.id, reference: model.reference,
-      destinations: model.files.map(file => file.destination),
-    }));
     packs.push({ id: pack, profiles: Object.entries(manifest.profiles).map(([id, profile]) => ({ id, ...profile })), files: [...files.values()], manualModels });
   }
   return { modelsRoot, packs };

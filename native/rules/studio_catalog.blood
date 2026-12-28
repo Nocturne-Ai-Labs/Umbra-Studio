@@ -1,0 +1,176 @@
+namespace rules
+
+// Only node labels cross the boundary. Large provider documents and client
+// credentials stay with the transport. LoRA labels can span several windows.
+@export("studioCatalogNode")
+pub fn studio_catalog_node(label: [u16], lora: u32) -> u32 {
+    if lora == 0 {
+        if boot_path(label, "UmbraPowerPrompter") || boot_path(label, "UmbraLoadCheckpoint")
+                || boot_path(label, "CheckpointLoaderSimple") { return 1 }
+        return 0
+    }
+    if label.len() < 4 { return 0 }
+    for i in 0..(label.len() - 3) {
+        if update_matches(label, i, "lora") { return 2 }
+    }
+    0
+}
+
+// A suffix window also covers both no-selection tokens. The leading UTF-16
+// unit count distinguishes complete names from longer names ending in "none".
+@export("studioCatalogChoice")
+pub fn studio_catalog_choice(text: [u16], full: u32, extension: u32) -> u32 {
+    if full == 0 || (full == 4 && update_matches(text, 0, "none"))
+            || (full == 6 && update_matches(text, 0, "[none]")) { return 0 }
+    if extension != 0 && !dataset_suffix(text, ".safetensors") && !dataset_suffix(text, ".ckpt")
+            && !dataset_suffix(text, ".pt") && !dataset_suffix(text, ".pth") { return 2 }
+    1
+}
+
+// Project source directory and filename variant together. Bits 0..1 are
+// full, stem, basename, bare stem. The upper bits select the search root.
+@export("studioCatalogCandidate")
+pub fn studio_catalog_candidate(lora: u32, slot: u32) -> u32 {
+    if lora != 0 { return if slot < 2 { 4 + slot } else { 0 } }
+    if slot < 4 { return 8 + slot }
+    if slot < 6 { return 12 + slot - 4 }
+    if slot < 8 { return 16 + slot - 6 }
+    0
+}
+
+// Probe EasyUse, pysssss, then Umbra in candidate order. After the local
+// phase, prefer an exact version hash. A failed version may fall back to
+// one name lookup, and never starts a second probe chain.
+@export("studioCatalogProbe")
+pub fn studio_catalog_probe(stage: u32, cursor: u32, count: u32, found: u32) -> u32 {
+    if stage == 0 {
+        if found != 0 || count == 0 || count > 8 || cursor >= 3 * count { return 0 }
+        return (1 + cursor / count) * 16 + cursor % count
+    }
+    if stage == 1 { return if found != 0 { 1 } else { 2 } }
+    if stage == 2 { return if found != 0 { 0 } else { 2 } }
+    if stage == 3 { return if found != 0 && count < 6 { 1 } else { 0 } }
+    0
+}
+
+// 0 invalid, 1 load, 2 join, 3 reuse, 4 stale ownership, 5 timeout
+// fallback, 6 reject. The interactive refresh must never use a timeout
+// fallback. Queue validation only permits one for an identified process.
+@export("studioCatalogCache")
+pub fn studio_catalog_cache(stage: u32, flags: u32, age: f64, ttl: f64) -> u32 {
+    if (flags & 1) == 0 { return 4 }
+    if stage == 0 {
+        if (flags & 2) != 0 { return 2 }
+        if (flags & 4) != 0 && age >= 0.0 && age < ttl { return 3 }
+        return 1
+    }
+    if stage == 1 {
+        if (flags & 24) == 8 { return 3 }
+        if (flags & 52) == 52 && age >= 0.0 && age < 120000.0 { return 5 }
+        return 6
+    }
+    if stage == 2 { return if (flags & 8) != 0 { 300000 } else { 30000 } }
+    if stage == 3 { return if (flags & 4) != 0 && age >= 0.0 && age < 120000.0 { 3 } else { 6 } }
+    // Limit independent lookups per source. Joins and cache hits consume no slots.
+    if stage == 4 { return if age >= 0.0 && age < 128.0 { 1 } else { 6 } }
+    0
+}
+
+test "Studio catalog ownership, candidate order and stale timeout policy" {
+    assert studio_catalog_probe(0, 15, 8, 0) == 39
+    assert studio_catalog_probe(0, 24, 8, 0) == 0
+    assert studio_catalog_probe(0, 1, 2, 1) == 0
+    assert studio_catalog_probe(2, 0, 0, 1) == 0
+    assert studio_catalog_candidate(1, 2) == 0
+    assert studio_catalog_candidate(0, 4) == 12
+    assert studio_catalog_candidate(0, 7) == 17
+    assert studio_catalog_candidate(0, 8) == 0
+    assert studio_catalog_cache(0, 7, 1.0, 2.0) == 2
+    assert studio_catalog_cache(0, 5, 2.0, 2.0) == 1
+    assert studio_catalog_cache(1, 53, 119999.0, 0.0) == 5
+    assert studio_catalog_cache(1, 53, 120000.0, 0.0) == 6
+    assert studio_catalog_cache(1, 52, 0.0, 0.0) == 4
+    assert studio_catalog_cache(1, 21, 1.0, 0.0) == 6
+    assert studio_catalog_cache(1, 25, 0.0, 0.0) == 6
+    assert studio_catalog_cache(1, 61, 0.0, 0.0) == 5
+    assert studio_catalog_cache(4, 1, 127.0, 0.0) == 1
+    assert studio_catalog_cache(4, 1, 128.0, 0.0) == 6
+}
+
+// Negative frequencies contribute zero. A nonnumeric value may be a
+// nested frequency table. Strings and locale folding stay with the host.
+@export("catalogTagScore")
+pub fn catalog_tag_score(prior: f64, value: f64) -> f64 {
+    if !std.f64.is_finite(value) { return -1.0 }
+    if value > 0.0 { prior + value } else { prior }
+}
+
+// Retain only enough candidates to complete the visible training tags.
+// Each window includes the previous winners first to preserve input order
+// for ICU-equivalent labels. Return the full extent of any tied score at
+// the cutoff. The host compares only ties using the active system locale.
+@export("catalogTagRank")
+pub fn catalog_tag_rank(mut fields: [f64], direct: u32) -> u32 {
+    if direct >= 120 { return 0 }
+    let limit = 120u32 - direct
+    if fields.is_empty() { return limit }
+    if fields.len() % 3 != 0 || fields.len() > 6504 { return 0 }
+    let count = fields.len() / 3
+    stable_descending(mut fields)
+    let take = std.num.min(count, limit.to_u64())
+    let at = 0u64
+    while at < take {
+        let end = at + 1
+        let score = fields[fields[count + at].to_u64()]
+        while end < count && fields[fields[count + end].to_u64()] == score { end += 1 }
+        fields[2 * count + at] = end.to_f64()
+        at = end
+    }
+    take.to_u32()
+}
+
+test "catalog frequency ranking retains stable ties" {
+    let window: Vec<f64> = [1.0, 5.0, 4.0, 5.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert catalog_tag_rank(mut window, 117) == 3
+    assert window[5] == 1.0 && window[6] == 3.0 && window[7] == 2.0
+    assert window[10] == 2.0 && window[12] == 4.0
+    assert catalog_tag_score(3.0, -7.0) == 3.0
+}
+
+// Decide before waking the resident catalog. A query reduced to empty
+// by the second quote pass cannot be treated as a browse request.
+// Order codes: 0 reject, 1 relevance, 2 browse, 3 fast, 4..7 sorted.
+@export("catalogQuery")
+pub fn catalog_query(size: u32, expression: u32, sources: u32, browse: u32, fast: u32, sort: u32) -> u32 {
+    if sources == 0 || (browse == 0 && size < 2) || (size > 0 && expression == 0) { return 0 }
+    if sort < 4 { return 4 + sort }
+    if size == 0 { return 2 }
+    if fast != 0 && size >= 2 { return 3 }
+    1
+}
+
+test "catalog query falls back to browsing only for an initially empty expression" {
+    assert catalog_query(0, 0, 1, 1, 1, 4) == 2
+    assert catalog_query(2, 0, 1, 1, 1, 0) == 0
+    assert catalog_query(1, 1, 1, 0, 1, 0) == 0
+    assert catalog_query(1, 1, 1, 1, 1, 4) == 1
+    assert catalog_query(2, 1, 1, 0, 1, 4) == 3
+    assert catalog_query(2, 1, 1, 0, 1, 3) == 7
+    assert catalog_query(2, 1, 0, 1, 1, 3) == 0
+}
+
+// JS array lengths fit in 32 bits. Returning start * 256 + limit keeps
+// both values exact, including pages beyond the end of the catalog.
+@export("catalogWindow")
+pub fn catalog_window(page: f64, requested: f64, count: f64) -> f64 {
+    let limit = if std.f64.is_finite(requested) { std.f64.floor(std.num.clamp(requested, 1.0, 200.0)) } else { 100.0 }
+    let start = if std.f64.is_finite(page) && page > 0.0 { std.f64.floor(page) * limit } else { 0.0 }
+    let offset = if start < count { start } else { count }
+    offset * 256.0 + limit
+}
+
+test "catalog pages retain full array offsets and clamp before transport" {
+    assert catalog_window(-2.4, 0.0, 3.0) == 1.0
+    assert catalog_window(2.9, 3.4, 15.0) == 1539.0
+    assert catalog_window(3000000000.0, 320.0, 4294967295.0) == 1099511627720.0
+}

@@ -1,0 +1,193 @@
+namespace rules
+
+// Platform 1 Windows, 2 Linux. Commands and package strings stay in
+// fixed tables on the host. A zero index terminates each search.
+@export("dependencyPlatform")
+pub fn dependency_platform(op: u32, platform: u32, index: u32, nvidia: u32) -> u32 {
+    if platform != 1 && platform != 2 { return 0 }
+    if op == 0 { return platform }
+    if op == 1 {
+        // Windows launcher -3.11, python3.11, launcher -3, python3, python.
+        if platform == 1 { return if index < 5 { index + 1 } else { 0 } }
+        if index == 0 { return 2 }
+        return if index < 3 { index + 3 } else { 0 }
+    }
+    // Generic ComfyUI torch setup permits CPU fallback. AI Toolkit uses
+    // upstream pins and does not silently downgrade NVIDIA hosts to CPU.
+    if op == 2 {
+        if index == 0 { return 131 }
+        if index == 1 { return 130 }
+        if index == 2 { return 128 }
+        if index == 3 { return 126 }
+        if index == 4 { return 124 }
+        return if index == 5 { 1 } else { 0 }
+    }
+    if op == 3 {
+        if nvidia == 0 { return if index == 0 { 1 } else { 0 } }
+        return if index == 0 { 130 } else if index == 1 { 126 } else { 0 }
+    }
+    0
+}
+
+// Release assets are ASCII single filenames. An exact architecture and
+// platform suffix is required. Preserve release order within each rank.
+priv fn dep_tail(file: [u8], tail: str) -> bool {
+    file.len() >= tail.len() && token(file[file.len() - tail.len()..file.len()], tail)
+}
+
+@export("dependencyAsset")
+pub fn dependency_asset(file: [u8], platform: u32, arm: u32) -> u32 {
+    if file.len() < 14 || !token(file[0..13], "cpython-3.11.") { return 0 }
+    if file[13] < 48 || file[13] > 57 { return 0 }
+    if platform == 1 {
+        if arm != 0 {
+            if dep_tail(file, "-aarch64-pc-windows-msvc-install_only.tar.gz") { return 1 }
+            if dep_tail(file, "-aarch64-pc-windows-msvc-install_only_stripped.tar.gz") { return 2 }
+        } else {
+            if dep_tail(file, "-x86_64-pc-windows-msvc-install_only.tar.gz") { return 1 }
+            if dep_tail(file, "-x86_64-pc-windows-msvc-install_only_stripped.tar.gz") { return 2 }
+        }
+    }
+    if platform == 2 {
+        if arm != 0 {
+            if dep_tail(file, "-aarch64-unknown-linux-gnu-install_only.tar.gz") { return 1 }
+            if dep_tail(file, "-aarch64-unknown-linux-musl-install_only.tar.gz") { return 2 }
+        } else {
+            if dep_tail(file, "-x86_64-unknown-linux-gnu-install_only.tar.gz") { return 1 }
+            if dep_tail(file, "-x86_64-unknown-linux-musl-install_only.tar.gz") { return 2 }
+        }
+    }
+    0
+}
+
+// Compare evidence only. Neither executable paths nor compiler arguments
+// are returned from the module. Ties keep the first directory entry.
+@export("dependencyCandidate")
+pub fn dependency_candidate(op: u32, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    if op == 0 { return 50.0 * a + 20.0 * b + 10.0 * c - d / 1000.0 }
+    if op == 1 { return if a == 3.0 && b == 11.0 { 1.0 } else { 0.0 } }
+    if op == 2 && (a > c || (a == c && b > d)) { return 1.0 }
+    0.0
+}
+
+// A pattern's first exact directory beats a prefix, then a substring.
+// Keep the first equal match even when it was found on an earlier page.
+// The host folds Unicode once and supplies pairs of offset and length.
+@export("dependencyToolPath")
+pub fn dependency_tool_path(entries: [i32], length: i32, prior: u32) -> u32 {
+    if entries.len() > 512 || entries.len() % 2 != 0 || prior > 3 { return 0 }
+    let best = prior
+    let selected = 0u32
+    for i in 0..(entries.len() / 2) {
+        let offset = entries[2 * i]
+        if offset < 0 { continue }
+        let rank = if offset > 0 { 1u32 } else if entries[2 * i + 1] == length { 3u32 } else { 2u32 }
+        if rank > best {
+            best = rank
+            selected = i.to_u32() + 1
+            if rank == 3 { break }
+        }
+    }
+    best * 512 + selected
+}
+
+test "Tool discovery preserves exact matches and stable page ties" {
+    assert dependency_tool_path([1, 8, 0, 5, 0, 4], 4, 0) == 1539
+    assert dependency_tool_path([0, 5, 1, 8], 4, 2) == 1024
+    assert dependency_tool_path([-1, 4, 1, 5], 4, 0) == 514
+}
+
+// After ensurepip, only helper environments can be refreshed in place.
+// The two managed interpreters need a rollback-capable Python upgrade.
+// The remaining phases select reuse, probe, or install from fresh evidence.
+@export("dependencyEnvironment")
+pub fn dependency_environment(phase: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if phase == 0 {
+        if a != 0 { return 1 }
+        if b != 0 { return 2 }
+        return 3
+    }
+    if phase == 1 {
+        if a == 0 { return 0 }
+        return if b != 0 && c == 0 { 1 } else { 2 }
+    }
+    if phase == 2 {
+        if a != 0 { return 1 }
+        return if b == 0 { 2 } else if c != 0 { 1 } else { 3 }
+    }
+    if phase == 3 {
+        if a == 0 { return 0 }
+        return if b != 0 && c != 0 { 1 } else { 3 }
+    }
+    if phase == 4 { return if a != 0 && b != 0 { 1 } else { 3 } }
+    // Migration stages hold enabled links and conflicting accelerator
+    // metadata before the environment is replaced. Restore Sage last.
+    if phase == 6 {
+        if a == 0 || b == 0 { return 0 }
+        if c != 0 { return 1 }
+        return if d != 0 { 3 } else { 2 }
+    }
+    if phase == 5 {
+        if a != 0 && b == 0 { return 2 }
+        return if b == 0 && c != 0 && d == 0 { 1 } else { 0 }
+    }
+    0
+}
+
+// Second pass after checkout. Skip inactive nodes, never touch a failed
+// checkout, distinguish optional warnings from required failures and hold
+// targeted incomplete installs before applying patches or dependencies.
+@export("dependencyNode")
+pub fn dependency_node(skip_gpu: u32, selected: u32, required: u32, failed: u32,
+    installed: u32, targeted: u32, init: u32, recipe: u32) -> u32 {
+    if skip_gpu != 0 || (selected == 0 && required == 0) { return 0 }
+    if failed != 0 { return if required != 0 { 1 } else { 0 } }
+    if installed == 2 { return 9 }
+    if installed == 0 { return if required != 0 { 2 } else { 3 } }
+    if targeted != 0 && init == 0 { return 4 }
+    if recipe == 1 { return 6 }
+    if recipe == 2 { return 7 }
+    if recipe == 3 { return 8 }
+    5
+}
+
+// Windows stable ABI wheels are reviewed only for the bounded x64
+// Python / torch range and exact CUDA variants. Other builds use source.
+@export("dependencySage")
+pub fn dependency_sage(op: u32, windows: u32, x64: u32, torch: f64, python: f64,
+    cuda: u32, present: u32, same: u32) -> u32 {
+    if op == 0 {
+        if windows == 0 || x64 == 0 || !(torch >= 10.0 && torch <= 14.0) ||
+            !(python >= 10.0 && python <= 14.0) { return 0 }
+        return if cuda == 1 || cuda == 2 { cuda } else { 0 }
+    }
+    if op == 1 { return if windows == 0 && torch >= 14.0 && torch <= 99.0 { 1 } else { 0 } }
+    if op == 2 { return if cuda != 0 && present != 0 && same == 0 { 1 } else { 0 } }
+    0
+}
+
+// Optional background repair must not escalate an unrelated maintenance
+// request. A successful verification or a held package always wins over
+// constraint selection. The caller rechecks the current environment after idle.
+@export("dependencyRepair")
+pub fn dependency_repair(verified: u32, required: u32, automatic: u32, held: u32,
+    constraint: u32, validate: u32) -> u32 {
+    if verified != 0 { return 1 }
+    if required == 0 && automatic == 0 { return 2 }
+    if held != 0 { return 3 }
+    if constraint != 0 || validate != 0 { return 4 }
+    5
+}
+
+test "Setup dependency selection respects platform, receipt and repair boundaries" {
+    assert dependency_platform(1, 2, 0, 0) == 2
+    assert dependency_platform(3, 1, 1, 1) == 126
+    assert dependency_platform(3, 2, 2, 1) == 0
+    assert dependency_environment(0, 1, 0, 0, 0) == 1
+    assert dependency_node(0, 1, 1, 1, 1, 1, 1, 1) == 1
+    assert dependency_node(0, 1, 0, 0, 1, 1, 0, 2) == 4
+    assert dependency_sage(0, 1, 1, 14.0, 13.0, 2, 0, 0) == 2
+    assert dependency_sage(0, 1, 1, 15.0, 13.0, 2, 0, 0) == 0
+    assert dependency_repair(0, 0, 0, 1, 0, 0) == 2
+    assert dependency_repair(0, 1, 0, 1, 0, 0) == 3
+}

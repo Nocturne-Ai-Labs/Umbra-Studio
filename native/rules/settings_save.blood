@@ -1,0 +1,107 @@
+namespace rules
+
+// Missing, object, explicit null and invalid are distinct. A bundle
+// may clear the theme. Neither settings record accepts a null value.
+@export("settingsSections")
+pub fn settings_sections(schema: u32, app: u32, prompter: u32, theme: u32) -> u32 {
+    if schema == 0 || app > 1 || prompter > 1 || theme > 2 { return 0 }
+    let mask = app + prompter * 2
+    if theme != 0 { mask += 4 }
+    mask
+}
+
+// Service errors have precedence in a mixed remote patch.
+@export("settingsAccess")
+pub fn settings_access(host: u32, service: u32, files: u32) -> u32 {
+    if host != 0 { return 0 }
+    if service != 0 { return 1 }
+    if files != 0 { return 2 }
+    0
+}
+
+// An unrelated settings save cannot revoke existing folder grants.
+@export("settingsGrants")
+pub fn settings_grants(explicit: u32, roots: u32, present: u32, removes: u32,
+    enabled: u32, disables: u32, output: u32, previous: u32, different: u32) -> u32 {
+    if explicit != 0 { return 0 }
+    if roots != 0 {
+        if present != 0 && removes != 0 { return 1 }
+        if enabled != 0 && disables != 0 { return 1 }
+    }
+    if output != 0 && previous != 0 && different != 0 { return 1 }
+    0
+}
+
+@export("settingsEcho")
+pub fn settings_echo(host: u32, selected: u32, returned: u32, stored: u32) -> u32 {
+    if host != 0 || selected == 0 || returned == 0 { return 0 }
+    if stored != 0 { return 1 }
+    2
+}
+
+test "settings section masks and remote edits preserve grants and service defaults" {
+    assert settings_sections(1,1,1,2) == 7
+    assert settings_sections(0,1,1,2) == 0
+    assert settings_sections(1,1,2,1) == 0
+    assert settings_sections(1,0,0,2) == 4
+    assert settings_access(1,1,1) == 0
+    assert settings_access(0,1,1) == 1
+    assert settings_access(0,0,1) == 2
+    assert settings_echo(0,1,1,0) == 2
+    assert settings_echo(0,1,1,1) == 1
+    assert settings_echo(1,1,1,0) == 0
+    assert settings_grants(0,1,1,1,0,0,0,0,0) == 1
+    assert settings_grants(0,1,0,0,1,1,0,0,0) == 1
+    assert settings_grants(0,0,0,0,1,1,0,0,0) == 0
+    assert settings_grants(0,0,0,0,0,0,1,1,1) == 1
+    assert settings_grants(1,1,1,1,1,1,1,1,1) == 0
+}
+
+// Portable bootstrap never writes in a reader. An absent target may be
+// seeded from the bundled file (2) or initialized exclusively (1).
+@export("settingsBootstrap")
+pub fn settings_bootstrap(seed: u32, exists: u32, separate: u32, bundled: u32) -> u32 {
+    if seed == 0 || exists != 0 { return 0 }
+    if separate != 0 && bundled != 0 { 2 } else { 1 }
+}
+
+// Facts are absent, object or invalid. Report the first bad section
+// before applying defaults so a damaged file never becomes writable.
+@export("settingsDocument")
+pub fn settings_document(root: u32, app: u32, paths: u32, servers: u32, training: u32) -> u32 {
+    if root != 1 { return 1 }
+    if app > 1 { return 2 }
+    if paths > 1 { return 3 }
+    if servers > 1 { return 4 }
+    if training > 1 { return 5 }
+    0
+}
+
+test "portable bootstrap is read only during recovery and preserves broken sections" {
+    assert settings_bootstrap(0,0,1,1) == 0
+    assert settings_bootstrap(1,1,1,1) == 0
+    assert settings_bootstrap(1,0,1,1) == 2
+    assert settings_bootstrap(1,0,0,1) == 1
+    assert settings_document(1,0,0,1,0) == 0
+    assert settings_document(2,0,0,0,0) == 1
+    assert settings_document(1,1,2,2,1) == 3
+    assert settings_document(1,1,0,1,2) == 5
+}
+
+// Patch fields are missing (0), object (1), null (2), or invalid (3).
+// Keep unsubmitted sections, and merge only into prior records.
+@export("settingsPrompterPatch")
+pub fn settings_prompter_patch(colors: u32, autocomplete: u32, prior: u32) -> i32 {
+    if colors > 1 { return -1 }
+    if autocomplete > 1 { return -2 }
+    let submitted = colors + 2 * autocomplete
+    (submitted + ((prior & submitted) << 2)).to_i32()
+}
+
+test "Settings patch validates both sections before merging and drops damaged prior sections" {
+    assert settings_prompter_patch(0,0,3) == 0
+    assert settings_prompter_patch(1,1,2) == 11
+    assert settings_prompter_patch(1,0,3) == 5
+    assert settings_prompter_patch(2,3,1) == -1
+    assert settings_prompter_patch(0,3,3) == -2
+}

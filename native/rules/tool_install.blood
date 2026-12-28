@@ -1,0 +1,166 @@
+namespace rules
+
+// The search is pattern-first. A directory containing "comfyui" beats
+// an exact "comfy", and equal ranks retain the host's directory order.
+priv fn install_rank(name: [u16], pattern: str) -> u32 {
+    if name.len() < pattern.len() { return 6 }
+    if update_matches(name,0,pattern) { return if name.len() == pattern.len() { 0 } else { 1 } }
+    let pos = 1u64
+    while pos+pattern.len() <= name.len() {
+        if update_matches(name,pos,pattern) { return 2 }
+        pos += 1
+    }
+    6
+}
+
+@export("installDirectory")
+pub fn install_directory(entries: [u16], toolkit: u32) -> u32 {
+    let first = if toolkit == 0 { "comfyui" } else { "ai-toolkit" }
+    let second = if toolkit == 0 { "comfy" } else { "aitoolkit" }
+    let start = 0u64
+    let index = 0u32
+    let best = 6u32
+    let chosen = 0u32
+    while start < entries.len() {
+        let end = start
+        while end < entries.len() && entries[end] != 0 { end += 1 }
+        let name = entries[start..end]
+        start = end+1
+        index += 1
+        if name.is_empty() || name[0] == 46 { continue }
+        let rank = install_rank(name,first)
+        if rank == 0 { return index }
+        if rank == 6 && best > 3 { rank = 3 + install_rank(name,second) }
+        if rank < best { best = rank; chosen = index }
+    }
+    chosen
+}
+
+// A configured ComfyUI script selects its containing folder. Do not
+// silently launch a different installation if the configured one is
+// missing. The Manager historically falls back only for a missing folder.
+@export("installRoot")
+pub fn install_root(tool: u32, configured: u32, kind: u32, preferred: u32) -> u32 {
+    if tool == 2 && preferred != 0 { return 3 }
+    if configured == 0 || (tool == 2 && kind != 2) { return 0 }
+    if tool == 0 && kind == 1 { return 2 }
+    1
+}
+
+// Select main.py before source/main.py and venv before env before .venv.
+// AI Toolkit keeps its UI location and any interpreter even on a partial
+// installation. An incomplete ComfyUI installation exposes neither.
+@export("installLayout")
+pub fn install_layout(toolkit: u32, directory: u32, entry: u32, python: u32) -> u32 {
+    if directory == 0 { return 0 }
+    let exe = if (python & 1) != 0 { 1u32 } else if (python & 2) != 0 { 2u32 }
+        else if (python & 4) != 0 { 3u32 } else { 0u32 }
+    if toolkit != 0 {
+        return 16 + exe + if (entry & 1) != 0 && exe != 0 { 32u32 } else { 0u32 }
+    }
+    if exe == 0 || (entry & 3) == 0 { return 0 }
+    32 + exe + if (entry & 1) != 0 { 4u32 } else { 8u32 }
+}
+
+@export("installReady")
+pub fn install_ready(busy: u32, official: u32, managed: u32, detected: u32, interpreter: u32, script: u32) -> u32 {
+    if busy != 0 { return 0 }
+    if official != 0 || managed == 0 { return 1 }
+    if detected != 0 && interpreter != 0 && script != 0 { 1 } else { 0 }
+}
+
+@export("installCache")
+pub fn install_cache(sage: u32, available: u32, launch: u32, age: f64) -> u32 {
+    if sage == 0 && available == 0 {
+        return if launch == 0 && age < 10000.0 { 1 } else { 0 }
+    }
+    if age < 60000.0 { 1 } else { 0 }
+}
+
+@export("installSetting")
+pub fn install_setting(value: [u16], attention: u32) -> u32 {
+    if attention == 0 {
+        if migration_name(value,0,"strong") { return 1 }
+        if migration_name(value,0,"normal") { return 2 }
+        if migration_name(value,0,"normal-") { return 3 }
+        if migration_name(value,0,"weak") { return 4 }
+        return 0
+    }
+    if migration_name(value,0,"sage") { return 1 }
+    if migration_name(value,0,"flash") { return 2 }
+    if migration_name(value,0,"pytorch") { return 3 }
+    if migration_name(value,0,"split") { return 4 }
+    if migration_name(value,0,"quad") { return 5 }
+    0
+}
+
+@export("installConfig")
+pub fn install_config(modern: u32, legacy: u32) -> u32 {
+    if modern == 0 && legacy != 0 { 1 } else { 0 }
+}
+
+priv fn install_key(line: [u16]) -> bool {
+    let key = "security_level"
+    if !update_matches(line,0,key) { return false }
+    let pos = key.len()
+    while pos < line.len() && migration_trim(line[pos]) { pos += 1 }
+    if pos == line.len() || line[pos] != 61 { return false }
+    for i in (pos+1)..line.len() {
+        let c = line[i]
+        if c == 13 || c == 8232 || c == 8233 { return false }
+    }
+    true
+}
+
+// Scan once, preserving comments, line endings and duplicate assignments.
+// Output replacement bits for complete lines. Return 0 to replace marked
+// keys, 1 to append a new section, 2 to append with a separator, or 3 plus
+// the first default section index for an insertion immediately beneath it.
+@export("installIni")
+pub fn install_ini(raw: [u16], mut replace: [u32]) -> u32 {
+    if raw.is_empty() { return 1 }
+    let start = 0u64
+    let index = 0u64
+    let header = 0u32
+    let found = false
+    let blank = false
+    while start <= raw.len() {
+        if index >= replace.len() { return 4294967295u32 }
+        let end = start
+        while end < raw.len() && raw[end] != 10 { end += 1 }
+        let right = end
+        if right > start && end < raw.len() && raw[right-1] == 13 { right -= 1 }
+        let left = start
+        while left < right && migration_trim(raw[left]) { left += 1 }
+        blank = left == right
+        replace[index] = 0
+        if install_key(raw[left..right]) {
+            found = true
+            replace[index] = 1
+        } else if header == 0 {
+            while right > left && migration_trim(raw[right-1]) { right -= 1 }
+            if migration_name(raw[left..right],0,"[default]") { header = 3 + index.to_u32() }
+        }
+        start = end+1
+        index += 1
+    }
+    if found { return 0 }
+    if header != 0 { return header }
+    if blank { 1 } else { 2 }
+}
+
+test "installation selection, defaults and launch gates" {
+    assert install_root(0,1,1,0) == 2
+    assert install_root(0,1,0,0) == 1
+    assert install_root(2,1,1,0) == 0
+    assert install_layout(0,1,3,7) == 37
+    assert install_layout(0,1,2,4) == 43
+    assert install_layout(1,1,0,2) == 18
+    assert install_layout(1,1,1,0) == 16
+    assert install_ready(1,1,0,1,1,1) == 0
+    assert install_ready(0,0,0,0,0,0) == 1
+    assert install_cache(0,0,1,7.0) == 0
+    assert install_cache(1,0,1,700.0) == 1
+    assert install_config(0,1) == 1
+    assert install_config(1,1) == 0
+}

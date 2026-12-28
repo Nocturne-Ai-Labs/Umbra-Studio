@@ -1,0 +1,81 @@
+namespace rules
+
+// Presets and aspect ratios are the same data the editor displays. Use
+// their original order when several presets have the same pixel budget.
+// Layout: prior size, normalized source size, fallback aspect, target size,
+// then one megapixel budget per preset. Indices on the wire are one-based.
+priv fn video_edge(value: f64, step: f64, minimum: f64) -> f64 {
+    if !std.f64.is_finite(value) { return minimum }
+    let units = value / step
+    let down = std.f64.floor(units)
+    let aligned = if units - down >= 0.5 { down + 1.0 } else { down }
+    std.num.clamp(aligned * step, minimum, 8192.0)
+}
+
+@export("videoTarget")
+pub fn video_target(mut words: [f64], requested: u32, fallback: u32, use_source: u32) -> u32 {
+    if words.len() <= 8 || fallback == 0 || fallback.to_u64() > words.len() - 8 { return 0 }
+    let count = words.len() - 8
+    let choice = fallback.to_u64()
+    if requested > 0 && requested.to_u64() <= count {
+        choice = requested.to_u64()
+    } else if words[0] > 0.0 && words[1] > 0.0 && std.f64.is_finite(words[0]) && std.f64.is_finite(words[1]) {
+        let area = words[0] * words[1] / 1000000.0
+        for i in 0..count {
+            if std.f64.abs(words[8 + i] - area) < std.f64.abs(words[7 + choice] - area) {
+                choice = i + 1
+            }
+        }
+    }
+    let from_source = use_source != 0 && words[2] > 0.0 && words[3] > 0.0
+    let aspect = if from_source { words[2] / words[3] } else { words[4] / words[5] }
+    let pixels = words[7 + choice] * 1000000.0
+    words[6] = video_edge(std.f64.sqrt(pixels * aspect), 32.0, 32.0)
+    words[7] = video_edge(std.f64.sqrt(pixels / aspect), 32.0, 32.0)
+    choice.to_u32()
+}
+
+// LTX spatial upscaling requires a 32 pixel sampling grid. Align before
+// decoding to prevent the upscaler from cropping a partial latent row.
+@export("videoSampling")
+pub fn video_sampling(mut words: [f64], family: u32, staged: u32, upscale: u32) -> u32 {
+    if words.len() < 8 { return 0 }
+    let ltx = family == 1 || family == 2
+    let latent = if ltx && staged != 0 { 2.0 } else { 1.0 }
+    let grid = if ltx || family == 3 { 32.0 } else { 16.0 }
+    let raw = words[2]
+    let post = if upscale == 0 { 1.0 } else if raw == 0.0 || std.f64.is_nan(raw) { 2.0 } else { std.num.clamp(raw, 1.0, 4.0) }
+    let resize = false
+    for axis in 0..2 {
+        let edge = video_edge(words[axis], 8.0, 64.0)
+        let sample = video_edge(edge / (latent * post), grid, 64.0)
+        words[axis] = edge
+        words[4 + axis] = sample
+        words[6 + axis] = sample * latent
+        if words[6 + axis] != edge { resize = true }
+    }
+    words[2] = latent
+    words[3] = post
+    if resize { 2 } else { 1 }
+}
+
+@export("videoLoraSlot")
+pub fn video_lora_slot(index: u32, family: u32, count: u32, stage: u32) -> u32 {
+    if index >= 128 || family > 3 || count >= 8 { return 0 }
+    if stage == 1 || stage == 2 { return stage + 1 }
+    1
+}
+
+@export("videoKeyframes")
+pub fn video_keyframes(count: u32) -> u32 {
+    if count > 32 { 32 } else { count }
+}
+
+test "video grids and lora limits" {
+    assert video_edge(175.99, 32.0, 64.0) == 160.0
+    assert video_edge(176.0, 32.0, 64.0) == 192.0
+    assert video_lora_slot(0, 0, 7, 2) == 3
+    assert video_lora_slot(127, 1, 8, 2) == 0
+    assert video_lora_slot(128, 1, 0, 0) == 0
+    assert video_keyframes(33) == 32
+}

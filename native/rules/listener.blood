@@ -1,0 +1,57 @@
+namespace rules
+
+// Supplied text is normalized by the caller. Sixteen UTF-16 units cover
+// every tested prefix and exceed the longest literal requiring equality.
+priv fn listener_octet(text: [u16], low: u32, high: u32) -> bool {
+    if text.len() < 7 || text[4] < 49 || text[4] > 57 { return false }
+    let value = text[4].to_u32() - 48
+    for i in 5..8 {
+        if i >= text.len() { return false }
+        let digit = text[i]
+        if digit == 46 { return value >= low && value <= high }
+        if digit < 48 || digit > 57 { return false }
+        value = value * 10 + digit.to_u32() - 48
+    }
+    false
+}
+
+@export("listenerClass")
+pub fn listener_class(text: [u16], valid_ipv4: u32) -> u32 {
+    if (text.len() == 9 && web_launch_option(text,"localhost"))
+        || (text.len() == 3 && web_launch_option(text,"::1"))
+        || (text.len() == 5 && web_launch_option(text,"[::1]"))
+        || (text.len() == 15 && web_launch_option(text,"0:0:0:0:0:0:0:1"))
+        || (valid_ipv4 != 0 && web_launch_option(text,"127.")) { return 1 }
+    if web_launch_option(text,"100.") && listener_octet(text,64,127) { return 2 }
+    if web_launch_option(text,"fd7a:115c:a1e0:") { return 4 }
+    if web_launch_option(text,"10.") || web_launch_option(text,"192.168.")
+        || (web_launch_option(text,"172.") && listener_octet(text,16,31)) { return 8 }
+    0
+}
+
+// A forwarded peer or a VPN authority must remain remote even if the
+// socket reaches the local listener through a proxy. Enumerate interfaces
+// only when a non-loopback authority or peer needs a membership check.
+@export("listenerAdmission")
+pub fn listener_admission(peer: u32, known: u32, vpn: u32, forwarded: u32) -> u32 {
+    if forwarded != 0 || peer == 0 || known == 0 || vpn != 0 { return 0 }
+    1
+}
+
+@export("listenerRestart")
+pub fn listener_restart(host: u32, port: u32, host_override: u32, port_override: u32, serve: u32) -> u32 {
+    if host != 0 && host_override == 0 && serve == 0 { return 1 }
+    if port != 0 && port_override == 0 { return 1 }
+    0
+}
+
+test "Host admission and restart remain constrained by forwarding, peer state and runtime overrides" {
+    assert listener_admission(1,1,0,0) == 1
+    assert listener_admission(0,1,0,0) == 0
+    assert listener_admission(1,0,0,0) == 0
+    assert listener_admission(1,1,1,0) == 0
+    assert listener_admission(1,1,0,1) == 0
+    assert listener_restart(1,0,0,0,1) == 0
+    assert listener_restart(1,1,0,0,1) == 1
+    assert listener_restart(1,1,1,1,0) == 0
+}

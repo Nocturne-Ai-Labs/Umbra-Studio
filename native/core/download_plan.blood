@@ -1,0 +1,175 @@
+namespace umbra
+
+// Plans are read-only. The worker owns the journal guard, cancellation and
+// exclusive file creation. No URL, access token or model data crosses this pipe.
+@derive(std.Json)
+priv struct DownloadPlanRequest {
+    action: str
+    name: str
+    modelType: str = ""
+    directory: str = ""
+    reserved: Vec<str> = []
+    start: u64 = 0
+    partial: str = ""
+    partialSize: str = ""
+    targetSize: str = ""
+    offset: str = "0"
+}
+
+@derive(std.Json)
+priv struct DownloadDescription {
+    name: str
+    folder: str
+    binary: bool
+}
+
+@derive(std.Json)
+priv struct DownloadCandidate { name: str, index: u64 }
+
+priv fn download_folder(raw: str) -> str {
+    let kind = std.text.lower(raw)
+    if kind.contains("checkpoint") { return "Checkpoints" }
+    if kind.contains("lora") { return "Lora" }
+    if kind.contains("lycoris") { return "Lycoris" }
+    if kind.contains("textual") || kind.contains("embedding") { return "TextualInversion" }
+    if kind.contains("vae") { return "VAE" }
+    if kind.contains("control") { return "ControlNet" }
+    if kind.contains("upscaler") { return "Upscaler" }
+    if kind.contains("hypernetwork") { return "Hypernetwork" }
+    "Other"
+}
+
+// Use the same names on both platforms so the folder can move to Windows.
+// The worker has already stripped path components with the host basename.
+priv fn download_name(leaf: str, trim: bool = true) -> str {
+    let text = ""
+    for c in leaf.chars() {
+        if c < 32 || c == 60 || c == 62 || c == 58 || c == 34 || c == 47
+            || c == 92 || c == 124 || c == 63 || c == 42 { text.push("_") }
+        else { text.push_char(c) }
+    }
+    // Trim user input once, before stripping terminal dots. A dot can
+    // expose a non-ASCII space which is part of the resulting filename.
+    let trimmed = if trim { trash_name(text) } else { move text }
+    let end = trimmed.len()
+    while end > 0 && (trimmed.byte(end - 1) == 46 || trimmed.byte(end - 1) == 32) { end -= 1 }
+    if end == 0 { return "model" }
+    let name = trimmed[0..end].clone()
+    let stem = std.text.ascii_lower_str(name.split(".")[0])
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+        || stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.byte(3) >= 49 && stem.byte(3) <= 57 { return "_$name" }
+    move name
+}
+
+priv fn download_describe(req: DownloadPlanRequest) -> str {
+    let name = download_name(req.name)
+    let ext = model_extension(name)
+    let kind = model_kind(ext)
+    let binary = ext.len() < name.len() && (kind == "model" || kind == "runtime" || ext == ".bin")
+    std.json.encode(DownloadDescription { name: move name, folder: download_folder(req.modelType), binary: binary })
+}
+
+// A directory, a broken link, an unfinished old-style .part, and an
+// existing model snapshot all occupy the candidate. Only ENOENT is free.
+priv fn download_occupied(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true,
+        .Err(error) => {
+            if !(error.kind is .NotFound) { fail error }
+            false
+        },
+    }
+}
+
+priv fn download_reserve(req: DownloadPlanRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let artifacts = std.path.join_in(flavor, req.directory, ".umbra")
+    if download_occupied(artifacts)? && std.sys.Fs.lstat(artifacts)?.kind != .Dir {
+        return failure("forbidden", "Model artifact folder is not a regular directory")
+    }
+    let reserved = Set.new<str>()
+    for key in req.reserved { reserved.insert(key.clone()) }
+    let dot = std.text.rfind(req.name, ".") ?? req.name.len()
+    if dot == 0 { dot = req.name.len() }
+    let stem = req.name[0..dot].clone()
+    let ext = req.name[dot..req.name.len()].clone()
+    let i = req.start
+    while i <= 9007199254740991 {
+        let name = if i == 0 { req.name.clone() } else { "$stem ($i)$ext" }
+        let key = std.text.lower(name)
+        if key != ".umbra" && !reserved.contains(key) {
+            let target = std.path.join_in(flavor, req.directory, name)
+            if !download_occupied(target)? && !download_occupied("$target.part")?
+                && !download_occupied(std.path.join_in(flavor, artifacts, "$name.umbra-model.json"))? {
+                return std.json.encode(DownloadCandidate { name: move name, index: i })
+            }
+        }
+        i += 1
+    }
+    failure("request", "No available model download filename.")
+}
+
+// Recovery of an interrupted exclusive copy. The existing journal stores
+// decimal strings for BigInt file identities. Verify exact lengths and bytes
+// without loading a model into RAM. Cap each request so a disconnected worker
+// cannot leave an entire multi-GB comparison running in the background.
+priv fn download_compare(req: DownloadPlanRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("conflict", "Unverified destination retained. Inspect it before retrying.")
+    let partial_size = std.num.parse_u64(req.partialSize) ?? { return invalid }
+    let target_size = std.num.parse_u64(req.targetSize) ?? { return invalid }
+    let offset = std.num.parse_u64(req.offset) ?? { return invalid }
+    if partial_size == 0 || target_size > partial_size || offset > target_size
+        || req.partial == req.name || req.partial != download_name(req.partial, false) { return invalid }
+    let flavor = std.path.host_flavor()
+    let source = std.path.join_in(flavor, req.directory, req.partial)
+    let target = std.path.join_in(flavor, req.directory, req.name)
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move input) ?? () }
+    let output = std.sys.Fs.open(target, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move output) ?? () }
+    let a = std.sys.Fs.stat_fd(input)?
+    let b = std.sys.Fs.stat_fd(output)?
+    if a.kind != .File || b.kind != .File || a.len != partial_size || b.len != target_size { return invalid }
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    let end = offset + std.num.min(target_size - offset, 67108864)
+    while offset < end {
+        let count = std.num.min(1048576u64, end - offset)
+        left.clear()
+        right.clear()
+        if std.sys.Fs.read_at(input, offset, count, mut left)? != count
+            || std.sys.Fs.read_at(output, offset, count, mut right)? != count
+            || !std.bytes.eq(left, right) { return invalid }
+        offset += count
+    }
+    if std.sys.Fs.stat_fd(input)? != a || std.sys.Fs.stat_fd(output)? != b { return invalid }
+    let result = if offset < target_size { "more" } else if target_size == partial_size { "published" } else { "incomplete" }
+    "{\"result\":\"$result\",\"offset\":\"$offset\"}"
+}
+
+priv fn download_plan_command(input: str) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Invalid model download plan.")
+    let req = std.json.decode<DownloadPlanRequest>(input) ?? { return invalid }
+    if req.action == "describe" { return download_describe(req) }
+    if req.name != download_name(req.name, false) || req.directory.contains("\0")
+        || !std.path.OsPath.from_str(req.directory).is_absolute() || !portable_directory_safe(req.directory) {
+        return invalid
+    }
+    if req.action == "reserve" {
+        if (std.sys.Fs.lstat(req.directory) ?? { return invalid }).kind != .Dir { return invalid }
+        return download_reserve(req) ?? failure("io", "Could not inspect the model download destination.")
+    }
+    if req.action == "compare" {
+        return download_compare(req) ?? failure("io", "Download copy could not be verified. Files were retained.")
+    }
+    invalid
+}
+
+test "download names preserve model extensions and portable paths" {
+    assert download_name("..") == "model"
+    assert download_name("LPT3.bin") == "_LPT3.bin"
+    assert download_name("雪:*.gguf. ") == "雪__.gguf"
+    assert download_name("abc　.") == "abc　" && download_name("abc　", false) == "abc　"
+    assert download_folder("controlLoRA") == "Lora"
+}

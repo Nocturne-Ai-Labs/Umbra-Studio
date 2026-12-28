@@ -4,7 +4,11 @@ import { UmbraSelectControl } from '@/components/ui/UmbraSelectControl';
 import { UmbraTransparencyWorkspace } from './UmbraTransparencyWorkspace';
 import { UmbraPinnedOutputControl, usePinnedOutputFolder } from '@/components/umbra-ui/UmbraPinnedOutputControl';
 import React from 'react';
-const MangaStudio = React.lazy(() => import('@/features/manga/MangaStudio').then(module => ({ default: module.MangaStudio })));
+import { lazyWorkspace } from '@/lib/lazyWorkspace';
+
+const MangaStudio = lazyWorkspace('manga-studio', async () => ({
+  default: (await import('@/features/manga/MangaStudio')).MangaStudio,
+}));
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   BookOpen,

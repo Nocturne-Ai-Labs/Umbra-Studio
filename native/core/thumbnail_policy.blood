@@ -1,0 +1,210 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct LayerControls {
+    kind: str = ""
+    blend: str = ""
+    enabled: bool = true
+    opacity: f64 = 1.0
+    size: Option<f64> = .None
+    amount: Option<f64> = .None
+    intensity: Option<f64> = .None
+    strength: f64 = 0.5
+    softness: f64 = 0.5
+}
+
+@derive(std.Json)
+priv struct ThumbnailPolicyRequest {
+    action: str
+    width: u64 = 0
+    height: u64 = 0
+    layers: Vec<LayerControls> = []
+    touched: Vec<i64> = []
+}
+
+@derive(std.Json)
+priv struct PreviewEffect {
+    kind: str
+    blend: str = "over"
+    width: u64 = 0
+    height: u64 = 0
+    inner: f64 = 0.0
+    outer: f64 = 0.0
+    midOpacity: f64 = 0.0
+    edgeOpacity: f64 = 0.0
+    svg: str = ""
+    spread: f64 = 0.0
+    alpha: u8 = 0
+}
+
+@derive(std.Json)
+priv struct PreviewEffects { active: bool = false, steps: Vec<PreviewEffect> = [] }
+
+// Match the original SVG's toFixed(3) for opacity in [0,1]. Round
+// the exact binary fraction once. Multiplying by 1000 in floating
+// point first can round a value just below a half up to the tie.
+priv fn preview_opacity(value: f64) -> str {
+    if value < 0.00048828125 { return "0.000" }
+    let scaled = value
+    let denominator = 9007199254740992u64
+    while scaled < 0.5 {
+        scaled *= 2.0
+        denominator *= 2
+    }
+    let numerator = (scaled * 9007199254740992.0).to_u64()
+    let n = (numerator * 1000 + denominator / 2) / denominator
+    if n == 1000 { return "1.000" }
+    if n < 10 { return "0.00$n" }
+    if n < 100 { return "0.0$n" }
+    "0.$n"
+}
+
+priv fn preview_vignette(width: u64, height: u64, inner: f64, outer: f64, mid: f64, edge: f64) -> str {
+    let a = preview_opacity(mid)
+    let b = preview_opacity(edge)
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\">"
+    svg.push("<defs><radialGradient id=\"v\" cx=\"50%\" cy=\"50%\" r=\"70%\">")
+    svg.push("<stop offset=\"$inner%\" stop-color=\"rgba(0,0,0,0)\"/>")
+    svg.push("<stop offset=\"$outer%\" stop-color=\"rgba(0,0,0,$a)\"/>")
+    svg.push("<stop offset=\"100%\" stop-color=\"rgba(0,0,0,$b)\"/></radialGradient></defs>")
+    svg.push("<rect x=\"0\" y=\"0\" width=\"$width\" height=\"$height\" fill=\"url(#v)\"/></svg>")
+    move svg
+}
+
+priv fn preview_effects(req: ThumbnailPolicyRequest) -> PreviewEffects {
+    let plan = PreviewEffects {}
+    for layer in req.layers {
+        if !layer.enabled { continue }
+        // Even unknown active layers passed through the codec's PNG round trip.
+        plan.active = true
+        let blend = if layer.blend == "screen" || layer.blend == "multiply" { layer.blend.clone() } else { "over" }
+        let opacity = layer.opacity.clamp(0.0, 1.0)
+        if layer.kind == "pixelate" {
+            let size = (layer.size ?? (layer.amount ?? 18.0)).round().clamp(2.0, 120.0)
+            plan.steps.push(PreviewEffect {
+                kind: "pixelate",
+                width: std.num.max(1u64, (req.width.to_f64() / size).round().to_u64()),
+                height: std.num.max(1u64, (req.height.to_f64() / size).round().to_u64())
+            })
+        } else if layer.kind == "vignette" {
+            let amount = (layer.amount ?? layer.strength).clamp(0.0, 1.0)
+            let soft = layer.softness.clamp(0.05, 1.0)
+            let edge = amount * opacity
+            let inner = (18.0 + (1.0 - soft) * 46.0).clamp(10.0, 76.0)
+            let outer = (inner + soft * 20.0).clamp(inner + 6.0, 98.0)
+            let mid = edge * 0.72
+            plan.steps.push(PreviewEffect {
+                kind: "vignette", blend: move blend, inner: inner, outer: outer,
+                midOpacity: mid, edgeOpacity: edge,
+                svg: preview_vignette(req.width, req.height, inner, outer, mid, edge)
+            })
+        } else if layer.kind == "film_grain" {
+            let intensity = (layer.intensity ?? (layer.amount ?? 0.35)).clamp(0.0, 1.0)
+            let alpha = opacity * intensity * 0.8
+            if alpha <= 0.001 { continue }
+            plan.steps.push(PreviewEffect {
+                kind: "film_grain", blend: move blend, spread: 80.0 * intensity,
+                alpha: media_round(alpha * 255.0)
+            })
+        }
+    }
+    move plan
+}
+
+// Newest first, so the host pops the least recently touched candidate.
+// Original insertion order breaks same-millisecond ties as in a stable sort.
+priv fn thumbnail_victims(touched: Vec<i64>) -> Vec<u64> {
+    let order = Vec.new<u64>()
+    for i in 0..touched.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if touched[a] == touched[b] { b.cmp(a) } else { touched[b].cmp(touched[a]) }
+    }
+    move order
+}
+
+priv fn thumbnail_policy_command(input: str) -> str {
+    let req = std.json.decode<ThumbnailPolicyRequest>(input) ?? { return failure("request", "Invalid thumbnail policy.") }
+    if req.action == "victims" { return std.json.encode(thumbnail_victims(req.touched)) }
+    if req.action == "effects" && req.width > 0 && req.height > 0 && req.width <= 1024 && req.height <= 1024 {
+        return std.json.encode(preview_effects(req))
+    }
+    failure("request", "Invalid thumbnail policy or dimensions.")
+}
+
+// The host passes a single pseudo-random seed per overlay, never a plane
+// of random values. A tile can be regenerated from its own starting seed.
+priv fn thumbnail_grain(frame: [u8], count: u64, mut out: std.bytes.Bytes) -> bool {
+    let spread = std.f64.from_bits(std.bytes.load_u64_le(frame, 16))
+    let alpha = frame[24]
+    let state = std.bytes.load_u32_le(frame, 25)
+    if !std.f64.is_finite(spread) || spread < 0.0 || spread > 80.0 || alpha > 204 { return false }
+    out.clear()
+    out.push_bytes(frame[0..16])
+    for _ in 0..count {
+        let sample = wild_random(mut state)
+        let gray = media_round(128.0 + (sample * 2.0 - 1.0) * spread)
+        out.push_byte(gray)
+        out.push_byte(gray)
+        out.push_byte(gray)
+        out.push_byte(alpha)
+    }
+    true
+}
+
+@derive(std.Json, Copy)
+priv struct PreviewWebp {
+    quality: u64
+    effort: u64
+    alphaQuality: u64
+    lossless: bool
+    nearLossless: bool
+}
+
+@derive(std.Json)
+priv struct PreviewJpeg { quality: u64, mozjpeg: bool = true, chromaSubsampling: str }
+
+// The fast image renderer may fail at runtime. Plan its Sharp fallback
+// with the same batch, so no second planner request is needed on a miss.
+priv fn preview_sharp_tasks(recipe: PreviewRecipe) -> Vec<str> {
+    let tasks: Vec<str> = ["rotate"]
+    if recipe.edits is .Some(edit) {
+        if edit.modulate { tasks.push("modulate") }
+        if edit.linear { tasks.push("linear") }
+        if edit.recombine { tasks.push("recombine") }
+        if edit.sigma > 0.0 { tasks.push("sharpen") }
+        tasks.push("resize")
+        // Materialize adjustments before compositing at the actual PNG dimensions.
+        tasks.push(if edit.effects { "effects" } else { "png" })
+    } else if recipe.width != 0 {
+        tasks.push("resize")
+    }
+    tasks.push(recipe.format.clone())
+    move tasks
+}
+
+priv fn preview_encoder(variant: str, mut recipe: PreviewRecipe) {
+    if recipe.renderer == "frame" || recipe.renderer == "preview" { return }
+    let tasks = preview_sharp_tasks(recipe)
+    recipe.sharpTasks = move tasks
+    let original = variant == "viewer"
+    let grid = variant == "grid"
+    let edited = recipe.renderer == "edited"
+    let quality = recipe.quality
+    if recipe.format == "jpeg" {
+        recipe.jpeg = .Some(PreviewJpeg {
+            quality: quality, chromaSubsampling: if edited || grid { "4:4:4" } else { "4:2:0" }
+        })
+    } else {
+        recipe.webp = .Some(PreviewWebp {
+            quality: quality, effort: if original || edited { 6 } else if grid { 4 } else { 3 },
+            alphaQuality: if edited { 100 } else { quality },
+            lossless: original && quality >= 100,
+            nearLossless: edited || (original && quality < 100 && quality >= 96)
+        })
+    }
+}
+
+test "thumbnail victim order is stable at equal timestamps" {
+    let order = thumbnail_victims([12, 5, 5, 5, 1])
+    assert order.len() == 5 && order[0] == 0 && order[1] == 3 && order[2] == 2 && order[3] == 1 && order[4] == 4
+}

@@ -1,15 +1,13 @@
+import { browserRoute, hostProbe } from './native/OriginPolicy';
+
 export const REMOTE_CONNECTIVITY_PATH = '/api/remote/connectivity';
 
 // The host browser can test this public probe without granting its origin
 // access to remote settings, authenticated APIs, or the filesystem.
 export function isHostConnectivityProbeOrigin(origin: string, path: string, method: string, port: number): boolean {
-  if (path !== REMOTE_CONNECTIVITY_PATH || (method !== 'GET' && method !== 'OPTIONS')) return false;
+  if (browserRoute(path) !== 2 || (method !== 'GET' && method !== 'OPTIONS')) return false;
   try {
-    const url = new URL(origin);
-    return url.protocol === 'http:'
-      && !url.username && !url.password
-      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-      && Number(url.port || 80) === port;
+    return hostProbe(new URL(origin), port);
   } catch {
     return false;
   }

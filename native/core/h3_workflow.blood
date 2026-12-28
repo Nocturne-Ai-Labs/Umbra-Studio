@@ -1,0 +1,314 @@
+namespace umbra
+
+// Compact snapshots exclude opaque links, extension data and local source paths.
+@derive(std.Json)
+priv struct H3Node {
+    id: str
+    role: str
+    exact: bool
+    timed: bool
+    reference: bool
+    model: str = ""
+    frames: str = ""
+}
+
+@derive(std.Json)
+priv struct H3Guide {
+    kind: str
+    name: str
+    selected: bool = false
+    frame: f64 = 0.0
+    availability: str = ""
+}
+
+@derive(std.Json)
+priv struct H3Request {
+    nodes: Vec<H3Node> = []
+    guides: Vec<H3Guide> = []
+    catalog: bool = false
+    availability: str = ""
+    enforceDirector: bool = false
+    directorRequested: bool = false
+    directorFound: bool = false
+    directorMode: str = ""
+    model: Option<str> = .None
+    frames: str = ""
+    preset: str = ""
+    adapter: str = ""
+    expectedAdapter: str = ""
+    expectedModel: str = ""
+    strength: std.json.Value = .Null
+    sage: bool = false
+    compile: bool = false
+    shiftVideo: std.json.Value = .Null
+    shiftAudio: std.json.Value = .Null
+    cache: bool = false
+    threshold: std.json.Value = .Null
+    start: std.json.Value = .Null
+    end: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct H3Edit {
+    op: str = "merge"
+    id: str
+    kind: str = ""
+    role: str = ""
+    inputs: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct H3Plan {
+    applied: bool = false
+    edits: Vec<H3Edit> = []
+    issue: str = ""
+}
+
+priv struct H3Index {
+    first: Map<str, u64> = Map.new()
+    last: Map<str, u64> = Map.new()
+    used: Map<str, bool> = Map.new()
+}
+
+priv fn h3_index(req: H3Request) -> H3Index {
+    let index = H3Index {}
+    for i in 0..req.nodes.len() {
+        let node = req.nodes[i]
+        index.used.insert(node.id.clone(), true)
+        if node.role.is_empty() { continue }
+        // Acceleration uses the last occurrence of each role. Timed guides
+        // resolve the first exact role in graph order.
+        index.last.insert(node.role.clone(), i)
+        if node.exact && !index.first.contains(node.role) { index.first.insert(node.role.clone(), i) }
+    }
+    move index
+}
+
+priv fn h3_name(path: str) -> str {
+    let parts = std.text.replace(path, "\\", "/").split("/")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn h3_model_issue(model: str, mode: str) -> str {
+    if mode.is_empty() { return "" }
+    let name = std.text.ascii_lower_str(model)
+    if name.contains("hybrid") { return "" }
+    if mode == "REF2VA" && name.contains("fl2va") {
+        return "Reference Director mode needs a REF2VA or hybrid H3 model. Select one under MiniMax H3 Model."
+    }
+    if mode != "REF2VA" && name.contains("ref2va") {
+        return "This Director mode needs a FL2VA or hybrid H3 model. Select one under MiniMax H3 Model."
+    }
+    ""
+}
+
+priv fn h3_turbo_issue(req: H3Request, model: str, reference: bool) -> str {
+    if req.preset.is_empty() { return "" }
+    if (req.preset == "ref2va") != reference {
+        let mode = if req.preset == "ref2va" { "Reference to Video" } else { "Text to Video or Image to Video" }
+        return "This Turbo adapter requires $mode. Choose the matching adapter or disable Turbo."
+    }
+    if model != req.expectedModel {
+        return "This Turbo preset requires ${req.expectedModel}. Other model variants have not been qualified."
+    }
+    if req.adapter.is_empty() || h3_name(req.adapter) != req.expectedAdapter {
+        return "Select ${req.expectedAdapter} from the matching Umbra Setup Turbo pack."
+    }
+    let strength = req.strength.as_f64() ?? 0.0
+    if !(strength > 0.0 && strength <= 2.0) {
+        return "Turbo LoRA strength must be greater than 0 and no greater than 2, or disable Turbo."
+    }
+    ""
+}
+
+priv fn h3_catalog(req: H3Request) -> str {
+    if !req.preset.is_empty() {
+        if req.availability == "unknown" {
+            return "MiniMax H3 Turbo LoRA availability could not be verified. Start or update the managed ComfyUI server and refresh its catalog."
+        }
+        if req.availability != "installed" {
+            return "MiniMax H3 Turbo LoRA \"${req.adapter}\" is not installed. Install the matching Turbo pack in Umbra Setup > Models, then select its exact relative path."
+        }
+    }
+    for i in 0..req.guides.len() {
+        if req.guides[i].availability == "unknown" {
+            return "Timed guide ${i + 1} availability could not be verified. Refresh the managed ComfyUI catalog."
+        }
+        if req.guides[i].availability != "installed" {
+            return "Timed guide ${i + 1} is missing from the managed ComfyUI input folder. Choose its source again to restage it."
+        }
+    }
+    ""
+}
+
+priv fn h3_guide_issue(req: H3Request, node: H3Node) -> str {
+    if req.guides.is_empty() { return "" }
+    if node.reference || req.directorMode == "REF2VA" {
+        return "Timed guides require Text to Video or Image to Video. Remove the guides to use Reference to Video."
+    }
+    if req.guides.len() > 16 { return "Use at most 16 timed guides." }
+    let label = if req.frames.is_empty() { node.frames.clone() } else { req.frames.clone() }
+    let frames = std.num.parse_f64(label) ?? -1.0
+    let occupied: Vec<f64> = []
+    for i in 0..req.guides.len() {
+        let guide = req.guides[i]
+        if !guide.selected && guide.name.is_empty() { return "Choose a source for timed guide ${i + 1}." }
+        let frame = if guide.frame < 0.0 { frames + guide.frame } else { guide.frame }
+        // Legacy graphs without a length accept absolute frames only.
+        if frame != std.f64.floor(frame) || frame < 0.0 || (label != "NaN" && frame >= frames) {
+            return "Timed guide ${i + 1} must fall within the ${label}-frame clip."
+        }
+        for j in 0..i {
+            if guide.kind == req.guides[j].kind && frame == occupied[j] {
+                return "Only one ${guide.kind} guide can start at frame ${frame.to_i64()}."
+            }
+        }
+        occupied.push(frame)
+    }
+    ""
+}
+
+priv fn h3_delete(mut index: H3Index, mut plan: H3Plan, id: str) {
+    let _ = index.used.remove(id)
+    plan.edits.push(H3Edit { op: "delete", id: id.clone() })
+}
+
+priv fn h3_free(mut index: H3Index, base: str) -> str {
+    let id = base.clone()
+    while index.used.contains(id) { id.push("_") }
+    index.used.insert(id.clone(), true)
+    move id
+}
+
+priv struct H3Output { id: str, slot: u64 = 0 }
+
+priv fn h3_optional(req: H3Request, mut index: H3Index, mut plan: H3Plan, role: str, kind: str, enabled: bool, previous: H3Output) -> H3Output {
+    let existing = index.last.get(role) ?? req.nodes.len()
+    if !enabled {
+        if existing < req.nodes.len() { h3_delete(mut index, mut plan, req.nodes[existing].id) }
+        return H3Output { id: previous.id.clone(), slot: previous.slot }
+    }
+    let id = if existing == req.nodes.len() { h3_free(mut index, role) }
+        else if req.nodes[existing].id.is_empty() { role.clone() }
+        else { req.nodes[existing].id.clone() }
+    let inputs = std.json.Value.Null
+    vp_link(mut inputs, "model", previous.id, previous.slot)
+    if role == "minimax_h3_turbo_lora" {
+        vp_str(mut inputs, "lora_name", req.adapter)
+        json_replace_field(mut inputs, "strength_model", req.strength.clone())
+    } else if role == "minimax_h3_sage_attention" {
+        vp_str(mut inputs, "sage_attention", "auto")
+        json_replace_field(mut inputs, "allow_compile", .Bool { value: req.compile })
+    } else {
+        json_replace_field(mut inputs, "reuse_threshold", req.threshold.clone())
+        json_replace_field(mut inputs, "start_percent", req.start.clone())
+        json_replace_field(mut inputs, "end_percent", req.end.clone())
+        json_replace_field(mut inputs, "verbose", .Bool { value: false })
+    }
+    plan.edits.push(H3Edit { op: "optional", id: id.clone(), kind: kind.clone(), role: role.clone(), inputs: move inputs })
+    H3Output { id: move id }
+}
+
+priv fn h3_guides(req: H3Request, mut index: H3Index, mut plan: H3Plan) -> str {
+    let conditioning = index.first.get("minimax_h3_conditioning") ?? req.nodes.len()
+    let guider = index.first.get("minimax_h3_guider") ?? req.nodes.len()
+    if conditioning == req.nodes.len() || guider == req.nodes.len() {
+        if req.guides.is_empty() { return "" }
+        return "The MiniMax H3 pipeline is missing timed-guide conditioning. Restore the bundled workflow."
+    }
+    let node = req.nodes[conditioning]
+    let issue = h3_guide_issue(req, node)
+    if !issue.is_empty() { return move issue }
+    for item in req.nodes {
+        if item.timed && index.used.contains(item.id) { h3_delete(mut index, mut plan, item.id) }
+    }
+    let positive = node.id.clone()
+    for i in 0..req.guides.len() {
+        let guide = req.guides[i]
+        if guide.name.is_empty() { return "Timed guide ${i + 1} must be staged in the managed ComfyUI input folder." }
+        let audio = guide.kind == "audio"
+        let key = if audio { "minimax_h3_audio_vae" } else { "minimax_h3_video_vae" }
+        let vae = index.first.get(key) ?? { return "The MiniMax H3 pipeline is missing the ${guide.kind} guide VAE." }
+        let source = h3_free(mut index, "minimax_h3_guide_source_$i")
+        let load = std.json.Value.Null
+        vp_str(mut load, guide.kind, guide.name)
+        plan.edits.push(H3Edit {
+            op: "guide", id: source.clone(), kind: if audio { "LoadAudio" } else { "LoadImage" }, inputs: move load
+        })
+        let anchor = h3_free(mut index, "minimax_h3_guide_$i")
+        let inputs = std.json.Value.Null
+        vp_link(mut inputs, "positive", positive)
+        vp_link(mut inputs, "latent", node.id, 1)
+        vp_f(mut inputs, "frame_idx", guide.frame)
+        vp_link(mut inputs, guide.kind, source)
+        vp_link(mut inputs, if audio { "audio_vae" } else { "vae" }, req.nodes[vae].id)
+        plan.edits.push(H3Edit { op: "guide", id: anchor.clone(), kind: "MiniMaxH3AddGuide", inputs: move inputs })
+        positive = move anchor
+    }
+    let inputs = std.json.Value.Null
+    vp_link(mut inputs, "conditioning", positive)
+    plan.edits.push(H3Edit { id: req.nodes[guider].id.clone(), inputs: move inputs })
+    ""
+}
+
+priv fn h3_route(req: H3Request, mut plan: H3Plan) -> str {
+    if req.catalog { return h3_catalog(req) }
+    if req.enforceDirector && req.directorRequested != req.directorFound {
+        if req.directorRequested { return "The selected H3 pipeline is not a DaSiWa Director workflow. Select the Director pipeline and try again." }
+        return "The DaSiWa Director workflow requires Director mode to be enabled."
+    }
+    let index = h3_index(req)
+    let count = req.nodes.len()
+    let source = index.last.get("minimax_h3_model") ?? { return "" }
+    let model = h3_name(req.model ?? req.nodes[source].model.clone())
+    let issue = h3_model_issue(model, req.directorMode)
+    if !issue.is_empty() { return move issue }
+    let shift = index.last.get("minimax_h3_sigma_shift") ?? count
+    let guider = index.last.get("minimax_h3_guider") ?? count
+    let scheduler = index.last.get("minimax_h3_scheduler") ?? count
+    if shift == count || guider == count || scheduler == count {
+        return "The MiniMax H3 pipeline is missing its sigma shift, guider, or scheduler. Restore the bundled workflow."
+    }
+    let conditioning = index.last.get("minimax_h3_conditioning") ?? count
+    let reference = req.directorMode == "REF2VA" || (conditioning < count && req.nodes[conditioning].reference)
+    let turbo = h3_turbo_issue(req, model, reference)
+    if !turbo.is_empty() { return move turbo }
+    let base = H3Output { id: req.nodes[source].id.clone() }
+    let adapter = h3_optional(req, mut index, mut plan, "minimax_h3_turbo_lora", "LoraLoaderModelOnly", !req.preset.is_empty(), base)
+    let sage = h3_optional(req, mut index, mut plan, "minimax_h3_sage_attention", "PathchSageAttentionKJ", req.sage, adapter)
+    let values = std.json.Value.Null
+    vp_link(mut values, "model", sage.id)
+    if !req.shiftVideo.is_null() { json_replace_field(mut values, "shift_video", req.shiftVideo.clone()) }
+    if !req.shiftAudio.is_null() { json_replace_field(mut values, "shift_audio", req.shiftAudio.clone()) }
+    plan.edits.push(H3Edit { id: req.nodes[shift].id.clone(), inputs: move values })
+    let shifted = H3Output { id: req.nodes[shift].id.clone() }
+    let director = index.last.get("minimax_h3_director") ?? count
+    if director < count {
+        let inputs = std.json.Value.Null
+        vp_link(mut inputs, "fl2va_model", shifted.id)
+        vp_link(mut inputs, "ref2va_model", shifted.id)
+        plan.edits.push(H3Edit { id: req.nodes[director].id.clone(), inputs: move inputs })
+        shifted = H3Output { id: req.nodes[director].id.clone(), slot: 5 }
+    }
+    if req.cache && (req.start.as_f64() ?? 0.15) >= (req.end.as_f64() ?? 0.95) {
+        return "MiniMax H3 EasyCache Start must be less than End. Adjust the cache interval or disable EasyCache."
+    }
+    let result = h3_optional(req, mut index, mut plan, "minimax_h3_easycache", "EasyCache", req.cache, shifted)
+    for target in [guider, scheduler] {
+        let inputs = std.json.Value.Null
+        vp_link(mut inputs, "model", result.id, result.slot)
+        plan.edits.push(H3Edit { id: req.nodes[target].id.clone(), inputs: move inputs })
+    }
+    plan.applied = true
+    h3_guides(req, mut index, mut plan)
+}
+
+priv fn h3_workflow_command(input: str) -> str {
+    let req = std.json.decode<H3Request>(input) ?? { return failure("request", "Invalid H3 workflow metadata.") }
+    let plan = H3Plan {}
+    let issue = h3_route(req, mut plan)
+    plan.issue = move issue
+    std.json.encode(plan)
+}
+

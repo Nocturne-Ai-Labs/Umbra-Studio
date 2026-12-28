@@ -1,0 +1,108 @@
+namespace rules
+
+// These choices are case folded by the JS boundary, like the selectors
+// used for generation. Unknown settings retain the legacy defaults.
+@export("prompterChoice")
+pub fn prompter_choice(text: [u8]) -> u32 {
+    if token(text, "classic") { return 1 }
+    if token(text, "hybrid") { return 2 }
+    if token(text, "exhaustive") { return 3 }
+    if token(text, "different") { return 4 }
+    0
+}
+
+priv fn prompter_diversity(n: f64, mode: u32, fallback: f64) -> f64 {
+    if !std.f64.is_finite(n) {
+        if mode == 2 { return 50.0 }
+        if mode == 3 { return 100.0 }
+        return fallback
+    }
+    if n <= 0.0 { return 0.0 }
+    let cents = std.num.clamp(n, 0.0, 100.0) * 100.0
+    let whole = std.f64.floor(cents)
+    if cents - whole >= 0.5 { return (whole + 1.0) / 100.0 }
+    whole / 100.0
+}
+
+@export("prompterLimit")
+pub fn prompter_limit(n: f64) -> f64 {
+    if !std.f64.is_finite(n) || n < 1.0 { return 0.0 }
+    integer(n, 0.0, 1.0, MAX_SAFE)
+}
+
+@export("prompterShuffle")
+pub fn prompter_shuffle(n: f64) -> f64 {
+    if n > 0.0 { return std.f64.floor(n) }
+    0.0
+}
+
+@export("stackStrength")
+pub fn stack_strength(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, -10.0, 10.0)
+}
+
+priv fn prompter_sensitivity(n: f64, fallback: f64) -> f64 {
+    number(n, fallback, 0.1, 1.0)
+}
+
+// Folded editor, traversal and completion sound tokens share one frame.
+// The caller keeps unrecognized settings so users can round-trip a bundle.
+@export("prompterSettings")
+pub fn prompter_settings(mut values: [f64], text: [u8], editor: u32, traversal: u32) -> u32 {
+    let first = editor.to_u64()
+    let second = first + traversal.to_u64()
+    if values.len() != 5 || second > text.len() { return 0 }
+    let mode = prompter_choice(text[first..second])
+    let flags = if mode == 2 || mode == 3 { mode } else { 0u32 }
+    if prompter_choice(text[0..first]) == 1 { flags |= 4 }
+    let sound = text[second..text.len()]
+    if token(sound, "glass_tick") || token(sound, "soft_chime") || token(sound, "muted_bell") ||
+        token(sound, "mellow_ping") || token(sound, "warm_click") || token(sound, "crystal_drop") ||
+        token(sound, "airy_pluck") || token(sound, "soft_mallet") || token(sound, "bamboo_tap") ||
+        token(sound, "quiet_blip") || token(sound, "silver_ping") || token(sound, "velvet_tone") ||
+        token(sound, "tiny_marimba") || token(sound, "hollow_knock") || token(sound, "amber_chime") ||
+        token(sound, "misty_note") || token(sound, "calm_beep") || token(sound, "soft_triangle") ||
+        token(sound, "dusk_ting") || token(sound, "studio_tick") { flags |= 8 }
+    values[0] = prompter_sensitivity(values[0], 0.6)
+    values[1] = prompter_diversity(values[1], mode, 0.0)
+    values[2] = prompter_limit(values[2])
+    values[3] = prompter_shuffle(values[3])
+    values[4] = rule_fraction(values[4], 0.42)
+    flags | 16
+}
+
+// The active set is clamped. In a list, skip out-of-range entries before
+// deduplication so an invalid value never enables an additional set.
+@export("prompterSet")
+pub fn prompter_set(n: f64, limit: u32, list: i32) -> u32 {
+    if limit == 0 { return 0 }
+    if list != 0 && (!std.f64.is_finite(n) || n < 1.0 || n >= limit.to_f64() + 1.0) { return 0 }
+    integer(n, 1.0, 1.0, limit.to_f64()).to_u64().to_u32()
+}
+
+priv fn thumb_prefix(text: [u8], prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+@export("prompterThumbnail")
+pub fn prompter_thumbnail(text: [u8]) -> u32 {
+    if thumb_prefix(text, "data:image/") || thumb_prefix(text, "data:video/") ||
+       thumb_prefix(text, "/api/fs/read?path=") || thumb_prefix(text, "/api/fs/image?path=") ||
+       thumb_prefix(text, "/api/fs/thumbnail?path=") { return 1 }
+    0
+}
+
+test "queue preference rounding, defaults and set membership" {
+    assert prompter_diversity(1.005, 0, 0.0) == 1.0
+    assert prompter_diversity(1.125, 0, 0.0) == 1.13
+    assert prompter_limit(0.99) == 0.0
+    assert prompter_limit(10000000000000000.0) == MAX_SAFE
+    assert prompter_set(10.5, 10, 1) == 10
+    assert prompter_set(11.0, 10, 1) == 0
+    assert prompter_set(11.0, 10, 0) == 10
+    assert prompter_shuffle(-1.0) == 0.0
+}

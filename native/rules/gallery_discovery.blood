@@ -1,0 +1,97 @@
+namespace rules
+
+priv fn discovery_word(c: u16) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+// The scalar and paged matchers use the same KMP table. ECMAScript
+// supplies contextual Unicode folds. Gallery queries below three UTF-16
+// units additionally require an ASCII word prefix.
+priv fn discovery_prepare(query: [u16], tokens: bool, mut prefix: [u32]) -> bool {
+    if query.len() > prefix.len() { return false }
+    if query.is_empty() { return true }
+    if tokens {
+        for c in query { if !discovery_word(c) { return false } }
+    }
+    prefix[0] = 0
+    let matched = 0u64
+    for i in 1..query.len() {
+        while matched > 0 && query[i] != query[matched] { matched = prefix[matched - 1].to_u64() }
+        if query[i] == query[matched] { matched += 1 }
+        prefix[i] = matched.to_u32()
+    }
+    true
+}
+
+priv fn discovery_hit(query: [u16], value: [u16], tokens: bool, prefix: [u32]) -> bool {
+    let n = query.len()
+    if n == 0 { return true }
+    if n > value.len() { return false }
+    let matched = 0u64
+    for i in 0..value.len() {
+        while matched > 0 && value[i] != query[matched] { matched = prefix[matched - 1].to_u64() }
+        if value[i] == query[matched] {
+            matched += 1
+            if matched == n {
+                if !tokens || i + 1 == n || !discovery_word(value[i - n]) { return true }
+                matched = prefix[n - 1].to_u64()
+            }
+        }
+    }
+    false
+}
+
+@export("galleryDiscoveryMatch")
+pub fn gallery_discovery_match(units: [u16], width: u32, gallery: u32, mut prefix: [u32]) -> u32 {
+    let n = width.to_u64()
+    if n * 2 > units.len() { return 0 }
+    let tokens = gallery != 0 && n < 3
+    if !discovery_prepare(units[0..n], tokens, mut prefix) { return 0 }
+    if discovery_hit(units[0..n], units[n..units.len()], tokens, prefix) { 1 } else { 0 }
+}
+
+// Input is (batch-local identity, access flags). Compact the surviving
+// ordinals in place. The editor retains the first folder spelling, Gallery
+// updates the same slot until its limit, and Gallery roots are ranked later.
+// Media goes only to a fresh owner absent from the visible index. Never
+// count a denied or retargeted row against the folder budget.
+@export("galleryDiscoverySelect")
+pub fn gallery_discovery_select(mut rows: [u32], mode: u32, used: f64, limit: f64) -> u32 {
+    if mode > 3 || rows.len() > 128 || rows.len() % 2 != 0 { return 0 }
+    let count = used
+    let seen = 0u64
+    let output = 0u32
+    for i in 0..(rows.len() / 2) {
+        if mode < 2 && !(count < limit) { break }
+        let key = rows[2*i]
+        let flags = rows[2*i+1]
+        if key >= 64 || (flags & 3) != 1 { continue }
+        let bit = 1u64 << key.to_u64()
+        let present = flags & 4 != 0 || (mode != 3 && seen & bit != 0)
+        if present && (mode == 0 || mode == 3) { continue }
+        if !present { count += 1.0 }
+        seen |= bit
+        rows[output.to_u64()] = i.to_u32()
+        output += 1
+    }
+    output
+}
+
+test "Gallery discovery token prefixes, substring overlaps and live folder limits" {
+    let table: Vec<u32> = [0,0,0,0]
+    let local: Vec<u16> = [99,97,108,111,99,97,108]
+    let again: Vec<u16> = [97,97,97,98,97,97,97,97,97,98]
+    let cat: Vec<u16> = [99,97,108,111,99,97,108,95,99,97,116]
+    let unicode: Vec<u16> = [233,233,233]
+    assert gallery_discovery_match(local, 2, 0, mut table) == 1
+    assert gallery_discovery_match(local, 2, 1, mut table) == 0
+    assert gallery_discovery_match(cat, 2, 1, mut table) == 1
+    assert gallery_discovery_match(again, 4, 1, mut table) == 1
+    assert gallery_discovery_match(unicode, 1, 1, mut table) == 0
+    let folders: Vec<u32> = [0,0,1,3,2,1,2,1,3,1,4,1]
+    assert gallery_discovery_select(mut folders, 0, 1.0, 2.5) == 2
+    assert folders[0] == 2 && folders[1] == 4
+    let media: Vec<u32> = [0,5,1,3,2,1,3,1]
+    assert gallery_discovery_select(mut media, 3, 0.0, 0.0) == 2
+    assert media[0] == 2 && media[1] == 3
+}

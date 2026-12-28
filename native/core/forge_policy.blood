@@ -1,0 +1,504 @@
+namespace umbra
+
+// The catalog session resolves names against exactly one version. Sampling
+// runs on another lane after the host has checked that version on disk.
+@derive(std.Json)
+priv struct ForgeRef {
+    text: str
+    kind: str = ""
+    count: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct ForgeSource { text: str = "", items: Vec<ForgeRef> = [] }
+
+@derive(std.Json)
+priv struct ForgeOption {
+    source: ForgeSource
+    enabled: bool
+    chance: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct ForgeGroup {
+    name: str
+    required: bool
+    progressive: bool
+    options: Vec<ForgeOption>
+}
+
+@derive(std.Json)
+priv struct ForgeRemote {
+    name: str
+    category: Option<f64> = .None
+    count: f64
+}
+
+@derive(std.Json)
+priv struct ForgeFold { tag: str, key: str }
+
+@derive(std.Json)
+priv struct ForgeRequest {
+    base: ForgeSource = ForgeSource {}
+    forbidden: ForgeSource = ForgeSource {}
+    groups: Vec<ForgeGroup> = []
+    seed: f64 = 1.0
+    count: u64 = 50
+    maxTagsPerLine: f64 = 12.0
+    prioritizePostCounts: bool = true
+    remote: Vec<ForgeRemote> = []
+    folds: Vec<ForgeFold> = []
+}
+
+@derive(std.Json)
+priv struct ForgeReply {
+    folds: Vec<str> = []
+    plan: Option<WildRequest> = .None
+    next: u64 = 0
+    rows: Vec<TagHit> = []
+    issue: str = ""
+    inspections: Vec<ForgeInspection> = []
+}
+
+priv struct ForgeContext {
+    folded: Map<str, str> = Map.new()
+    pending: Set<str> = Set.new()
+    reply: ForgeReply = ForgeReply {}
+}
+
+// Search spellings contain one scalar per UTF-16 unit. Only the catalog
+// and context-sensitive case folds need that representation. Decode once
+// while building the sampler plan, replacing a split final surrogate.
+priv fn forge_spelling(text: str) -> str {
+    let output = ""
+    let high = 0u32
+    for c in text.chars() {
+        if high != 0 {
+            if c >= 984064 && c < 985088 {
+                output.push_char(std.text.Char(65536 + (high - 983040) * 1024 + (c - 984064)))
+                high = 0
+                continue
+            }
+            output.push_char(std.text.Char(65533))
+            high = 0
+        }
+        if c >= 983040 && c < 984064 { high = c + 0 }
+        else { output.push_char(c) }
+    }
+    if high != 0 { output.push_char(std.text.Char(65533)) }
+    move output
+}
+
+priv fn forge_decode(mut tags: Vec<WildTag>) {
+    for tag in mut tags {
+        tag.tag = forge_spelling(tag.tag)
+        tag.key = forge_spelling(tag.key)
+    }
+}
+
+priv fn forge_units(text: str) -> str {
+    let output = ""
+    for c in text.chars() { tag_unit(mut output, c, false) }
+    move output
+}
+
+priv fn forge_key(mut ctx: ForgeContext, spelling: str, simple: str) -> str {
+    if !spelling.contains("Σ") { return simple.clone() }
+    if (try ctx.folded.get(spelling)) is .Ok(key) { return move key }
+    if ctx.pending.insert(spelling.clone()) { ctx.reply.folds.push(spelling.clone()) }
+    simple.clone()
+}
+
+priv fn forge_tag(value: str) -> SearchTag {
+    let item = SearchTag { tag: "", key: "", units: 0, category: 0.0, count: -1.0, mask: 0, explicit: false }
+    tag_spelling(csv_trim(value.clone()), mut item)
+    move item
+}
+
+priv fn forge_phrase(value: str) -> str {
+    let text = ""
+    let units = 0u64
+    let space = false
+    for c in value.chars() {
+        if csv_space(c) { space = units != 0; continue }
+        if space {
+            text.push(" ")
+            units += 1
+            if units == 1000 { break }
+            space = false
+        }
+        // A split UTF-16 surrogate was decoded as a replacement character
+        // when the browser's sliced phrase reached the sampler.
+        if units == 999 && c > 65535 { text.push_char(std.text.Char(65533)); break }
+        text.push_char(c)
+        units += if c > 65535 { 2 } else { 1 }
+        if units == 1000 { break }
+    }
+    move text
+}
+
+priv struct ForgeList {
+    seen: Set<str> = Set.new()
+    values: Vec<WildTag> = []
+    namesOnly: bool = false
+}
+
+priv fn forge_problem(mut ctx: ForgeContext, message: str) {
+    if ctx.reply.issue.is_empty() { ctx.reply.issue = message.clone() }
+}
+
+priv fn forge_candidate(catalog: SearchCatalog, mut ctx: ForgeContext, mut list: ForgeList,
+    value: str, kind: str, overrideCount: Option<f64>) {
+    if kind != "natural" {
+        let item = forge_tag(value)
+        if !item.tag.is_empty() {
+            let key = forge_key(mut ctx, item.tag, item.key)
+            if list.namesOnly {
+                if list.seen.insert(key.clone()) {
+                    list.values.push(WildTag { tag: item.tag.clone(), key: move key, natural: false, postCount: .None })
+                }
+                return
+            }
+            if (try catalog.byTag.get(key)) is .Ok(row) {
+                let canonical = catalog.rows[row]
+                if !list.seen.insert("tag:${canonical.key}") { return }
+                let count = overrideCount ?? -1.0
+                if count < 0.0 { count = canonical.count }
+                list.values.push(WildTag {
+                    tag: canonical.tag.clone(), key: canonical.key.clone(), natural: false,
+                    postCount: if count < 0.0 { .None } else { .Some(std.f64.floor(count)) }
+                })
+                return
+            }
+            if kind != "auto" {
+                forge_problem(mut ctx, "Unknown Danbooru tag: ${item.tag}")
+                return
+            }
+        } else if kind != "auto" { return }
+    }
+    if value.is_empty() { return }
+    let text = forge_units(value)
+    let key = forge_key(mut ctx, text, forge_units(portable_lower(value, "")))
+    if list.seen.insert("natural:$key") {
+        list.values.push(WildTag { tag: move text, key: move key, natural: true, postCount: .None })
+    }
+}
+
+priv fn forge_list(catalog: SearchCatalog, mut ctx: ForgeContext, source: ForgeSource, namesOnly: bool = false) -> Vec<WildTag> {
+    let list = ForgeList { namesOnly }
+    // Delimiters split free-form strings, never individual strict array
+    // entries. Auto phrases split on commas only after space normalization.
+    let start = 0u64
+    for i in 0..source.text.len() {
+        if source.text.byte(i) == 44 || source.text.byte(i) == 10 {
+            if start < i { forge_candidate(catalog, mut ctx, mut list, source.text[start..i], "", .None) }
+            start = i + 1
+        }
+    }
+    if start < source.text.len() { forge_candidate(catalog, mut ctx, mut list, source.text[start..source.text.len()], "", .None) }
+    for item in source.items {
+        if item.kind == "natural" {
+            forge_candidate(catalog, mut ctx, mut list, forge_phrase(item.text), item.kind, item.count)
+        } else if item.kind == "auto" {
+            let phrase = forge_phrase(item.text)
+            for part in phrase.split(",") { forge_candidate(catalog, mut ctx, mut list, csv_trim(part.clone()), item.kind, item.count) }
+        } else { forge_candidate(catalog, mut ctx, mut list, item.text, "", item.count) }
+    }
+    move list.values
+}
+
+priv fn forge_prepare(catalog: SearchCatalog, mut ctx: ForgeContext, req: ForgeRequest) {
+    let base = forge_list(catalog, mut ctx, req.base)
+    let groups: Vec<WildGroup> = []
+    for raw in req.groups {
+        if groups.len() == 8 { break }
+        let options: Vec<WildOption> = []
+        for option in raw.options {
+            if options.len() == 250 { break }
+            let tags = forge_list(catalog, mut ctx, option.source)
+            if tags.is_empty() { forge_problem(mut ctx, "Every wildcard option must contain at least one valid tag.") }
+            options.push(WildOption {
+                tags: move tags, enabled: option.enabled, chance: std.num.clamp(option.chance ?? 0.0, 0.0, 100.0)
+            })
+        }
+        let name = if raw.name.is_empty() { "Group ${groups.len() + 1}" } else { csv_trim(raw.name.clone()) }
+        groups.push(WildGroup { name: move name, required: raw.required, progressive: raw.progressive, options: move options })
+    }
+    let forbidden: Vec<str> = []
+    let blocked = forge_list(catalog, mut ctx, req.forbidden, true)
+    for item in blocked { forbidden.push(item.key.clone()) }
+    if !ctx.reply.folds.is_empty() || !ctx.reply.issue.is_empty() { return }
+    forge_decode(mut base)
+    for group in mut groups {
+        for option in mut group.options { forge_decode(mut option.tags) }
+    }
+    for key in mut forbidden { key = forge_spelling(key) }
+    let request = WildRequest {
+        measure: true,
+        count: req.count, seed: std.num.clamp(std.f64.floor(req.seed), 0.0, 4294967295.0).to_u64().to_u32(),
+        maxTagsPerLine: std.num.clamp(std.f64.floor(req.maxTagsPerLine), 2.0, 40.0).to_u64(),
+        prioritizePostCounts: req.prioritizePostCounts, baseTags: move base, forbidden: move forbidden, groups: move groups
+    }
+    ctx.reply.plan = .Some(move request)
+}
+
+// Keep only accepted hits (at most 200) across remote pages. A request
+// requiring a contextual fold must be replayed without advancing the cursor.
+priv struct ForgeRemotePage {
+    key: str = ""
+    received: u64 = 0
+    total: u64 = 0
+    rows: Vec<TagHit> = []
+}
+
+priv fn forge_remote(mut catalog: SearchCatalog, req: TagSearchRequest, mut ctx: ForgeContext) -> str needs { std.sys.Clock } {
+    let invalid = failure("request", "Invalid remote tag page.")
+    if req.limit == 0 || req.limit > 200 || req.query.len() > 2048 || req.offset >= req.total
+        || req.forge.remote.len() != std.num.min(SEARCH_BATCH, req.total - req.offset) { return invalid }
+    let key = suggestion_key(req, true)
+    if req.offset == 0 { catalog.remote = ForgeRemotePage { key: key.clone(), total: req.total } }
+    if catalog.remote.key != key || catalog.remote.total != req.total || catalog.remote.received != req.offset { return invalid }
+    let page: Vec<TagHit> = []
+    for row in req.forge.remote {
+        let tag = forge_tag(row.name)
+        let folded = forge_key(mut ctx, tag.tag, tag.key)
+        let index = catalog.byTag.get(folded) ?? { continue }
+        let item = catalog.rows[index]
+        // Eligibility comes from the catalog before remote overrides.
+        if req.category >= 0.0 && req.category != item.category { continue }
+        let hit = tag_hit(item, if row.category is .Some(_) { 1 } else { 0 })
+        hit.category = row.category ?? item.category
+        hit.count = std.num.max(0.0, std.f64.floor(row.count))
+        page.push(move hit)
+        if catalog.remote.rows.len() + page.len() == req.limit { break }
+    }
+    if !ctx.reply.folds.is_empty() { return std.json.encode(ctx.reply) }
+    for hit in move page { catalog.remote.rows.push(move hit) }
+    catalog.remote.received += req.forge.remote.len()
+    if catalog.remote.received < req.total && catalog.remote.rows.len() < req.limit {
+        ctx.reply.next = catalog.remote.received
+        return std.json.encode(ctx.reply)
+    }
+    let result = TagPage { rows: move catalog.remote.rows, ready: true }
+    catalog.remote = ForgeRemotePage {}
+    if !result.rows.is_empty() {
+        suggestion_save(mut catalog.cache, key, std.json.encode(result), std.sys.Clock.now() + 300000000000)
+    }
+    ctx.reply.rows = move result.rows
+    std.json.encode(ctx.reply)
+}
+
+priv fn forge_catalog(mut catalog: SearchCatalog, req: TagSearchRequest) -> str needs { std.sys.Clock } {
+    let ctx = ForgeContext {}
+    for pair in req.forge.folds { ctx.folded.insert(pair.tag.clone(), pair.key.clone()) }
+    if req.action == "forge-input" { forge_prepare(catalog, mut ctx, req.forge) }
+    else if req.action == "forge-inspect" {
+        let tags = forge_list(catalog, mut ctx, req.forge.base, true)
+        for tag in tags {
+            if ctx.reply.inspections.len() == 20 { break }
+            if (try catalog.byTag.get(tag.key)) is .Ok(row) {
+                let item = catalog.rows[row]
+                ctx.reply.inspections.push(ForgeInspection {
+                    hit: tag_hit(item, 0), key: item.key.clone(),
+                    query: forge_query(forge_spelling(item.tag), 20, .None, 0, true)
+                })
+            } else {
+                forge_problem(mut ctx, "Unknown Danbooru tag: ${tag.tag}")
+                break
+            }
+        }
+    } else if req.action == "forge-remote" { return forge_remote(mut catalog, req, mut ctx) }
+    else { return failure("request", "Invalid Data Forge action.") }
+    std.json.encode(ctx.reply)
+}
+
+@derive(std.Json)
+priv struct ForgePatternRule {
+    mask: u64
+    categories: Vec<f64>
+    exact: Vec<str>
+    patterns: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ForgePolicyRequest {
+    action: str
+    query: str = ""
+    classifier: str = ""
+    ids: Vec<str> = []
+    enabled: Vec<bool> = []
+    count: Option<f64> = .None
+    category: Option<f64> = .None
+    limit: f64 = 20.0
+    includeExplicit: bool = true
+    rules: Vec<ForgePatternRule> = []
+    matches: Vec<ForgeMatch> = []
+}
+
+@derive(std.Json)
+priv struct ForgeFit {
+    count: u64
+    groups: Vec<u64> = []
+    maxOptions: u64 = 250
+}
+
+@derive(std.Json)
+priv struct ForgeInspection { hit: TagHit, key: str, query: ForgeQuery }
+
+@derive(std.Json)
+priv struct ForgeMatch { key: str, candidates: Vec<str> }
+
+@derive(std.Json)
+priv struct ForgeQuery {
+    query: str
+    params: str
+    local: str
+    category: Option<f64>
+    mask: u64
+    limit: u64
+    batch: u64 = SEARCH_BATCH
+    offline: bool
+}
+
+// This is the literal subset used by the shared classifier definitions.
+// Reject any unknown syntax instead of silently broadening a classifier.
+priv fn forge_literal(mut rule: TagRule, pattern: str) -> bool {
+    let left = pattern.starts_with("^")
+    let right = pattern.ends_with("$")
+    let a = if left { 1u64 } else { 0u64 }
+    let b = pattern.len() - (if right { 1u64 } else { 0u64 })
+    if a >= b { return false }
+    for i in a..b {
+        let c = pattern.byte(i)
+        if !(c >= 97 && c <= 122) && !(c >= 48 && c <= 57) && c != 45 && c != 95 { return false }
+    }
+    let text = pattern[a..b].clone()
+    if left && right { rule.exact.push(move text) }
+    else if left { rule.prefixes.push(move text) }
+    else if right { rule.suffixes.push(move text) }
+    else { rule.fragments.push(move text) }
+    true
+}
+
+priv fn forge_pattern(mut rule: TagRule, raw: str) -> bool {
+    let stack: Vec<str> = [raw.clone()]
+    let budget = 4096u64
+    while !stack.is_empty() {
+        if budget == 0 { return false }
+        budget -= 1
+        let text = stack.pop() ?? { return false }
+        let at = 0u64
+        while at < text.len() && text.byte(at) != 40 { at += 1 }
+        if at == text.len() {
+            if !forge_literal(mut rule, text) { return false }
+            continue
+        }
+        if !text[at..text.len()].starts_with("(?:") { return false }
+        let end = at + 3
+        while end < text.len() && text.byte(end) != 41 { end += 1 }
+        if end == text.len() { return false }
+        let optional = end + 1 < text.len() && text.byte(end + 1) == 63
+        let tail = end + (if optional { 2u64 } else { 1u64 })
+        let before = text[0..at]
+        let after = text[tail..text.len()]
+        if optional { stack.push("${before}${after}") }
+        let alternatives = text[at + 3..end].clone()
+        for part in alternatives.split("|") { stack.push("${before}${part}${after}") }
+    }
+    true
+}
+
+priv fn forge_compile(rules: Vec<ForgePatternRule>) -> str {
+    let output: Vec<TagRule> = []
+    for raw in rules {
+        let rule = TagRule { mask: raw.mask, categories: raw.categories.clone(), exact: raw.exact.clone(), prefixes: [], suffixes: [], fragments: [] }
+        for pattern in raw.patterns {
+            if !forge_pattern(mut rule, pattern) { return failure("request", "Unsupported Data Forge classifier expression /$pattern/") }
+        }
+        output.push(move rule)
+    }
+    std.json.encode(output)
+}
+
+priv fn forge_policy_command(input: str) -> str {
+    let req = std.json.decode<ForgePolicyRequest>(input) ?? { return failure("request", "Invalid Data Forge request.") }
+    if req.action == "compile" { return forge_compile(req.rules) }
+    if req.action == "inspect-select" {
+        // Return the first exact suggestion in rank order. The length is
+        // the fallback slot containing the original canonical catalog hit.
+        let picks: Vec<u64> = []
+        if req.matches.len() > 20 { return failure("request", "Invalid inspection batch.") }
+        for row in req.matches {
+            if row.candidates.len() > 20 { return failure("request", "Invalid inspection page.") }
+            let index = 0u64
+            while index < row.candidates.len() && row.candidates[index] != row.key { index += 1 }
+            picks.push(index)
+        }
+        return std.json.encode(picks)
+    }
+    if req.action == "fit" {
+        // Select the source indices before touching any ignored options.
+        // A zero count tells the host to format the localized limit error.
+        let count = std.f64.floor(req.count ?? 50.0)
+        let fit = ForgeFit { count: if count > 10000.0 { 0 } else { std.num.max(1.0, count).to_u64() } }
+        for i in 0..req.enabled.len() {
+            if req.enabled[i] { fit.groups.push(i) }
+            if fit.groups.len() == 8 { break }
+        }
+        return std.json.encode(fit)
+    }
+    if req.action != "query" || req.ids.len() > 32 { return failure("request", "Invalid Data Forge search.") }
+    let classifier = portable_lower(csv_trim(req.classifier.clone()), "")
+    let mask = 0u64
+    if !classifier.is_empty() {
+        let bit = 1u64
+        for id in req.ids {
+            if id == classifier { mask = bit; break }
+            bit *= 2
+        }
+        if mask == 0 { return failure("request", "Unknown tag classifier: ${classifier}") }
+    }
+    let category: Option<f64> = .None
+    if req.category is .Some(n) { category = .Some(std.num.max(0.0, std.f64.floor(n))) }
+    let limit = std.num.clamp(std.f64.floor(req.limit), 1.0, 200.0).to_u64()
+    std.json.encode(forge_query(req.query, limit, category, mask, req.includeExplicit))
+}
+
+// Single searches and inspection batches share the same filters and URL
+// encoding. Only the host has access to the endpoint and credentials.
+priv fn forge_query(text: str, limit: u64, category: Option<f64>, mask: u64, includeExplicit: bool) -> ForgeQuery {
+    let tag = forge_tag(text)
+    // The original local query normalized twice. After the first pass
+    // only newly exposed bounding commas/underscores can change.
+    let start = 0u64
+    let end = tag.tag.len()
+    for mark in [44u8, 95u8] {
+        while start < end && tag.tag.byte(start) == mark { start += 1 }
+        while end > start && tag.tag.byte(end - 1) == mark { end -= 1 }
+    }
+    let offline = tag.units == 1 || mask != 0 || !includeExplicit
+    let params = ""
+    if !offline {
+        params.push("search%5Border%5D=count&limit=$limit")
+        if !tag.tag.is_empty() {
+            params.push("&search%5Bname_matches%5D=${form_url_component(forge_spelling(tag.tag))}*")
+        }
+        if category is .Some(n) {
+            let token = if n <= 9007199254740991.0 { "${n.to_u64()}" } else { std.json.encode(n) }
+            params.push("&search%5Bcategory%5D=${form_url_component(token)}")
+        }
+    }
+    ForgeQuery {
+        query: tag.tag.clone(), local: tag.tag[start..end].clone(), mask, category, limit, offline, params: move params
+    }
+}
+
+
+test "forge plans restore surrogate pairs without reinterpreting literal private scalars" {
+    let text = "𐐀雪🎨"
+    text.push_char(std.text.Char(983040))
+    assert forge_spelling(forge_units(text)) == text
+    let split = ""
+    tag_unit(mut split, std.text.Char(128512), true)
+    assert forge_spelling(split) == "�"
+}

@@ -1,40 +1,35 @@
-import { readdirSync } from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { currentGalleryPathPolicy, isGalleryPathPolicyAllowed, type GalleryPathPolicy } from './GalleryPathAccess';
+import { resolve } from 'node:path';
+import { runBlood } from './native/BloodSession';
+import { authorizeRemotePaths, currentGalleryPathPolicy, prepareGalleryPathPolicy, withGalleryPathPolicy, type GalleryPathPolicy } from './GalleryPathAccess';
 
-export function createRemoteFilesystemPolicy(runtimeRoot: string, sourceRoot: string, extraRoots: string[], options: { comfyRoot?: string; mediaPreviewRoots?: string[] } = {}): GalleryPathPolicy {
-  const user = join(runtimeRoot, 'User');
-  const bundledComfy = join(runtimeRoot, 'Tools', 'ComfyUI');
-  const comfy = resolve(options.comfyRoot || bundledComfy);
-  const comfyRoots = [...new Set([bundledComfy, comfy])];
-  const builtinRoots = [
-    ...['Outputs', 'Output', 'PowerPrompter', 'MangaStudio', 'Fonts', 'UmbraUI', 'Datasets', 'Trash', 'FontforWatermark'].map(name => join(user, name)),
-    join(user, 'Temp', 'ImageInspector'), join(user, 'ComfyUI', 'input'),
-    ...comfyRoots.flatMap(root => ['output', 'input', 'temp'].map(name => join(root, name))),
-  ];
-  const protectedRoots = ['Config', 'Cache', 'Logs', 'Models'].map(name => join(user, name));
-  // Source and installed tools stay protected regardless of a configured root or alias.
-  for (const [directory, exceptions] of [
-    [runtimeRoot, ['User', 'Tools']],
-    [join(runtimeRoot, 'Tools'), ['ComfyUI']],
-    ...comfyRoots.map(root => [root, ['output', 'input', 'temp']] as const),
-  ] as const) {
-    try { for (const entry of readdirSync(directory)) if (!exceptions.some(name => name === entry || process.platform === 'win32' && name.toLowerCase() === entry.toLowerCase())) protectedRoots.push(join(directory, entry)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  }
-  protectedRoots.push(join(runtimeRoot, 'Runtime'), ...comfyRoots.flatMap(root => ['models', 'user', 'custom_nodes', 'venv', '.venv'].map(name => join(root, name))));
-  const toolRelative = relative(join(runtimeRoot, 'Tools'), comfy);
-  const contentAncestorRoots = toolRelative && !isAbsolute(toolRelative) && toolRelative !== '..' && !toolRelative.startsWith(`..${sep}`)
-    ? [join(runtimeRoot, 'Tools', toolRelative.split(sep)[0])] : [];
-  const key = (path: string) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
-  if (key(sourceRoot) !== key(runtimeRoot)) protectedRoots.push(sourceRoot);
-  return { runtimeRoot, sourceRoot, builtinRoots, allowedRoots: [...builtinRoots, ...extraRoots, ...(options.mediaPreviewRoots || [])], protectedRoots, contentAncestorRoots, mediaPreviewRoots: options.mediaPreviewRoots, comfyRoots };
+export async function createRemoteFilesystemPolicy(runtimeRoot: string, sourceRoot: string, extraRoots: string[], options: { comfyRoot?: string; mediaPreviewRoots?: string[] } = {}): Promise<GalleryPathPolicy> {
+  return prepareGalleryPathPolicy({
+    runtimeRoot: resolve(runtimeRoot), sourceRoot: resolve(sourceRoot),
+    comfyRoot: options.comfyRoot ? resolve(options.comfyRoot) : '',
+    extraRoots: extraRoots.map(path => resolve(path)),
+    mediaPreviewRoots: (options.mediaPreviewRoots || []).map(path => resolve(path)),
+  });
+}
+
+// A failed inventory must not turn into an unscoped (host) request.
+export async function withRemoteFilesystemPolicy<T>(
+  pending: Promise<GalleryPathPolicy> | undefined,
+  operation: () => Promise<T>,
+): Promise<T | Response> {
+  if (!pending) return withGalleryPathPolicy(undefined, operation);
+  let policy: GalleryPathPolicy;
+  try { policy = await pending; }
+  catch { return new Response('Access denied', { status: 403 }); }
+  return withGalleryPathPolicy(policy, operation);
 }
 
 export function isRemoteFilesystemRoute(path: string): boolean {
   return path.startsWith('/api/fs/') || path.startsWith('/api/gallery-bridge/fs/')
     || ['/api/comfy/copy-image', '/api/comfy/copy-media', '/api/comfy/ensure-media'].includes(path);
 }
+
+type Folder = Record<string, unknown> & { hasChildren: boolean; children?: Record<string, unknown>[] };
+type Branch = { parent: number; name: string; path: string; read: boolean; remaining: number };
 
 // Ancestors are navigation-only virtual folders, never writable/exportable roots.
 export async function remoteFilesystemNavigation(url: URL, resolveInput: (path: string) => string, toClientPath: (path: string) => string, readContentTree?: (url: URL) => Promise<Response>): Promise<Response | null> {
@@ -46,50 +41,56 @@ export async function remoteFilesystemNavigation(url: URL, resolveInput: (path: 
   const input = (url.searchParams.get('path') || '').trim();
   if (!input) return null;
   const folder = resolveInput(input);
-  const children = new Map<string, string>();
-  const contentRoots = policy.allowedRoots.filter(isGalleryPathPolicyAllowed);
-  for (const root of contentRoots) {
-    const rel = relative(folder, root);
-    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) continue;
-    children.set(rel.split(sep)[0], join(folder, rel.split(sep)[0]));
+  const checked = await authorizeRemotePaths(policy.allowedRoots);
+  const roots = policy.allowedRoots.filter((_, i) => checked[i]);
+  if (!roots.length) return null;
+  const tree = endpoint === '/api/fs/tree';
+  const depth = tree ? Number.parseInt(url.searchParams.get('maxDepth') || '0', 10) : 0;
+  const plan = await runBlood<Branch[] | null>('remote-paths', {
+    navigation: { folder, roots, tree, depth: Number.isFinite(depth) ? depth : 0 },
+  }, { lane: 'remote-check' });
+  if (!plan) return null;
+  if (endpoint === '/api/fs/folder-summary') {
+    return Response.json({ path: input, subfolderCount: plan.length, imageCount: 0, videoCount: 0, totalMediaCount: 0 });
   }
-  // Only intermediate folders need a synthetic listing; data roots use real handlers.
-  if (!children.size || contentRoots.some(root => {
-    const rel = relative(root, folder);
-    return !rel || !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
-  })) return null;
-  const folders = [...children.values()].map(path => ({ name: basename(path), path: toClientPath(path), relativePath: toClientPath(path), hasChildren: true, created: 0, modified: 0 }));
-  if (endpoint === '/api/fs/tree') {
-    const requestedDepth = Number.parseInt(url.searchParams.get('maxDepth') || '0', 10);
-    const maxDepth = Number.isFinite(requestedDepth) ? Math.max(0, Math.min(8, requestedDepth)) : 0;
-    const inside = (root: string, path: string) => {
-      const rel = relative(root, path);
-      return !rel || !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
-    };
-    const readBranch = async (directory: string, depth: number): Promise<Record<string, unknown>[]> => {
-      if (contentRoots.some(root => inside(root, directory))) {
-        if (!readContentTree) return [];
-        const childUrl = new URL(url);
-        childUrl.searchParams.set('path', directory);
-        childUrl.searchParams.set('maxDepth', String(maxDepth - depth));
-        const response = await readContentTree(childUrl);
+
+  const folders: Folder[] = [];
+  const nodes: Folder[] = [];
+  const pending: number[] = [];
+  for (const branch of plan) {
+    const path = toClientPath(branch.path);
+    const row: Folder = { name: branch.name, path, relativePath: path, hasChildren: !branch.read,
+      ...(tree ? {} : { created: 0, modified: 0 }) };
+    if (branch.parent) (nodes[branch.parent - 1].children ??= []).push(row);
+    else folders.push(row);
+    if (branch.read && readContentTree) pending.push(nodes.length);
+    nodes.push(row);
+  }
+
+  // Only invoke the ordinary authorized handler on real content branches.
+  // Limit concurrent reads while keeping the initial root order stable.
+  if (tree) {
+    let next = 0;
+    const read = async () => {
+      while (next < pending.length) {
+        const index = pending[next++];
+        const branch = plan[index];
+        const child = new URL(url);
+        child.searchParams.set('path', branch.path);
+        child.searchParams.set('maxDepth', String(branch.remaining));
+        const response = await readContentTree!(child);
         if (!response.ok) throw new Error('Could not load an authorized content tree');
-        const payload = await response.json();
-        return payload && typeof payload === 'object' && !Array.isArray(payload)
-          && 'folders' in payload && Array.isArray(payload.folders) ? payload.folders : [];
+        const payload: unknown = await response.json();
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)
+          && 'folders' in payload && Array.isArray(payload.folders) && payload.folders.length) {
+          nodes[index].children = payload.folders;
+          nodes[index].hasChildren = true;
+        }
       }
-      const branches = new Set<string>();
-      for (const root of contentRoots) {
-        if (inside(directory, root) && directory !== root) branches.add(join(directory, relative(directory, root).split(sep)[0]));
-      }
-      return Promise.all([...branches].map(async path => {
-        const nested = depth < maxDepth ? await readBranch(path, depth + 1) : [];
-        return { name: basename(path), path: toClientPath(path), relativePath: toClientPath(path), hasChildren: nested.length > 0 || depth >= maxDepth, ...(nested.length ? { children: nested } : {}) };
-      }));
     };
-    return Response.json({ folders: await readBranch(folder, 0) });
+    await Promise.all(Array.from({ length: Math.min(8, pending.length) }, read));
+    return Response.json({ folders });
   }
-  if (endpoint === '/api/fs/folder-summary') return Response.json({ path: input, subfolderCount: folders.length, imageCount: 0, videoCount: 0, totalMediaCount: 0 });
   const filter = url.searchParams.get('filter');
   return Response.json({
     path: input, folders, files: [], total: 0,

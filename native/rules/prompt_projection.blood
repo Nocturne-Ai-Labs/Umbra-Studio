@@ -1,0 +1,116 @@
+namespace rules
+
+// Queue build flags: exhaustive traversal, deterministic shuffle. A direct
+// prompt keeps skipped text, and counting never uses shuffle salt.
+@export("promptPlan")
+pub fn prompt_plan(mode: u32, diversity: f64, prompt: u32, shuffle: u32, count: u32) -> u32 {
+    let flags = 0u32
+    if mode == 3 || prompter_diversity(diversity, mode, 0.0) >= 100.0 { flags = 1 }
+    if prompt == 0 && count == 0 && shuffle != 0 { flags += 2 }
+    flags
+}
+
+// The first variant owns the slot's label, type and traversal. Utility slots
+// always cycle, but each variant may hold its own wildcard selection.
+@export("promptSlot")
+pub fn prompt_slot(label: [u16], custom: u32, style: u32, wildcard: u32) -> u32 {
+    if style != 0 { return 2 }
+    if custom != 0 && (wildcard != 0 || update_matches(label, 0, "wildcard utility")) { return 1 }
+    0
+}
+
+// Bits 0..1 = traversal (hold, cycle, fast), 2 = hold wildcard,
+// 3 = suppress skipped text, 4..13 = preview rerolls, 14..23 = build
+// repeats. A held wildcard still exposes its configured reroll count.
+@export("promptVariant")
+pub fn prompt_variant(role: [u16], slot: u32, first: u32, prompt: u32, skip: u32, rerolls: f64) -> u32 {
+    let hold = migration_name(role, 0, "hold")
+    let flags = 1u32
+    if slot == 1 {
+        if hold { flags += 4 }
+    } else if first < 3 { flags = first }
+    else if hold { flags = 0 }
+    else if migration_name(role, 0, "fast") { flags = 2 }
+    if prompt == 0 && skip != 0 { flags += 8 }
+    let count = integer(rerolls, 1.0, 1.0, 1000.0).to_u64().to_u32()
+    let repeats = if slot == 1 && !hold { count } else { 1u32 }
+    flags | (count << 4) | (repeats << 14)
+}
+
+@export("promptSelection")
+pub fn prompt_selection(id: [u16]) -> u32 {
+    if id.len() != 22 || !update_matches(id, 0, "wcuid-") { return 0 }
+    for i in 6..22 {
+        let c = id[i]
+        if !(c >= 48 && c <= 57) && !(c >= 65 && c <= 70) { return 0 }
+    }
+    1
+}
+
+// Index bits begin at 1. Only absent lists inherit the default. An explicit
+// list of invalid values disables the card, even with queueEnabled=true.
+@export("promptMembers")
+pub fn prompt_members(ids: [f64], limit: u32, present: u32, disabled: u32) -> u32 {
+    if limit > 30 || limit == 0 { return 0 }
+    if present == 0 { return if disabled == 0 { 2 } else { 0 } }
+    let bits = 0u32
+    for value in ids {
+        let id = prompter_set(value, limit, 1)
+        if id > 0 { bits |= 1u32 << id }
+    }
+    bits
+}
+
+// Only weights greater than one overwrite a prior alias of the same key.
+// Infinite positive weights saturate, unlike non-finite order and rerolls.
+@export("promptWeight")
+pub fn prompt_weight(weight: f64) -> u32 {
+    if !(weight >= 2.0) { return 0 }
+    std.f64.floor(std.num.min(weight, 99.0)).to_u64().to_u32()
+}
+
+@export("promptOrder")
+pub fn prompt_order(raw: f64, index: u32) -> f64 {
+    if !std.f64.is_finite(raw) || raw < 0.0 { return index.to_f64() }
+    std.f64.floor(raw)
+}
+
+// Stream UTF-16 without interpreting surrogate pairs. The host reuses a
+// fixed page, including for large serialized shuffle salts. Mode 0 drops
+// empty comma segments, mode 1 normalizes variant names, mode 2 sanitizes
+// an already normalized name for a style folder. Separator state survives
+// page boundaries: 0 empty, 1 content, 2 space pending, 3 comma pending.
+@export("promptText")
+pub fn prompt_text(mut units: [u16], size: u32, mode: u32, prior: u32) -> u32 {
+    let n = size.to_u64()
+    if n > 8192 || units.len() < n * 3 + 2 || mode > 2 || prior > 3 { return 0 }
+    let state = prior
+    let end = n
+    for i in 0..n {
+        let c = units[i]
+        if mode == 2 && output_reserved(c) { continue }
+        if mode == 0 && c == 44 {
+            if state != 0 { state = 3 }
+            continue
+        }
+        if migration_trim(c) || (mode == 2 && update_slash(c)) {
+            if state == 1 { state = 2 }
+            continue
+        }
+        if state == 3 {
+            units[end] = 44
+            end += 1
+        }
+        if state >= 2 {
+            units[end] = 32
+            end += 1
+        }
+        units[end] = c
+        end += 1
+        state = 1
+    }
+    if mode == 2 {
+        while end > n && (units[end-1] == 46 || units[end-1] == 32) { end -= 1 }
+    }
+    (state << 16) | (end - n).to_u32()
+}

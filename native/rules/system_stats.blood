@@ -1,0 +1,48 @@
+namespace rules
+
+// Cached reads are synchronous, including when a hardware probe is pending.
+// Treat a wall-clock rollback as a reason to refresh on the next poll.
+@export("statsAge")
+pub fn stats_age(now: f64, sampled: f64) -> f64 {
+    if !std.f64.is_finite(sampled) { return 0.0 }
+    std.num.max(0.0, now - sampled)
+}
+
+@export("statsRefresh")
+pub fn stats_refresh(now: f64, sampled: f64) -> u32 {
+    if !std.f64.is_finite(sampled) || now < sampled || now - sampled >= stats_interval(-1.0) { 1 } else { 0 }
+}
+
+@export("statsStale")
+pub fn stats_stale(age: f64) -> u32 {
+    if age > 30000.0 { 1 } else { 0 }
+}
+
+@export("statsInterval")
+pub fn stats_interval(requested: f64) -> f64 {
+    if !std.f64.is_finite(requested) || requested == -1.0 { return 10000.0 }
+    std.num.clamp(std.f64.floor(requested), 1000.0, 2147483647.0)
+}
+
+// Before the first async sample the host only has memory totals in bytes.
+@export("statsMemory")
+pub fn stats_memory(field: u32, total: f64, free: f64) -> f64 {
+    if total <= 0.0 { return 0.0 }
+    let used = std.num.clamp(total - free, 0.0, total)
+    if field == 0 { return used / 1073741824.0 }
+    if field == 1 { return total / 1073741824.0 }
+    used / total * 100.0
+}
+
+test "cached stats deadlines and placeholder memory" {
+    assert stats_refresh(10000.0, 0.0) == 1
+    assert stats_refresh(9999.0, 0.0) == 0
+    assert stats_refresh(1.0, 99.0) == 1
+    assert stats_age(1.0, 99.0) == 0.0
+    assert stats_stale(30000.0) == 0
+    assert stats_stale(30001.0) == 1
+    assert stats_interval(0.0) == 1000.0
+    assert stats_interval(3200.75) == 3200.0
+    assert stats_memory(2, 1073741824.0, 268435456.0) == 75.0
+    assert stats_memory(2, 0.0, 0.0) == 0.0
+}

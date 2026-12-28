@@ -1,0 +1,166 @@
+namespace rules
+
+// Cleanup requires ownership. Directory contents may change during export.
+// A reusable source or completed frame must match the entire file snapshot.
+@export("lastFrameEvidence")
+pub fn last_frame_evidence(scope: u32, facts: u32) -> u32 {
+    let required = if scope == 0 { 3u32 } else if scope == 1 { 5u32 } else if scope == 2 { 11u32 } else { return 0 }
+    if (facts & required) == required { 1 } else { 0 }
+}
+
+test "Frame cleanup, directory and stable source have distinct proof requirements" {
+    assert last_frame_evidence(0, 3) == 1 && last_frame_evidence(2, 3) == 0
+    assert last_frame_evidence(1, 5) == 1 && last_frame_evidence(1, 3) == 0
+    assert last_frame_evidence(2, 11) == 1 && last_frame_evidence(2, 10) == 0
+}
+
+
+// Only the last five UTF-16 units are needed. During admission the host
+// passes extname(canonicalPath), so dotfiles aren't mistaken for videos.
+@export("lastFrameFormat")
+pub fn last_frame_format(tail: [u16], output: u32) -> u32 {
+    if output == 1 && (dataset_suffix(tail, ".mp4") || dataset_suffix(tail, ".webm")
+        || dataset_suffix(tail, ".mov") || dataset_suffix(tail, ".mkv") || dataset_suffix(tail, ".gif")
+        || dataset_suffix(tail, ".avi") || dataset_suffix(tail, ".m4v")
+        || dataset_suffix(tail, ".webp") || dataset_suffix(tail, ".avif")) { return 1 }
+    0
+}
+
+// The host observes names, scope identity and filesystem evidence. A
+// join is never an authorization grant. Each caller must have passed
+// admission independently. A replaced source or folder starts a separate
+// flight and invalidates the old flight at its next publication boundary.
+@export("lastFrameOwner")
+pub fn last_frame_owner(phase: u32, facts: u32, subscribers: u32) -> u32 {
+    // 1 live, 2 roots, 4 scope, 8 path and decoder, 16 source, 32 folder
+    if phase == 0 { return if facts == 63 && subscribers > 0 { 1 } else { 0 } }
+    // Withdraw only the caller while any other authorized subscriber waits.
+    if phase == 1 { return if subscribers > 1 { 2 } else { 3 } }
+    // Validate a subscriber again across awaits. Failure is local to them.
+    if phase == 2 { return if facts == 15 { 1 } else { 0 } }
+    // The source and publication directory must both still belong to us.
+    if phase == 3 { return if facts == 48 { 1 } else { 0 } }
+    0
+}
+
+// Each flight retains a scalar cursor across awaits, never a WASM view.
+// Low byte is the next operation, bits 8..17 the collision index, and
+// bits 18+ the ASCII suffix length. The host binds only the canonical stem.
+priv fn last_frame_name(mut out: [u8], attempt: u32, op: u32) -> u32 {
+    if out.len() < 19 || attempt > 999 { return 0 }
+    let at = terminal_part(mut out, 0, "-last-frame")
+    if attempt != 0 {
+        out[at] = 45
+        at += 1
+        if attempt >= 100 {
+            out[at] = (48 + attempt / 100).to_u8()
+            at += 1
+        }
+        if attempt >= 10 {
+            out[at] = (48 + attempt / 10 % 10).to_u8()
+            at += 1
+        }
+        out[at] = (48 + attempt % 10).to_u8()
+        at += 1
+    }
+    at = terminal_part(mut out, at, ".png")
+    (at.to_u32() << 18) | (attempt << 8) | op
+}
+
+@export("lastFrameStep")
+pub fn last_frame_step(code: [u16], cursor: u32, success: u32, mut out: [u8]) -> u32 {
+    let done = cursor & 255
+    let attempt = (cursor >> 8) & 1023
+    if attempt > 999 { return 0 }
+    if done == 1 || done == 2 {
+        if success == 1 { return last_frame_name(mut out, 0, 3) }
+        return if done == 1 { 2 } else { 8 }
+    }
+    // After the first collision, probe locally before reauthorizing.
+    // A free name still requires an exclusive link or copy.
+    if done == 6 {
+        if success == 1 { return last_frame_name(mut out, attempt, 3) }
+    } else {
+        if done != 3 && done != 4 { return 0 }
+        if success == 1 { return 5 }
+        if done == 3 && (boot_path(code, "EPERM") || boot_path(code, "ENOTSUP")
+            || boot_path(code, "EOPNOTSUPP") || boot_path(code, "EXDEV") || boot_path(code, "ENOSYS")) {
+            return last_frame_name(mut out, attempt, 4)
+        }
+        if !boot_path(code, "EEXIST") { return 0 }
+    }
+    if attempt == 999 { return 7 }
+    last_frame_name(mut out, attempt + 1, 6)
+}
+
+// Settle only after the worker closes and its pending cancellation write
+// finishes. Cancellation failures and caller withdrawal outrank an exit
+// code, including a successful exit or the decoder's own watchdog.
+@export("lastFrameExit")
+pub fn last_frame_exit(code: i32, signal_failed: u32, aborted: u32, expired: u32, spawn_failed: u32) -> u32 {
+    if signal_failed != 0 { return 1 }
+    if aborted != 0 { return 2 }
+    if expired != 0 { return 3 }
+    if spawn_failed != 0 { return 4 }
+    if code == 124 { return 5 }
+    if code != 0 { return 6 }
+    0
+}
+
+test "Last-frame decoder resolves competing shutdown evidence in order" {
+    assert last_frame_exit(0, 1, 1, 1, 1) == 1
+    assert last_frame_exit(124, 0, 1, 1, 1) == 2
+    assert last_frame_exit(0, 0, 0, 1, 1) == 3
+    assert last_frame_exit(124, 0, 0, 0, 1) == 4
+    assert last_frame_exit(124, 0, 0, 0, 0) == 5
+    assert last_frame_exit(-1, 0, 0, 0, 0) == 6
+    assert last_frame_exit(0, 0, 0, 0, 0) == 0
+}
+
+// The decoder must have produced the signature and nonempty dimensions.
+// Only the first 24 bytes cross the in-process ABI.
+@export("lastFrameReceipt")
+pub fn last_frame_receipt(header: [u8]) -> u32 {
+    if header.len() != 24 || header[0] != 137 || header[1] != 80 || header[2] != 78 || header[3] != 71
+        || header[4] != 13 || header[5] != 10 || header[6] != 26 || header[7] != 10 { return 0 }
+    // IHDR must come first with length 13 and positive 31-bit dimensions.
+    if header[8] != 0 || header[9] != 0 || header[10] != 0 || header[11] != 13
+        || header[12] != 73 || header[13] != 72 || header[14] != 68 || header[15] != 82
+        || header[16] >= 128 || header[20] >= 128 { return 0 }
+    if header[16] == 0 && header[17] == 0 && header[18] == 0 && header[19] == 0 { return 0 }
+    if header[20] == 0 && header[21] == 0 && header[22] == 0 && header[23] == 0 { return 0 }
+    1
+}
+
+test "Last frame ownership, fallback and filename limit" {
+    let exists: Vec<u16> = [69, 69, 88, 73, 83, 84]
+    let exdev: Vec<u16> = [69, 88, 68, 69, 86]
+    let webm: Vec<u16> = [46, 87, 101, 66, 77]
+    assert last_frame_format(webm, 1) == 1
+    assert last_frame_format(webm, 0) == 0
+    assert last_frame_owner(0, 63, 1) == 1
+    assert last_frame_owner(0, 61, 1) == 0
+    assert last_frame_owner(1, 0, 2) == 2
+    assert last_frame_owner(1, 0, 1) == 3
+    assert last_frame_owner(3, 16, 1) == 0
+    let out: Vec<u8> = []
+    for _ in 0..19 { out.push(0) }
+    assert last_frame_step(exists, 1, 0, mut out) == 2
+    assert last_frame_step(exists, 2, 0, mut out) == 8
+    let link = last_frame_step(exists, 2, 1, mut out)
+    assert (link & 255) == 3 && (link >> 18) == 15
+    let probe = last_frame_step(exists, link, 0, mut out)
+    assert (probe & 255) == 6 && out[12] == 49
+    let second = last_frame_step(exists, probe, 0, mut out)
+    assert (second & 255) == 6 && out[12] == 50
+    let free = last_frame_step(exists, second, 1, mut out)
+    assert (free & 255) == 3 && out[12] == 50
+    let copy = last_frame_step(exdev, free, 0, mut out)
+    assert (copy & 255) == 4 && out[12] == 50
+    assert last_frame_step(exdev, copy, 0, mut out) == 0
+    let final_probe = last_frame_step(exists, (998u32 << 8) | 3, 0, mut out)
+    assert (final_probe >> 18) == 19 && out[12] == 57 && out[13] == 57 && out[14] == 57
+    assert last_frame_step(exists, final_probe, 0, mut out) == 7
+    assert last_frame_step(exists, (999u32 << 8) | 4, 0, mut out) == 7
+    assert last_frame_step(exists, (999u32 << 8) | 3, 1, mut out) == 5
+}

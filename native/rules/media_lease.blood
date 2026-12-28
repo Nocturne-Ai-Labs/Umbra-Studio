@@ -1,0 +1,101 @@
+namespace rules
+
+priv const MEDIA_RECALLED: u32 = 4096
+
+priv fn media_cancel_uuid(id: [u8]) -> bool {
+    if id.len() != 36 || id[14] != 52 { return false }
+    let variant = pr_hex(id[19].to_u32())
+    if variant < 8 || variant > 11 { return false }
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if id[i] != 45 { return false }
+        } else if pr_hex(id[i].to_u32()) == 16 { return false }
+    }
+    true
+}
+
+priv fn media_cancel_expired(now: f64, at: f64) -> bool {
+    // Exactly one day is still within the cancellation window.
+    at < now - 86400000.0
+}
+
+// Validate, register, cancel or retire. The host keeps exact owner / UUID
+// keys and controller handles. Flags: live matching entry, remembered ID,
+// disconnected request. Registration errors precede immediate cancellation.
+@export("mediaCancelStep")
+pub fn media_cancel_step(id: [u8], event: u32, now: f64, earliest: f64,
+        count: u32, running: u32, flags: u32) -> u32 {
+    if event == 3 { return if (flags & 1) != 0 { 8 } else { 0 } }
+    if event > 2 || !media_cancel_uuid(id) { return 1 }
+    if event == 0 { return 0 }
+    // Most requests need one exact lookup. Only transfer the ledger when
+    // its earliest timestamp could expire, then re-evaluate membership.
+    if count > 0 && media_cancel_expired(now, earliest) { return 7 }
+    if event == 1 {
+        if (flags & 1) != 0 { return 2 }
+        if running >= 128 { return 3 }
+        if (flags & 6) != 0 { return 4 }
+        return 0
+    }
+    // Refresh in place, preserving insertion order even at capacity.
+    if count >= MEDIA_RECALLED && (flags & 2) == 0 { return 6 }
+    5
+}
+
+// Input timestamps follow the host map's insertion order. Compact just
+// the expired zero-based indices in place and return the next lower bound
+// in slot 0. Timestamps need not be sorted (refreshes and clock changes).
+@export("mediaCancelPrune")
+pub fn media_cancel_prune(mut rows: [f64], now: f64) -> u32 {
+    if rows.len() == 0 || rows.len() > MEDIA_RECALLED.to_u64() + 1 { return 0 }
+    let removed = 0u64
+    let oldest = now
+    let found = false
+    for i in 1..rows.len() {
+        let time = rows[i]
+        if media_cancel_expired(now, time) {
+            removed += 1
+            rows[removed] = (i - 1).to_f64()
+        } else if !found || time < oldest {
+            oldest = time
+            found = true
+        }
+    }
+    rows[0] = oldest
+    removed.to_u32()
+}
+
+// Synchronous admission for the HTTP batch field. The filesystem service
+// validates actual components independently before resolving any children.
+@export("mediaStagePath")
+pub fn media_stage_path(name: [u8]) -> u32 {
+    if name.len() < 8 || name.len() > 96 { return 1 }
+    for i in 0..name.len() {
+        let c = name[i]
+        if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 { continue }
+        if i == 0 || c != 45 { return 1 }
+    }
+    0
+}
+
+test "media lease cancellation windows and owner precedence" {
+    let id: Vec<u8> = [48,49,50,51,52,53,54,55,45,56,57,97,98,45,52,100,101,102,
+        45,66,49,50,51,45,52,53,54,55,56,57,97,98,99,100,101,102]
+    assert media_cancel_step(id,1,0.0,0.0,0,0,0) == 0
+    assert media_cancel_step(id,1,86400000.0,0.0,1,0,2) == 4
+    assert media_cancel_step(id,1,86400001.0,0.0,1,0,2) == 7
+    assert media_cancel_step(id,1,0.0,0.0,0,128,7) == 2
+    assert media_cancel_step(id,1,0.0,0.0,0,128,6) == 3
+    assert media_cancel_step(id,2,0.0,0.0,4096,0,0) == 6
+    assert media_cancel_step(id,2,0.0,0.0,4096,0,2) == 5
+    let stamps: Vec<f64> = [0.0,4.0,1.0,3.0,0.0,2.0]
+    assert media_cancel_prune(mut stamps,86400002.0) == 2
+    assert stamps[0] == 2.0 && stamps[1] == 1.0 && stamps[2] == 3.0
+}
+
+test "media staging request batch grammar" {
+    let batch: Vec<u8> = [65,49,45,50,97,98,99,100]
+    assert media_stage_path(batch) == 0
+    batch[0] = 45
+    assert media_stage_path(batch) == 1
+}

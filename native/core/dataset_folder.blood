@@ -1,0 +1,96 @@
+namespace umbra
+
+// The host authorizes immediate children of the configured dataset root
+// (or, for a nested deletion, of the selected parent) and holds its locks.
+// Never treat a neighboring ZIP, regular file or link as a concept tree.
+@derive(std.Json)
+priv struct DatasetFolderRequest { action: str, root: str, path: str, target: str = "" }
+
+@derive(std.Json, Copy)
+priv struct DatasetFolderResult { archiveRenamed: bool = false, archiveFailed: bool = false }
+
+priv fn dataset_same_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn dataset_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == .File && dataset_same_identity(a, b) && a.len == b.len && a.modified.ns == b.modified.ns
+}
+
+priv fn dataset_child(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? { return false }
+    let leaf = std.path.file_name_in(flavor, path) ?? { return false }
+    parent == root && !leaf.contains("..") && !leaf.contains("\\") && file_task_safe(path)
+}
+
+priv fn dataset_folder_edit(req: DatasetFolderRequest) -> str needs { std.sys.Fs, PreferenceGuard } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid dataset path")
+    let nested = req.action == "delete-concept"
+    let legacy = req.action == "delete-legacy"
+    let rename = req.action == "rename"
+    let create = req.action == "create" || req.action == "concept"
+    if !create && !rename && !nested && !legacy && req.action != "delete" { return invalid }
+    if !file_task_target(req.root, std.path.host_flavor()) || !dataset_child(req.root, req.path) { return invalid }
+    let original = dataset_source(req.path)?
+    let result = DatasetFolderResult {}
+    if create {
+        let duplicate = if req.action == "concept" { "Concept folder already exists" } else { "Dataset already exists" }
+        if original is .Some(_) { return failure("request", duplicate) }
+        if !portable_directory(req.root)? || !dataset_child(req.root, req.path) { return invalid }
+        if (try std.sys.Fs.create_dir(req.path)) is .Err(error) {
+            if dataset_source(req.path)? is .Some(_) { return failure("conflict", duplicate) }
+            return failure("io", error.kind.message())
+        }
+        return std.json.encode(result)
+    }
+    let missing = if nested { "Concept not found" } else { "Dataset not found" }
+    let info = original ?? { return failure("missing", missing) }
+    if info.kind != .Dir { return failure("missing", missing) }
+    if rename {
+        if !dataset_child(req.root, req.target) { return failure("request", "Invalid dataset name") }
+        if dataset_source(req.target)? is .Some(_) { return failure("request", "A dataset with that name already exists") }
+    }
+    let archive = "${req.path}.zip"
+    // The singular legacy route owns only the directory. Keep its sibling ZIP.
+    let sidecar: Option<std.sys.Stat> = if nested || legacy { .None } else { dataset_source(archive)? }
+    let changed = failure("conflict", "Dataset folder changed. Refresh before retrying.")
+    let current = std.sys.Fs.lstat(req.path) ?? { return changed }
+    if !dataset_same_identity(info, current) || !dataset_child(req.root, req.path) { return changed }
+    if rename {
+        // rename() alone may replace a competing file or empty directory.
+        // The same-volume primitive uses MoveFileExW / RENAME_NOREPLACE.
+        if PreferenceGuard.create(req.path, req.target) != 1 {
+            if dataset_source(req.target)? is .Some(_) { return failure("conflict", "A dataset with that name already exists") }
+            return failure("io", "Could not rename dataset folder.")
+        }
+        let moved = std.sys.Fs.lstat(req.target) ?? { return changed }
+        if !dataset_same_identity(moved, info) { return changed }
+    } else {
+        std.sys.Fs.remove_tree(req.path)?
+    }
+    // An archive is optional. Never remove a later replacement, nor move
+    // another dataset named like the sibling archive. Keep a completed
+    // folder rename successful even if its optional archive cannot move.
+    if sidecar is .Some(before) {
+        if before.kind == .File {
+            if !file_task_safe(archive) { return changed }
+            if (try std.sys.Fs.lstat(archive)) is .Ok(now) {
+                if !dataset_same_file(before, now) { return std.json.encode(result) }
+                if rename {
+                    let target = "${req.target}.zip"
+                    if (try std.sys.Fs.lstat(target)) is .Err(error) && error.kind is .NotFound {
+                        result.archiveRenamed = PreferenceGuard.create(archive, target) == 1
+                        result.archiveFailed = !result.archiveRenamed
+                    }
+                } else { std.sys.Fs.remove(archive)? }
+            }
+        }
+    }
+    std.json.encode(result)
+}
+
+priv fn dataset_folder_command(input: str) -> str needs { std.sys.Fs, PreferenceGuard } {
+    let req = std.json.decode<DatasetFolderRequest>(input) ?? { return failure("request", "Invalid dataset folder request.") }
+    dataset_folder_edit(req) ?? failure("io", "Could not edit the dataset folder.")
+}

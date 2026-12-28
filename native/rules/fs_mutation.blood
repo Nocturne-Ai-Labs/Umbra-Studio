@@ -1,0 +1,95 @@
+namespace rules
+
+// The synchronous gate runs *inside* the document lock, immediately
+// before dispatching the write. Only revision facts cross this boundary.
+// 0 writes storage, 1 also publishes a session, 2..4 are conflicts.
+@export("fsWriteDecision")
+pub fn fs_write_decision(text: u32, active: u32, linked: u32, sidecar: u32,
+    current: f64, expected: f64, missing: u32, supplied: u32, matches: u32) -> u32 {
+    if text != 0 {
+        if linked != 0 { return 2 }
+        if active != 0 || sidecar != 0 { return 3 }
+    }
+    if active != 0 {
+        if expected != current || !(expected.abs() <= 9007199254740991.0) || expected.floor() != expected { return 4 }
+        return 1
+    }
+    if (missing == 0 || supplied != 0) && matches == 0 { return 4 }
+    0
+}
+
+// 0: destination selection, 1: dispatch (stop/skip/stage),
+// 2: stream bound,
+// 6: validate the incoming chunk against the remaining declared length.
+@export("fsUploadStep")
+pub fn fs_upload_step(event: u32, flags: u32, length: f64, observed: f64) -> u32 {
+    if event == 0 {
+        if (flags & 1) != 0 { return 0 }
+        return if length == 0.0 || (flags & 2) != 0 { 1 } else { 2 }
+    }
+    if event == 1 {
+        if (flags & 1) != 0 { return 0 }
+        return if (flags & 2) != 0 { 1 } else { 2 }
+    }
+    if event == 2 || event == 6 {
+        if event == 6 && !(length <= observed && observed <= 9007199254740991.0) { return 0 }
+        if !(length > 0.0) { return 0 }
+        return std.num.min(131072.0, length).to_u64().to_u32()
+    }
+    0
+}
+
+// Foreground transfers and all remote jobs require a complete source
+// check before acceptance. A local background job validates in its task.
+// Once files have moved, sidecar/index updates cannot be cancelled.
+@export("fsMutationRoute")
+pub fn fs_mutation_route(event: u32, a: u32, b: u32, c: u32) -> u32 {
+    if event == 0 {
+        if a == 0 { return 0 }
+        if b == 0 { return 1 }
+        return if c != 0 { 2 } else { 3 }
+    }
+    if event == 1 {
+        // Probe masks identify denied paths and sources respectively.
+        // Report a source denial before any restore target denial.
+        if (a & b) != 0 { return 1 }
+        if a != 0 { return 2 }
+        return 0
+    }
+    if event == 2 {
+        if a == 0 || b == 0 { return 0 }
+        return if c != 0 { 1 } else { 3 }
+    }
+    if event == 3 {
+        if a != 0 { return 0 }
+        if b == 0 { return 1 }
+        return if c != 0 { 2 } else { 3 }
+    }
+    if event == 4 {
+        // Missing source resolutions are per-item failures locally and
+        // during execution. Remote admission rejects the whole request.
+        if a != 0 && b == 0 && c == 0 { return 0 }
+        return 1
+    }
+    0
+}
+
+test "raw revision conflicts precede publish and authorization precedes transfer" {
+    assert fs_write_decision(1,1,1,1,4.0,4.0,1,0,0) == 2
+    assert fs_write_decision(0,1,0,0,4.5,4.5,1,0,0) == 4
+    assert fs_write_decision(0,1,0,0,4.0,4.0,1,0,0) == 1
+    assert fs_write_decision(0,0,0,0,4.0,0.0,1,1,0) == 4
+    assert fs_mutation_route(0,1,1,1) == 2
+    assert fs_mutation_route(3,1,0,0) == 0
+    assert fs_mutation_route(4,1,0,0) == 0
+    assert fs_mutation_route(4,1,0,1) == 1
+    assert fs_mutation_route(4,0,0,0) == 1
+    assert fs_mutation_route(4,1,1,0) == 1
+    assert fs_mutation_route(1,130,128,0) == 1
+    assert fs_mutation_route(1,2,128,0) == 2
+    assert fs_mutation_route(1,0,255,0) == 0
+    assert fs_upload_step(2,0,131079.0,0.0) == 131072
+    assert fs_upload_step(6,0,131079.0,131079.0) == 131072
+    assert fs_upload_step(6,0,131079.0,131078.0) == 0
+    assert fs_upload_step(6,0,7.0,7.0) == 7
+}

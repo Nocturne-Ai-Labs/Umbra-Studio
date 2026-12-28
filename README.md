@@ -1,5 +1,9 @@
 # Umbra Studio
 
+> [!WARNING]
+> **0.92.000-Blood_Rewrite requires a fresh install.** Do not use the in-app updater or extract the ZIP over your existing installation. **Back up both `User` and `Tools` before migrating.** Migration moves them out of the old installation, leaving it incomplete.
+> [Follow the migration steps before launching the new build.](CHANGELOG.md)
+
 ![Umbra Studio](.github/assets/umbra-studio-banner.png)
 
 ![Nocturne Labs](.github/assets/nocturne-labs-banner.png)

@@ -1,63 +1,58 @@
 import * as fs from 'node:fs/promises';
-import { basename, dirname, extname, join, resolve } from 'node:path';
-import { copyFileExclusive, moveTreeExclusive } from './FsTransferCopy';
-import { isGalleryMediaReadPath } from '../shared/galleryMediaPath';
+import type { BigIntStats } from 'node:fs';
+import { dirname } from 'node:path';
+import { copyFileExclusive } from './FsTransferCopy';
+import { FileCheck, sameEntry } from './native/FileWorker';
+import { mediaSidecarOwned, mediaSidecarPlan, type MediaPair, type MediaSidecar } from './native/MediaTransfer';
 
-const SIDECAR_EXTENSIONS = ['.txt', '.json', '.caption', '.yaml', '.yml'];
-const pathKey = (path: string) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
-type TransferPair = { source: string; target: string };
+type Authorize = (path: string) => Promise<boolean>;
 
-// Images have already moved when this runs. Group shared sidecars before moving
-// any of them so every successful image receives its associated data.
-export async function transferGalleryMediaSidecars(pairs: TransferPair[], mode: 'move' | 'copy', authorize?: (path: string) => Promise<boolean>): Promise<string[]> {
-  const groups = new Map<string, { source: string; extension: string; targets: Map<string, string> }>();
-  const warnings: string[] = [];
-  for (const pair of pairs) {
-    const targetStat = await fs.stat(pair.target).catch(() => null);
-    if (!targetStat?.isFile()) continue;
-    const sourceName = basename(pair.source), targetName = basename(pair.target);
-    const sourceBase = sourceName.slice(0, -extname(sourceName).length) || sourceName;
-    const targetBase = targetName.slice(0, -extname(targetName).length) || targetName;
-    for (const extension of SIDECAR_EXTENSIONS) {
-      for (const [sourceLeaf, targetLeaf] of [[sourceBase + extension, targetBase + extension], [sourceName + extension, targetName + extension]]) {
-        const source = join(dirname(pair.source), sourceLeaf), target = join(dirname(pair.target), targetLeaf);
-        if (pathKey(source) === pathKey(target)) continue;
-        const key = pathKey(source);
-        let group = groups.get(key);
-        if (!group) { group = { source, extension, targets: new Map() }; groups.set(key, group); }
-        group.targets.set(pathKey(target), target);
-      }
-    }
+async function requireAllowed(authorize: Authorize | undefined, source: string, targets: string[]) {
+  if (authorize && (!(await authorize(source)) || !(await Promise.all(targets.map(path => authorize(path)))).every(Boolean))) {
+    throw new Error('Sidecar resolves outside allowed roots');
   }
-  for (const group of groups.values()) {
-    try {
-      if (authorize && (!(await authorize(group.source))
-        || !(await Promise.all([...group.targets.values()].map(target => authorize(target)))).every(Boolean))) {
-        throw new Error('Sidecar resolves outside allowed roots');
-      }
-      const sourceStat = await fs.lstat(group.source).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return null;
-        throw error;
-      });
-      if (!sourceStat?.isFile()) continue;
-      let keepSource = mode === 'copy';
-      if (!keepSource) {
-        for (const name of await fs.readdir(dirname(group.source))) {
-          if (!isGalleryMediaReadPath(name)) continue;
-          const base = name.slice(0, -extname(name).length) || name;
-          if (![base + group.extension, name + group.extension].some(leaf => pathKey(join(dirname(group.source), leaf)) === pathKey(group.source))) continue;
-          const sibling = await fs.lstat(join(dirname(group.source), name));
-          if (sibling.isFile()) { keepSource = true; break; }
-        }
-      }
-      const targets = [...group.targets.values()];
-      for (let index = 0; index < targets.length; index++) {
-        const target = targets[index];
-        await fs.mkdir(dirname(target), { recursive: true });
-        if (!keepSource && index === targets.length - 1) await moveTreeExclusive(group.source, target);
-        else await copyFileExclusive(group.source, target);
-      }
-    } catch (error) {
+}
+
+async function unchanged(path: string, expected: BigIntStats) {
+  const current = await fs.lstat(path, { bigint: true }).catch(() => null);
+  return sameEntry(current, expected, FileCheck.Open) && current?.ctimeNs === expected.ctimeNs;
+}
+
+async function transferSidecar(group: MediaSidecar, authorize?: Authorize) {
+  const { source, targets } = group;
+  await requireAllowed(authorize, source, targets);
+  const before = await fs.lstat(source, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!before?.isFile()) return;
+
+  // Keep an expected identity across every copy, including a late destination.
+  // Exclusive creation never overwrites a pre-existing caption or metadata.
+  const copies: BigIntStats[] = [];
+  for (const target of targets) {
+    await fs.mkdir(dirname(target), { recursive: true });
+    await requireAllowed(authorize, source, [target]);
+    copies.push(await copyFileExclusive(source, target, undefined, undefined, before));
+  }
+  if (!group.release) return;
+  await requireAllowed(authorize, source, targets);
+  if (await mediaSidecarOwned(group)) return;
+  // A prior destination may have been replaced while the last one copied.
+  // On uncertainty leave the source and all successful transfers intact.
+  for (let i = 0; i < targets.length; i++) {
+    if (!await unchanged(targets[i], copies[i])) throw new Error('Destination changed during transfer; source retained');
+  }
+  if (!await unchanged(source, before)) throw new Error('Source changed during transfer; original retained');
+  await fs.unlink(source);
+}
+
+export async function transferGalleryMediaSidecars(pairs: MediaPair[], mode: 'move' | 'copy', authorize?: Authorize): Promise<string[]> {
+  const warnings: string[] = [];
+  if (!pairs.length) return warnings;
+  for (const group of await mediaSidecarPlan(pairs, mode)) {
+    try { await transferSidecar(group, authorize); }
+    catch (error) {
       warnings.push(`Sidecar for ${group.source}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }

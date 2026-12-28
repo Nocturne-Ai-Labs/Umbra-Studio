@@ -27,10 +27,7 @@ import { cn } from '@/lib/utils';
 import { ThemeStudioSettings } from './ThemeStudioComponents';
 import { useComponentDebug } from '@/hooks/useComponentDebug';
 import { useStore } from '@/store/useStore';
-import {
-  applyThemeSettingsSnapshot,
-  getThemeSettingsSnapshot,
-} from '@/store/useThemeStore';
+import { acceptSavedTheme } from '@/lib/themeSync';
 import { isUmbraRemoteClient } from '@/utils/hostOnly';
 import {
   AppSettings,
@@ -81,14 +78,6 @@ interface UmbraSettingsBundle {
   themeSettings?: Record<string, unknown> | null;
 }
 
-function parseThemeStorageSnapshot(): Record<string, unknown> | null {
-  try {
-    return getThemeSettingsSnapshot();
-  } catch {
-    return null;
-  }
-}
-
 export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
   const { t } = useI18n();
   const [activeSection, setActiveSection] = useState<SettingsSection>('general');
@@ -96,13 +85,17 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
   useComponentDebug('GlobalSettings', { activeSection, isOpen });
   const [settings, setSettings] = useState<Settings>({ ...defaultSettings });
   const editedSettings = useRef<Partial<Settings>>({});
+  const loadSequence = useRef(0);
   const [saveError, setSaveError] = useState('');
   const [saving, setSaving] = useState(false);
 
   // Load settings when modal opens to avoid stale state.
   useEffect(() => {
     if (!isOpen) return;
-    loadSettings().catch(() => {});
+    editedSettings.current = {};
+    setSaveError('');
+    void loadSettings(++loadSequence.current);
+    return () => { ++loadSequence.current; };
   }, [isOpen]);
 
   useEffect(() => {
@@ -122,14 +115,16 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
     return () => window.removeEventListener('keydown', handleEscape);
   }, [isOpen, onClose]);
 
-  const loadSettings = async () => {
+  const loadSettings = async (sequence: number) => {
     try {
-      const backend = await fetchAppSettingsFromBackend();
+      // A delayed modal read must pass the sequence check before it can
+      // replace the shared cache or the current form.
+      const backend = await fetchAppSettingsFromBackend({ updateCache: false });
+      if (sequence !== loadSequence.current) return;
       const merged = backend
         ? normalizeAppSettings(backend)
         : loadAppSettings();
-      editedSettings.current = {};
-      setSettings(merged);
+      setSettings({ ...merged, ...editedSettings.current });
       saveAppSettings(merged, { broadcast: false, replace: true });
       useStore.getState().applyAppSettings(merged);
     } catch (err) {
@@ -145,7 +140,10 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
       const normalized = normalizeAppSettings(settings);
       const toolkitUrlError = validateAIToolkitUrl(normalized['aitoolkit.url']);
       if (toolkitUrlError) throw new Error(toolkitUrlError);
-      const patch = selectSettingsPatch(editedSettings.current, normalized);
+      const submitted = editedSettings.current;
+      const patch = selectSettingsPatch(submitted, normalized);
+      // Theme sync owns revision-checked theme writes. A window with a failed
+      // or stale theme read must never publish its defaults with an app edit.
       const bundleResponse = await fetch('/api/settings/bundle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -154,17 +152,26 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
           bundle: {
             schemaVersion: 1,
             appSettings: patch,
-            themeSettings: getThemeSettingsSnapshot(),
           },
         }),
       });
       const saved = await bundleResponse.json();
-      if (!bundleResponse.ok) throw new Error(saved?.error || `Settings bundle sync failed (${bundleResponse.status})`);
+      if (!bundleResponse.ok || saved?.success !== true || !saved.settings || typeof saved.settings !== 'object' || Array.isArray(saved.settings)) {
+        throw new Error(saved?.error || `Settings bundle sync failed (${bundleResponse.status})`);
+      }
+      ++loadSequence.current;
       const latest = normalizeAppSettings(saved.settings);
-      editedSettings.current = {};
       saveAppSettings(latest, { replace: true });
       useStore.getState().applyAppSettings(latest);
-      console.log('[GlobalSettings] Settings saved successfully');
+      if (editedSettings.current !== submitted) {
+        // Edits made while saving belong to the next patch.
+        const pending = Object.fromEntries(Object.entries(editedSettings.current)
+          .filter(([key, value]) => submitted[key as keyof Settings] !== value));
+        editedSettings.current = pending;
+        setSettings({ ...latest, ...pending });
+        return;
+      }
+      editedSettings.current = {};
       onClose();
     } catch (err) {
       console.error('[GlobalSettings] Failed to save settings:', err);
@@ -174,31 +181,31 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
     }
   };
 
-  const resetSettings = () => {
-    if (confirm('Reset all settings to defaults? This cannot be undone.')) {
+  const resetSettings = async () => {
+    if (!confirm('Reset all settings to defaults? This cannot be undone.')) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      const response = await fetch('/api/settings/bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filesystemSettingsEdited: true,
+          bundle: { schemaVersion: 1, appSettings: DEFAULT_APP_SETTINGS, themeSettings: null },
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || result?.success !== true) throw new Error(result?.error || 'Could not reset settings.');
+      ++loadSequence.current;
       const reset = resetAppSettings();
       editedSettings.current = {};
       setSettings(reset);
       useStore.getState().applyAppSettings(reset);
-      applyThemeSettingsSnapshot(null);
-      void (async () => {
-        try {
-          await fetch('/api/settings/bundle', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              filesystemSettingsEdited: true,
-              bundle: {
-                schemaVersion: 1,
-                appSettings: reset,
-                themeSettings: null,
-              },
-            }),
-          });
-        } catch (err) {
-          console.warn('[GlobalSettings] Failed to sync reset settings to backend:', err);
-        }
-      })();
+      acceptSavedTheme(result);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Could not reset settings.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -207,11 +214,11 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
       const response = await fetch('/api/settings/bundle', { cache: 'no-store' });
       if (!response.ok) throw new Error(`Export failed (${response.status})`);
       const data = await response.json();
-      const serverBundle = (data?.bundle && typeof data.bundle === 'object' && !Array.isArray(data.bundle))
-        ? data.bundle as UmbraSettingsBundle
-        : {};
-
-      const themeSnapshot = parseThemeStorageSnapshot();
+      if (data?.success !== true || !data.bundle || typeof data.bundle !== 'object' ||
+          Array.isArray(data.bundle) || !Object.hasOwn(data.bundle, 'themeSettings')) {
+        throw new Error('Invalid settings bundle.');
+      }
+      const serverBundle = data.bundle as UmbraSettingsBundle;
       const exportBundle: UmbraSettingsBundle = {
         schemaVersion: 1,
         exportedAt: new Date().toISOString(),
@@ -219,7 +226,7 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
         powerPrompterSettings: (serverBundle.powerPrompterSettings && typeof serverBundle.powerPrompterSettings === 'object')
           ? serverBundle.powerPrompterSettings
           : {},
-        themeSettings: themeSnapshot ?? serverBundle.themeSettings ?? null,
+        themeSettings: serverBundle.themeSettings ?? null,
       };
 
       const json = JSON.stringify(exportBundle, null, 2);
@@ -264,10 +271,10 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
                   : {},
                 powerPrompterSettings: (parsedRecord.powerPrompterSettings && typeof parsedRecord.powerPrompterSettings === 'object' && !Array.isArray(parsedRecord.powerPrompterSettings))
                   ? parsedRecord.powerPrompterSettings as Record<string, unknown>
-                  : {},
+                  : undefined,
                 themeSettings: (parsedRecord.themeSettings && typeof parsedRecord.themeSettings === 'object' && !Array.isArray(parsedRecord.themeSettings))
                   ? parsedRecord.themeSettings as Record<string, unknown>
-                  : null,
+                  : parsedRecord.themeSettings === null ? null : undefined,
               }
             : {
                 schemaVersion: 1,
@@ -279,8 +286,8 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
                 )
                   ? parsedRecord.settings as Record<string, unknown>
                   : parsedRecord,
-                powerPrompterSettings: {},
-                themeSettings: null,
+                powerPrompterSettings: undefined,
+                themeSettings: undefined,
               };
 
           const response = await fetch('/api/settings/bundle', {
@@ -289,10 +296,10 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
             body: JSON.stringify({ bundle: bundlePayload, filesystemSettingsEdited: true }),
           });
           const result = await response.json().catch(() => ({}));
-          if (!response.ok || result?.success === false) {
+          if (!response.ok || result?.success !== true) {
             throw new Error(result?.error || `Import failed (${response.status})`);
           }
-
+          ++loadSequence.current;
           const importedSettings = normalizeAppSettings(result?.settings || bundlePayload.appSettings || {});
           editedSettings.current = {};
           setSettings(importedSettings);
@@ -302,8 +309,8 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
           const importedTheme = (bundlePayload.themeSettings && typeof bundlePayload.themeSettings === 'object')
             ? bundlePayload.themeSettings
             : null;
+          if (bundlePayload.themeSettings !== undefined) acceptSavedTheme(result);
           if (importedTheme) {
-            applyThemeSettingsSnapshot(importedTheme);
             const shouldReload = confirm('Settings imported. Reload now to apply theme changes?');
             if (shouldReload) {
               window.location.reload();
@@ -512,7 +519,7 @@ export function GlobalSettings({ isOpen, onClose }: GlobalSettingsProps) {
               <button
                 data-umbra-settings-reset
                 onClick={resetSettings}
-                disabled={isUmbraRemoteClient()}
+                disabled={saving || isUmbraRemoteClient()}
                 className="glass-panel px-4 py-2 bg-white/5 hover:bg-red-500/20 text-zinc-400 hover:text-red-400 text-sm font-medium transition-all flex items-center gap-2 hover:scale-105 disabled:cursor-not-allowed disabled:opacity-50"
                 title={isUmbraRemoteClient() ? 'Reset all settings from the host PC.' : t('settings.reset')}
               >
@@ -692,7 +699,7 @@ const GeneralSettings = ({ settings, updateSetting }: any) => {
             checked={settings['ui.idleFrameCapEnabled']}
             onChange={(val: boolean) => updateSetting('ui.idleFrameCapEnabled', val)}
             label="Reduce app FPS while idle"
-            description="Lowers the entire app's animation/render frame rate after inactivity to reduce idle GPU usage."
+            description="Limits decorative animations after inactivity. Video, previews and job progress keep their normal timing."
           />
           {settings['ui.idleFrameCapEnabled'] && (
             <div className="ml-7 grid grid-cols-2 gap-3">

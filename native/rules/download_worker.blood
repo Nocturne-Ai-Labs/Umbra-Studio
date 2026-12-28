@@ -1,0 +1,113 @@
+namespace rules
+
+// Network I/O, credentials and file handles stay in the worker. Every
+// decision in this module runs synchronously, including the hot chunk path.
+@export("downloadJob")
+pub fn download_job(queued: i32, downloading: i32, controller: i32, aborted: i32, recovery: i32) -> i32 {
+    if controller != 0 && aborted == 0 { return 1 }
+    if queued != 0 { return 2 }
+    if downloading != 0 || controller != 0 || recovery != 0 { return 0 }
+    3
+}
+
+@export("downloadSlot")
+pub fn download_slot(active: u32, queued: i32, current: i32) -> i32 {
+    if active >= 3 { return 0 }
+    if queued == 0 || current == 0 { 1 } else { 2 }
+}
+
+@export("downloadAdmission")
+pub fn download_admission(url: i32, destination: i32, absolute: i32, pending: u32) -> i32 {
+    if url == 0 { return 1 }
+    if destination == 0 { return 2 }
+    if absolute == 0 { return 3 }
+    if pending >= 128 { return 4 }
+    0
+}
+
+@export("downloadRetention")
+pub fn download_retention() -> u32 { 512 }
+
+@export("downloadLength")
+pub fn download_length(total: f64, encoded: i32) -> f64 {
+    if encoded != 0 || !std.f64.is_finite(total) || total <= 0.0 { return 0.0 }
+    std.f64.floor(total)
+}
+
+pub fn download_progress(read: f64, total: f64) -> f64 {
+    if total <= 0.0 { return 0.0 }
+    std.num.clamp((read / total) * 100.0, 0.0, 100.0)
+}
+
+// A checkpoint is due every two seconds. Validate the received length
+// before publishing. Encoded bodies have no comparable wire length.
+pub fn download_stream(read: f64, total: f64, elapsed: f64, eof: i32) -> i32 {
+    if eof == 0 { return if elapsed >= 2000.0 { 1 } else { 0 } }
+    if total > 0.0 && read != total { return 2 }
+    if read <= 0.0 { return 3 }
+    0
+}
+
+// Apply status, document rejection and stream availability in that order.
+// The MIME classifier is also used separately by the preview cache.
+@export("downloadMedia")
+pub fn download_response(value: [u8], binary: i32, ok: u32, body: u32) -> u32 {
+    let accepted = if download_media(value, binary) >= 0 { 1u32 } else { 0u32 }
+    transfer_response(0, ok, accepted, body, 0.0)
+}
+
+priv fn download_media(value: [u8], binary: i32) -> i32 {
+    if token(value, "image/jpeg") { return 1 }
+    if token(value, "image/png") { return 2 }
+    if token(value, "image/webp") { return 3 }
+    if token(value, "image/gif") { return 4 }
+    if token(value, "image/bmp") || token(value, "image/x-ms-bmp") { return 5 }
+    if token(value, "image/avif") { return 6 }
+    if token(value, "text/html") || token(value, "application/xhtml+xml") { return -1 }
+    if binary == 0 { return 0 }
+    if token(value, "application/json") || token(value, "application/xml") { return -1 }
+    let n = value.len()
+    if n >= 5 && (token(value[0..5], "text/") || token(value[n-5..n], "+json")) { return -1 }
+    if n >= 4 && token(value[n-4..n], "+xml") { return -1 }
+    0
+}
+
+test "download recovery, cancellation and wire length take precedence" {
+    assert download_job(0, 0, 0, 0, 1) == 0
+    assert download_job(1, 0, 1, 0, 1) == 1
+    assert download_job(1, 0, 0, 0, 1) == 2
+    assert download_slot(3, 1, 1) == 0
+    assert download_slot(1, 1, 0) == 1
+    assert download_stream(0.0, 5.0, 0.0, 1) == 2
+    assert download_stream(1.0, 0.0, 0.0, 1) == 0
+    assert download_length(15.0, 1) == 0.0
+}
+
+// An empty provider record does not create an artifact directory. Use the
+// publication clock when a capture time is absent or malformed.
+@export("downloadSnapshot")
+pub fn download_snapshot(count: u32, captured: f64, now: f64) -> f64 {
+    if count == 0 { return 0.0 }
+    if std.f64.is_finite(captured) && captured > 0.0 { return captured }
+    now
+}
+
+// Only normalized property names cross the boundary. Provider versions
+// and files may repeat a signed download URL several levels down. Only a
+// thumbnail created by this publication may supply the local path (2).
+@export("downloadSnapshotField")
+pub fn download_snapshot_field(key: [u8], root: u32) -> u32 {
+    if token(key, "downloadurl") || token(key, "civitaitoken") ||
+        token(key, "authorization") || token(key, "apikey") ||
+        token(key, "accesstoken") || token(key, "refreshtoken") { return 0 }
+    if token(key, "localthumbnailpath") {
+        return if root != 0 { 2 } else { 0 }
+    }
+    1
+}
+
+test "download snapshot skips empty records and normalizes capture time" {
+    assert download_snapshot(0,42.0,90.0) == 0.0
+    assert download_snapshot(1,42.0,90.0) == 42.0
+    assert download_snapshot(1,-1.0,90.0) == 90.0
+}

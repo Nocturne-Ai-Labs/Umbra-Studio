@@ -1,0 +1,75 @@
+namespace umbra
+
+priv fn worker_same_entry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+// Keep both observations across every retry. An alias on a Windows
+// case-sensitive volume may be a different entry, or absent altogether.
+priv fn worker_rename(req: FileTasks) -> str needs { std.sys.Fs, std.sys.Clock, PreferenceGuard } {
+    let invalid = failure("forbidden", "Unsafe rename path.")
+    if req.paths.len() != 2 { return invalid }
+    let source = req.paths[0]
+    let target = req.paths[1]
+    if !migration_stage_safe(source) || !migration_stage_safe(target) { return invalid }
+    let changed = failure("conflict", "Source or destination changed during rename; files retained")
+    let original = std.sys.Fs.lstat(source) ?? { return changed }
+    let stamp = transfer_batch_stamp(original)
+    if stamp.kind.is_empty() || stamp.kind != req.expected.kind || stamp.device != req.expected.device
+        || stamp.inode != req.expected.inode || stamp.modified != req.expected.modified
+        || (stamp.kind == "file" && stamp.bytes != req.expected.bytes) { return changed }
+    if source == target { return "\"moved\"" }
+    let parent = std.path.parent_in(std.path.host_flavor(), target) ?? { return invalid }
+    let folder = std.sys.Fs.lstat(parent) ?? { return invalid }
+    let existing = match try std.sys.Fs.lstat(target) {
+        .Ok(info) => {
+            let alias = std.os.windows() && req.folded && original.inode != 0 && worker_same_entry(original, info)
+            if !req.replace && !alias { return failure("conflict", "Destination already exists; original retained") }
+            if req.replace && !alias && (info.kind != .File || original.kind != .File) { return invalid }
+            recycle_stamp(info)
+        },
+        .Err(error) => if error.kind is .NotFound { "" } else { return invalid },
+    }
+    if folder.dev != original.dev {
+        if existing.is_empty() { return "\"copy\"" }
+        return failure("io", "Cannot replace across volumes.")
+    }
+    let delay = 350i64
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std.sys.Clock.sleep(std.time.millis(delay))
+            delay = std.num.min(delay * 2, 2500)
+        }
+        if !migration_stage_safe(source) || !migration_stage_safe(target) { return changed }
+        let directory = std.sys.Fs.lstat(parent) ?? { return changed }
+        let current = std.sys.Fs.lstat(source) ?? { return changed }
+        if !worker_same_entry(folder, directory) || recycle_stamp(current) != recycle_stamp(original) { return changed }
+        if existing.is_empty() {
+            let publication = PreferenceGuard.create(source, target)
+            if publication == -1 { return "\"copy\"" }
+            if publication != 1 {
+                if !transfer_batch_invalid_target(target).is_empty() { return changed }
+                continue
+            }
+        } else {
+            let next = std.sys.Fs.lstat(target) ?? { return changed }
+            if existing != recycle_stamp(next) { return changed }
+            if (try std.sys.Fs.rename(source, target)) is .Err(error) {
+                if file_task_retryable(error.kind) { continue }
+                return failure("io", error.kind.message())
+            }
+        }
+        let uncertain = failure("conflict", "Rename not confirmed. Check both paths before retrying.")
+        let moved = std.sys.Fs.lstat(target) ?? { return uncertain }
+        if !worker_same_entry(moved, original) { return uncertain }
+        return "\"moved\""
+    }
+    failure("busy", "Cannot rename this path; original retained")
+}
+
+priv fn worker_parent(path: str) -> str needs { std.sys.Fs } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? { return failure("request", "Invalid destination.") }
+    let created = !(std.sys.Fs.exists(parent) ?? { return failure("io", "Cannot check destination.") })
+    if !(portable_directory(parent) ?? false) || !migration_stage_safe(path) { return failure("io", "Unable to create folder.") }
+    std.json.encode(created)
+}

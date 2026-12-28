@@ -1,0 +1,151 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct BindingSelector {
+    id: str
+    kind: str
+    label: str
+    nodeId: str
+    inputName: str
+    required: bool
+    defaultValue: str
+}
+
+@derive(std.Json)
+priv struct BindingInput { field: str, value: str }
+
+@derive(std.Json)
+priv struct BindingClip { id: str, kind: str, inputs: Vec<BindingInput> }
+
+@derive(std.Json)
+priv struct BindingRequest {
+    model: str
+    name: str
+    values: Vec<BindingInput>
+    selectors: Vec<BindingSelector>
+    clips: Vec<BindingClip>
+    apply: bool
+    check: bool
+}
+
+@derive(std.Json)
+priv struct BindingModel {
+    model_type: str
+    weight_dtype: str = "default"
+    checkpoint_name: str = "[None]"
+    diffusers_model: str = ""
+    diffusion_model_name: str = ""
+    unet_name: str = ""
+    gguf_name: str = ""
+}
+
+@derive(std.Json)
+priv struct BindingWrite { id: str, field: str, value: str }
+
+@derive(std.Json)
+priv struct BindingClass { id: str, kind: str, dropDevice: bool }
+
+@derive(std.Json)
+priv struct BindingPlan {
+    model: BindingModel
+    values: Vec<BindingInput> = []
+    writes: Vec<BindingWrite> = []
+    loaders: Vec<BindingClass> = []
+}
+
+priv fn binding_model_name(model: str, raw: str) -> str {
+    let name = std.text.replace(std.text.trim(raw), "\\", "/")
+    let begin: u64 = 0
+    while begin < name.len() && name.byte(begin) == 47 { begin += 1 }
+    let normalized = name[begin..name.len()].clone()
+    let parts: Vec<str> = []
+    for part in std.text.split(normalized, "/") {
+        if !part.is_empty() { parts.push(part.clone()) }
+    }
+    if parts.len() <= 1 { return normalized.clone() }
+    let root = std.text.ascii_lower_str(parts[0])
+    let strip = match model {
+        "checkpoint" => root == "checkpoints" || root == "checkpoint",
+        "diffusers" => root == "diffusers",
+        "diffusion_model" => root == "diffusion_models",
+        "unet" => root == "unet" || root == "diffusion_models",
+        "gguf" => root == "diffusion_models" || root == "unet" || root == "unet_gguf",
+        _ => false,
+    }
+    if !strip { return normalized.clone() }
+    let path: Vec<str> = []
+    for i in 1..parts.len() { path.push(parts[i].clone()) }
+    std.text.join(path, "/")
+}
+
+priv fn binding_is_clip(field: str) -> bool {
+    if !field.starts_with("clip_name") { return false }
+    for i in 9..field.len() {
+        let c = field.byte(i)
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+priv fn binding_loader(node: BindingClip, mut plan: BindingPlan) {
+    let kind = std.text.trim(node.kind)
+    let base = if kind.ends_with("GGUF") { kind[0..kind.len()-4].clone() } else { kind.clone() }
+    if base != "CLIPLoader" && base != "DualCLIPLoader" && base != "TripleCLIPLoader" && base != "QuadrupleCLIPLoader" { return }
+    let fields: Map<str, str> = Map.new()
+    for input in node.inputs {
+        if binding_is_clip(input.field) { fields.insert(input.field.clone(), input.value.clone()) }
+    }
+    for edit in plan.writes {
+        if edit.id == node.id && binding_is_clip(edit.field) { fields.insert(edit.field.clone(), edit.value.clone()) }
+    }
+    let gguf = for field in fields.keys() {
+        if std.text.ascii_lower_str(std.text.trim(fields.get(field) ?? "")).ends_with(".gguf") { break true }
+    } else { false }
+    plan.loaders.push(BindingClass { id: node.id.clone(), kind: if gguf { "${base}GGUF" } else { move base }, dropDevice: gguf })
+}
+
+priv fn workflow_bind_command(input: str) -> str {
+    let req = std.json.decode<BindingRequest>(input) ?? { return failure("request", "Invalid workflow resource request.") }
+    let name = binding_model_name(req.model, req.name)
+    let model = BindingModel { model_type: req.model.clone() }
+    match req.model {
+        "checkpoint" => { if !name.is_empty() { model.checkpoint_name = name.clone() } },
+        "diffusers" => { model.diffusers_model = name.clone() },
+        "diffusion_model" => { model.diffusion_model_name = name.clone() },
+        "unet" => { model.unet_name = name.clone() },
+        "gguf" => { model.gguf_name = name.clone() },
+        _ => { return failure("request", "Unknown workflow model type.") },
+    }
+    let plan = BindingPlan { model: move model, values: req.values.clone() }
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..plan.values.len() { positions.insert(plan.values[i].field.clone(), i) }
+    let unet = req.model == "unet" || req.model == "diffusion_model"
+    if !name.is_empty() {
+        for row in req.selectors {
+            if row.kind != req.model && !(unet && (row.kind == "diffusion_model" || row.kind == "unet")) { continue }
+            let i = positions.get(row.id) ?? plan.values.len()
+            if i < plan.values.len() {
+                plan.values[i].value = name.clone()
+            } else {
+                positions.insert(row.id.clone(), plan.values.len())
+                plan.values.push(BindingInput { field: row.id.clone(), value: name.clone() })
+            }
+        }
+    }
+    if !req.apply || plan.values.is_empty() && !req.check { return std.json.encode(plan) }
+    for row in req.selectors {
+        let i = positions.get(row.id) ?? plan.values.len()
+        let value = if i < plan.values.len() && i < 128 { plan.values[i].value.clone() } else { "" }
+        if req.check && row.required {
+            let actual = std.text.ascii_lower_str(std.text.trim(if value.is_empty() { row.defaultValue.clone() } else { value.clone() }))
+            if actual.is_empty() || actual == "none" || actual == "[none]" {
+                return failure("request", "Selected generation pipeline requires ${row.label}. Choose it in the pipeline controls before queueing.")
+            }
+        }
+        if !value.is_empty() { plan.writes.push(BindingWrite { id: row.nodeId.clone(), field: row.inputName.clone(), value: move value }) }
+    }
+    if !plan.values.is_empty() {
+        for clip in req.clips { binding_loader(clip, mut plan) }
+    }
+    std.json.encode(plan)
+}

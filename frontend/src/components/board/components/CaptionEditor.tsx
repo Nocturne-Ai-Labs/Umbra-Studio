@@ -2,13 +2,13 @@ import { Save, Copy, Loader2, TextCursorInput } from 'lucide-react';
 import type { DatasetImage } from '../types';
 import { DatasetThumbnail } from './DatasetThumbnail';
 import { DatasetRedownloadButton } from './DatasetRedownloadButton';
-import { useCaptionDraft } from '../hooks/useCaptionDraft';
+import { useCaptionDraft, type SavedCaption } from '../hooks/useCaptionDraft';
 
 interface CaptionEditorProps {
   image: DatasetImage | null;
   datasetName: string;
   conceptFolder: string;
-  onSave: (imageName: string, caption: string) => Promise<boolean>;
+  onSave: (imageName: string, caption: string, revision: string) => Promise<SavedCaption>;
   onRedownload: (image: DatasetImage) => void;
   isRedownloading: boolean;
 }
@@ -21,9 +21,9 @@ export function CaptionEditor({
   onRedownload,
   isRedownloading,
 }: CaptionEditorProps) {
-  const { caption, setCaption, isSaving, isDirty, error, save: handleSave } = useCaptionDraft(
-    JSON.stringify([datasetName, conceptFolder, image?.filename]), image?.caption || '',
-    image ? value => onSave(image.filename, value) : undefined,
+  const { caption, setCaption, isSaving, conflict, discard, isDirty, error, save: handleSave } = useCaptionDraft(
+    JSON.stringify([datasetName, conceptFolder, image?.filename]), image?.caption || '', image?.captionRevision || '',
+    image ? (value, revision) => onSave(image.filename, value, revision) : undefined,
   );
 
   const handleCopyTags = () => {
@@ -87,7 +87,9 @@ export function CaptionEditor({
         />
 
         {/* Actions */}
-        {error && <p role="alert" className="text-xs text-red-300">{error}</p>}
+        {error && <p role="alert" className="text-xs text-red-300">{error}{' '}
+          {conflict && <button type="button" onClick={discard} className="underline">Discard draft and use saved caption</button>}
+        </p>}
         <div className="flex gap-2">
           <button
             type="button"

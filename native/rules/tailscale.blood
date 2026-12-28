@@ -1,0 +1,131 @@
+namespace rules
+
+// Project one status sample into exposed addresses and URLs. Only a running,
+// online node may supply peers. "Serve" also needs a matching local target.
+// Bits: connected, serve, suggest HTTPS, active HTTPS.
+@export("tailAccess")
+pub fn tail_access(state: [u16], online: u32, dns: u32, matches: u32) -> u32 {
+    if online == 0 || !migration_literal(state, "running") { return 0 }
+    let result = 1u32
+    if matches != 0 { result += 2 }
+    if dns != 0 {
+        result += 4
+        if matches != 0 { result += 8 }
+    }
+    result
+}
+
+// Each record contains a system-validated IP family, peer disposition
+// (local, online, offline), and 16 UTF-16 code units of normalized prefix.
+// Reuse listener classification for both self and peer membership. Compact
+// accepted indices in place, leaving canonical strings with the host.
+@export("tailAddresses")
+pub fn tail_addresses(mut data: [u16], connected: u32) -> u32 {
+    if connected == 0 || data.len() % 18 != 0 || data.len() > 18 * 1024 { return 0 }
+    let kept = 0u64
+    let at = 0u64
+    while at < data.len() {
+        let family = data[at]
+        let kind = data[at + 1]
+        if (family == 4 || family == 6) && kind < 2 {
+            let address = listener_class(data[at+2..at+18], 0)
+            if (family == 4 && address == 2) || (family == 6 && address == 4) {
+                data[kept] = ((at / 18) * 4 + kind.to_u64() * 2 + (if family == 6 { 1u64 } else { 0u64 })).to_u16()
+                kept += 1
+            }
+        }
+        at += 18
+    }
+    kept.to_u32()
+}
+
+// Access snapshots and connected peer sets have separate expiry windows.
+// A failed probe must never extend the previous set of peers.
+@export("tailRefresh")
+pub fn tail_refresh(mode: u32, remaining_ms: f64, running: u32, connected: u32) -> u32 {
+    if mode == 0 {
+        if remaining_ms > 0.0 { return 1 }
+        if running != 0 { return 2 }
+        return 3
+    }
+    if mode == 1 && connected != 0 { return 15000 }
+    3000
+}
+
+test "Network discovery does not authorize stale samples or expose unverified Serve URLs" {
+    assert tail_refresh(0, 0.0, 0, 1) == 3
+    assert tail_refresh(0, 1.0, 0, 1) == 1
+    assert tail_refresh(0, -2.0, 1, 1) == 2
+    assert tail_refresh(1, 0.0, 0, 0) == 3000
+    assert tail_refresh(1, 0.0, 0, 1) == 15000
+}
+
+// Listener URL, Serve destination or outbound local proxy. The caller
+// handles case folding and final URL brackets. Only a wildcard IPv4 bind
+// is rewritten for a proxy fetch. Preserve the user-selected authority.
+@export("tailAuthority")
+pub fn tail_authority(host: [u16], use_case: u32) -> u32 {
+    if use_case == 3 { return if boot_path(host, "0.0.0.0") { 1 } else { 0 } }
+    if use_case != 1 && use_case != 2 { return 0 }
+    if host.len() == 0 || boot_path(host, "0.0.0.0") || boot_path(host, "127.0.0.1")
+        || boot_path(host, "localhost") { return 1 }
+    if boot_path(host, "::") || boot_path(host, "::1") {
+        return if use_case == 2 { 3 } else { 2 }
+    }
+    // Serve substitutes localhost after removing one pair of brackets.
+    if use_case == 2 && host.len() >= 4 {
+        let start = if host[0] == 91 { 1u64 } else { 0u64 }
+        let end = if host[host.len()-1] == 93 { host.len()-1 } else { host.len() }
+        if boot_path(host[start..end], "::1") { return 3 }
+    }
+    0
+}
+
+priv fn tail_port(protocol: u32, explicit: f64, websocket: bool) -> f64 {
+    if explicit >= 0.0 { return explicit }
+    if protocol == 2 || (websocket && protocol == 3) { 443.0 } else { 80.0 }
+}
+
+// Compare only canonical authorities. URL syntax and DNS stay with the
+// platform. Protocol codes: HTTP, HTTPS, WSS or 0 for another scheme.
+// Mode 1: Serve compares protocol, effective port and full hostname.
+// Mode 2: detect proxy loops. -1 requests evidence and -2 means lookup
+// failed. An unresolved same-port alias can never be proxied.
+// Mode 3: reject foreign configured origins before consulting local
+// interfaces. Return 2 when a valid candidate also needs a listener check.
+@export("tailTarget")
+pub fn tail_target(mode: u32, protocol: u32, port: f64, expected: f64,
+                   first: i32, second: i32) -> u32 {
+    if mode == 1 {
+        if first != 1 || second != 1 { return 0 }
+        return if tail_port(protocol, port, false) == tail_port(protocol, expected, false) { 1 } else { 0 }
+    }
+    if mode == 2 {
+        if tail_port(protocol, port, true) != expected { return 0 }
+        if first == -1 { return 2 }
+        if first == 1 || second == -2 { return 1 }
+        if second == -1 { return 3 }
+        return if second == 1 { 1 } else { 0 }
+    }
+    if mode != 3 || first != 1 || (protocol != 1 && protocol != 2) { return 0 }
+    if tail_port(protocol, port, false) == expected { 2 } else { 1 }
+}
+
+test "Serve requires the full canonical authority and treats port zero as explicit" {
+    assert tail_target(1, 1, -1.0, 80.0, 1, 1) == 1
+    assert tail_target(1, 2, 0.0, -1.0, 1, 1) == 0
+    assert tail_target(1, 2, -1.0, 443.0, 1, 1) == 1
+    assert tail_target(1, 2, 8212.0, 8212.0, 0, 1) == 0
+    assert tail_target(1, 1, 8212.0, 8212.0, 1, 0) == 0
+}
+
+test "Listener loops, unresolved aliases and unrelated origins have distinct plans" {
+    assert tail_target(2, 3, -1.0, 443.0, -1, -1) == 2
+    assert tail_target(2, 3, -1.0, 80.0, -1, -1) == 0
+    assert tail_target(2, 1, -1.0, 80.0, 0, -1) == 3
+    assert tail_target(2, 2, 8212.0, 8212.0, 0, -2) == 1
+    assert tail_target(2, 2, 8212.0, 8212.0, 0, 0) == 0
+    assert tail_target(3, 2, 8212.0, 8212.0, 0, 0) == 0
+    assert tail_target(3, 1, 8212.0, 8212.0, 1, 0) == 2
+    assert tail_target(3, 3, 443.0, 8212.0, 1, 0) == 0
+}

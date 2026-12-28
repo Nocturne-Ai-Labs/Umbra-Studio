@@ -1,18 +1,19 @@
-import { mkdir, rm } from 'fs/promises';
+import { mkdir } from 'fs/promises';
+import { watchUpscaleUpload } from './UmbraUiUpscaleStagingStore';
 import { recordGeneratedMediaOutputs } from './GeneratedMediaActivity';
 import { cancelComfyJobById } from './UmbraQueueJobControl';
-import { dirname, extname, join, resolve, sep } from 'path';
+import { dirname, join, resolve } from 'path';
+import { runBlood } from './native/BloodSession';
+import { waitForServiceHistory } from './native/ServiceHistory';
+import { foldServiceJob, upscaleFault } from './native/JobState';
+import { queueUpscaleJob, upscaleStep, type UpscaleSettings } from './native/UpscaleSubmit';
+import {
+  bindUpscalePrompt, checkUpscaleDispatch, readUpscaleInput, readUpscalePrompt,
+  upscaleInventory, upscaleLive, upscalePlacement,
+} from './native/UpscaleService';
 
-const IMAGE_EXTENSIONS = new Set(['.avif', '.bmp', '.gif', '.jpeg', '.jpg', '.png', '.tif', '.tiff', '.webp']);
-const JOB_RETENTION_MS = 6 * 60 * 60 * 1000;
-const HISTORY_TIMEOUT_MS = 6 * 60 * 60 * 1000;
-const COMFY_REQUEST_TIMEOUT_MS = 15_000;
 const COMFY_UPLOAD_TIMEOUT_MS = 120_000;
 const COMFY_SUBMISSION_TIMEOUT_MS = 30_000;
-const QUEUE_CHECK_INTERVAL_MS = 5_000;
-const MISSING_PROMPT_GRACE_MS = 30_000;
-const COMFY_OUTAGE_TIMEOUT_MS = 120_000;
-const MAX_SOURCE_BYTES = 512 * 1024 * 1024;
 
 export type UmbraUiUpscaleItemStatus = 'staging' | 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
 export type UmbraUiUpscaleJobStatus = 'staging' | 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'canceled';
@@ -75,11 +76,6 @@ interface UmbraUiUpscaleServiceOptions {
   }) => Promise<void | (() => void | Promise<void>)>;
 }
 
-function normalizeQueuePlacement(value: unknown): UmbraUiUpscaleQueuePlacement {
-  const normalized = String(value || '').trim();
-  return normalized === 'next' || normalized === 'interrupt' ? normalized : 'end';
-}
-
 function createId(prefix: string): string {
   try {
     return `${prefix}-${crypto.randomUUID()}`;
@@ -88,95 +84,12 @@ function createId(prefix: string): string {
   }
 }
 
-function sanitizeFilename(rawName: unknown, fallback: string): string {
-  const normalized = String(rawName || '').trim().replace(/\\/g, '/').split('/').pop() || fallback;
-  const extension = extname(normalized).toLowerCase();
-  const safeExtension = IMAGE_EXTENSIONS.has(extension) ? extension : '.png';
-  const stem = normalized.slice(0, extension ? -extension.length : undefined)
-    .replace(/[^a-z0-9._ -]+/gi, '_')
-    .replace(/\s+/g, '_')
-    .replace(/^\.+|\.+$/g, '')
-    .slice(0, 100) || fallback;
-  return `${stem}${safeExtension}`;
-}
-
-function readPromptId(payload: any): string {
-  return String(payload?.prompt_id ?? payload?.promptId ?? payload?.id ?? '').trim();
-}
-
-function readHistoryRecord(payload: any, promptId: string): any | null {
-  if (!payload || typeof payload !== 'object') return null;
-  return payload[promptId] || payload?.history?.[promptId] || payload?.data?.[promptId] || null;
-}
-
-function readExecutionError(record: any): string {
-  const messages = Array.isArray(record?.status?.messages) ? record.status.messages : [];
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const entry = messages[index];
-    if (!Array.isArray(entry) || String(entry[0] || '') !== 'execution_error') continue;
-    const detail = entry[1] && typeof entry[1] === 'object' ? entry[1] : {};
-    const nodeType = String(detail.node_type || '').trim();
-    const nodeId = String(detail.node_id || '').trim();
-    const message = String(detail.exception_message || detail.error || '').trim();
-    const nodeLabel = [nodeType, nodeId ? `node ${nodeId}` : ''].filter(Boolean).join(' · ');
-    return `${nodeLabel ? `${nodeLabel}: ` : ''}${message || 'ComfyUI upscale execution failed.'}`;
-  }
-  return '';
-}
-
-function readPromptRejection(detailText: string, status: number): string {
-  let payload: any = null;
-  try { payload = JSON.parse(detailText); } catch { /* plain text response */ }
-  const nodeErrors = payload?.node_errors && typeof payload.node_errors === 'object'
-    ? payload.node_errors as Record<string, any>
-    : {};
-  const details: string[] = [];
-  for (const [nodeId, nodeError] of Object.entries(nodeErrors)) {
-    const nodeType = String(nodeError?.class_type || '').trim();
-    const errors = Array.isArray(nodeError?.errors) ? nodeError.errors : [];
-    for (const error of errors) {
-      const inputName = String(error?.extra_info?.input_name || '').trim();
-      const received = error?.extra_info?.received_value;
-      const errorType = String(error?.type || '').trim();
-      let message = String(error?.message || error?.details || '').trim() || 'Workflow validation failed.';
-      if (errorType === 'value_not_in_list' && inputName) {
-        message = `${inputName}: ${JSON.stringify(received)} is not installed or is no longer available. Refresh the model list and select an installed model.`;
-      } else if (inputName) {
-        message = `${inputName}: ${message}`;
-      }
-      details.push(`${nodeType || 'ComfyUI node'} ${nodeId}: ${message}`);
-    }
-  }
-  if (details.length > 0) return details.join(' ');
-  const rootMessage = String(payload?.error?.message || payload?.message || detailText || '').trim();
-  return rootMessage || `ComfyUI rejected the upscale workflow (${status}).`;
-}
-
-function collectOutputs(record: any): UmbraUiUpscaleOutput[] {
-  const outputs = record?.outputs;
-  if (!outputs || typeof outputs !== 'object') return [];
-  const collected: UmbraUiUpscaleOutput[] = [];
-  for (const nodeOutput of Object.values(outputs as Record<string, unknown>)) {
-    if (!nodeOutput || typeof nodeOutput !== 'object') continue;
-    for (const key of ['images', 'files']) {
-      const items = (nodeOutput as Record<string, unknown>)[key];
-      if (!Array.isArray(items)) continue;
-      for (const item of items) {
-        if (!item || typeof item !== 'object') continue;
-        const source = item as Record<string, unknown>;
-        const filename = String(source.filename || source.name || '').trim();
-        const fullpath = String(source.fullpath || source.fullPath || source.path || '').trim();
-        if (!filename && !fullpath) continue;
-        collected.push({
-          filename,
-          subfolder: String(source.subfolder || '').trim(),
-          type: String(source.type || 'output').trim() || 'output',
-          fullpath,
-        });
-      }
-    }
-  }
-  return collected;
+// A failed cleanup must not interrupt queue release or dispose another
+// item's lease. Drop each consumed buffer reference, including early exits.
+async function disposeSource(sources: UmbraUiUpscaleSource[], index: number) {
+  const source = sources[index];
+  sources[index] = null as unknown as UmbraUiUpscaleSource;
+  try { await source?.cleanup?.(); } catch { /* best effort */ }
 }
 
 function cloneJob(job: UmbraUiUpscaleJob): UmbraUiUpscaleJob {
@@ -191,9 +104,13 @@ function cloneJob(job: UmbraUiUpscaleJob): UmbraUiUpscaleJob {
 
 export class UmbraUiUpscaleService {
   private readonly jobs = new Map<string, UmbraUiUpscaleJob>();
-  private readonly stopActiveJobIds = new Set<string>();
-  private readonly acknowledgedStopPromptIds = new Set<string>();
-  private readonly stoppingPrompts = new Map<string, Promise<boolean>>();
+  private readonly stoppingJobs = new WeakSet<UmbraUiUpscaleJob>();
+  // IDs may be reused between jobs. Keep each in-flight stop tied to
+  // the actual item, independent of a later reply with the same ID.
+  private readonly acknowledgedStops = new WeakMap<UmbraUiUpscaleJobItem, string>();
+  private readonly stoppingPrompts = new WeakMap<UmbraUiUpscaleJobItem, {
+    prompt: string; request: Promise<boolean>;
+  }>();
   private readonly getComfyBaseUrl: () => string;
   private readonly getComfyInputRoot?: () => string;
   private readonly getDefaultOutputRoot?: () => string;
@@ -214,25 +131,17 @@ export class UmbraUiUpscaleService {
   }
 
   listJobs(): UmbraUiUpscaleJob[] {
-    this.prune();
-    return Array.from(this.jobs.values())
-      .sort((left, right) => right.createdAt - left.createdAt)
-      .slice(0, 20)
-      .map(cloneJob);
+    return upscaleInventory(this.jobs, 'recent').map(cloneJob);
   }
 
   listActiveJobIds(): string[] {
-    this.prune();
-    return Array.from(this.jobs.values())
-      .filter((job) => ['staging', 'queued', 'running'].includes(job.status)
-        && job.items.some((item) => ['staging', 'queued', 'running'].includes(item.status)))
-      .map((job) => job.id);
+    return upscaleInventory(this.jobs, 'active').map((job) => job.id);
   }
 
   cancel(jobId: string): UmbraUiUpscaleJob | null {
     const job = this.jobs.get(jobId);
     if (!job) return null;
-    if (!['completed', 'partial', 'failed', 'canceled'].includes(job.status)) {
+    if (upscaleLive(job)) {
       job.cancelRequested = true;
       job.updatedAt = Date.now();
     }
@@ -242,18 +151,21 @@ export class UmbraUiUpscaleService {
   async stop(jobId: string): Promise<UmbraUiUpscaleJob | null> {
     const job = this.jobs.get(String(jobId || '').trim());
     if (!job) return null;
-    if (['completed', 'partial', 'failed', 'canceled'].includes(job.status)) return cloneJob(job);
+    if (!upscaleLive(job)) return cloneJob(job);
     job.cancelRequested = true;
     job.updatedAt = Date.now();
-    this.stopActiveJobIds.add(job.id);
-    const active = job.items.find((item) => (item.status === 'queued' || item.status === 'running') && item.promptId);
+    this.stoppingJobs.add(job);
+    const active = job.items.find(item => upscaleStep(job, job, 'stop', item) === 'stop');
     if (active) {
+      const prompt = active.promptId;
       try {
-        if (!await this.stopComfyPrompt(active.promptId)) {
-          throw new Error(`ComfyUI did not cancel the active upscale prompt ${active.promptId}.`);
+        if (!await this.stopComfyPrompt(job, active, prompt)) {
+          throw new Error(`ComfyUI did not cancel the active upscale prompt ${prompt}.`);
         }
       } catch (error: any) {
-        job.warning = String(error?.message || error);
+        if (upscaleStep(this.jobs.get(job.id), job, 'observe', active, prompt) === 'observe') {
+          job.warning = String(error?.message || error);
+        }
         throw error;
       }
     }
@@ -261,104 +173,70 @@ export class UmbraUiUpscaleService {
     return cloneJob(job);
   }
 
-  private stopComfyPrompt(promptId: string): Promise<boolean> {
-    if (this.acknowledgedStopPromptIds.has(promptId)) return Promise.resolve(true);
-    const pending = this.stoppingPrompts.get(promptId);
-    if (pending) return pending;
-    const stop = cancelComfyJobById(this.getComfyBaseUrl(), promptId).then((acknowledged) => {
-      if (acknowledged) this.acknowledgedStopPromptIds.add(promptId);
-      return acknowledged;
+  private stopComfyPrompt(job: UmbraUiUpscaleJob, item: UmbraUiUpscaleJobItem, prompt: string): Promise<boolean> {
+    if (this.acknowledgedStops.get(item) === prompt) return Promise.resolve(true);
+    const pending = this.stoppingPrompts.get(item);
+    if (pending?.prompt === prompt) return pending.request;
+    const request = cancelComfyJobById(this.getComfyBaseUrl(), prompt).then((confirmed) => {
+      if (upscaleStep(this.jobs.get(job.id), job, 'ack', item, prompt, confirmed) === 'ack') {
+        this.acknowledgedStops.set(item, prompt);
+      }
+      return confirmed;
     });
-    this.stoppingPrompts.set(promptId, stop);
-    void stop.finally(() => {
-      if (this.stoppingPrompts.get(promptId) === stop) this.stoppingPrompts.delete(promptId);
+    this.stoppingPrompts.set(item, { prompt, request });
+    void request.finally(() => {
+      if (this.stoppingPrompts.get(item)?.request === request) this.stoppingPrompts.delete(item);
     }).catch(() => undefined);
-    return stop;
+    return request;
   }
 
-  async submit(
-    sources: UmbraUiUpscaleSource[],
-    settings: {
-      modelName: string;
-      maxDimension: number;
-      outputFormat?: UmbraUiUpscaleOutputFormat;
-      quality?: number;
-      outputFolder?: string;
-      queuePlacement?: UmbraUiUpscaleQueuePlacement;
-    },
-  ): Promise<UmbraUiUpscaleJob> {
+  async submit(sources: UmbraUiUpscaleSource[], settings: UpscaleSettings): Promise<UmbraUiUpscaleJob> {
     this.prune();
-    if (sources.length <= 0) throw new Error('Choose at least one image to upscale.');
-    const modelName = String(settings.modelName || '').trim().replace(/\\/g, '/');
-    if (!modelName) throw new Error('Choose an upscale model.');
-    const maxDimension = Math.max(512, Math.min(16384, Math.round(Number(settings.maxDimension) || 3840)));
-    const outputFormat: UmbraUiUpscaleOutputFormat = settings.outputFormat === 'jpeg' || settings.outputFormat === 'webp' ? settings.outputFormat : 'png';
-    const quality = Math.max(1, Math.min(100, Math.round(Number(settings.quality) || 90)));
-    const outputFolder = String(settings.outputFolder || '').trim();
-    const queuePlacement = normalizeQueuePlacement(settings.queuePlacement);
-    const now = Date.now();
-    const job: UmbraUiUpscaleJob = {
-      id: createId('umbra-upscale'),
-      status: 'staging',
-      modelName,
-      maxDimension,
-      outputFormat,
-      quality,
-      outputFolder,
-      queuePlacement,
-      total: sources.length,
-      completed: 0,
-      failed: 0,
-      createdAt: now,
-      updatedAt: now,
-      items: sources.map((source, index) => ({
-        id: `${index + 1}`,
-        clientSourceId: source.clientSourceId || '',
-        name: sanitizeFilename(source.name, `image-${index + 1}`),
-        sourcePath: String(source.sourcePath || '').trim(),
-        status: 'staging',
-        promptId: '',
-        outputs: [],
-        error: '',
-      })),
-    };
+    const { job, uploads } = await queueUpscaleJob(sources, settings, createId('umbra-upscale'), Date.now());
+    if (this.jobs.has(job.id)) throw new Error('An upscale job already has this identifier.');
     this.jobs.set(job.id, job);
-    job.status = 'queued';
-    job.updatedAt = Date.now();
+    const current = () => this.jobs.get(job.id);
     const run = async () => {
       let releaseExecution: (() => void | Promise<void>) | undefined;
       try {
-        const preparedRelease = job.cancelRequested ? undefined : await this.prepareExecution?.({ jobId: job.id, queuePlacement, isCanceled: () => job.cancelRequested === true });
-        if (typeof preparedRelease === 'function') releaseExecution = preparedRelease;
-        await this.processSerialJob(job, sources, modelName, maxDimension, outputFormat, quality, outputFolder, queuePlacement);
+        if (upscaleStep(current(), job, 'prepare') === 'prepare') {
+          const preparedRelease = await this.prepareExecution?.({
+            jobId: job.id, queuePlacement: job.queuePlacement,
+            isCanceled: () => upscaleStep(current(), job, 'prepare') !== 'prepare',
+          });
+          if (typeof preparedRelease === 'function') releaseExecution = preparedRelease;
+        }
+        if (upscaleStep(current(), job, 'begin') === 'begin') {
+          await this.processSerialJob(job, sources, uploads);
+        } else {
+          for (let i = 0; i < sources.length; i++) await disposeSource(sources, i);
+        }
       } catch (error: any) {
         const message = String(error?.message || error || 'Upscale scheduling failed.');
-        for (let index = 0; index < job.items.length; index += 1) {
+        for (let index = 0; index < sources.length; index += 1) {
           const item = job.items[index];
-          if (item.status === 'completed' || item.status === 'failed') continue;
-          item.status = 'failed';
-          item.error = message;
-          const source = sources[index];
-          if (source?.cleanup) await source.cleanup().catch(() => undefined);
+          if (item && upscaleStep(current(), job, 'scheduleFault', item) === 'fail') {
+            item.status = 'failed';
+            item.error = message;
+          }
+          await disposeSource(sources, index);
         }
-        job.completed = job.items.filter((candidate) => candidate.status === 'completed').length;
-        job.failed = job.items.filter((candidate) => candidate.status === 'failed').length;
-        job.status = job.completed > 0 ? 'partial' : 'failed';
-        job.updatedAt = Date.now();
       } finally {
-        this.stopActiveJobIds.delete(job.id);
+        this.stoppingJobs.delete(job);
         if (releaseExecution) {
-          const finalStatus = job.status;
-          job.status = 'running';
           try {
             await releaseExecution();
           } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
-            job.warning = `Could not release the generation queue after this job: ${detail}`;
-          } finally {
-            job.status = finalStatus;
-            job.updatedAt = Date.now();
+            if (upscaleStep(current(), job, 'finish') === 'finish') {
+              job.warning = `Could not release the generation queue after this job: ${detail}`;
+            }
           }
+        }
+        // Publish exactly one terminal phase, after any queue release.
+        if (upscaleStep(current(), job, 'finish') === 'finish') {
+          job.status = foldServiceJob(job, 'upscale').status;
+          job.updatedAt = Date.now();
         }
       }
     };
@@ -366,8 +244,7 @@ export class UmbraUiUpscaleService {
     return cloneJob(job);
   }
 
-  private async uploadInput(jobId: string, index: number, sourceName: string, bytes: Uint8Array): Promise<string> {
-    const safeName = `${String(index + 1).padStart(4, '0')}_${sanitizeFilename(sourceName, `image-${index + 1}`)}`;
+  private async uploadInput(jobId: string, safeName: string, bytes: Uint8Array): Promise<string> {
     const subfolder = `umbra-ui-upscale/${jobId}`;
     const form = new FormData();
     form.append('image', new Blob([Buffer.from(bytes)]), safeName);
@@ -375,310 +252,145 @@ export class UmbraUiUpscaleService {
     form.append('subfolder', subfolder);
     form.append('overwrite', 'true');
     const response = await fetch(`${this.getComfyBaseUrl()}/upload/image`, {
-      method: 'POST', body: form, signal: AbortSignal.timeout(COMFY_UPLOAD_TIMEOUT_MS),
+      method: 'POST', redirect: 'error', body: form, signal: AbortSignal.timeout(COMFY_UPLOAD_TIMEOUT_MS),
     });
-    if (!response.ok) {
-      const detail = await response.text().catch(() => '');
-      throw new Error(detail || `ComfyUI rejected the upscale input (${response.status}).`);
-    }
-    const payload: any = await response.json().catch(() => null);
-    if (!payload || typeof payload.name !== 'string' || !payload.name.trim()
-      || typeof payload.subfolder !== 'string' || payload.type !== 'input') {
-      throw new Error('ComfyUI returned an invalid upscale upload response. Retry the operation.');
-    }
-    const returnedName = payload.name.trim();
-    const returnedSubfolder = payload.subfolder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-    if (returnedName !== safeName || returnedSubfolder !== subfolder) {
-      throw new Error('ComfyUI returned an invalid upscale upload path. Retry the operation.');
-    }
-    return returnedSubfolder ? `${returnedSubfolder}/${returnedName}` : returnedName;
-  }
-
-  private buildWorkflow(inputName: string, sourceName: string, modelName: string, maxDimension: number, outputFormat: UmbraUiUpscaleOutputFormat, quality: number, outputFolder: string) {
-    const sourceStem = sanitizeFilename(sourceName, 'image').replace(/\.[^.]+$/, '');
-    return {
-      '1': {
-        class_type: 'LoadImage',
-        inputs: { image: inputName },
-        _meta: { title: 'Umbra UI Upscale Input' },
-      },
-      '2': {
-        class_type: 'UmbraImageUpscale',
-        inputs: {
-          image: ['1', 0],
-          upscale_model: modelName,
-          max_dimension: maxDimension,
-          enabled: true,
-        },
-        _meta: { title: 'Umbra UI Model Upscale' },
-      },
-      '3': {
-        class_type: 'UmbraLabSaveImage',
-        inputs: {
-          images: ['2', 0],
-          filename_prefix: `UmbraUI_Upscale_${sourceStem}_%date%`,
-          positive_prompt: '',
-          negative_prompt: '',
-          output_folder: outputFolder || 'Umbra UI/extras',
-          save_to_yyyy_mm_dd_folder: !outputFolder,
-          save_to_set_subfolder: false,
-          set_subfolder: '',
-          save_set_to_style_subfolder: '',
-          model_name: modelName,
-          seed: 0,
-          steps: 1,
-          cfg: 0,
-          sampler_name: 'upscale',
-          scheduler: 'none',
-          output_format: outputFormat,
-          output_quality: quality,
-        },
-        _meta: { title: 'Umbra UI Extras Output' },
-      },
-    };
+    return readUpscaleInput(response, safeName, subfolder);
   }
 
   private async processSerialJob(
     job: UmbraUiUpscaleJob,
     sources: UmbraUiUpscaleSource[],
-    modelName: string,
-    maxDimension: number,
-    outputFormat: UmbraUiUpscaleOutputFormat,
-    quality: number,
-    outputFolder: string,
-    queuePlacement: UmbraUiUpscaleQueuePlacement,
+    uploads: string[],
   ) {
+    const { modelName, maxDimension, outputFormat, quality, outputFolder, queuePlacement } = job;
     job.status = 'running';
     job.updatedAt = Date.now();
     let uncertainSubmission = false;
-    const checkCanceled = () => {
-      if (job.cancelRequested)
-        throw Object.assign(new Error('Upscale canceled before submission.'), { code: 'UPSCALE_CANCELED' });
-    };
+    const accepted = new Set<string>();
     for (let index = 0; index < sources.length; index += 1) {
       const source = sources[index];
       const item = job.items[index];
-      if (uncertainSubmission) {
-        item.status = 'failed';
-        item.error = 'Not submitted because the previous upscale could not be confirmed. Check the ComfyUI queue before retrying.';
-        if (source.cleanup) await source.cleanup().catch(() => undefined);
-        sources[index] = null as unknown as UmbraUiUpscaleSource;
-        continue;
-      }
-      if (job.cancelRequested) {
-        item.status = 'canceled';
-        if (source.cleanup) await source.cleanup().catch(() => undefined);
-        sources[index] = null as unknown as UmbraUiUpscaleSource;
+      const jobId = job.id, itemId = item.id;
+      const owner = () => job.id === jobId && job.items[index] === item && item.id === itemId
+        ? this.jobs.get(jobId) : undefined;
+      let bound = item.promptId;
+      const step = (event: 'stage' | 'dispatch' | 'bind' | 'observe' | 'reserve' | 'fault' | 'retire', flag = false, count = 0) =>
+        upscaleStep(owner(), job, event, item, bound, flag, count);
+      const next = step('stage', uncertainSubmission);
+      if (next !== 'stage') {
+        if (next === 'hold') {
+          item.status = 'failed';
+          item.error = 'Not submitted because the previous upscale could not be confirmed. Check the ComfyUI queue before retrying.';
+        } else if (next === 'cancel') item.status = 'canceled';
+        await disposeSource(sources, index);
         continue;
       }
       item.status = 'staging';
       job.updatedAt = Date.now();
       let promptOutstanding = false;
+      let provider: Awaited<ReturnType<typeof watchUpscaleUpload>>;
+      const owns = () => step('retire', promptOutstanding) === 'clean';
       try {
         const rawBytes = await source.read();
-        checkCanceled();
         const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
-        if (bytes.byteLength <= 0) throw new Error('The source image is empty.');
-        if (bytes.byteLength > MAX_SOURCE_BYTES) throw new Error('The source image exceeds the 512 MB upscale limit.');
-        const inputName = await this.uploadInput(job.id, index, item.name, bytes);
-        checkCanceled();
-        const sourcePath = String(item.sourcePath || '').trim();
-        const automaticRoot = sourcePath
+        if (step('dispatch') !== 'dispatch') continue;
+        checkUpscaleDispatch(job, bytes.byteLength);
+        provider = await watchUpscaleUpload(() => this.getComfyInputRoot?.(),
+          jobId, uploads[index], bytes.byteLength, owns).catch(() => undefined);
+        if (step('dispatch') !== 'dispatch') continue;
+        checkUpscaleDispatch(job);
+        let inputName: string;
+        try {
+          inputName = await this.uploadInput(jobId, uploads[index], bytes);
+        } catch (error) {
+          await provider?.observe(false);
+          throw error;
+        }
+        await provider?.observe(true);
+        if (step('dispatch') !== 'dispatch') continue;
+        checkUpscaleDispatch(job);
+        const sourcePath = item.sourcePath;
+        const placement = upscalePlacement(outputFolder, sourcePath);
+        const resolvedOutputFolder = placement === 'custom' ? outputFolder : join(placement === 'source'
           ? dirname(resolve(sourcePath))
-          : resolve(this.getDefaultOutputRoot?.() || join(process.cwd(), 'output'));
-        const resolvedOutputFolder = outputFolder || join(automaticRoot, 'Upscaled');
+          : resolve(this.getDefaultOutputRoot?.() || join(process.cwd(), 'output')), 'Upscaled');
         await mkdir(resolvedOutputFolder, { recursive: true });
-        const graph = this.buildWorkflow(inputName, item.name, modelName, maxDimension, outputFormat, quality, resolvedOutputFolder);
-        checkCanceled();
+        const body = await runBlood<string>('extras-graph', {
+          action: 'submit', jobId: job.id, inputName, sourceName: item.name, sourcePath,
+          modelName, maxDimension, outputFormat, quality, outputFolder: resolvedOutputFolder, queuePlacement,
+        });
+        if (step('dispatch') !== 'dispatch') continue;
+        checkUpscaleDispatch(job);
         item.status = 'queued';
         job.updatedAt = Date.now();
         // A lost response does not prove ComfyUI rejected this mutation.
         promptOutstanding = true;
         const response = await fetch(`${this.getComfyBaseUrl()}/prompt`, {
-          method: 'POST',
+          method: 'POST', redirect: 'error',
           signal: AbortSignal.timeout(COMFY_SUBMISSION_TIMEOUT_MS),
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            client_id: `umbra-ui-upscale-${job.id}`,
-            prompt: graph,
-            extra_data: {
-              extra_pnginfo: {
-                workflow: graph,
-                umbra_upscale: {
-                  version: 1,
-                  dispatchMode: 'serial',
-                  source: 'umbra_ui_extras',
-                  sourceName: item.name,
-                  sourcePath: item.sourcePath,
-                  modelName,
-                  maxDimension,
-                  outputFormat,
-                  quality,
-                  outputFolder: resolvedOutputFolder,
-                  queuePlacement,
-                },
-              },
-            },
-          }),
+          body,
         });
-        if (!response.ok) {
-          if (response.status >= 400 && response.status < 500) promptOutstanding = false;
-          const detail = await response.text().catch(() => '');
-          throw new Error(readPromptRejection(detail, response.status));
-        }
-        const promptId = readPromptId(await response.json().catch(() => ({})));
-        if (!promptId) throw new Error('ComfyUI did not return an upscale prompt id.');
+        const promptId = await readUpscalePrompt(response, () => { promptOutstanding = false; });
+        if (step('bind') !== 'bind') continue;
+        const stopNow = bindUpscalePrompt(promptId, accepted, this.stoppingJobs.has(job));
+        bound = promptId;
         item.promptId = promptId;
         item.status = 'running';
         job.updatedAt = Date.now();
-        if (this.stopActiveJobIds.has(job.id)) {
+        if (stopNow) {
           try {
-            if (!await this.stopComfyPrompt(promptId)) {
+            if (!await this.stopComfyPrompt(job, item, promptId) && step('observe') === 'observe') {
               job.warning = `ComfyUI did not cancel the active upscale prompt ${promptId}.`;
             }
           } catch (error: any) {
-            job.warning = `Could not cancel the active upscale prompt ${promptId}: ${String(error?.message || error)}`;
+            if (step('observe') === 'observe') {
+              job.warning = `Could not cancel the active upscale prompt ${promptId}: ${String(error?.message || error)}`;
+            }
           }
         }
-        const record = await this.waitForHistory(item.promptId, job);
+        if (step('observe') !== 'observe') continue;
+        const result = await waitForServiceHistory({
+          label: 'upscale', prompt: promptId, getBaseUrl: () => this.getComfyBaseUrl(),
+          isCanceled: () => job.cancelRequested === true,
+          onHistory: () => { if (step('observe') === 'observe') job.updatedAt = Date.now(); },
+        });
+        if (step('observe') !== 'observe') continue;
         promptOutstanding = false;
-        const executionError = readExecutionError(record);
-        const status = String(record?.status?.status_str || '').trim().toLowerCase();
-        if (executionError || status === 'error') throw new Error(executionError || 'ComfyUI upscale execution failed.');
-        item.outputs = collectOutputs(record);
-        if (item.outputs.length <= 0) throw new Error('ComfyUI finished the upscale without reporting a saved output.');
+        if (result.executionError) throw new Error(result.executionError);
+        const claim = step('reserve', false, result.outputs.length);
+        if (claim === 'empty') throw new Error('ComfyUI finished the upscale without reporting a saved output.');
+        if (claim !== 'reserve') continue;
+        item.outputs = result.outputs;
         recordGeneratedMediaOutputs(item.outputs);
         item.status = 'completed';
       } catch (error: any) {
-        if (error?.code === 'UPSCALE_PROMPT_MISSING') promptOutstanding = false;
-        item.status = job.cancelRequested && (
-          ['UPSCALE_PROMPT_MISSING', 'UPSCALE_CANCELED'].includes(error?.code)
-          || this.acknowledgedStopPromptIds.has(item.promptId)
-        ) ? 'canceled' : 'failed';
+        if (step('fault') !== 'fault') continue;
+        const failure = upscaleFault(error?.code, !!job.cancelRequested,
+          this.acknowledgedStops.get(item) === bound, promptOutstanding);
+        promptOutstanding = failure.retain;
+        item.status = failure.status;
         item.error = String(error?.message || error || 'Upscale failed.');
         if (promptOutstanding) {
-          uncertainSubmission = true;
           item.error += ' Submission or completion could not be confirmed. Uploaded inputs were retained; check the ComfyUI queue before retrying.';
         }
       } finally {
-        if (item.promptId) this.acknowledgedStopPromptIds.delete(item.promptId);
-        if (!promptOutstanding) await this.cleanupStagedInputs(job.id);
-        if (source.cleanup) await source.cleanup().catch(() => undefined);
+        if (this.acknowledgedStops.get(item) === bound) this.acknowledgedStops.delete(item);
+        // A stale reply with a possible remote prompt must also hold the
+        // remaining serial inputs. Always give back this source's lease.
+        uncertainSubmission ||= promptOutstanding;
+        if (owns()) await provider?.cleanup();
+        await disposeSource(sources, index);
+        if (step('retire', promptOutstanding) !== 'ignore') {
+          foldServiceJob(job, 'upscale');
+          job.updatedAt = Date.now();
+        }
       }
-      sources[index] = null as unknown as UmbraUiUpscaleSource;
-      job.completed = job.items.filter((candidate) => candidate.status === 'completed').length;
-      job.failed = job.items.filter((candidate) => candidate.status === 'failed').length;
-      job.updatedAt = Date.now();
     }
-    job.completed = job.items.filter((candidate) => candidate.status === 'completed').length;
-    job.failed = job.items.filter((candidate) => candidate.status === 'failed').length;
-    job.status = job.cancelRequested && job.completed + job.failed < job.total ? 'canceled' : job.completed === job.total
-      ? 'completed'
-      : job.completed > 0 ? 'partial' : 'failed';
-    job.updatedAt = Date.now();
-  }
-
-  private async waitForHistory(promptId: string, job: UmbraUiUpscaleJob): Promise<any> {
-    const startedAt = Date.now();
-    let lastError = '';
-    let lastQueueCheckAt = -Infinity;
-    let missingSince: number | null = null;
-    let lastHealthyAt = startedAt;
-    while (Date.now() - startedAt < HISTORY_TIMEOUT_MS) {
-      job.updatedAt = Date.now();
-      let historyAvailable = false;
-      try {
-        const response = await fetch(`${this.getComfyBaseUrl()}/history/${encodeURIComponent(promptId)}`, {
-          cache: 'no-store', signal: AbortSignal.timeout(COMFY_REQUEST_TIMEOUT_MS),
-        });
-        if (response.ok) {
-          const payload = await response.json();
-          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid ComfyUI history response.');
-          historyAvailable = true;
-          const record = readHistoryRecord(payload, promptId);
-          if (record) {
-            lastHealthyAt = Date.now();
-            missingSince = null;
-            const status = String(record?.status?.status_str || '').trim().toLowerCase();
-            if (readExecutionError(record) || status === 'error' || status === 'success' || status === 'completed' || record?.status?.completed === true) {
-              return record;
-            }
-          }
-        } else {
-          lastError = `${response.status} ${response.statusText}`.trim();
-        }
-      } catch (error: any) {
-        lastError = String(error?.message || error || 'history request failed');
-      }
-      if (!historyAvailable) missingSince = null;
-      if (historyAvailable && Date.now() - lastQueueCheckAt >= QUEUE_CHECK_INTERVAL_MS) {
-        lastQueueCheckAt = Date.now();
-        let absent = false;
-        try {
-          const response = await fetch(`${this.getComfyBaseUrl()}/queue`, {
-            cache: 'no-store', signal: AbortSignal.timeout(COMFY_REQUEST_TIMEOUT_MS),
-          });
-          if (!response.ok) throw new Error(`ComfyUI queue returned ${response.status}.`);
-          const queue = await response.json() as any;
-          if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending)) throw new Error('Invalid ComfyUI queue response.');
-          lastHealthyAt = Date.now();
-          const present = [...queue.queue_running, ...queue.queue_pending].some((entry) => (
-            String(Array.isArray(entry) ? entry[1] : entry?.prompt_id || entry?.promptId || '') === promptId
-          ));
-          if (present) missingSince = null;
-          else {
-            missingSince ??= Date.now();
-            absent = Date.now() - missingSince >= MISSING_PROMPT_GRACE_MS;
-          }
-        } catch (error: any) {
-          missingSince = null;
-          lastError = String(error?.message || 'queue request failed');
-        }
-        if (absent) {
-          // Completion can race the history -> queue reads. Recheck before declaring an orphan.
-          let confirmedMissing = false;
-          try {
-            const response = await fetch(`${this.getComfyBaseUrl()}/history/${encodeURIComponent(promptId)}`, {
-              cache: 'no-store', signal: AbortSignal.timeout(COMFY_REQUEST_TIMEOUT_MS),
-            });
-            if (!response.ok) throw new Error(`ComfyUI history returned ${response.status}.`);
-            const payload = await response.json();
-            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid ComfyUI history response.');
-            confirmedMissing = !readHistoryRecord(payload, promptId);
-          } catch (error: any) {
-            lastError = String(error?.message || 'history recheck failed');
-          }
-          missingSince = null;
-          if (confirmedMissing) throw Object.assign(new Error(job.cancelRequested
-              ? 'Upscale canceled; ComfyUI no longer has the active prompt.'
-              : 'ComfyUI no longer reports this upscale in its queue or history. Retry the image.'), { code: 'UPSCALE_PROMPT_MISSING' });
-        }
-      }
-      if (Date.now() - lastHealthyAt >= COMFY_OUTAGE_TIMEOUT_MS) {
-        throw new Error(`ComfyUI remained unavailable while waiting for the upscale. Retry when it is connected. ${lastError}`);
-      }
-      await Bun.sleep(1000);
-    }
-    throw new Error(`Timed out waiting for ComfyUI upscale ${promptId}.${lastError ? ` ${lastError}` : ''}`);
   }
 
   private prune() {
-    const cutoff = Date.now() - JOB_RETENTION_MS;
-    for (const [jobId, job] of this.jobs) {
-      if (job.updatedAt < cutoff && ['completed', 'partial', 'failed', 'canceled'].includes(job.status)) this.jobs.delete(jobId);
-    }
+    upscaleInventory(this.jobs, 'prune');
   }
 
-  private async cleanupStagedInputs(jobId: string): Promise<void> {
-    try {
-      const inputRoot = String(this.getComfyInputRoot?.() || '').trim();
-      if (!inputRoot || !/^umbra-upscale-[a-z0-9-]+$/i.test(jobId)) return;
-      const stagingRoot = resolve(join(inputRoot, 'umbra-ui-upscale'));
-      const target = resolve(join(stagingRoot, jobId));
-      if (!target.startsWith(`${stagingRoot}${sep}`)) return;
-      await rm(target, { recursive: true, force: true });
-    } catch {
-      // Staging cleanup is best effort; completed outputs remain authoritative.
-    }
-  }
 }

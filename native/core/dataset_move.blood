@@ -1,0 +1,320 @@
+namespace umbra
+
+// Read-only preflight and revalidation. The server owns concept locks and
+// authorizes both directories before the move. No image bytes enter the pipe.
+@derive(std.Json)
+priv struct DatasetFold { text: str, lower: str }
+
+@derive(std.Json)
+priv struct DatasetMoveRequest {
+    source: str
+    destination: str
+    names: Vec<str>
+    hooks: bool = false
+    expected: str = ""
+    published: Vec<str> = []
+    folds: Vec<DatasetFold> = []
+}
+
+@derive(std.Json)
+priv struct DatasetMoveEntry { name: str, keepSource: bool }
+
+@derive(std.Json)
+priv struct DatasetMovePlan { entries: Vec<DatasetMoveEntry>, revision: str }
+
+priv fn dataset_sidecars(name: str, stem: str) -> Vec<str> {
+    ["$stem.txt", "$name.txt", "$stem.json", "$name.json", ".$name.booru.json", "$name.umbra-caption.json"]
+}
+
+// A name-specific caption for cat.jpg is also the shared caption for
+// cat.jpg.png. Index the exact sidecar namespace of unselected images, in
+// addition to the case-insensitive stem rule used on both platforms.
+priv fn dataset_owner_key(name: str) -> str {
+    if std.os.windows() { std.text.upper(name) } else { name.clone() }
+}
+
+priv fn dataset_keep_sidecars(mut owners: Set<str>, name: str, stem: str) {
+    for leaf in dataset_sidecars(name, stem) { owners.insert(dataset_owner_key(leaf)) }
+}
+
+priv fn dataset_lower(name: str, folds: Map<str, str>) -> str {
+    if name.contains("Σ") { return folds.get(name) ?? std.text.lower(name) }
+    portable_lower(name, "")
+}
+
+// ECMAScript uses contextual lowercase for a capital sigma. Only ask the
+// host about those exceptional names. Stems and full names can differ.
+priv fn dataset_special(name: str, folds: Map<str, str>, mut missing: Vec<str>) {
+    if name.contains("Σ") && !folds.contains(name) { missing.push(name.clone()) }
+}
+
+priv fn dataset_source(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => .Some(info),
+        .Err(error) => {
+            if !(error.kind is .NotFound) { fail error }
+            .None
+        },
+    }
+}
+
+priv fn dataset_move_plan(req: DatasetMoveRequest, mut originals: Vec<std.sys.Stat>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid or duplicate dataset image name.")
+    let selected = Set.new<str>()
+    let folds = Map.new<str, str>()
+    let missing = Vec.new<str>()
+    for item in req.folds { folds.insert(item.text.clone(), item.lower.clone()) }
+    for name in req.names {
+        let stem = image_stem(name) ?? { return invalid }
+        if name.contains("*") || name.contains("?") || name.contains("\"") || name.contains("<")
+            || name.contains(">") || name.contains("|") || selected.contains(name) { return invalid }
+        selected.insert(name.clone())
+        if name.contains("Σ") {
+            dataset_special(stem, folds, mut missing)
+            for sidecar in dataset_sidecars(name, stem) { dataset_special(sidecar, folds, mut missing) }
+        }
+    }
+    let source_names = Set.new<str>()
+    let siblings = Set.new<str>()
+    let owners = Set.new<str>()
+    let destination_owners = Set.new<str>()
+    let destination_names = Set.new<str>()
+    let destination_images = Set.new<str>()
+    let published = Set.new<str>()
+    for item in req.published { published.insert(item.clone()) }
+    // Preserve exact selection and deduplication, but match sibling stems
+    // and conflicting destination entries case-insensitively on both OSes.
+    for item in std.sys.Fs.list(req.source)? {
+        source_names.insert(item.name.clone())
+        if selected.contains(item.name) { continue }
+        let stem = image_stem(item.name) ?? { continue }
+        dataset_special(stem, folds, mut missing)
+        siblings.insert(dataset_lower(stem, folds))
+        dataset_keep_sidecars(mut owners, item.name, stem)
+    }
+    for item in std.sys.Fs.list(req.destination)? {
+        if published.contains(item.name) { continue }
+        dataset_special(item.name, folds, mut missing)
+        destination_names.insert(dataset_lower(item.name, folds))
+        let stem = image_stem(item.name) ?? { continue }
+        dataset_special(stem, folds, mut missing)
+        destination_images.insert(dataset_lower(stem, folds))
+        dataset_keep_sidecars(mut destination_owners, item.name, stem)
+    }
+    if !missing.is_empty() { return "{\"fold\":${std.json.encode(missing)}}" }
+
+    let entries = Vec.new<DatasetMoveEntry>()
+    let planned = Map.new<str, u64>()
+    let snapshot = std.bytes.Bytes.new()
+    for name in req.names {
+        let stem = image_stem(name) ?? { return invalid }
+        let key = dataset_lower(stem, folds)
+        let shared = siblings.contains(key)
+        let leaves = dataset_sidecars(name, stem)
+        let image = dataset_source(std.path.join_in(std.path.host_flavor(), req.source, name))? ?? {
+            return failure("missing", "Source image is missing: $name.")
+        }
+        if image.kind != .File { return failure("request", "Dataset entry is not a regular file: $name") }
+        if destination_images.contains(key) {
+            return failure("conflict", "Destination already contains an image named $stem.")
+        }
+        for sidecar in leaves {
+            if destination_names.contains(dataset_lower(sidecar, folds)) {
+                return failure("conflict", "Destination already contains data associated with $name.")
+            }
+        }
+        for i in 0..7 {
+            let leaf = if i == 0 { name.clone() } else { leaves[i - 1].clone() }
+            let keep = (shared && (i == 1 || i == 3)) || (i != 0 && owners.contains(dataset_owner_key(leaf)))
+            let stat = image
+            if i != 0 {
+                if !std.os.windows() && !source_names.contains(leaf) { continue }
+                let path = std.path.join_in(std.path.host_flavor(), req.source, leaf)
+                stat = dataset_source(path)? ?? { continue }
+                if destination_owners.contains(dataset_owner_key(leaf)) {
+                    return failure("conflict", "Destination already contains data associated with $name.")
+                }
+                if stat.kind != .File { return failure("request", "Dataset entry is not a regular file: $leaf") }
+            }
+            // The same Windows sidecar may have two spellings in a
+            // mixed-case selection. Require the same file identity too,
+            // so unrelated names with equal folds cannot lose a file.
+            let owner = if std.os.windows() {
+                "${stat.dev}/${stat.inode}/${stat.inode_hi}/${dataset_owner_key(leaf)}"
+            } else { leaf.clone() }
+            if (try planned.get(owner)) is .Ok(index) {
+                if i == 0 { return invalid }
+                if keep { entries[index].keepSource = true }
+                continue
+            }
+            // Publishing a hard link changes ctime and link count. Neither
+            // is a content or identity change. Keep 64-bit fields exact.
+            snapshot.push_str("${stat.dev}/${stat.inode}/${stat.inode_hi}/${stat.len}/${stat.modified.ns}/")
+            if req.expected.is_empty() { originals.push(stat) }
+            planned.insert(move owner, entries.len())
+            entries.push(DatasetMoveEntry { name: move leaf, keepSource: keep })
+        }
+    }
+    snapshot.push_str(std.json.encode(entries))
+    let revision = std.enc.hex_32(std.hash.blake3(snapshot))
+    if !req.expected.is_empty() {
+        if req.expected != revision { return failure("conflict", "Dataset changed during move. Source files were retained.") }
+        return "true"
+    }
+    std.json.encode(DatasetMovePlan { entries: move entries, revision: move revision })
+}
+
+priv fn dataset_move_command(input: str) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Select images to move.")
+    let req = std.json.decode<DatasetMoveRequest>(input) ?? { return invalid }
+    let originals = Vec.new<std.sys.Stat>()
+    dataset_move_inspect(req, mut originals)
+}
+
+priv fn dataset_move_inspect(req: DatasetMoveRequest, mut originals: Vec<std.sys.Stat>) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Select images to move.")
+    if req.names.is_empty() || req.expected.is_empty() && !req.published.is_empty() { return invalid }
+    if req.source == req.destination { return failure("request", "Select a different destination concept.") }
+    for path in [req.source.clone(), req.destination.clone()] {
+        if !std.path.OsPath.from_str(path).is_absolute() || path.contains("\0") || !portable_directory_safe(path) {
+            return failure("forbidden", "Invalid or redirected dataset folder.")
+        }
+    }
+    dataset_move_plan(req, mut originals) ?? failure("io", "Could not inspect the dataset folders.")
+}
+
+@derive(std.Json)
+priv struct DatasetMoveAck { next: bool = false, code: str = "", message: str = "" }
+
+priv struct DatasetReceipt {
+    source: str, target: str, original: std.sys.Stat, copied: std.sys.Stat
+    keep: bool, removed: bool = false
+}
+
+priv fn dataset_move_event(frame: str) -> DatasetMoveAck needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_session_reply(frame)?
+    let line = read_session_request()? ?? { return DatasetMoveAck { message: "Move interrupted." } }
+    std.json.decode<DatasetMoveAck>(line) ?? DatasetMoveAck { message: "Invalid dataset move reply." }
+}
+
+// Bun supplies exclusive hard links. Shared captions and cross-device
+// moves use the same bounded copy engine as tree transfers.
+priv fn dataset_publish(source: str, target: str, before: std.sys.Stat, keep: bool, mut receipt: Option<std.sys.Stat>) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    if !tree_snapshot(source, before, true) || !migration_stage_safe(target) { return tree_changed() }
+    if !keep {
+        let path = std.json.encode(source)
+        let dest = std.json.encode(target)
+        let ack = dataset_move_event("{\"link\":$path,\"target\":$dest}")?
+        if ack.next {
+            receipt = .Some(before)
+            return "true"
+        }
+        if ack.code != "EPERM" && ack.code != "EOPNOTSUPP" && ack.code != "ENOTSUP"
+            && ack.code != "ENOSYS" && ack.code != "EXDEV" { return failure("io", ack.message) }
+    }
+    let fields: Vec<i64> = [0, 0, 0, 0, 0]
+    if FsInfo.info(source, mut fields) != 1 || !tree_snapshot(source, before, true)
+        || !migration_stage_safe(target) { return tree_changed() }
+    let cmd = CopyStreamRequest { source: source.clone(), target: target.clone(),
+        expected: migration_identity(before), accessed: "${fields[4]}", notify: false }
+    let result = copy_stream(cmd, mut receipt)?
+    if result == "{\"done\":true}" { return "true" }
+    if result == "{\"exists\":true}" { return failure("conflict", "Destination already exists.") }
+    if result == "{\"missing\":true}" || result == "null" { return tree_changed() }
+    result
+}
+
+priv fn dataset_unlink(path: str, hooks: bool) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if hooks {
+        let ack = dataset_move_event("{\"unlink\":${std.json.encode(path)}}")?
+        if !ack.next { return failure("io", ack.message) }
+    } else { std.sys.Fs.remove(path)? }
+    "true"
+}
+
+priv fn dataset_apply(mut req: DatasetMoveRequest, plan: DatasetMovePlan, originals: Vec<std.sys.Stat>, mut rows: Vec<DatasetReceipt>) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    for i in 0..plan.entries.len() {
+        let item = plan.entries[i]
+        let source = std.path.join_in(flavor, req.source, item.name)
+        let target = std.path.join_in(flavor, req.destination, item.name)
+        let captured: Option<std.sys.Stat> = .None
+        let status = dataset_publish(source, target, originals[i], item.keepSource, mut captured)?
+        if status != "true" { return status }
+        let copied = captured ?? { return tree_replaced() }
+        rows.push(DatasetReceipt { source: move source, target: move target, original: originals[i], copied: copied, keep: item.keepSource })
+        req.published.push(item.name.clone())
+    }
+    req.expected = plan.revision.clone()
+    let ignored = Vec.new<std.sys.Stat>()
+    let check = dataset_move_plan(req, mut ignored)?
+    if check.starts_with("{\"fold\":") { return failure("conflict", "Dataset changed during move.") }
+    if check != "true" { return check }
+    let next = std.sys.Clock.now() + 10000000000
+    for i in 0..rows.len() {
+        if !tree_alive(mut next)? { return tree_changed() }
+        if !tree_snapshot(rows[i].target, rows[i].copied, true) { return tree_replaced() }
+        if rows[i].keep { continue }
+        if !tree_snapshot(rows[i].source, rows[i].original, true) { return tree_changed() }
+        let status = dataset_unlink(rows[i].source, req.hooks)?
+        if status != "true" { return status }
+        rows[i].removed = true
+    }
+    "true"
+}
+
+// Restore all removed originals before discarding any destination.
+priv fn dataset_restore(mut rows: Vec<DatasetReceipt>, hooks: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } {
+    let recovered = true
+    for j in 0..rows.len() {
+        let i = rows.len() - j - 1
+        if !rows[i].removed { continue }
+        let captured: Option<std.sys.Stat> = .None
+        let status = dataset_publish(rows[i].target, rows[i].source, rows[i].copied, false, mut captured) ?? "false"
+        if status != "true" { recovered = false; continue }
+        let restored = captured ?? { recovered = false; continue }
+        rows[i].original = restored
+    }
+    if !recovered { return false }
+    for j in 0..rows.len() {
+        let row = rows[rows.len() - j - 1]
+        if !tree_snapshot(row.source, row.original, true) || !tree_snapshot(row.target, row.copied, true)
+            || (dataset_unlink(row.target, hooks) ?? "false") != "true" { recovered = false }
+    }
+    recovered
+}
+
+priv fn serve_dataset_move_stream() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, FsInfo } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<DatasetMoveRequest>(line) ?? {
+            write_session_reply(failure("request", "Select images to move."))?
+            continue
+        }
+        if !req.expected.is_empty() || !req.published.is_empty() {
+            write_session_reply(failure("request", "Invalid dataset move."))?
+            continue
+        }
+        let originals = Vec.new<std.sys.Stat>()
+        let result = dataset_move_inspect(req, mut originals)
+        let plan = std.json.decode<DatasetMovePlan>(result) ?? {
+            write_session_reply(result)?
+            continue
+        }
+        if plan.entries.is_empty() || plan.entries.len() != originals.len() {
+            write_session_reply(failure("request", "Invalid dataset move plan."))?
+            continue
+        }
+        let rows = Vec.new<DatasetReceipt>()
+        let reply = match try dataset_apply(mut req, plan, originals, mut rows) {
+            .Ok(value) => move value,
+            .Err(error) => failure("io", "Dataset move failed: ${error.kind.message()}"),
+        }
+        if reply != "true" && !dataset_restore(mut rows, req.hooks) {
+            write_session_reply(failure("io", "The move stopped during cleanup. Both concept folders may contain files; review them before retrying."))?
+        } else { write_session_reply(reply)? }
+    }
+}

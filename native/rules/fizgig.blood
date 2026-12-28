@@ -1,0 +1,219 @@
+namespace rules
+
+// Evidence is accumulated between host probes. Never query the trainer API
+// until the listener belongs to the exact managed Python/script pair. An
+// inconclusive busy response is not permission to stop a running session.
+@export("fizgigSession")
+pub fn fizgig_session(facts: u32) -> u32 {
+    let listening = facts & 1 != 0
+    let uncertain = facts & 2 != 0
+    let ready = facts & 8 != 0
+    if listening && facts & 16 == 0 { return 256 }
+    let known = if listening { facts & 32 != 0 } else { !uncertain }
+    let managed = listening && known && facts & 64 != 0
+    if managed && facts & 128 == 0 { return 512 }
+    let healthy = managed && facts & 256 != 0
+    if healthy && facts & 512 == 0 { return 1024 }
+    let state = 0u32
+    if listening || facts & 4 != 0 { state += 1 }
+    if known { state += 2 }
+    if managed { state += 4 }
+    if healthy { state += 8 }
+    if healthy && facts & 1024 != 0 { state += 16 }
+    if !known { state += 32 }
+    else if !ready { state += 64 }
+    else if listening && !managed { state += 128 }
+    state
+}
+
+// Admission and the ordered stop protocol. PID and app key never leave the
+// host. Both reads must agree with the original healthy listener, including
+// the final observation immediately before signalling.
+@export("fizgigControl")
+pub fn fizgig_control(op: u32, state: u32, fact: u32) -> u32 {
+    if op == 0 { return if state != 0 || fact != 0 { 1 } else { 0 } }
+    if op == 1 {
+        if state & 4 != 0 { return 1 }
+        if fact == 0 { return 2 }
+        return 3
+    }
+    if op == 2 {
+        if state == 0 { return if fact & 28 == 28 { 1 } else { 5 } }
+        if state == 1 { return if fact != 0 { 2 } else { 6 } }
+        if state == 2 { return if fact != 0 { 3 } else { 7 } }
+        if state == 3 { return if fact != 0 { 4 } else { 6 } }
+        return 5
+    }
+    // Maintenance is allowed only with a closed port and a successful
+    // independent scan showing no active trainer or training process.
+    if op == 3 {
+        if state == 0 { return if fact != 0 { 1 } else { 0 } }
+        if state == 1 {
+            if fact & 1 == 0 { return 2 }
+            return if fact & 2 != 0 { 3 } else { 0 }
+        }
+    }
+    // Four source witnesses, interpreter, requested verification. Never
+    // start the dependency probe in the incomplete or missing-Python case.
+    if op == 4 {
+        if state & 15 != 15 { return 0 }
+        if state & 48 != 48 { return 1 }
+        if fact == 0 { return 2 }
+        return if fact == 3 { 3 } else { 1 }
+    }
+    5
+}
+
+@export("fizgigEnvironment")
+pub fn fizgig_environment(value: [u16], continuation: u32) -> u32 {
+    if continuation == 0 {
+        if boot_path(value, "venv") { return 1 }
+        if !boot_path(value, "venv-umbra-", true) || value.len() <= 11 { return 0 }
+    }
+    let start = if continuation == 0 { 11u64 } else { 0u64 }
+    for i in start..value.len() {
+        let c = value[i]
+        if c != 45 && !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return 0 }
+    }
+    2
+}
+
+// Native updater alias and branch reconciliation. Input flags describe
+// observed filesystem facts. Never remove a real venv or an outside alias.
+// Failed identity probes cannot prove the current and saved tips match.
+@export("fizgigUpdate")
+pub fn fizgig_update(op: u32, flags: u32) -> u32 {
+    if op == 0 {
+        // Managed target, target exists, alias exists, same target,
+        // link, inside the installation. 1 create, 2 replace, 3/4 refuse.
+        if flags & 3 != 3 { return 0 }
+        if flags & 4 == 0 { return 1 }
+        if flags & 8 != 0 { return 0 }
+        if flags & 16 == 0 { return 3 }
+        return if flags & 32 != 0 { 2 } else { 4 }
+    }
+    if op == 1 {
+        // Only detached HEAD may attach. Obtain an origin ref (3), then
+        // branch existence (4), then both tips if the branch exists (5).
+        if flags & 1 == 0 { return 0 }
+        if flags & 2 == 0 { return 3 }
+        if flags & 4 == 0 { return 0 }
+        if flags & 8 == 0 { return 4 }
+        if flags & 48 == 16 { return 1 }
+        if flags & 48 != 32 { return 0 }
+        if flags & 64 == 0 { return 5 }
+        return if flags & 896 == 896 { 2 } else { 0 }
+    }
+    if op == 2 {
+        // Existing checkout: verified HEAD, clean worktree, clean index.
+        // A fresh --no-checkout clone has no worktree or index to inspect.
+        if flags & 1 == 0 { return 1 }
+        return if flags & 14 == 14 { 1 } else { 0 }
+    }
+    if op == 3 {
+        // Existing source, same revision, ancestor check, verified deps.
+        // 0 refuse downgrade, 1 install, 2 current and ready.
+        if flags & 1 == 0 { return 1 }
+        if flags & 2 != 0 { return if flags & 8 != 0 { 2 } else { 1 } }
+        return if flags & 4 != 0 { 1 } else { 0 }
+    }
+    0
+}
+
+// Recognize the exact legacy guard as an insertion, without manufacturing
+// or installing a patched script. Current and HEAD are normalized UTF-8.
+priv fn fizgig_at(data: [u8], start: u64, label: str, fold: bool = false) -> bool {
+    if start + label.len() > data.len() { return false }
+    for i in 0..label.len() {
+        let c = data[start + i]
+        if fold && c >= 65 && c <= 90 { c += 32 }
+        if c != label.byte(i) { return false }
+    }
+    true
+}
+
+priv fn fizgig_insertion(original: [u8], current: [u8], at: u64, removed: u64, left: str, message: str, right: str) -> bool {
+    let extra = left.len() + message.len() + right.len()
+    if original.len() + extra != current.len() + removed || at + removed > original.len() { return false }
+    if !fizgig_at(current, at, left) || !fizgig_at(current, at + left.len(), message)
+        || !fizgig_at(current, at + left.len() + message.len(), right) { return false }
+    for i in 0..at {
+        if original[i] != current[i] { return false }
+    }
+    for i in at + removed..original.len() {
+        if original[i] != current[i - removed + extra] { return false }
+    }
+    true
+}
+
+@export("fizgigLegacy")
+pub fn fizgig_legacy(which: u32, original: [u8], current: [u8]) -> u32 {
+    let message = "Fizgig is managed by Umbra. Finish training and close Fizgig, then open Umbra Setup > Advanced > Tools > Fizgig > Update. Setup installs the reviewed version and verifies its dependencies."
+    let batch = "Fizgig is managed by Umbra. Finish training and close Fizgig, then open Umbra Setup ^> Advanced ^> Tools ^> Fizgig ^> Update. Setup installs the reviewed version and verifies its dependencies."
+    if current.len() <= original.len() || current.len() - original.len() > 512 { return 0 }
+    if which == 1 {
+        if !fizgig_at(original, 0, "@echo off\n", true) { return 0 }
+        return if fizgig_insertion(original, current, 0, 10, "@echo off\nif exist \"%~dp0.umbra-environment.json\" (\n  echo ", batch, "\n  pause\n  exit /b 1\n)\n") { 1 } else { 0 }
+    }
+    if which == 2 {
+        if !fizgig_at(original, 0, "#!") { return 0 }
+        let at = 2u64
+        while at < original.len() && original[at] != 10 { at += 1 }
+        if at == 2 || at == original.len() { return 0 }
+        at += 1
+        return if fizgig_insertion(original, current, at, 0, "if [ -e \"$(dirname \"$0\")/.umbra-environment.json\" ]; then\n    printf '%s\\n' '", message, "'\n    exit 1\nfi\n") { 1 } else { 0 }
+    }
+    if which < 3 || which > 5 { return 0 }
+    let label = if which == 3 { "HERE = os.path.dirname(os.path.abspath(__file__))\n" }
+        else if which == 4 { "    return {\"version\": v or \"unknown\", \"update\": how," }
+        else { "def _update_how():\n" }
+    for pos in 0..original.len() {
+        if fizgig_at(original, pos, label) {
+            let at = if which == 4 { pos } else { pos + label.len() }
+            if which == 3 {
+                return if fizgig_insertion(original, current, at, 0, "if os.path.exists(os.path.join(HERE, \".umbra-environment.json\")):\n    print(\"", message, "\")\n    sys.exit(1)\n") { 1 } else { 0 }
+            }
+            if which == 4 {
+                return if fizgig_insertion(original, current, at, 0, "    if os.path.exists(os.path.join(BASE_DIR, \".umbra-environment.json\")):\n        how = \"", message, "\"\n") { 1 } else { 0 }
+            }
+            return if fizgig_insertion(original, current, at, 0, "    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"..\", \"..\", \"..\", \".umbra-environment.json\")):\n        return \"", message, "\"\n") { 1 } else { 0 }
+        }
+    }
+    0
+}
+
+test "Fizgig requires a verified owner, a healthy app and idle training" {
+    assert fizgig_session(1) == 256
+    assert fizgig_session(2) == 32
+    assert fizgig_session(1 + 8 + 16 + 32) == 131
+    assert fizgig_session(1 + 8 + 16 + 32 + 64) == 512
+    assert fizgig_session(511) == 1024
+    assert fizgig_session(1023) == 15
+    assert fizgig_session(2047) == 31
+    assert fizgig_control(2, 0, 15) == 5
+    assert fizgig_control(2, 0, 31) == 1
+    assert fizgig_control(2, 1, 0) == 6
+    assert fizgig_control(2, 2, 0) == 7
+    assert fizgig_control(2, 3, 1) == 4
+}
+
+test "Fizgig preserves foreign environments and detached revisions" {
+    assert fizgig_update(0, 7) == 3
+    assert fizgig_update(0, 23) == 4
+    assert fizgig_update(0, 55) == 2
+    assert fizgig_update(1, 0) == 0
+    assert fizgig_update(1, 1) == 3
+    assert fizgig_update(1, 7) == 4
+    assert fizgig_update(1, 31) == 1
+    assert fizgig_update(1, 47) == 5
+    assert fizgig_update(1, 111) == 0
+    assert fizgig_update(1, 1007) == 2
+    assert fizgig_control(4, 62, 0) == 0
+    assert fizgig_control(4, 47, 0) == 1
+    assert fizgig_control(4, 63, 0) == 2
+    assert fizgig_control(4, 63, 3) == 3
+    assert fizgig_update(2, 0) == 1
+    assert fizgig_update(2, 7) == 0
+    assert fizgig_update(3, 1) == 0
+    assert fizgig_update(3, 11) == 2
+}

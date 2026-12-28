@@ -1,0 +1,171 @@
+namespace umbra
+
+// Host streams network bytes to an exclusive sibling. Only this service
+// constructs its name, publishes it, or retires any cached file. No media
+// bytes or auth headers are copied through the JSON pipe.
+@derive(std.Json)
+priv struct ModelMediaRequest {
+    action: str
+    directory: str
+    cache: str
+    mediaUrl: str = ""
+    urls: Vec<str> = []
+    revision: str = ""
+    nonce: str = ""
+    root: str = ""
+    device: str = ""
+    inode: str = ""
+    modified: str = ""
+    mimeType: str = ""
+    sizeBytes: u64 = 0
+    waitMs: u64 = 5000
+    maxEntries: u64 = 2000
+    maxBytes: u64 = 2147483648
+}
+
+@derive(std.Json)
+priv struct ModelMediaRow {
+    mediaUrl: str
+    localPath: str
+    mimeType: Option<str>
+    sizeBytes: i64
+    fetchedAt: i64
+}
+
+@derive(std.Json)
+priv struct ModelMediaHit {
+    localPath: str
+    mimeType: str
+    identity: MigrationIdentity
+    revision: str
+    needsTrim: bool = false
+}
+
+@derive(std.Json)
+priv struct ModelMediaLookup { hit: Option<ModelMediaHit>, revision: str }
+
+@derive(std.Json)
+priv struct ModelMediaStage { path: str, root: str, identity: MigrationIdentity }
+
+priv fn model_media_extension(mime: str) -> str {
+    if mime == "image/jpeg" { return ".jpg" }
+    if mime == "image/png" { return ".png" }
+    if mime == "image/webp" { return ".webp" }
+    if mime == "image/gif" { return ".gif" }
+    if mime == "image/bmp" || mime == "image/x-ms-bmp" { return ".bmp" }
+    if mime == "image/avif" { return ".avif" }
+    if mime == "image/tiff" { return ".tiff" }
+    if mime == "image/heic" { return ".heic" }
+    if mime == "image/heif" { return ".heif" }
+    if mime == "image/jxl" { return ".jxl" }
+    if mime == "video/mp4" { return ".mp4" }
+    if mime == "video/webm" { return ".webm" }
+    if mime == "video/quicktime" { return ".mov" }
+    if mime == "video/mpeg" { return ".mpeg" }
+    if mime == "video/ogg" { return ".ogv" }
+    ""
+}
+
+priv fn model_media_root(directory: str) -> str needs { std.sys.Fs } {
+    let root = std.sys.Fs.lstat(directory) ?? { return "" }
+    if root.kind != .Dir || root.file_id().is_none() { return "" }
+    "${root.dev}/${root.inode}/${root.inode_hi}"
+}
+
+priv fn model_media_stat(directory: str, root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if root.is_empty() || root != model_media_root(directory) { return .None }
+    if (std.path.parent_in(std.path.host_flavor(), path) ?? "") != directory { return .None }
+    let file = std.sys.Fs.lstat(path) ?? { return .None }
+    if file.kind != .File || file.nlink != 1 || file.file_id().is_none() { return .None }
+    .Some(file)
+}
+
+priv fn model_media_unlink(cache: str, root: str, path: str, before: std.sys.Stat) needs { std.sys.Fs } {
+    if !portable_directory_safe(cache) { return }
+    let current = model_media_stat(cache, root, path) ?? { return }
+    if current == before { std.sys.Fs.remove(path) ?? () }
+}
+
+// The new name binds the URL to the file identity, size and mtime. A
+// same-size replacement is a miss, even after a process restart. Rename
+// changes ctime, so only use that for short-lived response revisions.
+priv fn model_media_name(url: str, nonce: str, info: std.sys.Stat, ext: str) -> str {
+    let key = "${info.dev}/${info.inode}/${info.inode_hi}/${info.len}/${info.modified.ns}/$url"
+    let hash = std.enc.hex_32(std.hash.blake3(key))
+    "mm-$nonce.${hash[0..32]}$ext"
+}
+
+priv fn model_media_owned(leaf: str, url: str, info: std.sys.Stat, ext: str) -> bool {
+    if ext.is_empty() || !std.text.is_ascii(leaf) || !leaf.ends_with(ext) { return false }
+    if leaf.starts_with("mm-") {
+        if leaf.len() != 72 + ext.len() || !archive_uuid(leaf[3..39]) { return false }
+        return leaf == model_media_name(url, leaf[3..39], info, ext)
+    }
+    // Older versions used a 40-character hex URL key, followed in
+    // newer builds by a UUID. Never trust an arbitrary path from SQLite.
+    let end = leaf.len() - ext.len()
+    if end != 40 && end != 77 { return false }
+    archive_digits(leaf[0..40], true) && (end == 40 || (leaf.byte(40) == 46 && archive_uuid(leaf[41..77])))
+}
+
+priv fn model_media_file(cache: str, root: str, row: ModelMediaRow) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if row.sizeBytes <= 0 || row.sizeBytes > 83886080 { return .None }
+    let mime = std.text.ascii_lower_str(std.text.trim(row.mimeType ?? ""))
+    let ext = model_media_extension(mime)
+    let leaf = std.path.file_name_in(std.path.host_flavor(), row.localPath) ?? { return .None }
+    if ext.is_empty() || std.path.join_in(std.path.host_flavor(), cache, leaf) != row.localPath { return .None }
+    let info = model_media_stat(cache, root, row.localPath) ?? { return .None }
+    if info.len != row.sizeBytes.to_u64() || !model_media_owned(leaf, row.mediaUrl, info, ext) { return .None }
+    .Some(info)
+}
+
+priv fn model_media_hit(cache: str, root: str, raw: str) -> Option<ModelMediaHit> needs { std.sys.Fs } {
+    let row = std.json.decode<ModelMediaRow>(raw) ?? { return .None }
+    let info = model_media_file(cache, root, row) ?? { return .None }
+    .Some(ModelMediaHit {
+        localPath: row.localPath.clone(), mimeType: std.text.trim(row.mimeType ?? ""),
+        identity: migration_identity(info),
+        revision: std.enc.hex_32(std.hash.blake3("$root/${recycle_stamp(info)}/$raw"))
+    })
+}
+
+priv fn model_media_stage_path(req: ModelMediaRequest) -> str {
+    std.path.join_in(std.path.host_flavor(), req.cache, ".mm-${req.nonce}.partial")
+}
+
+priv fn model_media_stage(req: ModelMediaRequest) -> str needs { std.sys.Fs } {
+    if !archive_uuid(req.nonce) || model_media_extension(req.mimeType).is_empty() {
+        return failure("request", "Invalid model media stage.")
+    }
+    if !(portable_directory(req.cache) ?? false) { return failure("io", "Cannot prepare model media cache.") }
+    let root = model_media_root(req.cache)
+    if root.is_empty() { return failure("io", "Cannot identify model media cache.") }
+    // The HTTP adapter may open only this empty file. A substituted
+    // sibling must neither receive network data nor be removed on failure.
+    let path = model_media_stage_path(req)
+    let target = std.path.OsPath.from_str(path)
+    let error = failure("io", "Cannot create model media stage.")
+    let output = std.sys.Fs.open_mode_os(target, .ReadWriteCreateNew, 384u32) ?? { return error }
+    let created = try std.sys.Fs.stat_fd(output)
+    std.sys.Fs.close(move output) ?? { return error }
+    let .Ok(opened) = created else { return error }
+    let current = model_media_stat(req.cache, root, path) ?? { return error }
+    if current.len != 0 || !dataset_same_identity(opened, current) { return error }
+    std.json.encode(ModelMediaStage { path: move path, root: move root, identity: migration_identity(current) })
+}
+
+priv fn model_media_staged(req: ModelMediaRequest) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if !archive_uuid(req.nonce) || !portable_directory_safe(req.cache) { return .None }
+    let file = model_media_stat(req.cache, req.root, model_media_stage_path(req)) ?? { return .None }
+    let opened = migration_identity(file)
+    if req.device != opened.dev || req.inode != opened.ino || req.sizeBytes != file.len
+        || req.modified != opened.mtime { return .None }
+    .Some(file)
+}
+
+test "model media accepts only supported MIME types" {
+    assert model_media_extension("text/html") == ""
+    assert model_media_extension("image/svg+xml") == ""
+    assert model_media_extension("video/quicktime") == ".mov"
+    assert model_media_extension("image/x-ms-bmp") == ".bmp"
+}

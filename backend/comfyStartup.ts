@@ -1,3 +1,5 @@
+import { toolAdmission, toolReadiness } from './native/ToolProcess';
+
 export interface ComfyStartResult {
   success: boolean;
   error?: string;
@@ -26,9 +28,9 @@ export function createComfyStartup<T extends ComfyStartResult>(launch: () => Pro
   return {
     start,
     autoStart(enabled: unknown): Promise<T> | null {
-      if (startupAttempted) return null;
+      const action = toolAdmission('auto', { attempted: startupAttempted, enabled });
       startupAttempted = true;
-      return enabled === true ? start() : null;
+      return action === 'start' ? start() : null;
     },
     fail(message: string) { error = message; },
     clearError() { error = null; },
@@ -43,8 +45,9 @@ export function validateComfyAutoStartSetting(
 ): string | null {
   if (!Object.prototype.hasOwnProperty.call(patch, 'comfyui.autoStart')) return null;
   const value = patch['comfyui.autoStart'];
-  if (typeof value !== 'boolean') return 'ComfyUI automatic startup must be a boolean.';
-  if (!hostRequest && value !== (current['comfyui.autoStart'] === true)) {
+  const action = toolAdmission('setting', { enabled: value, host: hostRequest, changed: value !== (current['comfyui.autoStart'] === true) });
+  if (action === 'invalid') return 'ComfyUI automatic startup must be a boolean.';
+  if (action === 'host-only') {
     return 'ComfyUI automatic startup can only be changed from the host PC.';
   }
   return null;
@@ -63,11 +66,13 @@ export async function waitForComfyStartup(options: {
   while (options.active()) {
     const healthy = await options.probe();
     // Stop/replacement can happen while a probe is in flight.
-    if (!options.active()) break;
-    if (healthy) return { success: true, message: 'Ready' };
-    const failure = options.failure?.();
-    if (failure) return { success: false, error: failure };
-    if (Date.now() >= deadline) {
+    const active = options.active();
+    const failure = active && !healthy ? options.failure?.() : null;
+    const action = toolReadiness(active, healthy, !!failure, Date.now() - deadline);
+    if (action === 'stopped') break;
+    if (action === 'ready') return { success: true, message: 'Ready' };
+    if (action === 'failure') return { success: false, error: failure! };
+    if (action === 'timeout') {
       return { success: false, error: `ComfyUI has not become ready after ${timeoutMs / 1000} seconds. Check its startup log. If startup has stalled, stop ComfyUI and launch it again.` };
     }
     await Bun.sleep(options.pollMs ?? 500);

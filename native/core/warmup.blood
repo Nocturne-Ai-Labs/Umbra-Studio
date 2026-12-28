@@ -1,0 +1,149 @@
+namespace umbra
+
+// Only this background queue uses the connection. Temporary pages may
+// spill to disk, but queue entries and scheduling state die with the pipe.
+@derive(std.Json)
+priv struct WarmupRegistration { path: str, priority: bool, expires: u64 }
+
+@derive(std.Json)
+priv struct WarmupRequest {
+    action: str
+    sequence: u64
+    entries: Vec<WarmupRegistration> = []
+    priorityLimit: u64 = 64
+    now: u64 = 0
+    intervalMs: u64 = 60000
+    cursor: u64 = 0
+    failed: bool = false
+}
+
+@derive(std.Json)
+priv struct WarmupEntry { path: str, cursor: u64, failures: u64 }
+
+priv struct WarmupQueue {
+    db: u64
+    sequence: u64 = 0
+    stamp: u64 = 0
+    count: u64 = 0
+    preferPriority: bool = true
+    active: Option<WarmupEntry> = .None
+}
+
+priv fn warmup_schema(db: u64) needs { Sql } fails { DbError } {
+    execute(db, "PRAGMA temp_store=FILE")?
+    execute(db, r#"CREATE TEMP TABLE warmup(
+        path TEXT PRIMARY KEY, due INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0, cursor INTEGER NOT NULL DEFAULT 0,
+        visited INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0,
+        stamp INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL DEFAULT 0
+    )"#)?
+    execute(db, "PRAGMA temp.cache_size=-1024")?
+    execute(db, "CREATE INDEX temp.warmup_due ON warmup(priority, visited, due)")?
+    execute(db, "CREATE INDEX temp.warmup_priority ON warmup(priority, stamp DESC)")?
+    execute(db, "CREATE INDEX temp.warmup_expiry ON warmup(expires)")?
+}
+
+priv fn warmup_register(mut queue: WarmupQueue, req: WarmupRequest) needs { Sql } fails { DbError } {
+    if req.entries.is_empty() || req.entries.len() > 128 { fail DbError { code: 20 } }
+    let promote = false
+    for entry in req.entries {
+        if entry.path.is_empty() { fail DbError { code: 20 } }
+        if entry.priority { promote = true }
+    }
+    // One ordered upsert per batch. Discovery under a managed output root
+    // is permanent, even if the UI subsequently renews a shorter lease.
+    execute(queue.db, r#"INSERT INTO warmup(path,expires,priority,stamp)
+        SELECT value->>'path',value->>'expires',value->>'priority',?2+key+1
+        FROM json_each(?1) WHERE 1 ORDER BY key
+        ON CONFLICT(path) DO UPDATE SET
+            expires=CASE WHEN warmup.expires=0 THEN 0 ELSE excluded.expires END,
+            priority=max(warmup.priority,excluded.priority),
+            stamp=CASE WHEN excluded.priority=1 THEN excluded.stamp ELSE warmup.stamp END"#,
+        std.json.encode(req.entries), std.json.encode(queue.stamp))?
+    queue.stamp += req.entries.len()
+    if promote {
+        // Demoted priorities remain discoverable on regular turns.
+        execute(queue.db, r#"UPDATE warmup SET priority=0 WHERE priority=1 AND path NOT IN (
+            SELECT path FROM warmup WHERE priority=1 ORDER BY stamp DESC LIMIT ?
+        )"#, std.json.encode(std.num.max(1, req.priorityLimit)))?
+    }
+    queue.count = std.num.parse_u64(scalar(queue.db, "SELECT count(*) FROM warmup")?) ?? { fail DbError { code: 11 } }
+}
+
+priv fn warmup_next(mut queue: WarmupQueue, now: u64) -> str needs { Sql } fails { DbError } {
+    if queue.active is .Some(_) { fail DbError { code: 20 } }
+    let time = std.json.encode(now)
+    execute(queue.db, r#"DELETE FROM warmup WHERE path IN (
+        SELECT path FROM warmup WHERE expires>0 AND expires<=? ORDER BY expires LIMIT 64
+    )"#, time)?
+    let expired = std.num.parse_u64(scalar(queue.db, "SELECT changes()")?) ?? { fail DbError { code: 11 } }
+    queue.count -= expired
+    let select = r#"SELECT json_object('path',path,'cursor',cursor,'failures',failures) FROM warmup
+        WHERE priority=?1 AND due<=?2 AND (expires=0 OR expires>?2) ORDER BY visited,due,rowid LIMIT 1"#
+    let row = scalar(queue.db, select, if queue.preferPriority { "1" } else { "0" }, time)?
+    if row.is_empty() {
+        row = scalar(queue.db, select, if queue.preferPriority { "0" } else { "1" }, time)?
+    }
+    if row.is_empty() { return "null" }
+    let entry = std.json.decode<WarmupEntry>(row) ?? { fail DbError { code: 11 } }
+    queue.active = .Some(move entry)
+    queue.preferPriority = !queue.preferPriority
+    move row
+}
+
+priv fn warmup_retry(previous: u64) -> u64 {
+    let delay: u64 = 30000
+    for _ in 0..std.num.min(previous, 5) { delay *= 2 }
+    std.num.min(delay, 600000)
+}
+
+priv fn warmup_complete(mut queue: WarmupQueue, req: WarmupRequest) needs { Sql } fails { DbError } {
+    let .Some(entry) = queue.active else { fail DbError { code: 20 } }
+    let delay = if req.failed { warmup_retry(entry.failures) } else { req.intervalMs }
+    if req.now > 9007199254740991 || delay > 9007199254740991 { fail DbError { code: 20 } }
+    let due = std.json.encode(req.now + delay)
+    if req.failed {
+        execute(queue.db, "UPDATE warmup SET failures=failures+1,due=?,visited=1 WHERE path=?", due, entry.path)?
+    } else {
+        execute(queue.db, "UPDATE warmup SET cursor=?,failures=0,due=$due,visited=1 WHERE path=?",
+            std.json.encode(req.cursor), entry.path)?
+    }
+    queue.active = .None
+}
+
+priv fn warmup_request(mut queue: WarmupQueue, input: str) -> str needs { Sql } fails { DbError } {
+    let req = std.json.decode<WarmupRequest>(input) ?? { fail DbError { code: 20 } }
+    // A lost process cannot silently resume a cursor with an empty queue.
+    if req.sequence != queue.sequence { fail DbError { code: 20 } }
+    let next = "null"
+    if req.action == "register" { warmup_register(mut queue, req)? }
+    else if req.action == "next" { next = warmup_next(mut queue, req.now)? }
+    else if req.action == "complete" { warmup_complete(mut queue, req)? }
+    else { fail DbError { code: 20 } }
+    queue.sequence += 1
+    let count = queue.count
+    "{\"count\":$count,\"next\":$next}"
+}
+
+priv fn serve_warmup_session() -> u8 needs { Sql, std.sys.Stdio } fails { std.sys.IoError } {
+    let db = Sql.open(":memory:")
+    if db == 0 { return 1 }
+    defer Sql.close(db)
+    warmup_schema(db) ?? { return 1 }
+    let queue = WarmupQueue { db: db }
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let output = warmup_request(mut queue, line) ?? {
+            write_session_reply(failure("io", "Gallery background discovery is unavailable."))?
+            return 1
+        }
+        write_session_reply(output)?
+    }
+}
+
+test "Gallery retry deadlines grow to a ten-minute ceiling" {
+    assert warmup_retry(0) == 30000
+    assert warmup_retry(4) == 480000
+    assert warmup_retry(5) == 600000
+    assert warmup_retry(1000) == 600000
+}

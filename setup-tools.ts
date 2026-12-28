@@ -10,9 +10,23 @@ import { assertFizgigStopped, installFizgig } from './setup/Fizgig';
  * - Respects existing installations (skipped if detected)
  */
 
-import { join, basename, dirname, relative, resolve } from 'path';
-import { existsSync, readdirSync, statSync, lstatSync, realpathSync, unlinkSync, rmSync, mkdirSync, readFileSync, writeFileSync, cpSync, renameSync, symlinkSync } from 'fs';
-import { spawn, spawnSync, execSync } from 'child_process';
+import { planComfyPins, planCoreRepair, planToolCommand, planToolInstall, toolRevisionIsCommit } from './backend/native/ToolMaintenance';
+import { retainComfyEnvironment, stageComfyVersion, versionRef } from './setup/VersionSwitch';
+import { confirmedToolPath, inspectDirectory } from './backend/native/ToolPathGuard';
+import { clearComfyPlaceholders } from './setup/ComfyPlaceholders';
+import { CONFIG, c, confirmed, log } from './setup/ToolConsole';
+import { prepareHelpers, missingCommand, maintenanceRuntime, installSage, verifiedSage, SetupStep, PythonStep, setupSequence, pythonStep, syncBundled, nodeConflict, nodesFailed } from './setup/SetupFlow';
+import { bindComfyNodes, checkoutComfyNode, checkComfyNode, comfyRequirement, umbraNodeSource } from './setup/ComfyNodePolicy';
+import { planSetupNodes } from './backend/native/SetupPolicy';
+import { join, basename, dirname, resolve } from 'path';
+import { preparePortableRuntime, receiptText, runtimeReceipt } from './setup/PortableRuntime';
+import { mkdtempSync, existsSync, readdirSync, lstatSync, realpathSync, unlinkSync, rmSync, rmdirSync, mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'fs';
+import { spawnSync, execSync, execFileSync } from 'child_process';
+import { backgroundRepair, cudaMismatch, installTorch, isPython311Version, migrationNodes, migrationPackages,
+    newerCuda, pipRepair, portablePythonAsset, portableScore, pythonProbes, reuseHelpers,
+    reuseRequirements, sageCpp20, setupSupported, toolkitEnvironment,
+    selectToolDirectory, torchIndexes } from './setup/DependencyPolicy';
+import { prepareToolkit, prepareToolkitDatasets, toolkitRevision } from './setup/ToolkitPolicy';
 import { installOrdinaryNodeRequirements } from './setup/OrdinaryNodeRequirements';
 import { checkoutFetchedRepositoryRef } from './setup/RepositoryRef';
 import { installDaSiWaRequirements } from './setup/DaSiWaRequirements';
@@ -24,7 +38,7 @@ import { readManagedToolRequirements, requirementsForManagedNode } from './setup
 import { readOnboarding } from './setup/Onboarding';
 import { repairManagedNodeCheckout } from './setup/ManagedNodeRepair';
 import { repairManagedComfyCheckout } from './setup/ManagedComfyCore';
-import { inspectManagedDependencies, inspectManagedNode } from './updater/ManagedDependencyStatus';
+import { inspectManagedRequirements, inspectManagedNode } from './updater/ManagedDependencyStatus';
 import { compareUmbraVersions } from './shared/appUpdate';
 import { backgroundCompatibilityNeedsAutomaticRepair, inspectBackgroundRemovalCompatibility, prepareComfyRebuildBackgroundPackages, repairBackgroundRemovalCompatibility } from './setup/BackgroundRemovalCompatibility';
 import { assertManagedDependencyRepairIdle } from './updater/ManagedDependencyRepair';
@@ -63,51 +77,6 @@ const PYTHON_HELPER_PACKAGES = [
     'transformers>=4.57,<6'
 ];
 
-// Configuration
-interface BaseToolConfig {
-    id: string;
-    name: string;
-    dir: string;
-    search: string[];
-}
-
-interface ToolConfig extends BaseToolConfig {
-    repo?: string;
-    branch?: string;
-    isPipPackage?: boolean;
-    pipPackage?: string;
-    isStandalone?: boolean;
-}
-
-const CONFIG: Record<string, ToolConfig> = {
-    comfyui: {
-        id: 'comfyui',
-        name: 'ComfyUI',
-        dir: 'ComfyUI',
-        repo: 'https://github.com/comfyanonymous/ComfyUI.git',
-        branch: 'master',
-        search: ['comfyui', 'comfy']
-    },
-    aitoolkit: {
-        id: 'aitoolkit',
-        name: 'AI-Toolkit',
-        dir: 'AI-Toolkit',
-        repo: 'https://github.com/ostris/ai-toolkit.git',
-        branch: 'main',
-        search: ['ai-toolkit', 'aitoolkit']
-    },
-};
-
-const c = {
-    reset: '\x1b[0m',
-    bold: '\x1b[1m',
-    dim: '\x1b[2m',
-    green: '\x1b[32m',
-    yellow: '\x1b[33m',
-    red: '\x1b[31m',
-    cyan: '\x1b[36m'
-};
-
 interface VerifyFailureState {
     code: string;
     title: string;
@@ -118,10 +87,6 @@ interface VerifyFailureState {
 const VERIFY_FAIL_MARKER = 'UMBRA_VERIFY_FAIL|';
 let VERIFY_FAILURE: VerifyFailureState | null = null;
 let VERIFY_FAILURE_PRINTED = false;
-
-function log(icon: string, message: string) {
-    console.log(`  ${icon} ${message}`);
-}
 
 function ensureDir(dirPath: string) {
     mkdirSync(dirPath, { recursive: true });
@@ -206,7 +171,7 @@ function runPlatformPreflight(): boolean {
     const arch = process.arch;
 
     // Explicitly support Windows + Linux for tool bootstrap/update flow.
-    if (!IS_WINDOWS && !IS_LINUX) {
+    if (!setupSupported(platform)) {
         log(`${c.red}X${c.reset}`, `Unsupported platform: ${platform} (${arch})`);
         log('->', 'Tool installer currently supports Windows and Linux only.');
         return failWithVerify(
@@ -219,39 +184,17 @@ function runPlatformPreflight(): boolean {
 
     log(`${c.green}OK${c.reset}`, `Platform detected: ${platform} (${arch})`);
 
-    // Required for repository bootstrap/update in all supported environments.
-    if (!hasCommand('git')) {
-        log(`${c.red}X${c.reset}`, 'Missing required command: git');
-        return failWithVerify(
-            'missing-git',
-            'Required command is missing: git.',
-            ['The installer cannot clone or update tool repositories.'],
-            ['Install git and rerun the install action.']
-        );
+    const missing = missingCommand(hasCommand);
+    if (missing) {
+        const details = {
+            git: 'The installer cannot clone or update tool repositories.',
+            curl: 'Portable Python 3.11 bootstrap requires curl.',
+            tar: 'Portable Python 3.11 archive extraction requires tar.',
+        };
+        log(c.red + 'X' + c.reset, 'Missing required command: ' + missing);
+        return failWithVerify('missing-' + missing, 'Required command is missing: ' + missing + '.',
+            [details[missing]], ['Install ' + missing + ' and rerun the install action.']);
     }
-
-    // Required for portable Python bootstrap (Linux + Windows path).
-    if (!hasCommand('curl')) {
-        log(`${c.red}X${c.reset}`, 'Missing required command: curl');
-        return failWithVerify(
-            'missing-curl',
-            'Required command is missing: curl.',
-            ['Portable Python 3.11 bootstrap requires curl.'],
-            ['Install curl and rerun the install action.']
-        );
-    }
-
-    // Required to extract portable Python archives.
-    if (!hasCommand('tar')) {
-        log(`${c.red}X${c.reset}`, 'Missing required command: tar');
-        return failWithVerify(
-            'missing-tar',
-            'Required command is missing: tar.',
-            ['Portable Python 3.11 archive extraction requires tar.'],
-            ['Install tar and rerun the install action.']
-        );
-    }
-
     return true;
 }
 
@@ -287,30 +230,9 @@ function isBlackwellGPU(): boolean {
     return blackwellPatterns.some(pattern => pattern.test(GPU_NAME));
 }
 
-function getPyTorchIndexCandidates(): string[] {
-    // Prefer newest CUDA wheel index first, then fall back.
-    if (isBlackwellGPU()) {
-        return [
-            'https://download.pytorch.org/whl/cu131',
-            'https://download.pytorch.org/whl/cu130',
-            'https://download.pytorch.org/whl/cu128',
-            'https://download.pytorch.org/whl/cu126',
-            'https://download.pytorch.org/whl/cu124',
-            'https://download.pytorch.org/whl/cpu'
-        ];
-    }
-    return [
-        'https://download.pytorch.org/whl/cu131',
-        'https://download.pytorch.org/whl/cu130',
-        'https://download.pytorch.org/whl/cu128',
-        'https://download.pytorch.org/whl/cu126',
-        'https://download.pytorch.org/whl/cu124',
-        'https://download.pytorch.org/whl/cpu'
-    ];
-}
-
 function upgradePyTorchPackages(python: string, workingDirectory: string): boolean {
-    for (const indexUrl of getPyTorchIndexCandidates()) {
+    for (const index of torchIndexes('comfyui')) {
+        const indexUrl = 'https://download.pytorch.org/whl/' + index;
         log('->', `Trying PyTorch wheel index: ${indexUrl}`);
         // Invoke directly: cmd.exe cannot launch Windows extended paths, while
         // Python needs them for PyTorch's deeply nested license files.
@@ -332,19 +254,12 @@ function parsePythonVersion(output: string): { major: number; minor: number; pat
     };
 }
 
-function isPython311Version(version: { major: number; minor: number }): boolean {
-    return version.major === 3 && version.minor === 11;
-}
-
-function isPython313Version(version: { major: number; minor: number }): boolean {
-    return version.major === 3 && version.minor === 13;
-}
-
 function findPortablePython311Binary(searchRoot: string): string | null {
     if (!existsSync(searchRoot)) return null;
 
     const stack: string[] = [searchRoot];
-    const matches: string[] = [];
+    let best: string | null = null;
+    let bestScore = -Infinity;
     while (stack.length > 0) {
         const current = stack.pop()!;
         let entries: any;
@@ -359,33 +274,17 @@ function findPortablePython311Binary(searchRoot: string): string | null {
                 stack.push(fullPath);
                 continue;
             }
-            if (IS_WINDOWS) {
-                if (entry.isFile() && entry.name.toLowerCase() === 'python.exe') {
-                    matches.push(fullPath);
-                }
-            } else {
-                if (entry.isFile() && entry.name === 'python3.11' && current.endsWith('/bin')) {
-                    matches.push(fullPath);
-                }
+            if (!entry.isFile()) continue;
+            if (IS_WINDOWS ? entry.name.toLowerCase() !== 'python.exe'
+                : entry.name !== 'python3.11' || !current.endsWith('/bin')) continue;
+            const score = portableScore(fullPath);
+            if (score > bestScore) {
+                bestScore = score;
+                best = fullPath;
             }
         }
     }
-
-    if (matches.length === 0) return null;
-
-    const scored = matches
-        .map((p) => {
-            const normalized = p.replace(/\\/g, '/');
-            let score = 0;
-            if (normalized.includes('/python/install/')) score += 50;
-            if (normalized.includes('/install/')) score += 20;
-            if (normalized.includes('/bin/')) score += 10;
-            score -= normalized.length / 1000;
-            return { p, score };
-        })
-        .sort((a, b) => b.score - a.score);
-
-    return scored[0]?.p || null;
+    return best;
 }
 
 function getPortableInstallRootFromBinary(pythonBinaryPath: string): string {
@@ -401,7 +300,9 @@ function ensurePortablePythonPip(pythonPath: string): boolean {
     if (hasVenvPip(pythonPath)) return true;
 
     log('->', 'Portable Python is missing pip. Bootstrapping it...');
-    if (runCmd(`"${pythonPath}" -m ensurepip --upgrade --default-pip`, dirname(pythonPath)) && hasVenvPip(pythonPath)) {
+    if (spawnSync(pythonPath, ['-m', 'ensurepip', '--upgrade', '--default-pip'], {
+        cwd: dirname(pythonPath), stdio: 'inherit', shell: false, windowsHide: true,
+    }).status === 0 && hasVenvPip(pythonPath)) {
         log('OK', 'Portable Python pip is ready.');
         return true;
     }
@@ -410,292 +311,136 @@ function ensurePortablePythonPip(pythonPath: string): boolean {
         'portable-python-pip-unavailable',
         'Umbra portable Python could not bootstrap pip.',
         [`Python runtime: ${pythonPath}`],
-        ['Retry setup with internet access. If it persists, remove Runtime/Python311 and retry setup.']
+        ['Review the Python installation and retry setup.']
     );
 }
 
-function installPortablePython311Linux(): boolean {
-    if (!IS_LINUX) return false;
+function installPortablePython311(): boolean {
+    if (!setupSupported(process.platform)) return false;
+    const label = IS_WINDOWS ? 'Windows' : 'Linux';
+    const platform = IS_WINDOWS ? 'windows' : 'linux';
+    const executable = IS_WINDOWS ? 'python.exe' : 'python3.11';
+    let clean: (() => void) | undefined;
     try {
-        ensureDir(RUNTIME_DIR);
-        const bootstrapDir = join(RUNTIME_DIR, '.python-bootstrap');
-        rmSync(bootstrapDir, { recursive: true, force: true });
-        ensureDir(bootstrapDir);
+        ensureDir(ownedPath(ROOT_DIR, 'Runtime'));
+        const prepare = preparePortableRuntime(RUNTIME_DIR);
+        const bootstrapDir = mkdtempSync(join(RUNTIME_DIR, '.python-bootstrap-'));
+        const transaction = prepare(bootstrapDir);
+        clean = () => {
+            if (transaction.canClean()) rmSync(bootstrapDir, { recursive: true, force: true });
+        };
 
-        const releaseRaw = execSync(
-            'curl -fsSL https://api.github.com/repos/indygreg/python-build-standalone/releases/latest',
-            { encoding: 'utf-8', shell: '/bin/bash', maxBuffer: 16 * 1024 * 1024 }
-        );
+        const releaseRaw = execFileSync('curl',
+            ['-fsSL', 'https://api.github.com/repos/indygreg/python-build-standalone/releases/latest'],
+            { encoding: 'utf-8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
         const release = JSON.parse(releaseRaw) as { assets?: Array<{ name?: string; browser_download_url?: string }> };
-        const assets = release.assets || [];
-
-        const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-        const rank = [
-            `${arch}-unknown-linux-gnu-install_only.tar.gz`,
-            `${arch}-unknown-linux-musl-install_only.tar.gz`
-        ];
-
-        const candidates = assets.filter((asset) =>
-            Boolean(
-                asset?.name &&
-                asset?.browser_download_url &&
-                asset.name.includes('cpython-3.11') &&
-                asset.name.endsWith('.tar.gz') &&
-                asset.name.includes('install_only') &&
-                rank.some((suffix) => asset.name!.includes(suffix))
-            )
-        );
-
-        if (candidates.length === 0) {
-            log(`${c.red}X${c.reset}`, 'Unable to find a portable Python 3.11 Linux build asset.');
+        const selected = portablePythonAsset(release.assets || [], process.platform, process.arch);
+        if (!selected) {
+            log(`${c.red}X${c.reset}`, `Unable to find a portable Python 3.11 ${label} build asset.`);
             return failWithVerify(
-                'python311-asset-missing-linux',
+                `python311-asset-missing-${platform}`,
                 'Portable Python 3.11 asset lookup failed.',
-                ['No compatible Linux python-build-standalone asset was found.'],
+                [`No compatible ${label} python-build-standalone asset was found.`],
                 ['Check internet access and retry install.']
             );
         }
 
-        const selected = candidates.sort((a, b) => {
-            const aIdx = rank.findIndex((suffix) => a.name!.includes(suffix));
-            const bIdx = rank.findIndex((suffix) => b.name!.includes(suffix));
-            return (aIdx === -1 ? 999 : aIdx) - (bIdx === -1 ? 999 : bIdx);
-        })[0];
-
-        const archivePath = join(bootstrapDir, selected.name!);
+        // Release metadata and installation paths are arguments, never shell text.
+        const archivePath = join(bootstrapDir, selected.name);
         log('->', `Downloading portable Python 3.11 (${selected.name})...`);
-        execSync(`curl -fL "${selected.browser_download_url}" -o "${archivePath}"`, {
-            stdio: 'inherit',
-            shell: '/bin/bash'
-        });
-
+        execFileSync('curl', ['-fL', selected.browser_download_url, '-o', archivePath],
+            { stdio: 'inherit', windowsHide: true });
         const extractDir = join(bootstrapDir, 'extract');
         ensureDir(extractDir);
-        execSync(`tar -xzf "${archivePath}" -C "${extractDir}"`, {
-            stdio: 'inherit',
-            shell: '/bin/bash'
-        });
+        transaction.checkExtracted(extractDir);
+        execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], { stdio: 'inherit', windowsHide: true });
 
         const extractedPython = findPortablePython311Binary(extractDir);
         if (!extractedPython) {
-            log(`${c.red}X${c.reset}`, 'Portable Python archive did not contain python3.11.');
+            log(`${c.red}X${c.reset}`, `Portable Python archive did not contain ${executable}.`);
             return failWithVerify(
-                'python311-archive-invalid-linux',
+                `python311-archive-invalid-${platform}`,
                 'Portable Python 3.11 archive verification failed.',
-                ['Downloaded archive did not include python3.11 binary.'],
+                [`Downloaded archive did not include ${executable} binary.`],
                 ['Retry install; if issue persists, check upstream release asset.']
             );
         }
 
+        transaction.checkExtracted(dirname(extractedPython));
         const installRoot = getPortableInstallRootFromBinary(extractedPython);
-        rmSync(PORTABLE_PY311_HOME, { recursive: true, force: true });
-        cpSync(installRoot, PORTABLE_PY311_HOME, { recursive: true, force: true });
-
-        const finalPython = findPortablePython311Binary(PORTABLE_PY311_HOME);
-        if (!finalPython) {
-            log(`${c.red}X${c.reset}`, 'Portable Python install failed (python3.11 missing after extract).');
-            return failWithVerify(
-                'python311-install-invalid-linux',
-                'Portable Python 3.11 install verification failed.',
-                ['python3.11 binary missing after extraction/copy step.'],
-                ['Delete Runtime/Python311 and retry install.']
-            );
+        if (IS_LINUX) {
+            try { execFileSync('chmod', ['+x', extractedPython]); } catch { }
         }
-
-        if (!ensurePortablePythonPip(finalPython)) return false;
-
-        try {
-            execSync(`chmod +x "${finalPython}"`, { shell: '/bin/bash' });
-        } catch { }
-
+        // Validate before touching a current installation. Provision pip at
+        // its final location so generated entry points use the correct path.
+        if (!probePython311(extractedPython)) throw new Error('Staged interpreter is not a working Python 3.11.');
+        writeFileSync(join(installRoot, runtimeReceipt), receiptText, { flag: 'wx' });
+        const backup = transaction.publish(installRoot, home => {
+            const python = findPortablePython311Binary(home);
+            return !!python && !!probePython311(python) && ensurePortablePythonPip(python);
+        });
+        if (backup) log('->', `Previous portable runtime preserved at ${backup}`);
         log(`${c.green}OK${c.reset}`, `Portable Python installed: ${PORTABLE_PY311_HOME}`);
-        rmSync(bootstrapDir, { recursive: true, force: true });
         return true;
-    } catch {
+    } catch (error) {
         log(`${c.red}X${c.reset}`, 'Failed to download/install portable Python 3.11 runtime.');
+        if (error instanceof Error && VERIFY_FAILURE) log('X', error.message);
         return failWithVerify(
-            'python311-bootstrap-failed-linux',
+            `python311-bootstrap-failed-${platform}`,
             'Portable Python 3.11 bootstrap failed.',
-            ['Download or extraction step failed for Linux runtime bootstrap.'],
-            ['Check network access and disk permissions, then retry.']
+            [error instanceof Error ? error.message : `Download or extraction failed for ${label} runtime bootstrap.`],
+            ['Check the runtime path, network access and disk permissions, then retry.'],
+            false
         );
+    } finally {
+        try { clean?.(); } catch { log('WARN', 'Portable Python temporary files were retained.'); }
     }
 }
 
-function installPortablePython311Windows(): boolean {
-    if (!IS_WINDOWS) return false;
+function probePython311(command: string | null, versions?: Set<string>): string | null {
+    if (!command) return null;
     try {
-        ensureDir(RUNTIME_DIR);
-        const bootstrapDir = join(RUNTIME_DIR, '.python-bootstrap');
-        rmSync(bootstrapDir, { recursive: true, force: true });
-        ensureDir(bootstrapDir);
-
-        const releaseRaw = execSync(
-            'curl -fsSL https://api.github.com/repos/indygreg/python-build-standalone/releases/latest',
-            { encoding: 'utf-8', shell: 'cmd.exe', maxBuffer: 16 * 1024 * 1024 }
-        );
-        const release = JSON.parse(releaseRaw) as { assets?: Array<{ name?: string; browser_download_url?: string }> };
-        const assets = release.assets || [];
-
-        const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-        const rank = [
-            `${arch}-pc-windows-msvc-install_only.tar.gz`,
-            `${arch}-pc-windows-msvc-install_only_stripped.tar.gz`
-        ];
-
-        const candidates = assets.filter((asset) =>
-            Boolean(
-                asset?.name &&
-                asset?.browser_download_url &&
-                asset.name.includes('cpython-3.11') &&
-                asset.name.endsWith('.tar.gz') &&
-                asset.name.includes('install_only') &&
-                rank.some((suffix) => asset.name!.includes(suffix))
-            )
-        );
-
-        if (candidates.length === 0) {
-            log(`${c.red}X${c.reset}`, 'Unable to find a portable Python 3.11 Windows build asset.');
-            return failWithVerify(
-                'python311-asset-missing-windows',
-                'Portable Python 3.11 asset lookup failed.',
-                ['No compatible Windows python-build-standalone asset was found.'],
-                ['Check internet access and retry install.']
-            );
-        }
-
-        const selected = candidates.sort((a, b) => {
-            const aIdx = rank.findIndex((suffix) => a.name!.includes(suffix));
-            const bIdx = rank.findIndex((suffix) => b.name!.includes(suffix));
-            return (aIdx === -1 ? 999 : aIdx) - (bIdx === -1 ? 999 : bIdx);
-        })[0];
-
-        const archivePath = join(bootstrapDir, selected.name!);
-        log('->', `Downloading portable Python 3.11 (${selected.name})...`);
-        execSync(`curl -fL "${selected.browser_download_url}" -o "${archivePath}"`, {
-            stdio: 'inherit',
-            shell: 'cmd.exe'
-        });
-
-        const extractDir = join(bootstrapDir, 'extract');
-        ensureDir(extractDir);
-        execSync(`tar -xzf "${archivePath}" -C "${extractDir}"`, {
-            stdio: 'inherit',
-            shell: 'cmd.exe'
-        });
-
-        const extractedPython = findPortablePython311Binary(extractDir);
-        if (!extractedPython) {
-            log(`${c.red}X${c.reset}`, 'Portable Python archive did not contain python.exe.');
-            return failWithVerify(
-                'python311-archive-invalid-windows',
-                'Portable Python 3.11 archive verification failed.',
-                ['Downloaded archive did not include python.exe binary.'],
-                ['Retry install; if issue persists, check upstream release asset.']
-            );
-        }
-
-        const installRoot = getPortableInstallRootFromBinary(extractedPython);
-        rmSync(PORTABLE_PY311_HOME, { recursive: true, force: true });
-        cpSync(installRoot, PORTABLE_PY311_HOME, { recursive: true, force: true });
-
-        const finalPython = findPortablePython311Binary(PORTABLE_PY311_HOME);
-        if (!finalPython) {
-            log(`${c.red}X${c.reset}`, 'Portable Python install failed (python.exe missing after extract).');
-            return failWithVerify(
-                'python311-install-invalid-windows',
-                'Portable Python 3.11 install verification failed.',
-                ['python.exe missing after extraction/copy step.'],
-                ['Delete Runtime/Python311 and retry install.']
-            );
-        }
-
-        if (!ensurePortablePythonPip(finalPython)) return false;
-
-        log(`${c.green}OK${c.reset}`, `Portable Python installed: ${PORTABLE_PY311_HOME}`);
-        rmSync(bootstrapDir, { recursive: true, force: true });
-        return true;
-    } catch {
-        log(`${c.red}X${c.reset}`, 'Failed to download/install portable Python 3.11 runtime.');
-        return failWithVerify(
-            'python311-bootstrap-failed-windows',
-            'Portable Python 3.11 bootstrap failed.',
-            ['Download or extraction step failed for Windows runtime bootstrap.'],
-            ['Check network access and disk permissions, then retry.']
-        );
-    }
+        const result = spawnSync(command, ['--version'], { encoding: 'utf-8', shell: !!versions, timeout: 30000 });
+        if (result.status !== 0) return null;
+        const parsed = parsePythonVersion(`${result.stdout || ''}${result.stderr || ''}`.trim());
+        if (!parsed) return null;
+        const label = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+        versions?.add(`${command} -> ${label}`);
+        return isPython311Version(parsed) ? label : null;
+    } catch { return null; }
 }
 
 function findPython311Runtime(): boolean {
-    // Prefer Umbra's private Python runtime for true portability.
-    const portablePython = findPortablePython311Binary(PORTABLE_PY311_HOME);
-    if (portablePython) {
-        try {
-            const result = spawnSync(portablePython, ['--version'], { encoding: 'utf-8' });
-            if (result.status === 0) {
-                const versionOutput = `${result.stdout || ''}${result.stderr || ''}`.trim();
-                const parsed = parsePythonVersion(versionOutput);
-                if (parsed && isPython311Version(parsed)) {
-                    if (!ensurePortablePythonPip(portablePython)) return false;
-                    PYTHON_CMD = `"${portablePython}"`;
-                    PYTHON_VERSION = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
-                    return true;
-                }
-            }
-        } catch { }
-    }
-
-    const candidates = IS_WINDOWS
-        ? ['py -3.11', 'python3.11', 'py -3', 'python3', 'python']
-        : ['python3.11', 'python3', 'python'];
-    const detectedVersions = new Set<string>();
-
-    for (const cmd of candidates) {
-        try {
-            const result = spawnSync(cmd, ['--version'], { encoding: 'utf-8', shell: true });
-            if (result.status !== 0) continue;
-
-            const versionOutput = `${result.stdout || ''}${result.stderr || ''}`.trim();
-            const parsed = parsePythonVersion(versionOutput);
-            if (!parsed) continue;
-            const versionLabel = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
-            detectedVersions.add(`${cmd} -> ${versionLabel}`);
-            if (!isPython311Version(parsed)) continue;
-
-            PYTHON_CMD = cmd;
-            PYTHON_VERSION = versionLabel;
-            return true;
-        } catch { }
-    }
-
-    if (detectedVersions.size > 0) {
-        PYTHON_DETECTED_VERSIONS = Array.from(detectedVersions).join(', ');
-    }
-
-    // OS fallback: bootstrap private Python 3.11 runtime without touching system packages.
-    if (IS_LINUX || IS_WINDOWS) {
-        log('->', 'System Python 3.11 not found. Bootstrapping portable Python 3.11 runtime...');
-        const installedOk = IS_LINUX ? installPortablePython311Linux() : installPortablePython311Windows();
-        if (installedOk) {
-            const installedPython = findPortablePython311Binary(PORTABLE_PY311_HOME);
-            if (installedPython) {
-                try {
-                    const result = spawnSync(installedPython, ['--version'], { encoding: 'utf-8' });
-                    if (result.status === 0) {
-                        const versionOutput = `${result.stdout || ''}${result.stderr || ''}`.trim();
-                        const parsed = parsePythonVersion(versionOutput);
-                        if (parsed && isPython311Version(parsed)) {
-                            if (!ensurePortablePythonPip(installedPython)) return false;
-                            PYTHON_CMD = `"${installedPython}"`;
-                            PYTHON_VERSION = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
-                            return true;
-                        }
-                    }
-                } catch { }
-            }
+    const candidates = pythonProbes(process.platform);
+    const detected = new Set<string>();
+    const supported = setupSupported(process.platform);
+    let index = 0;
+    let step: PythonStep = PythonStep.Portable;
+    let command = findPortablePython311Binary(PORTABLE_PY311_HOME);
+    let version = probePython311(command);
+    while (step !== PythonStep.Unavailable) {
+        step = pythonStep(step, !!version, index < candidates.length, supported);
+        switch (step) {
+            case PythonStep.System:
+                command = candidates[index++];
+                version = probePython311(command, detected);
+                break;
+            case PythonStep.Bootstrap:
+                if (detected.size) PYTHON_DETECTED_VERSIONS = [...detected].join(', ');
+                log('->', 'System Python 3.11 not found. Bootstrapping portable Python 3.11 runtime...');
+                command = installPortablePython311() ? findPortablePython311Binary(PORTABLE_PY311_HOME) : null;
+                version = probePython311(command);
+                break;
+            case PythonStep.UsePortable:
+            case PythonStep.UseSystem:
+                if (!version || !command) return false;
+                if (step === PythonStep.UsePortable && !ensurePortablePythonPip(command)) return false;
+                PYTHON_CMD = step === PythonStep.UsePortable ? `"${command}"` : command;
+                PYTHON_VERSION = version;
+                return true;
         }
     }
-
+    if (detected.size) PYTHON_DETECTED_VERSIONS = [...detected].join(', ');
     return failWithVerify(
         'python311-runtime-unavailable',
         'Python 3.11 runtime was not detected or provisioned.',
@@ -709,25 +454,14 @@ function findPython311Runtime(): boolean {
 }
 
 function findToolPath(searchPatterns: string[]): string | null {
-    if (!existsSync(TOOLS_DIR)) return null;
+    let entries: string[];
     try {
-        const entries = readdirSync(TOOLS_DIR, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory())
-            .map((entry) => entry.name)
-            .filter((name) => !name.startsWith('.'));
-        for (const pattern of searchPatterns) {
-            const normalized = pattern.toLowerCase();
-            const exactMatch = entries.find((entry) => entry.toLowerCase() === normalized);
-            if (exactMatch) return join(TOOLS_DIR, exactMatch);
-
-            const startsWithMatch = entries.find((entry) => entry.toLowerCase().startsWith(normalized));
-            if (startsWithMatch) return join(TOOLS_DIR, startsWithMatch);
-
-            const containsMatch = entries.find((entry) => entry.toLowerCase().includes(normalized));
-            if (containsMatch) return join(TOOLS_DIR, containsMatch);
-        }
-    } catch { }
-    return null;
+        entries = readdirSync(TOOLS_DIR, { withFileTypes: true })
+            .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+            .map(entry => entry.name);
+    } catch { return null; }
+    const name = selectToolDirectory(entries, searchPatterns);
+    return name ? join(TOOLS_DIR, name) : null;
 }
 
 function isDirectoryEmpty(dir: string): boolean {
@@ -746,58 +480,41 @@ function hasValidGitCheckout(dir: string): boolean {
 }
 
 function removeComfyModelPlaceholderCheckoutCollisions(dir: string): void {
-    const modelsDir = join(dir, 'models');
-    if (!existsSync(modelsDir)) return;
-
-    let removed = 0;
-    const isTrackedByGit = (filePath: string): boolean => {
-        if (!existsSync(join(dir, '.git'))) return false;
-        const relativePath = relative(dir, filePath).replace(/\\/g, '/');
-        const result = spawnSync('git', ['ls-files', '--error-unmatch', '--', relativePath], {
-            cwd: dir,
-            stdio: 'ignore',
-            shell: false
-        });
-        return result.status === 0;
-    };
-
-    const visit = (currentDir: string) => {
-        let entries: string[] = [];
-        try {
-            entries = readdirSync(currentDir);
-        } catch {
-            return;
-        }
-
-        for (const entry of entries) {
-            const fullPath = join(currentDir, entry);
-            let stat;
-            try {
-                stat = lstatSync(fullPath);
-            } catch {
-                continue;
+    const removed = clearComfyPlaceholders(dir, {
+        directory: inspectDirectory,
+        entries: path => readdirSync(path, { withFileTypes: true }),
+        file: path => {
+            const stat = lstatSync(path, { bigint: true });
+            return {
+                file: stat.isFile(), link: stat.isSymbolicLink(), empty: stat.size === 0n,
+                stamp: stat.ino ? [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs].join(':') : '',
+            };
+        },
+        git: cwd => {
+            // Only clean an ordinary repository with a stable local index.
+            // Do not follow gitfiles or an environment override to another worktree.
+            if (process.env.GIT_INDEX_FILE || process.env.GIT_DIR || process.env.GIT_WORK_TREE) return;
+            const gitDir = join(cwd, '.git');
+            const snapshot = () => {
+                const meta = inspectDirectory(gitDir);
+                if (meta.link || meta.reparse || !meta.directory || !meta.ino || existsSync(join(gitDir, 'index.lock'))) return;
+                const index = lstatSync(join(gitDir, 'index'), { bigint: true, throwIfNoEntry: false });
+                if (index && (!index.isFile() || index.isSymbolicLink() || !index.ino)) return;
+                const id = [meta.dev, meta.ino, meta.birth].join(':');
+                return id + ':' + (index ? [index.dev, index.ino, index.size, index.mtimeNs, index.ctimeNs].join(':') : 'missing');
+            };
+            const before = snapshot();
+            if (!before) return;
+            const result = spawnSync('git', ['ls-files', '--cached', '-z'], {
+                cwd, encoding: 'utf8', shell: false, windowsHide: true,
+                timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+            });
+            if (!result.error && result.status === 0 && !result.signal) {
+                return { names: result.stdout, current: () => before === snapshot() };
             }
-
-            if (stat.isDirectory()) {
-                visit(fullPath);
-                continue;
-            }
-
-            if (!stat.isFile()) continue;
-            if (!/^put_.*_here$/i.test(entry)) continue;
-            if (stat.size !== 0) continue;
-            if (isTrackedByGit(fullPath)) continue;
-
-            try {
-                unlinkSync(fullPath);
-                removed += 1;
-            } catch {
-                // Leave real install/update failure handling to the git command.
-            }
-        }
-    };
-
-    visit(modelsDir);
+        },
+        remove: path => unlinkSync(path),
+    }, IS_WINDOWS);
     if (removed > 0) {
         log('->', `Removed ${removed} zero-byte ComfyUI model placeholder file(s) before git checkout.`);
     }
@@ -840,11 +557,13 @@ function ensureVenvPip(venvPython: string, workingDirectory: string, label: stri
     // A partially-created venv can have python.exe but not pip. Re-run venv's
     // upgrade step using Umbra's selected runtime without deleting user files.
     const venvRoot = dirname(dirname(venvPython));
-    if (resolve(workingDirectory) === resolve(join(TOOLS_DIR, 'ComfyUI'))) {
+    const target = resolve(workingDirectory);
+    const repair = pipRepair(target === resolve(join(TOOLS_DIR, 'ComfyUI')), target === resolve(join(TOOLS_DIR, 'AI-Toolkit')));
+    if (repair === 'comfy-upgrade') {
         return failWithVerify('comfy-python-rebuild-required', 'ComfyUI Python is broken. Use Update Python 3.13 in Umbra Setup.',
             [`Virtual environment: ${venvRoot}`], ['The managed upgrade retains the old environment and rebuilds its dependencies.']);
     }
-    if (resolve(workingDirectory) === resolve(join(TOOLS_DIR, 'AI-Toolkit'))) return failWithVerify('aitoolkit-python-rebuild-required', 'AI Toolkit Python is broken. Use Update Python 3.12 in Umbra Setup.', [], ['The managed upgrade rebuilds its dependencies and retains the previous environment.']);
+    if (repair === 'toolkit-upgrade') return failWithVerify('aitoolkit-python-rebuild-required', 'AI Toolkit Python is broken. Use Update Python 3.12 in Umbra Setup.', [], ['The managed upgrade rebuilds its dependencies and retains the previous environment.']);
     log('->', `Refreshing the ${label} virtual environment...`);
     if (runCmd(`${PYTHON_CMD} -m venv --upgrade "${venvRoot}"`, workingDirectory) && hasVenvPip(venvPython)) {
         log('OK', `${label} virtual environment repaired.`);
@@ -870,70 +589,64 @@ function verifyUmbraPythonHelpers(venvPython: string): boolean {
 
 function setupUmbraPythonHelpersVenv(): boolean {
     ensureDir(PYTHON_HELPERS_DIR);
-    if (!getVenvPython(PYTHON_HELPERS_DIR)) {
-        log('->', 'Creating Umbra Python helper venv...');
-        if (!runCmd(`${PYTHON_CMD} -m venv venv`, PYTHON_HELPERS_DIR)) {
-            return failWithVerify(
+    const markerPath = join(PYTHON_HELPERS_DIR, '.helper_requirements_installed');
+    const requirementsKey = PYTHON_HELPER_PACKAGES.join('\n');
+    let py = '';
+    const result = prepareHelpers({
+        discover: () => !!getVenvPython(PYTHON_HELPERS_DIR),
+        create: () => {
+            log('->', 'Creating Umbra Python helper venv...');
+            return runCmd(`${PYTHON_CMD} -m venv venv`, PYTHON_HELPERS_DIR) || failWithVerify(
                 'python-helper-venv-create-failed',
                 'Failed to create Umbra Python helper virtual environment.',
                 [`Helper path: ${PYTHON_HELPERS_DIR}`, `Python command: ${PYTHON_CMD}`],
                 ['Ensure Runtime/Python311 is healthy, then retry install.']
             );
-        }
-    }
-
-    const py = getVenvPython(PYTHON_HELPERS_DIR);
-    if (!py) {
-        return failWithVerify(
-            'python-helper-venv-missing-python',
-            'Umbra Python helper venv was created but no Python binary was found.',
-            [`Helper path: ${PYTHON_HELPERS_DIR}`],
-            ['Delete Runtime/PythonHelpers and retry install.']
-        );
-    }
-
-    if (!ensureVenvPip(py, PYTHON_HELPERS_DIR, 'Umbra Python helper')) {
-        return false;
-    }
-
-    const markerPath = join(PYTHON_HELPERS_DIR, '.helper_requirements_installed');
-    const requirementsKey = PYTHON_HELPER_PACKAGES.join('\n');
-    if (existsSync(markerPath)) {
-        try {
-            if (readFileSync(markerPath, 'utf-8') === requirementsKey && verifyUmbraPythonHelpers(py)) {
-                log('OK', 'Umbra Python helper venv already prepared. Skipping.');
-                return true;
-            }
-        } catch {
-            // reinstall below
-        }
-    }
-
-    const pathCheck = verifyPythonHelperInstallPath(py, PYTHON_HELPERS_DIR);
-    if (!pathCheck.ok) {
-        return failWithVerify('python-helper-install-path-failed',
-            'Python cannot create helper files in this folder.',
-            [`Helper path: ${PYTHON_HELPERS_DIR}`, pathCheck.detail],
-            ['Close Setup and extract Umbra into a short, writable folder such as C:\\Umbra. Open Setup from that folder and retry Python Helpers. Keep your existing installation until the new location works.']);
-    }
-    log('->', 'Installing Umbra Python helper packages...');
-    const packages = PYTHON_HELPER_PACKAGES.map((pkg) => `"${pkg}"`).join(' ');
-    if (!runCmd(`"${py}" -m pip install --upgrade pip ${packages}`, PYTHON_HELPERS_DIR)) {
-        return failWithVerify(
-            'python-helper-packages-install-failed',
-            'Failed to install Umbra Python helper packages.',
-            [`Helper path: ${PYTHON_HELPERS_DIR}`, `Packages: ${PYTHON_HELPER_PACKAGES.join(', ')}`],
-            ['Retry with internet access, or remove Runtime/PythonHelpers and try again.']
-        );
-    }
-
-    if (!verifyUmbraPythonHelpers(py)) {
-        return failWithVerify(
+        },
+        locate: () => {
+            py = getVenvPython(PYTHON_HELPERS_DIR) || '';
+            return !!py || failWithVerify(
+                'python-helper-venv-missing-python',
+                'Umbra Python helper venv was created but no Python binary was found.',
+                [`Helper path: ${PYTHON_HELPERS_DIR}`],
+                ['Delete Runtime/PythonHelpers and retry install.']
+            );
+        },
+        pip: () => ensureVenvPip(py, PYTHON_HELPERS_DIR, 'Umbra Python helper'),
+        reuse: () => {
+            let matches = false;
+            try { matches = readFileSync(markerPath, 'utf-8') === requirementsKey; }
+            catch { return false; }
+            return reuseHelpers(matches, () => verifyUmbraPythonHelpers(py));
+        },
+        path: () => {
+            const pathCheck = verifyPythonHelperInstallPath(py, PYTHON_HELPERS_DIR);
+            return pathCheck.ok || failWithVerify('python-helper-install-path-failed',
+                'Python cannot create helper files in this folder.',
+                [`Helper path: ${PYTHON_HELPERS_DIR}`, pathCheck.detail],
+                ['Close Setup and extract Umbra into a short, writable folder such as C:\\Umbra. Open Setup from that folder and retry Python Helpers. Keep your existing installation until the new location works.']);
+        },
+        install: () => {
+            log('->', 'Installing Umbra Python helper packages...');
+            const packages = PYTHON_HELPER_PACKAGES.map((pkg) => `"${pkg}"`).join(' ');
+            return runCmd(`"${py}" -m pip install --upgrade pip ${packages}`, PYTHON_HELPERS_DIR) || failWithVerify(
+                'python-helper-packages-install-failed',
+                'Failed to install Umbra Python helper packages.',
+                [`Helper path: ${PYTHON_HELPERS_DIR}`, `Packages: ${PYTHON_HELPER_PACKAGES.join(', ')}`],
+                ['Retry with internet access, or remove Runtime/PythonHelpers and try again.']
+            );
+        },
+        verify: () => verifyUmbraPythonHelpers(py) || failWithVerify(
             'python-helper-import-check-failed',
             'Python helper dependencies could not be imported after installation.',
             [`Helper Python: ${py}`],
             ['Review the installation log and retry Python Helpers repair.']
-        );
+        ),
+    });
+    if (!result) return false;
+    if (result === 'reused') {
+        log('OK', 'Umbra Python helper venv already prepared. Skipping.');
+        return true;
     }
     writeFileSync(markerPath, requirementsKey, 'utf-8');
     log(`${c.green}OK${c.reset}`, `Umbra Python helper venv ready: ${PYTHON_HELPERS_DIR}`);
@@ -1037,20 +750,15 @@ function findPreferredCudaToolkitPath(): string | null {
         return CUDA_TOOLKIT_PATH_CACHE;
     }
 
-    const candidates = entries
-        .map((name) => {
-            const parsed = parseCudaDirVersion(name);
-            if (!parsed) return null;
-            return {
-                path: join(base, name),
-                major: parsed.major,
-                minor: parsed.minor
-            };
-        })
-        .filter((item): item is { path: string; major: number; minor: number } => item !== null)
-        .sort((a, b) => (b.major - a.major) || (b.minor - a.minor));
-
-    CUDA_TOOLKIT_PATH_CACHE = candidates[0]?.path || null;
+    let best: { major: number; minor: number } | null = null;
+    CUDA_TOOLKIT_PATH_CACHE = null;
+    for (const name of entries) {
+        const version = parseCudaDirVersion(name);
+        if (version && (!best || newerCuda(version, best))) {
+            best = version;
+            CUDA_TOOLKIT_PATH_CACHE = join(base, name);
+        }
+    }
     return CUDA_TOOLKIT_PATH_CACHE;
 }
 
@@ -1098,10 +806,6 @@ function runCmdCapture(cmd: string, cwd: string, useVsDevCmd = false): {
         stdout: String(result.stdout || ''),
         stderr: String(result.stderr || '')
     };
-}
-
-function escapeShellDoubleQuotes(value: string): string {
-    return String(value || '').replace(/"/g, '\\"');
 }
 
 function configureGitRepoForPortableUpdates(dir: string): void {
@@ -1155,32 +859,6 @@ function getSageInstallDiagnostics(py: string, toolDir: string): {
     const vsDevCmdPath = findVsDevCmdPath() || 'not-found';
 
     return { torchCuda, cudaToolkit, clAvailable, clAvailableViaVsDevCmd: clViaVs, vsDevCmdPath };
-}
-
-function selectSageAttentionWindowsWheel(torchCuda: string): string | null {
-    if (!IS_WINDOWS) return null;
-    const cudaTag = torchCuda.startsWith('13.') ? 'cu130' : torchCuda.startsWith('12.8') ? 'cu128' : '';
-    if (!cudaTag) return null;
-    try {
-        const raw = execSync('curl -fsSL https://api.github.com/repos/woct0rdho/SageAttention/releases/latest', {
-            encoding: 'utf-8',
-            shell: IS_WINDOWS ? 'cmd.exe' : '/bin/bash',
-            maxBuffer: 8 * 1024 * 1024
-        });
-        const release = JSON.parse(raw) as { tag_name?: string; assets?: Array<{ name?: string; browser_download_url?: string }> };
-        const assets = release.assets || [];
-        const preferred = assets.find((asset) =>
-            Boolean(
-                asset?.name &&
-                asset?.browser_download_url &&
-                asset.name.includes(cudaTag) &&
-                asset.name.includes('win_amd64.whl')
-            )
-        );
-        return preferred?.browser_download_url || null;
-    } catch {
-        return null;
-    }
 }
 
 function normalizeGitUrl(url: string): string {
@@ -1238,25 +916,6 @@ function getInstalledTorchInfo(venvPython: string): { version: string; cuda: str
     }
 }
 
-function isPython313OrNewerRuntime(): boolean {
-    const parsed = parsePythonVersion(`Python ${PYTHON_VERSION}`);
-    if (!parsed) return false;
-    return parsed.major > 3 || (parsed.major === 3 && parsed.minor >= 13);
-}
-
-function canImportPythonModule(venvPython: string, moduleName: string): boolean {
-    try {
-        const result = spawnSync(venvPython, ['-c', `import ${moduleName}`], {
-            encoding: 'utf-8',
-            shell: false,
-            timeout: 30000
-        });
-        return result.status === 0;
-    } catch {
-        return false;
-    }
-}
-
 function hasUmbraNodesPayload(dirPath: string): boolean {
     try {
         return (
@@ -1276,12 +935,14 @@ function syncUmbraNodesToComfy(nodesDir: string): boolean {
     try {
         ensureDir(nodesDir);
         const declared = requirementsForManagedNode(readManagedToolRequirements(MANAGED_SOURCE_ROOT), 'Umbra-Nodes');
-        if (declared.length) {
+        const source = umbraNodeSource(!!declared.length, () => hasUmbraNodesPayload(targetUmbraNodes),
+            () => existsSync(join(targetUmbraNodes, '.git')), () => existsSync(targetUmbraNodes));
+        if (source === 'managed') {
             repairManagedNodeCheckout(nodesDir, { name: 'Umbra-Nodes', repo: UMBRA_NODES_REPO }, declared,
                 { beforeUpdate: removeUmbraNodeCompatibilityForUpdate, afterUpdate: ensureUmbraNodeCompatibility, log: (message) => log('->', message) });
             return hasUmbraNodesPayload(targetUmbraNodes);
         }
-        if (hasUmbraNodesPayload(targetUmbraNodes) && existsSync(join(targetUmbraNodes, '.git'))) {
+        if (source === 'update') {
             configureGitRepoForPortableUpdates(targetUmbraNodes);
             execSync(`git remote set-url origin ${UMBRA_NODES_REPO}`, { cwd: targetUmbraNodes, stdio: 'ignore' });
             execSync('git pull --ff-only origin main', { cwd: targetUmbraNodes, stdio: 'ignore' });
@@ -1290,7 +951,7 @@ function syncUmbraNodesToComfy(nodesDir: string): boolean {
             return true;
         }
 
-        if (existsSync(targetUmbraNodes)) {
+        if (source === 'preserve') {
             log('X', 'Existing Umbra-Nodes files are not a managed checkout. They were preserved; review them before retrying Setup.');
             return false;
         }
@@ -1342,39 +1003,35 @@ function pruneDuplicateUmbraVhsCore(nodesDir: string, umbraNodesDir: string): vo
     }
 }
 
-// Interactive Helper
 function ensureAIToolkitDatasetsLink(toolDir: string) {
     const userDatasetsDir = join(ROOT_DIR, 'User', 'Datasets');
     const toolkitDatasetsDir = join(toolDir, 'datasets');
     ensureDir(userDatasetsDir);
-
-    if (existsSync(toolkitDatasetsDir)) {
-        try {
-            const existing = lstatSync(toolkitDatasetsDir);
-            if (existing.isSymbolicLink()) {
-                const currentTarget = realpathSync(toolkitDatasetsDir);
-                const desiredTarget = realpathSync(userDatasetsDir);
-                if ((IS_WINDOWS ? currentTarget.toLowerCase() : currentTarget) === (IS_WINDOWS ? desiredTarget.toLowerCase() : desiredTarget)) {
-                    log('OK', 'AI-Toolkit datasets already share User/Datasets');
-                    return;
-                }
+    try {
+        const action = prepareToolkitDatasets(IS_WINDOWS, {
+            inspect: () => existsSync(toolkitDatasetsDir) ? lstatSync(toolkitDatasetsDir) : undefined,
+            targets: () => [realpathSync(toolkitDatasetsDir), realpathSync(userDatasetsDir)],
+            empty: () => readdirSync(toolkitDatasetsDir).length === 0,
+            // A concurrent writer must never lose files between readdir and removal.
+            removeEmpty: () => rmdirSync(toolkitDatasetsDir),
+        });
+        switch (action) {
+            case 'shared':
+                log('OK', 'AI-Toolkit datasets already share User/Datasets');
+                return;
+            case 'foreign':
                 log(`${c.yellow}!${c.reset}`, 'AI-Toolkit datasets link points elsewhere; leaving it unchanged');
                 return;
-            } else if (existing.isDirectory()) {
-                const entries = readdirSync(toolkitDatasetsDir);
-                if (entries.length > 0) {
-                    log(`${c.yellow}!${c.reset}`, 'AI-Toolkit datasets folder is not empty; leaving it unchanged');
-                    return;
-                }
-                rmSync(toolkitDatasetsDir, { recursive: true, force: true });
-            } else {
+            case 'occupied':
+                log(`${c.yellow}!${c.reset}`, 'AI-Toolkit datasets folder is not empty; leaving it unchanged');
+                return;
+            case 'file':
                 log(`${c.yellow}!${c.reset}`, 'AI-Toolkit datasets path is not a directory; leaving it unchanged');
                 return;
-            }
-        } catch (error: any) {
-            log(`${c.yellow}!${c.reset}`, `Could not prepare AI-Toolkit datasets link: ${error?.message || error}`);
-            return;
         }
+    } catch (error: any) {
+        log(`${c.yellow}!${c.reset}`, `Could not prepare AI-Toolkit datasets link: ${error?.message || error}`);
+        return;
     }
 
     try {
@@ -1397,11 +1054,7 @@ async function checkUpdates(dir: string, repoUrl: string) {
             console.log(`\n${c.yellow}! Update available for ${basename(dir)}!${c.reset}`);
             console.log(`  Changelog: ${repoUrl}`);
 
-            // Allow user to see this
-            const answer = await prompt("  Do you want to update? [y/N]: ");
-            const doUpdate = answer?.toLowerCase().startsWith('y') || false;
-
-            if (doUpdate) {
+            if (await confirmed('  Do you want to update? [y/N]: ')) {
                 log('->', 'Updating...');
                 if (!pullRepoWithRecovery(dir)) { throw new Error('git pull failed'); }
                 log(`${c.green}OK${c.reset}`, 'Updated successfully');
@@ -1417,20 +1070,6 @@ async function checkUpdates(dir: string, repoUrl: string) {
 // ============================================
 // SETUP LOGIC
 // ============================================
-
-function prompt(question: string): Promise<string> {
-    const readline = require('readline');
-    const rl = readline.createInterface({
-        input: process.stdin,
-        output: process.stdout
-    });
-    return new Promise(resolve => {
-        rl.question(question, (answer: string) => {
-            rl.close();
-            resolve(answer.trim());
-        });
-    });
-}
 
 function cloneRepo(url: string, targetDir: string, branch?: string) {
     log('->', `Cloning ${url}${branch ? `#${branch}` : ''}...`);
@@ -1493,7 +1132,7 @@ function cloneRepo(url: string, targetDir: string, branch?: string) {
     }
 }
 
-function setupPythonEnv(dir: string, toolId: string) {
+function setupPythonEnv(dir: string, toolId: keyof typeof CONFIG) {
     // 1. Create Venv
     if (!getVenvPython(dir)) {
         log('->', 'Creating venv...');
@@ -1519,13 +1158,13 @@ function setupPythonEnv(dir: string, toolId: string) {
         );
     }
 
-    if (!ensureVenvPip(py, dir, CONFIG[toolId]?.name || toolId)) {
+    if (!ensureVenvPip(py, dir, CONFIG[toolId].name)) {
         return false;
     }
 
     if (toolId === 'aitoolkit') {
         const inspected = inspectAIToolkitPython(dir);
-        if (!inspected.healthy || inspected.upgradeAvailable) return failWithVerify('aitoolkit-python-upgrade-required', 'Use Update Python 3.12 in Umbra Setup before updating AI Toolkit dependencies.', [], ['The upgrade keeps the previous environment for rollback.']);
+        if (!toolkitEnvironment(inspected.healthy, inspected.upgradeAvailable)) return failWithVerify('aitoolkit-python-upgrade-required', 'Use Update Python 3.12 in Umbra Setup before updating AI Toolkit dependencies.', [], ['The upgrade keeps the previous environment for rollback.']);
         return installAIToolkitPythonDependencies(dir, py, GPU_NAME, (line) => log('->', line));
     }
 
@@ -1535,14 +1174,7 @@ function setupPythonEnv(dir: string, toolId: string) {
     // 2. Check if PyTorch exists
     // Use a marker file to avoid slow CUDA checks on every launch
     const torchMarker = join(dir, '.torch_installed');
-    let hasTorch = existsSync(torchMarker);
-
-    if (!hasTorch) {
-        // Only do the expensive CUDA check if no marker exists
-        hasTorch = checkPyTorchCuda(py);
-    }
-
-    if (!hasTorch) {
+    if (installTorch(existsSync(torchMarker), () => checkPyTorchCuda(py))) {
         log('->', 'PyTorch not found. Installing...');
         runInVenv('-m pip install --upgrade pip');
 
@@ -1574,21 +1206,17 @@ function setupPythonEnv(dir: string, toolId: string) {
         const reqFile = join(dir, 'requirements.txt');
         const markerFile = join(dir, '.requirements_installed');
 
-        let needsInstall = true;
-        if (existsSync(markerFile)) {
+        const hasMarker = existsSync(markerFile);
+        let matches = false;
+        if (hasMarker) {
             try {
                 const reqContent = readFileSync(reqFile, 'utf-8');
-                const markerContent = readFileSync(markerFile, 'utf-8');
-                // Simple hash comparison to detect changes
-                const reqHash = Bun.hash(reqContent).toString();
-                if (markerContent === reqHash) {
-                    log('OK', 'Requirements already installed. Skipping.');
-                    needsInstall = false;
-                }
+                matches = readFileSync(markerFile, 'utf-8') === Bun.hash(reqContent).toString();
             } catch { }
         }
-
-        if (needsInstall) {
+        if (reuseRequirements(hasMarker, matches)) {
+            log('OK', 'Requirements already installed. Skipping.');
+        } else {
             log('->', 'Installing requirements...');
             if (!runInVenv('-m pip install -r requirements.txt')) {
                 return failWithVerify(
@@ -1613,29 +1241,13 @@ function setupPythonEnv(dir: string, toolId: string) {
 function setupAIToolkitUI(toolDir: string): boolean {
     const uiDir = join(toolDir, 'ui');
     const packageJsonPath = join(uiDir, 'package.json');
-    if (!existsSync(packageJsonPath)) {
-        return failWithVerify(
-            'aitoolkit-ui-missing',
-            'AI-Toolkit UI source is missing.',
-            [`Expected package manifest: ${packageJsonPath}`],
-            ['Repair or reinstall AI-Toolkit, then retry.']
-        );
-    }
-
-    const nodeRuntime = resolveHostNodeRuntime();
-    if (!nodeRuntime.available) {
-        return failWithVerify(
-            'aitoolkit-node-missing',
-            'AI-Toolkit requires Node.js 20 or newer.',
-            [`Node.js 20+ with npm could not be verified. Detected: ${nodeRuntime.version || 'unavailable'}.`],
-            ['Install Node.js 20+ with npm, then retry this action. Umbra checks the current system PATH without requiring an app restart.']
-        );
-    }
-
-    const nodeVersion = nodeRuntime.version;
+    let nodeRuntime: ReturnType<typeof resolveHostNodeRuntime>;
+    let nodeVersion = '', manifestFingerprint = '', buildFingerprint = '';
+    let failure = '';
     const runNpm = (args: string[]) => spawnSync(nodeRuntime.executable, [nodeRuntime.npmCli, ...args],
         { cwd: uiDir, env: nodeRuntime.env, stdio: 'inherit', windowsHide: true }).status === 0;
-
+    const databasePath = join(toolDir, 'aitk_db.db');
+    const nodeModulesPath = join(uiDir, 'node_modules');
     const lockPath = join(uiDir, 'package-lock.json');
     const dependencyMarkerPath = join(uiDir, '.umbra_npm_installed');
     const buildMarkerPath = join(uiDir, '.umbra_ui_built');
@@ -1643,122 +1255,106 @@ function setupAIToolkitUI(toolDir: string): boolean {
         readFileSync(packageJsonPath, 'utf-8'),
         existsSync(lockPath) ? readFileSync(lockPath, 'utf-8') : ''
     ].join('\n')).toString();
-    // Rebuild when an upstream UI or cron source commit changes, even if npm
-    // manifests did not. A checkout without a readable revision is rebuilt.
-    const getBuildFingerprint = (manifest: string): string => {
-        const result = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], {
-            cwd: toolDir, encoding: 'utf-8', shell: false
-        });
-        const revision = String(result.stdout || '').trim();
-        return result.status === 0 && /^[a-f0-9]{40}$/i.test(revision)
-            ? Bun.hash(`${manifest}\n${revision}`).toString()
-            : '';
+    const receiptMatches = (path: string, fingerprint: string) => {
+        if (!existsSync(path) || !fingerprint) return false;
+        try { return readFileSync(path, 'utf-8').trim() === fingerprint; }
+        catch { return false; }
     };
-    let manifestFingerprint = getManifestFingerprint();
-    const nodeModulesPath = join(uiDir, 'node_modules');
-    let dependenciesReady = false;
-    if (existsSync(nodeModulesPath)
-        && existsSync(join(nodeModulesPath, '@types', 'node'))
-        && existsSync(join(nodeModulesPath, 'typescript'))
-        && existsSync(dependencyMarkerPath)) {
-        try {
-            dependenciesReady = readFileSync(dependencyMarkerPath, 'utf-8').trim() === manifestFingerprint;
-        } catch {
-            // Reinstall below when the marker cannot be read.
-        }
-    }
+    const result = prepareToolkit(IS_WINDOWS, {
+        manifest: () => existsSync(packageJsonPath),
+        node: () => {
+            nodeRuntime = resolveHostNodeRuntime();
+            nodeVersion = nodeRuntime.version;
+            return nodeRuntime.available;
+        },
+        packages: () => {
+            manifestFingerprint = getManifestFingerprint();
+            const modules = existsSync(nodeModulesPath);
+            const types = modules && existsSync(join(nodeModulesPath, '@types', 'node'));
+            const compiler = types && existsSync(join(nodeModulesPath, 'typescript'));
+            return [modules, types, compiler, compiler && receiptMatches(dependencyMarkerPath, manifestFingerprint)];
+        },
+        install: () => {
+            log('->', `Installing AI-Toolkit UI dependencies with Node ${nodeVersion}...`);
+            if (!runNpm(['install', '--include=dev', '--no-audit', '--no-fund'])) return false;
+            // npm may have rewritten the lockfile.
+            manifestFingerprint = getManifestFingerprint();
+            try { writeFileSync(dependencyMarkerPath, manifestFingerprint, 'utf-8'); } catch { /* optional receipt */ }
+            log(`${c.green}OK${c.reset}`, 'AI-Toolkit UI dependencies installed');
+            return true;
+        },
+        reusePackages: () => log('OK', `AI-Toolkit UI dependencies already installed (Node ${nodeVersion})`),
+        sqlite: () => {
+            try { ensureAIToolkitSqlite(ROOT_DIR, uiDir, nodeRuntime, line => log('->', line)); }
+            catch (error) { failure = error instanceof Error ? error.message : String(error); return false; }
+            return true;
+        },
+        output: () => {
+            const head = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], {
+                cwd: toolDir, encoding: 'utf-8', shell: false
+            });
+            const revision = String(head.stdout || '').trim();
+            if (toolkitRevision(head.status, revision)) buildFingerprint = Bun.hash(`${manifestFingerprint}\n${revision}`).toString();
+            const output = existsSync(join(uiDir, '.next', 'BUILD_ID'));
+            const worker = output && existsSync(join(uiDir, 'dist', 'cron', 'worker.js'));
+            return [output, worker, !!buildFingerprint, worker && receiptMatches(buildMarkerPath, buildFingerprint)];
+        },
+        database: () => {
+            log('->', 'Preparing the AI-Toolkit database and production UI...');
+            return existsSync(databasePath);
+        },
+        create: options => {
+            try { writeFileSync(databasePath, '', options); }
+            catch (error: any) { failure = error?.message || error; return false; }
+            return true;
+        },
+        update: () => runNpm(['run', 'update_db']),
+        build: () => runNpm(['run', 'build']),
+        publish: () => {
+            try { writeFileSync(buildMarkerPath, buildFingerprint, 'utf-8'); } catch { /* optional receipt */ }
+        },
+    });
 
-    if (!dependenciesReady) {
-        log('->', `Installing AI-Toolkit UI dependencies with Node ${nodeVersion}...`);
-        if (!runNpm(['install', '--include=dev', '--no-audit', '--no-fund'])) {
-            return failWithVerify(
-                'aitoolkit-ui-install-failed',
-                'AI-Toolkit UI dependency installation failed.',
-                [`UI path: ${uiDir}`],
-                ['Review the npm output above, then retry AI-Toolkit installation.']
-            );
-        }
-        manifestFingerprint = getManifestFingerprint();
-        try {
-            writeFileSync(dependencyMarkerPath, manifestFingerprint, 'utf-8');
-        } catch {
-            // The marker is only a performance optimization.
-        }
-        log(`${c.green}OK${c.reset}`, 'AI-Toolkit UI dependencies installed');
-    } else {
-        log('OK', `AI-Toolkit UI dependencies already installed (Node ${nodeVersion})`);
-    }
-
-    if (!IS_WINDOWS) {
-        try { ensureAIToolkitSqlite(ROOT_DIR, uiDir, nodeRuntime, line => log('->', line)); }
-        catch (error) { return failWithVerify('aitoolkit-sqlite-runtime-failed',
-            'AI-Toolkit SQLite could not load on this Linux system.',
-            [error instanceof Error ? error.message : String(error)],
-            ['Install a C++ compiler, make, and Python 3, then retry AI-Toolkit installation in Setup.']); }
-    }
-
-    const buildFingerprint = getBuildFingerprint(manifestFingerprint);
-    let buildReady = false;
-    if (existsSync(join(uiDir, '.next', 'BUILD_ID'))
-        && existsSync(join(uiDir, 'dist', 'cron', 'worker.js'))
-        && existsSync(buildMarkerPath)) {
-        try {
-            buildReady = Boolean(buildFingerprint) && readFileSync(buildMarkerPath, 'utf-8').trim() === buildFingerprint;
-        } catch {
-            // Rebuild below when the marker cannot be read.
-        }
-    }
-    if (buildReady) return true;
-
-    log('->', 'Preparing the AI-Toolkit database and production UI...');
-    const databasePath = join(toolDir, 'aitk_db.db');
-    if (!existsSync(databasePath)) {
-        try {
-            writeFileSync(databasePath, '', 'utf-8');
-        } catch (error: any) {
-            return failWithVerify(
-                'aitoolkit-database-create-failed',
-                'Umbra could not create the AI-Toolkit database.',
-                [`Database path: ${databasePath}`, `Error: ${error?.message || error}`],
-                ['Check that the Tools/AI-Toolkit folder is writable, then retry installation.']
-            );
-        }
-    }
-    if (!runNpm(['run', 'update_db']) || !runNpm(['run', 'build'])) {
-        return failWithVerify(
+    switch (result) {
+        case 'manifest': return failWithVerify(
+            'aitoolkit-ui-missing',
+            'AI-Toolkit UI source is missing.',
+            [`Expected package manifest: ${packageJsonPath}`],
+            ['Repair or reinstall AI-Toolkit, then retry.']
+        );
+        case 'node': return failWithVerify(
+            'aitoolkit-node-missing',
+            'AI-Toolkit requires Node.js 20 or newer.',
+            [`Node.js 20+ with npm could not be verified. Detected: ${nodeVersion || 'unavailable'}.`],
+            ['Install Node.js 20+ with npm, then retry this action. Umbra checks the current system PATH without requiring an app restart.']
+        );
+        case 'install': return failWithVerify(
+            'aitoolkit-ui-install-failed',
+            'AI-Toolkit UI dependency installation failed.',
+            [`UI path: ${uiDir}`],
+            ['Review the npm output above, then retry AI-Toolkit installation.']
+        );
+        case 'sqlite': return failWithVerify('aitoolkit-sqlite-runtime-failed',
+            'AI-Toolkit SQLite could not load on this Linux system.', [failure],
+            ['Install a C++ compiler, make, and Python 3, then retry AI-Toolkit installation in Setup.']);
+        case 'database': return failWithVerify(
+            'aitoolkit-database-create-failed',
+            'Umbra could not create the AI-Toolkit database.',
+            [`Database path: ${databasePath}`, `Error: ${failure}`],
+            ['Check that the Tools/AI-Toolkit folder is writable, then retry installation.']
+        );
+        case 'build': return failWithVerify(
             'aitoolkit-ui-build-failed',
             'AI-Toolkit production UI build failed.',
             [`UI path: ${uiDir}`],
             ['Review the npm/build output above, then retry AI-Toolkit installation.']
         );
+        case 'ready': log(`${c.green}OK${c.reset}`, 'AI-Toolkit production UI is ready');
     }
-    try {
-        if (buildFingerprint) writeFileSync(buildMarkerPath, buildFingerprint, 'utf-8');
-    } catch {
-        // The marker is only a performance optimization.
-    }
-    log(`${c.green}OK${c.reset}`, 'AI-Toolkit production UI is ready');
     return true;
 }
 
-function getPinnedComfyFrontendRequirementSpecs(toolDir: string): string[] {
-    const requirementsPath = join(toolDir, 'requirements.txt');
-    if (!existsSync(requirementsPath)) return [];
-
-    const frontendRequirementPattern = /^(comfyui-(?:frontend-package|workflow-templates|embedded-docs)\b[^\s#;]*)/i;
-    try {
-        return readFileSync(requirementsPath, 'utf-8')
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .map((line) => line.split('#')[0]?.trim() || '')
-            .map((line) => line.match(frontendRequirementPattern)?.[1] || '')
-            .filter(Boolean);
-    } catch {
-        return [];
-    }
-}
-
-function refreshComfyFrontendPackages(toolDir: string): boolean {
+async function refreshComfyPinnedPackages(toolDir: string): Promise<boolean> {
     const py = getVenvPython(toolDir);
     if (!py) {
         return failWithVerify(
@@ -1768,85 +1364,34 @@ function refreshComfyFrontendPackages(toolDir: string): boolean {
             ['Run install or repair ComfyUI before updating.']
         );
     }
-
     if (!ensureVenvPip(py, toolDir, 'ComfyUI')) return false;
-
-    const frontendSpecs = getPinnedComfyFrontendRequirementSpecs(toolDir);
-    if (frontendSpecs.length <= 0) {
-        log(`${c.yellow}!${c.reset}`, 'No ComfyUI frontend package pins found in requirements.txt');
-        return true;
+    let requirements = '';
+    try { requirements = readFileSync(join(toolDir, 'requirements.txt'), 'utf-8'); }
+    catch { /* Missing pins have historically been optional. */ }
+    const pins = await planComfyPins(ROOT_DIR, requirements);
+    for (const kind of ['runtime', 'frontend'] as const) {
+        const specs = pins[kind];
+        if (!specs.length) {
+            log(c.yellow + (kind === 'frontend' ? '!' : 'WARN') + c.reset, `No ComfyUI ${kind} package pins found in requirements.txt`);
+            continue;
+        }
+        log('->', `Refreshing ComfyUI ${kind} packages: ${specs.join(', ')}`);
+        const args = ['-m', 'pip', 'install', '--upgrade'];
+        if (kind === 'frontend') args.push('--force-reinstall');
+        const result = spawnSync(py, [...args, ...specs], {
+            cwd: toolDir, stdio: 'inherit', windowsHide: true, shell: false,
+        });
+        if (result.status !== 0) {
+            return failWithVerify(
+                `comfyui-${kind}-refresh-failed`,
+                `Failed to refresh ComfyUI ${kind} packages.`,
+                [`Tool path: ${toolDir}`, `Packages: ${specs.join(', ')}`],
+                ['Check pip output above and retry Update ComfyUI.']
+            );
+        }
+        log(c.green + 'OK' + c.reset, `ComfyUI ${kind} packages refreshed`);
     }
-
-    log('->', `Refreshing ComfyUI frontend packages: ${frontendSpecs.join(', ')}`);
-    const quotedSpecs = frontendSpecs.map((spec) => `"${escapeShellDoubleQuotes(spec)}"`).join(' ');
-    const ok = runCmd(`"${py}" -m pip install --upgrade --force-reinstall ${quotedSpecs}`, toolDir);
-    if (!ok) {
-        return failWithVerify(
-            'comfyui-frontend-refresh-failed',
-            'Failed to refresh ComfyUI frontend packages.',
-            [`Tool path: ${toolDir}`, `Packages: ${frontendSpecs.join(', ')}`],
-            ['Check pip output above and retry Update ComfyUI.']
-        );
-    }
-
-    log(`${c.green}OK${c.reset}`, 'ComfyUI frontend packages refreshed');
     return true;
-}
-
-function getPinnedComfyRuntimeRequirementSpecs(toolDir: string): string[] {
-    const requirementsPath = join(toolDir, 'requirements.txt');
-    if (!existsSync(requirementsPath)) return [];
-
-    const runtimeRequirementPattern = /^((?:comfy-aimdo)\b[^\s#;]*)/i;
-    try {
-        return readFileSync(requirementsPath, 'utf-8')
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .map((line) => line.split('#')[0]?.trim() || '')
-            .map((line) => line.match(runtimeRequirementPattern)?.[1] || '')
-            .filter(Boolean);
-    } catch {
-        return [];
-    }
-}
-
-function refreshComfyRuntimePackages(toolDir: string): boolean {
-    const py = getVenvPython(toolDir);
-    if (!py) {
-        return failWithVerify(
-            'venv-not-found',
-            'ComfyUI virtual environment is missing.',
-            [`Tool path: ${toolDir}`],
-            ['Run install or repair ComfyUI before updating.']
-        );
-    }
-
-    if (!ensureVenvPip(py, toolDir, 'ComfyUI')) return false;
-
-    const runtimeSpecs = getPinnedComfyRuntimeRequirementSpecs(toolDir);
-    if (runtimeSpecs.length <= 0) {
-        log(`${c.yellow}WARN${c.reset}`, 'No ComfyUI runtime package pins found in requirements.txt');
-        return true;
-    }
-
-    log('->', `Refreshing ComfyUI runtime packages: ${runtimeSpecs.join(', ')}`);
-    const quotedSpecs = runtimeSpecs.map((spec) => `"${escapeShellDoubleQuotes(spec)}"`).join(' ');
-    const ok = runCmd(`"${py}" -m pip install --upgrade ${quotedSpecs}`, toolDir);
-    if (!ok) {
-        return failWithVerify(
-            'comfyui-runtime-refresh-failed',
-            'Failed to refresh ComfyUI runtime packages.',
-            [`Tool path: ${toolDir}`, `Packages: ${runtimeSpecs.join(', ')}`],
-            ['Check pip output above and retry Update ComfyUI.']
-        );
-    }
-
-    log(`${c.green}OK${c.reset}`, 'ComfyUI runtime packages refreshed');
-    return true;
-}
-
-function refreshComfyPinnedPackages(toolDir: string): boolean {
-    return refreshComfyRuntimePackages(toolDir) && refreshComfyFrontendPackages(toolDir);
 }
 
 function refreshComfySubmodules(toolDir: string, phase: string): boolean {
@@ -1931,18 +1476,17 @@ function getEnabledNodes(): Set<string> {
 
 function installComfyNodeRequirements(comfyDir: string, nodePath: string, nodeName: string, forceRequirements = false): boolean {
     const requirementsPath = join(nodePath, 'requirements.txt');
-    if (!existsSync(requirementsPath)) return true;
-
-    const py = getVenvPython(comfyDir);
-    if (!py) {
+    const present = existsSync(requirementsPath);
+    const py = present ? getVenvPython(comfyDir) : null;
+    const recipe = comfyRequirement(nodeName, present, !!py, !!py && ensureVenvPip(py, comfyDir, 'ComfyUI'));
+    if (recipe === 'skip') return true;
+    if (recipe === 'python' || !py) {
         log('X', `Python venv is unavailable for ${nodeName} requirements`);
         return false;
     }
-
-    if (!ensureVenvPip(py, comfyDir, 'ComfyUI')) return false;
-
+    if (recipe === 'pip') return false;
     const markerPath = join(nodePath, '.umbra-requirements-installed');
-    if (nodeName === 'ComfyUI-DaSiWa-Nodes') {
+    if (recipe === 'dasiwa') {
         return installDaSiWaRequirements(py, requirementsPath, markerPath, forceRequirements);
     }
     return installOrdinaryNodeRequirements(py, comfyDir, requirementsPath, markerPath, nodeName,
@@ -1955,220 +1499,140 @@ function isOwnGitCheckout(nodePath: string): boolean {
     return sameGitCheckout(top.stdout.trim(), nodePath);
 }
 
-function installComfyNodes(comfyDir: string, onlyNames?: readonly string[]): boolean {
+async function installComfyNodes(comfyDir: string, onlyNames?: readonly string[]): Promise<boolean> {
     const nodesDir = join(comfyDir, 'custom_nodes');
     if (!existsSync(nodesDir)) mkdirSync(nodesDir, { recursive: true });
 
     console.log(`\n${c.cyan}--- Installing ComfyUI Custom Nodes ---${c.reset}`);
-    const umbraAnimaCpuReady = Boolean(onlyNames) || syncUmbraAnimaCpuNode(nodesDir);
+    const targeted = Boolean(onlyNames);
+    const umbraAnimaCpuReady = !syncBundled(targeted) || syncUmbraAnimaCpuNode(nodesDir);
 
     // Get enabled nodes from config
     const managedRequirements = readManagedToolRequirements(MANAGED_SOURCE_ROOT);
-    const supportedRequiredNodes = new Set(managedRequirements.filter((feature) => feature.workflowIds?.length && !feature.optional)
-        .flatMap((feature) => feature.customNodes.map((node) => node.name)));
-    const enabledNodes = onlyNames ? new Set(onlyNames) : getEnabledNodes();
-    if (!onlyNames) {
-        const selectedProfiles = new Set(readOnboarding(ROOT_DIR).profiles);
-        // Supported workflow dependencies are installed even before their model files arrive.
-        for (const feature of managedRequirements) {
-            const selectedFamily = feature.id.startsWith('iris-3b')
-                && feature.modelProfiles.some(profile => selectedProfiles.has(profile));
-            const installedIris = feature.id.startsWith('iris-3b') && feature.activationFile
-                && existsSync(join(comfyDir, 'models', feature.activationFile));
-            const installedOptIn = feature.optIn && feature.customNodes.some(node => existsSync(join(nodesDir, node.name)));
-            if ((feature.workflowIds?.length && !feature.optional) || selectedFamily || installedIris || installedOptIn) {
-                for (const node of feature.customNodes) {
-                    enabledNodes.add(node.name);
-                    if (selectedFamily || installedIris) supportedRequiredNodes.add(node.name);
-                }
-            }
-        }
+    const { nodes, undeclared: undeclaredInstallers, iris } = await planSetupNodes(ROOT_DIR, {
+        targeted, gpu: Boolean(GPU_NAME),
+        enabled: onlyNames ? [...onlyNames] : [...getEnabledNodes()].filter(name => typeof name === 'string'),
+        profiles: onlyNames ? [] : readOnboarding(ROOT_DIR).profiles,
+        installers: COMFY_NODES.map(node => ({
+            name: node.name, required: !!('required' in node && node.required),
+            nvidiaOnly: !!('nvidiaOnly' in node && node.nvidiaOnly),
+        })),
+        families: managedRequirements.map(feature => ({
+            id: feature.id, profiles: feature.modelProfiles, nodes: feature.customNodes.map(node => node.name),
+            workflows: !!feature.workflowIds?.length, optional: !!feature.optional, optIn: !!feature.optIn,
+            activated: !onlyNames && feature.id.startsWith('iris-3b') && !!feature.activationFile
+                && existsSync(join(comfyDir, 'models', feature.activationFile)),
+            installed: !onlyNames && !!feature.optIn && feature.customNodes.some(node => existsSync(join(nodesDir, node.name))),
+        })),
+    });
+    const conflicting = iris ? ['Iris-3B-Comfy-Nodes', 'Iris-3B-Comfy-Nodes-4steps']
+        .filter(name => existsSync(join(nodesDir, name))) : [];
+    const conflict = nodeConflict(iris, !!conflicting.length, !!undeclaredInstallers.length);
+    if (conflict === 'iris') {
+        log('X', `Iris node classes conflict with ${conflicting.join(', ')}. Move the conflicting packs out of custom_nodes and restart ComfyUI before installing ComfyUI-Iris. Existing folders were preserved.`);
+        return false;
     }
-    const undeclaredInstallers = [...supportedRequiredNodes].filter((name) => !COMFY_NODES.some((node) => node.name === name));
-    if (enabledNodes.has('ComfyUI-Iris')) {
-        const conflicting = ['Iris-3B-Comfy-Nodes', 'Iris-3B-Comfy-Nodes-4steps'].filter(name => existsSync(join(nodesDir, name)));
-        if (conflicting.length) {
-            log('X', `Iris node classes conflict with ${conflicting.join(', ')}. Move the conflicting packs out of custom_nodes and restart ComfyUI before installing ComfyUI-Iris. Existing folders were preserved.`);
-            return false;
-        }
-    }
-    if (undeclaredInstallers.length) {
+    if (conflict === 'undeclared') {
         log('X', `Managed dependency installer is unavailable for: ${undeclaredInstallers.join(', ')}`);
         return false;
     }
-    const nodes = onlyNames ? COMFY_NODES.filter((node) => enabledNodes.has(node.name)) : COMFY_NODES;
-    const failedCheckouts = new Set<string>();
+    const batch = bindComfyNodes(COMFY_NODES, nodes, managedRequirements);
     let requiredFailure = false;
-
-    for (const node of nodes) {
-        if ('nvidiaOnly' in node && node.nvidiaOnly && !GPU_NAME) {
-            log('-', `${node.name} ${c.dim}(skipped - NVIDIA GPU not detected)${c.reset}`);
-            continue;
-        }
-        // Skip if not enabled (unless required)
-        if (!enabledNodes.has(node.name) && !('required' in node && node.required)) {
-            log('-', `${node.name} ${c.dim}(skipped - not selected)${c.reset}`);
-            continue;
-        }
-
+    const patches = {
+        dasiwa: { beforeUpdate: removeDaSiWaForgeComputePatchForUpdate, afterUpdate: ensureDaSiWaForgeComputePatch },
+        umbra: { beforeUpdate: removeUmbraNodeCompatibilityForUpdate, afterUpdate: ensureUmbraNodeCompatibility },
+        none: undefined,
+    };
+    for (const row of batch) {
+        const { node, requirements } = row;
         const nodePath = join(nodesDir, node.name);
-        const declared = requirementsForManagedNode(managedRequirements, node.name);
-        if (declared.length) {
-            try {
-                repairManagedNodeCheckout(nodesDir, node, declared, {
-                    ...(node.name === 'ComfyUI-DaSiWa-Nodes' ? {
-                        beforeUpdate: removeDaSiWaForgeComputePatchForUpdate,
-                        afterUpdate: ensureDaSiWaForgeComputePatch,
-                    } : node.name === 'Umbra-Nodes' ? {
-                        beforeUpdate: removeUmbraNodeCompatibilityForUpdate,
-                        afterUpdate: ensureUmbraNodeCompatibility,
-                    } : {}),
-                    log: (message) => log('->', message),
-                });
-                configureGitRepoForPortableUpdates(nodePath);
-            } catch (error) {
-                log('X', error instanceof Error ? error.message : String(error));
-                failedCheckouts.add(node.name);
-                requiredFailure = true;
-            }
-            continue;
-        }
-        if (!existsSync(nodePath)) {
-            log('->', `Installing ${node.name}...`);
-            try {
-                execSync(`git clone ${node.repo} ${node.name}`, { cwd: nodesDir, stdio: 'ignore' });
-                configureGitRepoForPortableUpdates(nodePath);
-
-                log(`${c.green}OK${c.reset}`, `${node.name} installed`);
-            } catch {
-                log(`${c.red}X${c.reset}`, `Failed to install ${node.name}`);
-                failedCheckouts.add(node.name);
-                if (onlyNames) requiredFailure = true;
-            }
-        } else {
-            // Check for updates
-            let ownCheckout = false;
-            try { ownCheckout = isOwnGitCheckout(nodePath); }
-            catch (error) {
-                log('X', error instanceof Error ? error.message : String(error));
-                failedCheckouts.add(node.name);
-                requiredFailure = true;
-                continue;
-            }
-            if (!ownCheckout) {
-                log(`${c.yellow}WARN${c.reset}`, `${node.name} is not an independent Git checkout; its files were left unchanged. Review its checkout layout before retrying.`);
-                failedCheckouts.add(node.name);
-                if (onlyNames) requiredFailure = true;
-            } else {
+        const outcome = checkoutComfyNode(row, targeted, {
+            exists: () => existsSync(nodePath),
+            independent: () => isOwnGitCheckout(nodePath),
+            skipped(gpu) {
+                const reason = gpu ? 'NVIDIA GPU not detected' : 'not selected';
+                log('-', `${node.name} ${c.dim}(skipped - ${reason})${c.reset}`);
+            },
+            managed(patch) {
+                repairManagedNodeCheckout(nodesDir, node, requirements,
+                    { ...patches[patch], log: message => log('->', message) });
+            },
+            clone() {
+                log('->', `Installing ${node.name}...`);
+                execFileSync('git', ['clone', '--', node.repo, node.name], { cwd: nodesDir, stdio: 'ignore' });
+            },
+            installed: () => log(`${c.green}OK${c.reset}`, `${node.name} installed`),
+            foreign: () => log(`${c.yellow}WARN${c.reset}`, `${node.name} is not an independent Git checkout; its files were left unchanged. Review its checkout layout before retrying.`),
+            configure: () => configureGitRepoForPortableUpdates(nodePath),
+            fetch() {
+                const fetch = runCmdCapture('git fetch', nodePath);
+                if (!fetch.ok) throw new Error(gitMaintenanceFailure(node.name, fetch.stderr));
+            },
+            update(patch) {
+                const hooks = patches[patch];
+                log('->', `Updating ${node.name}...`);
+                hooks?.beforeUpdate(nodePath);
                 try {
-                    configureGitRepoForPortableUpdates(nodePath);
-                    const fetch = runCmdCapture('git fetch', nodePath);
-                    if (!fetch.ok) throw new Error(gitMaintenanceFailure(node.name, fetch.stderr));
-                    // Human-readable status is localized and can omit "behind" for
-                    // divergent or detached checkouts. Let Git verify the update.
-                    log('->', `Updating ${node.name}...`);
-                    if (node.name === 'ComfyUI-DaSiWa-Nodes') {
-                        removeDaSiWaForgeComputePatchForUpdate(nodePath);
-                        try {
-                            if (!pullRepoWithRecovery(nodePath)) throw new Error(`Git update failed for ${node.name}; review the preserved diagnostic above.`);
-                        } finally {
-                            ensureDaSiWaForgeComputePatch(nodePath);
-                        }
-                    } else if (node.name === 'Umbra-Nodes') {
-                        removeUmbraNodeCompatibilityForUpdate(nodePath);
-                        try {
-                            if (!pullRepoWithRecovery(nodePath)) throw new Error(`Git update failed for ${node.name}; review the preserved diagnostic above.`);
-                        } finally {
-                            ensureUmbraNodeCompatibility(nodePath);
-                        }
-                    } else {
-                        if (!pullRepoWithRecovery(nodePath)) throw new Error(`Git update failed for ${node.name}; review the preserved diagnostic above.`);
-                    }
-                    log(`${c.green}OK${c.reset}`, `${node.name} updated`);
-                } catch (error) {
-                    log('X', error instanceof Error ? error.message : String(error));
-                    failedCheckouts.add(node.name);
-                    requiredFailure = true;
+                    if (!pullRepoWithRecovery(nodePath)) throw new Error(`Git update failed for ${node.name}; review the preserved diagnostic above.`);
+                } finally {
+                    hooks?.afterUpdate(nodePath);
                 }
-            }
-        }
+            },
+            updated: () => log(`${c.green}OK${c.reset}`, `${node.name} updated`),
+            error(ordinary, error) {
+                if (ordinary) log(`${c.red}X${c.reset}`, `Failed to install ${node.name}`);
+                else log('X', error instanceof Error ? error.message : String(error));
+            },
+        });
+        row.failedCheckout = outcome.skip;
+        requiredFailure ||= outcome.failed;
     }
 
-    for (const node of nodes) {
-        if ('nvidiaOnly' in node && node.nvidiaOnly && !GPU_NAME) continue;
-        const required = Boolean(onlyNames) || supportedRequiredNodes.has(node.name) || ('required' in node && node.required);
-        if (!enabledNodes.has(node.name) && !required) continue;
-        // A checkout hold must also preserve the environment; do not install
-        // dependencies or apply patches from source that failed verification.
-        if (failedCheckouts.has(node.name)) {
-            if (required) requiredFailure = true;
-            continue;
-        }
-
+    // Keep every checkout ahead of the dependency pass. Invoke probes only
+    // when the controller admits this row, including after an earlier hold.
+    for (const row of batch) {
+        const { node } = row;
         const nodePath = join(nodesDir, node.name);
-        if (!existsSync(nodePath)) {
-            if (required) {
-                log('X', `Required node ${node.name} is missing`);
-                requiredFailure = true;
-            } else {
-                log(`${c.yellow}WARN${c.reset}`, `Optional node ${node.name} is unavailable`);
-            }
-            continue;
-        }
-        if (onlyNames && !existsSync(join(nodePath, '__init__.py'))) {
-            log('X', `${node.name} is incomplete`);
-            requiredFailure = true;
-            continue;
-        }
-
-        if (node.name === 'ComfyUI-DaSiWa-Nodes' || node.name === 'Umbra-Nodes') {
-            try {
-                if (node.name === 'Umbra-Nodes') ensureUmbraNodeCompatibility(nodePath);
-                else ensureDaSiWaForgeComputePatch(nodePath);
-            } catch (error) {
-                log(`${c.yellow}WARN${c.reset}`, error instanceof Error ? error.message : 'DaSiWa H3 Forge patch failed');
-                if (required) requiredFailure = true;
-            }
-        }
-
-        // A targeted retry syncs requirements even if unchanged evidence predates environment damage.
-        if (!installComfyNodeRequirements(comfyDir, nodePath, node.name, Boolean(onlyNames))) {
-            if (required) {
-                requiredFailure = true;
-            } else {
-                log(`${c.yellow}WARN${c.reset}`, `${node.name} was installed without all optional dependencies`);
-            }
-            continue;
-        }
-        if (node.name === 'ComfyUI_HYWorld2') {
-            const py = getVenvPython(comfyDir);
-            const builder = join(nodePath, 'scripts', 'build_gsplat.py');
-            log('->', 'Building optional WorldMirror native dependencies; a compatible CUDA compiler is required.');
-            if (!py || !existsSync(builder) || spawnSync(py, [builder], { cwd: nodePath, stdio: 'inherit', windowsHide: true }).status !== 0) {
-                log('X', 'WorldMirror native dependencies failed. Review its CUDA/compiler requirements and retry this optional bundle.');
-                requiredFailure = true;
-                continue;
-            }
-        }
-        for (const requirement of requirementsForManagedNode(managedRequirements, node.name)) {
-            const status = inspectManagedNode(MANAGED_SOURCE_ROOT, comfyDir, requirement);
-            if (status.status !== 'ready') {
-                log('X', `${node.name}: ${status.reason || status.status}`);
-                requiredFailure = true;
-            }
-        }
+        const failed = await checkComfyNode(row, targeted, {
+            exists: () => existsSync(nodePath),
+            complete: () => existsSync(join(nodePath, '__init__.py')),
+            missing(required) {
+                if (required) log('X', `Required node ${node.name} is missing`);
+                else log(`${c.yellow}WARN${c.reset}`, `Optional node ${node.name} is unavailable`);
+            },
+            incomplete: () => log('X', `${node.name} is incomplete`),
+            patch: variant => patches[variant].afterUpdate(nodePath),
+            patchError: error => log(`${c.yellow}WARN${c.reset}`, error instanceof Error ? error.message : 'DaSiWa H3 Forge patch failed'),
+            install: force => installComfyNodeRequirements(comfyDir, nodePath, node.name, force),
+            warn: () => log(`${c.yellow}WARN${c.reset}`, `${node.name} was installed without all optional dependencies`),
+            build() {
+                const py = getVenvPython(comfyDir);
+                const builder = join(nodePath, 'scripts', 'build_gsplat.py');
+                log('->', 'Building optional WorldMirror native dependencies; a compatible CUDA compiler is required.');
+                return !!py && existsSync(builder) && spawnSync(py, [builder], {
+                    cwd: nodePath, stdio: 'inherit', windowsHide: true,
+                }).status === 0;
+            },
+            buildError: () => log('X', 'WorldMirror native dependencies failed. Review its CUDA/compiler requirements and retry this optional bundle.'),
+            async inspect(requirement) {
+                const status = await inspectManagedNode(MANAGED_SOURCE_ROOT, comfyDir, requirement);
+                if (status.status !== 'ready') log('X', `${node.name}: ${status.reason || status.status}`);
+                return status.status === 'ready';
+            },
+        });
+        requiredFailure ||= failed;
     }
 
     // Confirm Umbra-Nodes exists in ComfyUI custom_nodes.
     const umbraNodesPath = join(nodesDir, 'Umbra-Nodes');
-    if (hasUmbraNodesPayload(umbraNodesPath)) {
+    const bundleReady = hasUmbraNodesPayload(umbraNodesPath);
+    if (bundleReady) {
         log(`${c.green}OK${c.reset}`, 'Umbra-Nodes detected');
     } else {
         log(`${c.red}X${c.reset}`, 'Umbra-Nodes installation failed');
     }
 
-    if ((!onlyNames && !hasUmbraNodesPayload(umbraNodesPath)) || !umbraAnimaCpuReady) requiredFailure = true;
-    if (requiredFailure) {
+    if (nodesFailed(targeted, bundleReady, umbraAnimaCpuReady, requiredFailure)) {
         return failWithVerify(
             'comfy-required-nodes-failed',
             'One or more required ComfyUI custom nodes failed to install.',
@@ -2241,46 +1705,67 @@ function removeLegacyToolRootShortcuts() {
 // ============================================
 
 
-async function processTool(key: keyof typeof CONFIG, autoInstall = false, nonInteractive = false, coreOnly = false): Promise<boolean> {
+async function processTool(key: keyof typeof CONFIG, autoInstall = false, nonInteractive = false, coreOnly = false, update = false): Promise<boolean> {
     const cfg = CONFIG[key];
-    console.log('\n' + c.cyan + '--- Processing ' + cfg.name + ' ---' + c.reset);
-
     let toolDir = findToolPath(cfg.search);
-
+    const plan = await planToolInstall(ROOT_DIR, {
+        name: cfg.id, update, present: !!toolDir, repository: !!cfg.repo,
+        checkout: !!(toolDir && cfg.repo && hasValidGitCheckout(toolDir)),
+        automatic: autoInstall, nonInteractive, coreOnly,
+    });
+    if (update && !toolDir) log(c.yellow + '!' + c.reset, cfg.name + ' is not installed; installing now...');
+    if (!plan.updating) console.log('\n' + c.cyan + '--- Processing ' + cfg.name + ' ---' + c.reset);
     if (!toolDir) {
-        if (!autoInstall) {
-            const answer = await prompt('  ' + cfg.name + ' is not installed. Install? [y/N]: ');
-            const doInstall = answer?.toLowerCase().startsWith('y') || false;
-            if (!doInstall) {
+        if (plan.prompt) {
+            if (!await confirmed('  ' + cfg.name + ' is not installed. Install? [y/N]: ')) {
                 log('->', 'Skipping installation.');
                 return true;
             }
         }
-
         log('->', 'Installing...');
         toolDir = join(TOOLS_DIR, cfg.dir);
         mkdirSync(toolDir, { recursive: true });
-        if (cfg.repo) {
-            if (!cloneRepo(cfg.repo, toolDir, cfg.branch)) return false;
-        }
-    } else {
+    } else if (plan.clone) {
+        log('->', cfg.name + ' source missing in existing folder. Downloading repository...');
+    } else if (!plan.updating) {
         log('OK', 'Found at: ' + toolDir);
-
-        if (cfg.repo && !hasValidGitCheckout(toolDir)) {
-            log('->', cfg.name + ' source missing in existing folder. Downloading repository...');
-            if (!cloneRepo(cfg.repo, toolDir, cfg.branch)) return false;
-        } else if (cfg.repo && hasValidGitCheckout(toolDir)) {
-            if (!ensureRepoSourceAndBranch(toolDir, cfg.repo, cfg.branch)) return false;
-            if (!nonInteractive) {
-                await checkUpdates(toolDir, cfg.repo);
+    }
+    if (plan.clone && cfg.repo && !cloneRepo(cfg.repo, toolDir, cfg.branch)) {
+        if (plan.updating) log(c.red + 'X' + c.reset, cfg.name + ' clone failed');
+        return false;
+    }
+    if (plan.sync !== 'none' && cfg.repo && hasValidGitCheckout(toolDir)) {
+        if (!ensureRepoSourceAndBranch(toolDir, cfg.repo, cfg.branch)) return false;
+        if (plan.sync === 'check') await checkUpdates(toolDir, cfg.repo);
+        if (plan.sync === 'pull') {
+            log('->', 'Updating ' + cfg.name + '...');
+            const pullCmd = cfg.branch ? `git pull --ff-only origin "${cfg.branch}"` : 'git pull --ff-only';
+            const pullOk = pullRepoWithRecovery(toolDir, cfg.branch);
+            if (!pullOk) {
+                exitWithVerifyFailure(
+                    `${key}-update-pull-failed`,
+                    `${cfg.name} update failed during git pull.`,
+                    [`Tool path: ${toolDir}`, `Command: ${pullCmd}`],
+                    [
+                        'Confirm no process is locking repository files, then retry.',
+                        'Review Git ownership/access, branch divergence and local changes. Setup preserved the checkout; do not reinstall over local work.'
+                    ]
+                );
+            }
+            if (key === 'comfyui') {
+                if (!refreshComfySubmodules(toolDir, 'update')) {
+                    exitWithExistingVerifyFailure();
+                }
+            } else {
+                runCmd('git submodule update --init --recursive', toolDir, true);
             }
         }
     }
-
     const setupOk = setupPythonEnv(toolDir, cfg.id);
 
     if (!setupOk) {
         log(c.red + 'X' + c.reset, cfg.name + ' setup failed');
+        if (plan.updating) exitWithExistingVerifyFailure();
         return failWithVerify(
             'tool-setup-failed',
             cfg.name + ' setup failed verification.',
@@ -2290,184 +1775,51 @@ async function processTool(key: keyof typeof CONFIG, autoInstall = false, nonInt
         );
     }
 
-    if (key === 'comfyui') {
-        if (!refreshComfyPinnedPackages(toolDir)) return false;
-        if (!coreOnly) {
-            if (!installComfyNodes(toolDir)) return false;
+    if (plan.finish !== 'toolkit') {
+        if (!await refreshComfyPinnedPackages(toolDir)) return false;
+        if (plan.finish === 'comfy') {
+            if (!await installComfyNodes(toolDir)) return false;
             if (!installUmbraUiSupportModels(toolDir)) return false;
         }
-    } else if (key === 'aitoolkit') {
+    } else {
         ensureAIToolkitDatasetsLink(toolDir);
         if (!setupAIToolkitUI(toolDir)) return false;
     }
 
-
-    log(c.green + 'OK' + c.reset, cfg.name + ' is ready');
+    log(c.green + 'OK' + c.reset, cfg.name + (plan.updating ? ' updated' : ' is ready'));
     return true;
 }
 
 async function repairManagedComfyCore(): Promise<void> {
     const cfg = CONFIG.comfyui;
     const toolDir = ownedPath(ROOT_DIR, 'Tools', cfg.dir);
-    let status = inspectManagedDependencies(MANAGED_SOURCE_ROOT, ROOT_DIR);
+    let status = await inspectManagedRequirements(MANAGED_SOURCE_ROOT, ROOT_DIR);
     const minimum = status.comfyui.minimumRequired;
-    if (!minimum) throw new Error('This build does not declare a reviewed ComfyUI core version.');
-    if (!existsSync(toolDir) || isComfyInstallScaffold(toolDir)) {
-        if (!existsSync(toolDir) && findToolPath(cfg.search)) throw new Error('A differently named ComfyUI installation exists. It was preserved; review its managed path before repairing.');
+    const present = existsSync(toolDir);
+    const step = await planCoreRepair(ROOT_DIR, !!minimum, present, !!minimum && present && isComfyInstallScaffold(toolDir),
+        !!minimum && !present && !!findToolPath(cfg.search));
+    if (step === 'unreviewed') throw new Error('This build does not declare a reviewed ComfyUI core version.');
+    if (step === 'alternate') throw new Error('A differently named ComfyUI installation exists. It was preserved; review its managed path before repairing.');
+    if (step === 'install') {
         const originalBranch = cfg.branch;
         try {
             cfg.branch = `v${minimum}`;
             if (!await processTool('comfyui', true, true, true)) exitWithExistingVerifyFailure();
         } finally { cfg.branch = originalBranch; }
-        status = inspectManagedDependencies(MANAGED_SOURCE_ROOT, ROOT_DIR);
+        status = await inspectManagedRequirements(MANAGED_SOURCE_ROOT, ROOT_DIR);
     }
     if (!isOwnGitCheckout(toolDir)) throw new Error('Existing ComfyUI is not an independent managed Git checkout. Its files were preserved.');
-    repairManagedComfyCheckout(toolDir, cfg.repo!, status.comfyui.version, minimum, {
+    repairManagedComfyCheckout(toolDir, cfg.repo, status.comfyui.version, minimum, {
         minimumCommits: status.comfyui.minimumCommits, log: (message) => log('->', message),
     });
     // Keep already-newer source and use its own pinned requirements. No reset, forced checkout or branch rewrite.
-    if (!setupPythonEnv(toolDir, cfg.id) || !refreshComfyPinnedPackages(toolDir)) exitWithExistingVerifyFailure();
-}
-
-async function updateTool(key: keyof typeof CONFIG, coreOnly = false) {
-    const cfg = CONFIG[key];
-    const toolDir = findToolPath(cfg.search);
-
-    if (!toolDir) {
-        log(c.yellow + '!' + c.reset, cfg.name + ' is not installed; installing now...');
-        const installed = await processTool(key, true, true, coreOnly);
-        if (!installed) exitWithExistingVerifyFailure();
-        return;
-    }
-
-    if (cfg.repo && !hasValidGitCheckout(toolDir)) {
-        log('->', cfg.name + ' repository missing. Bootstrapping source checkout...');
-        if (!cloneRepo(cfg.repo, toolDir, cfg.branch)) {
-            log(c.red + 'X' + c.reset, cfg.name + ' clone failed');
-            exitWithExistingVerifyFailure();
-        }
-    }
-
-    if (cfg.repo && hasValidGitCheckout(toolDir)) {
-        if (!ensureRepoSourceAndBranch(toolDir, cfg.repo, cfg.branch)) {
-            exitWithExistingVerifyFailure();
-        }
-        log('->', 'Updating ' + cfg.name + '...');
-        const pullCmd = cfg.branch ? `git pull --ff-only origin "${cfg.branch}"` : 'git pull --ff-only';
-        const pullOk = pullRepoWithRecovery(toolDir, cfg.branch);
-        if (!pullOk) {
-            exitWithVerifyFailure(
-                `${key}-update-pull-failed`,
-                `${cfg.name} update failed during git pull.`,
-                [`Tool path: ${toolDir}`, `Command: ${pullCmd}`],
-                [
-                    'Confirm no process is locking repository files, then retry.',
-                    'Review Git ownership/access, branch divergence and local changes. Setup preserved the checkout; do not reinstall over local work.'
-                ]
-            );
-        }
-        if (key === 'comfyui') {
-            if (!refreshComfySubmodules(toolDir, 'update')) {
-                exitWithExistingVerifyFailure();
-            }
-        } else {
-            runCmd('git submodule update --init --recursive', toolDir, true);
-        }
-    }
-
-    const setupOk = setupPythonEnv(toolDir, cfg.id);
-
-    if (!setupOk) {
-        log(c.red + 'X' + c.reset, cfg.name + ' setup failed');
-        exitWithExistingVerifyFailure();
-    }
-
-    if (key === 'comfyui') {
-        if (!refreshComfyPinnedPackages(toolDir)) {
-            exitWithExistingVerifyFailure();
-        }
-        if (!coreOnly) {
-            if (!installComfyNodes(toolDir)) {
-                exitWithExistingVerifyFailure();
-            }
-            if (!installUmbraUiSupportModels(toolDir)) {
-                exitWithExistingVerifyFailure();
-            }
-        }
-    } else if (key === 'aitoolkit') {
-        ensureAIToolkitDatasetsLink(toolDir);
-        if (!setupAIToolkitUI(toolDir)) {
-            exitWithExistingVerifyFailure();
-        }
-    }
-
-    log(c.green + 'OK' + c.reset, cfg.name + ' updated');
-}
-
-function isSafeGitRef(ref: string): boolean {
-    return /^[A-Za-z0-9._/-]+$/.test(ref) && !ref.startsWith('-');
-}
-
-const COMFY_USER_DATA_ENTRIES = [
-    'models',
-    'input',
-    'output',
-    'user',
-    'extra_model_paths.yaml',
-    'comfy.settings.json'
-];
-
-function movePathWithFallback(sourcePath: string, targetPath: string): boolean {
-    try {
-        ensureDir(dirname(targetPath));
-        renameSync(sourcePath, targetPath);
-        return true;
-    } catch {
-        try {
-            const sourceStats = lstatSync(sourcePath);
-            if (sourceStats.isDirectory()) {
-                cpSync(sourcePath, targetPath, { recursive: true, force: true });
-            } else {
-                cpSync(sourcePath, targetPath, { force: true });
-            }
-            rmSync(sourcePath, { recursive: true, force: true });
-            return true;
-        } catch {
-            return false;
-        }
-    }
-}
-
-function moveComfyUserDataEntries(
-    sourceRoot: string,
-    targetRoot: string,
-    entries: string[],
-    replaceExistingTarget = false
-): string[] {
-    const moved: string[] = [];
-    ensureDir(targetRoot);
-
-    for (const entry of entries) {
-        const sourcePath = join(sourceRoot, entry);
-        if (!existsSync(sourcePath)) continue;
-
-        const targetPath = join(targetRoot, entry);
-        if (replaceExistingTarget && existsSync(targetPath)) {
-            rmSync(targetPath, { recursive: true, force: true });
-        }
-
-        if (!movePathWithFallback(sourcePath, targetPath)) {
-            throw new Error(`Failed to move preserved entry: ${entry}`);
-        }
-        moved.push(entry);
-    }
-
-    return moved;
+    if (!setupPythonEnv(toolDir, cfg.id) || !await refreshComfyPinnedPackages(toolDir)) exitWithExistingVerifyFailure();
 }
 
 async function setComfyUIVersion(ref: string) {
     const targetRef = String(ref || '').trim();
-    if (!targetRef) {
+    const refStatus = versionRef(targetRef);
+    if (refStatus === 'missing') {
         exitWithVerifyFailure(
             'missing-version-ref',
             'No ComfyUI version reference was provided.',
@@ -2476,7 +1828,7 @@ async function setComfyUIVersion(ref: string) {
         );
     }
 
-    if (!isSafeGitRef(targetRef)) {
+    if (refStatus === 'invalid') {
         exitWithVerifyFailure(
             'invalid-version-ref',
             'Invalid ComfyUI version reference.',
@@ -2501,13 +1853,14 @@ async function setComfyUIVersion(ref: string) {
         );
     }
 
-    const escapedRef = targetRef.replace(/"/g, '\\"');
+    const confirmed = confirmedToolPath(ROOT_DIR, toolDir);
+    const resolvesToCommit = (cwd: string) => toolRevisionIsCommit(targetRef, args =>
+        spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, shell: false }));
     if (hasValidGitCheckout(toolDir)) {
         configureGitRepoForPortableUpdates(toolDir);
         log('->', 'Fetching ComfyUI references...');
         runCmd('git fetch --tags --force --prune origin', toolDir, true);
-        const hasRef = runCmd(`git rev-parse --verify --quiet "${escapedRef}^{commit}"`, toolDir, true);
-        if (!hasRef) {
+        if (!resolvesToCommit(confirmed())) {
             exitWithVerifyFailure(
                 'comfyui-version-not-found',
                 'Requested ComfyUI version reference was not found.',
@@ -2520,97 +1873,50 @@ async function setComfyUIVersion(ref: string) {
     }
 
     const releaseVersion = /^v(\d+\.\d+\.\d+)$/.exec(targetRef)?.[1];
-    if (releaseVersion && isOwnGitCheckout(toolDir)) {
-        const installedVersion = inspectManagedDependencies(MANAGED_SOURCE_ROOT, ROOT_DIR).comfyui.version;
-        if (installedVersion && compareUmbraVersions(releaseVersion, installedVersion) > 0) {
+    const owned = !!releaseVersion && isOwnGitCheckout(confirmed());
+    if (releaseVersion && owned) {
+        const installedVersion = (await inspectManagedRequirements(MANAGED_SOURCE_ROOT, ROOT_DIR)).comfyui.version;
+        if (retainComfyEnvironment(!!releaseVersion, owned, !!installedVersion && compareUmbraVersions(releaseVersion, installedVersion) > 0)) {
             // Official stable releases may be on separate backport branches.
             // Verify the installed release and refuse edits/collisions rather than rebuilding its tools.
-            repairManagedComfyCheckout(toolDir, cfg.repo, installedVersion, releaseVersion, { log: (message) => log('->', message) });
+            repairManagedComfyCheckout(confirmed(), cfg.repo, installedVersion, releaseVersion, { log: (message) => log('->', message) });
             if (!refreshComfySubmodules(toolDir, 'release upgrade') || !setupPythonEnv(toolDir, cfg.id)
-                || !refreshComfyPinnedPackages(toolDir)) exitWithExistingVerifyFailure();
+                || !await refreshComfyPinnedPackages(toolDir)) exitWithExistingVerifyFailure();
             log(`${c.green}OK${c.reset}`, `ComfyUI upgraded to ${targetRef}; existing custom nodes and Python environment retained.`);
             return;
         }
     }
 
-    const preserveRoot = join(ROOT_DIR, 'User', 'Config', 'ComfyUI-Preserve');
-    const preserveDir = join(preserveRoot, `switch-${Date.now()}-${process.pid}`);
-    let preservedEntries: string[] = [];
-    let preserveRestoreStatus = '';
-
+    const repo = cfg.repo;
     try {
-        log('->', 'Preserving ComfyUI user data before clean source rebuild...');
-        ensureDir(preserveRoot);
-        ensureDir(preserveDir);
-        preservedEntries = moveComfyUserDataEntries(toolDir, preserveDir, COMFY_USER_DATA_ENTRIES);
-        if (preservedEntries.length > 0) {
-            log(`${c.green}OK${c.reset}`, `Preserved user data: ${preservedEntries.join(', ')}`);
-        } else {
-            log('->', 'No existing ComfyUI user data folders/files needed preservation.');
-        }
-
-        log('->', 'Removing current ComfyUI source checkout...');
-        rmSync(toolDir, { recursive: true, force: true });
-        ensureDir(toolDir);
-
-        log('->', 'Cloning clean ComfyUI repository...');
-        if (!cloneRepo(cfg.repo, toolDir, cfg.branch)) {
-            throw new Error('ComfyUI source clone failed.');
-        }
-
-        log('->', 'Refreshing ComfyUI git references...');
-        configureGitRepoForPortableUpdates(toolDir);
-        runCmd('git fetch --tags --force --prune origin', toolDir, true);
-        const hasRefAfterClone = runCmd(`git rev-parse --verify --quiet "${escapedRef}^{commit}"`, toolDir, true);
-        if (!hasRefAfterClone) {
-            throw new Error(`Requested ComfyUI version reference was not found after clone: ${targetRef}`);
-        }
-
-        log('->', `Checking out ${targetRef}...`);
-        if (!runCmd(`git checkout -f "${escapedRef}"`, toolDir)) {
-            throw new Error(`Failed to checkout requested ComfyUI version: ${targetRef}`);
-        }
-
-        if (!refreshComfySubmodules(toolDir, 'version switch')) {
-            throw new Error('ComfyUI submodule refresh failed.');
-        }
-
-        if (preservedEntries.length > 0) {
-            const restoredEntries = moveComfyUserDataEntries(preserveDir, toolDir, preservedEntries, true);
-            preserveRestoreStatus = `Restored preserved user data: ${restoredEntries.join(', ')}`;
-            log(`${c.green}OK${c.reset}`, preserveRestoreStatus);
-        }
-
-        rmSync(preserveDir, { recursive: true, force: true });
+        const result = stageComfyVersion(ROOT_DIR, confirmed(), targetRef, {
+            clone: path => {
+                log('->', 'Cloning clean ComfyUI repository into staging...');
+                return cloneRepo(repo, path, cfg.branch);
+            },
+            fetch: path => {
+                log('->', 'Refreshing ComfyUI git references...');
+                configureGitRepoForPortableUpdates(path);
+                runCmd('git fetch --tags --force --prune origin', path, true);
+            },
+            resolve: resolvesToCommit,
+            checkout: path => {
+                log('->', 'Checking out ' + targetRef + '...');
+                return spawnSync('git', ['checkout', '-f', targetRef, '--'], {
+                    cwd: path, stdio: 'inherit', windowsHide: true, shell: false
+                }).status === 0;
+            },
+            submodules: path => refreshComfySubmodules(path, 'version switch')
+        });
+        if (result.moved.length) log('OK', 'Restored preserved user data: ' + result.moved.join(', '));
+        log('!', 'Previous checkout retained for recovery, including any custom files: ' + result.previous +
+            '. It occupies disk space until you review and remove it.');
     } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : String(error ?? 'Unknown error');
-        let recoveryNote = '';
-        try {
-            if (preservedEntries.length > 0) {
-                ensureDir(toolDir);
-                const recoveredEntries = moveComfyUserDataEntries(preserveDir, toolDir, preservedEntries, true);
-                if (recoveredEntries.length > 0) {
-                    recoveryNote = `Recovered preserved user data after failure: ${recoveredEntries.join(', ')}`;
-                    log(`${c.yellow}!${c.reset}`, recoveryNote);
-                }
-            }
-            if (existsSync(preserveDir)) {
-                rmSync(preserveDir, { recursive: true, force: true });
-            }
-        } catch {
-            recoveryNote = `Preserved user data remains in backup folder: ${preserveDir}`;
-        }
-
-        const details = [`Reference: ${targetRef}`, errorMessage];
-        if (recoveryNote) details.push(recoveryNote);
         exitWithVerifyFailure(
             'comfyui-version-switch-failed',
             'ComfyUI version switch failed during clean source rebuild.',
-            details,
-            [
-                'Retry with another version or run update-comfyui.',
-                recoveryNote || 'If needed, reinstall ComfyUI from settings.'
-            ]
+            ['Reference: ' + targetRef, error instanceof Error ? error.message : String(error)],
+            ['Review the retained files before retrying.', 'Retry with another version or run update-comfyui.']
         );
     }
 
@@ -2620,12 +1926,12 @@ async function setComfyUIVersion(ref: string) {
         exitWithExistingVerifyFailure();
     }
 
-    if (!refreshComfyPinnedPackages(toolDir)) {
+    if (!await refreshComfyPinnedPackages(toolDir)) {
         log(c.red + 'X' + c.reset, 'ComfyUI pinned package refresh failed after version switch');
         exitWithExistingVerifyFailure();
     }
 
-    if (!installComfyNodes(toolDir)) {
+    if (!await installComfyNodes(toolDir)) {
         exitWithExistingVerifyFailure();
     }
     if (!installUmbraUiSupportModels(toolDir)) {
@@ -2639,37 +1945,31 @@ async function setComfyUIVersion(ref: string) {
     log(`${c.green}OK${c.reset}`, `ComfyUI switched to ${targetRef}${resolvedCommit ? ` (${resolvedCommit})` : ''}`);
 }
 
+function existingRuntime(key: keyof typeof CONFIG) {
+    const cfg = CONFIG[key];
+    const path = findToolPath(cfg.search);
+    const runtime = maintenanceRuntime(path, getVenvPython, key === 'aitoolkit');
+    if (runtime.failure) {
+        const missing = runtime.failure === 'tool';
+        log(c.red + 'X' + c.reset, cfg.name + (missing ? '' : ' venv') + ' not found. Install it first.');
+        exitWithVerifyFailure(runtime.failure + '-not-found',
+            cfg.name + (missing ? ' is not installed.' : ' virtual environment is missing.'),
+            [missing ? 'Expected tool directory under: ' + TOOLS_DIR : 'Tool path: ' + path],
+            ['Run install action for this tool first.']);
+    }
+    return runtime;
+}
+
 function updatePyTorchForTool(key: keyof typeof CONFIG) {
     const cfg = CONFIG[key];
-    const toolDir = findToolPath(cfg.search);
-    if (!toolDir) {
-        log(`${c.red}X${c.reset}`, `${cfg.name} not found. Install it first.`);
-        exitWithVerifyFailure(
-            'tool-not-found',
-            `${cfg.name} is not installed.`,
-            [`Expected tool directory under: ${TOOLS_DIR}`],
-            ['Run install action for this tool first.']
-        );
-    }
-
-    const py = getVenvPython(toolDir);
-    if (!py) {
-        log(`${c.red}X${c.reset}`, `${cfg.name} venv not found. Install it first.`);
-        exitWithVerifyFailure(
-            'venv-not-found',
-            `${cfg.name} virtual environment is missing.`,
-            [`Tool path: ${toolDir}`],
-            ['Run install action for this tool first.']
-        );
-    }
-
+    const { toolDir, py, toolkit } = existingRuntime(key);
     if (!ensureVenvPip(py, toolDir, cfg.name)) {
         exitWithExistingVerifyFailure();
     }
 
     const beforeTorch = getInstalledTorchInfo(py);
     if (beforeTorch) log('->', `Before maintenance: torch ${beforeTorch.version} (CUDA ${beforeTorch.cuda})`);
-    if (key === 'aitoolkit') {
+    if (toolkit) {
         updateAIToolkitTorchStack(toolDir, py, GPU_NAME, (line) => log('->', line));
         const afterTorch = getInstalledTorchInfo(py);
         log('OK', afterTorch?.version === beforeTorch?.version && afterTorch?.cuda === beforeTorch?.cuda
@@ -2697,138 +1997,14 @@ function updatePyTorchForTool(key: keyof typeof CONFIG) {
         ? `${cfg.name} already uses the available PyTorch stack; no version change.` : `${cfg.name} PyTorch stack updated`);
 }
 
-function sageTritonForEnvironment(py: string, toolDir: string): string {
-    const torch = getInstalledTorchInfo(py);
-    if (!torch || torch.cuda === 'cpu') throw new Error('SageAttention requires an installed CUDA PyTorch stack. Existing packages were preserved.');
+function sageTritonForEnvironment(py: string, toolDir: string, torchVersion: string): string {
     let pin = '';
     if (process.platform === 'linux') {
         const result = spawnSync(py, ['-I', '-c', "import importlib.metadata as m\ntry:\n from packaging.requirements import Requirement\nexcept ImportError:\n from pip._vendor.packaging.requirements import Requirement\npins=[r.name+str(r.specifier) for text in m.requires('torch') or [] for r in [Requirement(text)] if r.name=='triton' and (not r.marker or r.marker.evaluate())]\nassert len(pins)==1\nprint(pins[0])"], { cwd: toolDir, encoding: 'utf8', windowsHide: true, timeout: 5000 });
         if (result.status !== 0) throw new Error('Torch\'s Triton metadata could not be verified. Existing packages were preserved.');
         pin = result.stdout.trim();
     }
-    return reviewedSageTriton(torch.version, process.platform, pin);
-}
-
-function installSageAttentionForComfyUI() {
-    const cfg = CONFIG.comfyui;
-    const toolDir = findToolPath(cfg.search);
-    if (!toolDir) {
-        log(`${c.red}X${c.reset}`, `${cfg.name} not found. Install it first.`);
-        exitWithVerifyFailure(
-            'tool-not-found',
-            `${cfg.name} is not installed.`,
-            [`Expected tool directory under: ${TOOLS_DIR}`],
-            ['Run install action for this tool first.']
-        );
-    }
-
-    const py = getVenvPython(toolDir);
-    if (!py) {
-        log(`${c.red}X${c.reset}`, `${cfg.name} venv not found. Install it first.`);
-        exitWithVerifyFailure(
-            'venv-not-found',
-            `${cfg.name} virtual environment is missing.`,
-            [`Tool path: ${toolDir}`],
-            ['Run install action for this tool first.']
-        );
-    }
-
-    const installedTorch = getInstalledTorchInfo(py);
-    const tritonSpec = sageTritonForEnvironment(py, toolDir);
-    log('->', `Retaining torch ${installedTorch?.version}; installing reviewed SageAttention 2.2.0 and ${tritonSpec}.`);
-
-    if (!ensureVenvPip(py, toolDir, cfg.name)) {
-        exitWithExistingVerifyFailure();
-    }
-
-    log('->', 'Installing SageAttention prerequisites...');
-    if (!runCmd(`"${py}" -m pip install --upgrade pip "setuptools<82" wheel packaging ninja`, toolDir)) {
-        exitWithVerifyFailure(
-            'sageattention-prereqs-failed',
-            'Failed to install SageAttention prerequisites.',
-            [`Tool path: ${toolDir}`],
-            ['Check pip output above and retry install.']
-        );
-    }
-
-    // Pip replaces Sage only after resolution succeeds; never uninstall a working copy first.
-
-    // Restrict source and version to the reviewed Sage contract.
-    const candidates = [
-        `"${py}" -m pip install --upgrade --no-cache-dir --no-build-isolation ${REVIEWED_SAGE_SOURCE}`,
-        `"${py}" -m pip install --upgrade --pre --no-cache-dir \"sageattention==2.2.0\"`
-    ];
-
-    let installed = false;
-    for (const cmd of candidates) {
-        log('->', `Trying: ${cmd}`);
-        if (runCmdAllowFailure(cmd, toolDir)) {
-            installed = true;
-            break;
-        }
-    }
-
-    if (!installed) {
-        exitWithVerifyFailure(
-            'sageattention-install-failed',
-            'Failed to install SageAttention package.',
-            [`Tool path: ${toolDir}`],
-            [
-                'Retry the action with internet access.',
-                'If this persists, align local CUDA toolkit with the CUDA version used by ComfyUI torch (for example cu130 torch expects CUDA 13.x toolkit).'
-            ]
-        );
-    }
-
-    const tritonCandidates = [`"${py}" -m pip install --upgrade "${tritonSpec}"`];
-    let tritonInstalled = false;
-    for (const cmd of tritonCandidates) {
-        log('->', `Trying Triton runtime: ${cmd}`);
-        if (runCmdAllowFailure(cmd, toolDir)) {
-            tritonInstalled = true;
-            break;
-        }
-    }
-    if (!tritonInstalled) {
-        exitWithVerifyFailure(
-            'sageattention-triton-install-failed',
-            'Failed to install Triton runtime required by SageAttention.',
-            [`Tool path: ${toolDir}`, `Platform: ${process.platform}`],
-            [
-                'Retry the action with internet access.',
-                'On Windows, ensure triton-windows wheel is available for your Python version.'
-            ]
-        );
-    }
-
-    const verifyCmd = `"${py}" -c "import importlib.metadata as md; from sageattention import core as c; required=('per_thread_int8_triton','per_warp_int8_cuda','per_block_int8_triton','per_channel_fp8','get_cuda_arch_versions','attn_false'); missing=[name for name in required if not hasattr(c, name)]; archs = c.get_cuda_arch_versions() if hasattr(c, 'get_cuda_arch_versions') else None; print('SAGE_VERSION=' + md.version('sageattention')); print('SAGE_MISSING=' + ','.join(missing)); print('SAGE_ARCHS=' + str(archs)); print('SAGEATTENTION_LTX2_OK' if (not missing and archs is not None) else 'SAGEATTENTION_LTX2_NOT_READY')"`;
-    const verifyResult = spawnSync(py, [
-        '-c',
-        "import importlib.metadata as md; from sageattention import core as c; required=('per_thread_int8_triton','per_warp_int8_cuda','per_block_int8_triton','per_channel_fp8','get_cuda_arch_versions','attn_false'); missing=[name for name in required if not hasattr(c, name)]; archs = c.get_cuda_arch_versions() if hasattr(c, 'get_cuda_arch_versions') else None; print('SAGE_VERSION=' + md.version('sageattention')); print('SAGE_MISSING=' + ','.join(missing)); print('SAGE_ARCHS=' + str(archs)); print('SAGEATTENTION_LTX2_OK' if (not missing and archs is not None) else 'SAGEATTENTION_LTX2_NOT_READY')"
-    ], {
-        cwd: toolDir,
-        encoding: 'utf-8',
-        shell: false,
-        timeout: 45000,
-    });
-    const verifyOutput = `${verifyResult.stdout || ''}\n${verifyResult.stderr || ''}`.trim();
-    if (verifyOutput) {
-        log('->', verifyOutput);
-    }
-    if (verifyResult.status !== 0 || !verifyOutput.includes('SAGEATTENTION_LTX2_OK')) {
-        exitWithVerifyFailure(
-            'sageattention-verify-failed',
-            'SageAttention installed but does not satisfy LTX2 requirements.',
-            [`Tool path: ${toolDir}`, verifyOutput || 'No verification output captured.'],
-            [
-                'Re-run install SageAttention action to retry latest upstream source build.',
-                'Confirm the managed ComfyUI Python, CUDA-compatible torch, and triton runtime are available in ComfyUI venv.'
-            ]
-        );
-    }
-
-    log(`${c.green}OK${c.reset}`, 'SageAttention dependencies installed for ComfyUI');
-    log('->', 'Restart ComfyUI to apply SageAttention runtime changes.');
+    return reviewedSageTriton(torchVersion, process.platform, pin);
 }
 
 async function installSageAttentionForComfyUIEnhanced() {
@@ -2841,34 +2017,13 @@ async function installSageAttentionForComfyUIEnhanced() {
             }
         }
     }
-    const cfg = CONFIG.comfyui;
-    const toolDir = findToolPath(cfg.search);
-    if (!toolDir) {
-        log(`${c.red}X${c.reset}`, `${cfg.name} not found. Install it first.`);
-        exitWithVerifyFailure(
-            'tool-not-found',
-            `${cfg.name} is not installed.`,
-            [`Expected tool directory under: ${TOOLS_DIR}`],
-            ['Run install action for this tool first.']
-        );
-    }
-
-    const py = getVenvPython(toolDir);
-    if (!py) {
-        log(`${c.red}X${c.reset}`, `${cfg.name} venv not found. Install it first.`);
-        exitWithVerifyFailure(
-            'venv-not-found',
-            `${cfg.name} virtual environment is missing.`,
-            [`Tool path: ${toolDir}`],
-            ['Run install action for this tool first.']
-        );
-    }
-
+    const { toolDir, py } = existingRuntime('comfyui');
     const installedTorch = getInstalledTorchInfo(py);
-    const tritonSpec = sageTritonForEnvironment(py, toolDir);
-    log('->', `Retaining torch ${installedTorch?.version}; installing reviewed SageAttention 2.2.0 and ${tritonSpec}.`);
+    if (!installedTorch || installedTorch.cuda === 'cpu') throw new Error('SageAttention requires an installed CUDA PyTorch stack. Existing packages were preserved.');
+    const tritonSpec = sageTritonForEnvironment(py, toolDir, installedTorch.version);
+    log('->', `Retaining torch ${installedTorch.version}; installing reviewed SageAttention 2.2.0 and ${tritonSpec}.`);
 
-    if (!ensureVenvPip(py, toolDir, cfg.name)) {
+    if (!ensureVenvPip(py, toolDir, CONFIG.comfyui.name)) {
         exitWithExistingVerifyFailure();
     }
 
@@ -2888,13 +2043,13 @@ async function installSageAttentionForComfyUIEnhanced() {
     if (pythonVersion.status !== 0) throw new Error('The managed Python version could not be verified before SageAttention installation.');
     // The pinned upstream recipe exposes append hooks but still defaults to C++17.
     // PyTorch 2.14 headers require C++20 for both host and CUDA compilation.
-    if (!IS_WINDOWS && /^2\.(?:1[4-9]|[2-9]\d)\./.test(installedTorch!.version)) {
+    if (sageCpp20(IS_WINDOWS, installedTorch.version)) {
         for (const key of ['CXX_APPEND_FLAGS', 'NVCC_APPEND_FLAGS']) {
             process.env[key] = `${process.env[key] || ''} -std=c++20`.trim();
         }
         log('->', 'Using C++20 required by the installed PyTorch headers.');
     }
-    const artifact = IS_WINDOWS ? reviewedSageWindowsArtifact(installedTorch!.version, installedTorch!.cuda, pythonVersion.stdout.trim()) : null;
+    const artifact = IS_WINDOWS ? reviewedSageWindowsArtifact(installedTorch.version, installedTorch.cuda, pythonVersion.stdout.trim()) : null;
     let wheel = '';
     if (artifact) {
         wheel = ownedPath(ROOT_DIR, 'User', 'Cache', 'SageAttention', artifact.filename);
@@ -2902,24 +2057,21 @@ async function installSageAttentionForComfyUIEnhanced() {
         log('->', 'Downloading reviewed Windows SageAttention stable-ABI wheel; retaining the installed PyTorch stack.');
         await downloadPinnedRuntime(artifact, wheel, line => log('->', line));
     }
-    const candidates = wheel ? [`"${py}" -m pip install --upgrade --no-deps "${wheel}"`] : [
-        `"${py}" -m pip install --upgrade --no-cache-dir --no-build-isolation ${REVIEWED_SAGE_SOURCE}`,
-        `"${py}" -m pip install --upgrade --pre --no-cache-dir \"sageattention==2.2.0\"`
-    ];
-
-    let installed = false;
+    const recipes = {
+        wheel: `"${py}" -m pip install --upgrade --no-deps "${wheel}"`,
+        source: `"${py}" -m pip install --upgrade --no-cache-dir --no-build-isolation ${REVIEWED_SAGE_SOURCE}`,
+        package: `"${py}" -m pip install --upgrade --pre --no-cache-dir "sageattention==2.2.0"`,
+    };
     let lastInstallFailure = '';
-    for (const cmd of candidates) {
+    const installed = installSage(!!wheel, recipe => {
+        const cmd = recipes[recipe];
         log('->', `Trying: ${cmd}`);
         const result = runCmdCapture(cmd, toolDir, IS_WINDOWS);
         if (result.stdout.trim()) process.stdout.write(result.stdout);
         if (result.stderr.trim()) process.stderr.write(result.stderr);
-        if (result.ok) {
-            installed = true;
-            break;
-        }
-        lastInstallFailure = `${result.stdout || ''}\n${result.stderr || ''}`.trim();
-    }
+        if (!result.ok) lastInstallFailure = (result.stdout + '\n' + result.stderr).trim();
+        return result.ok;
+    });
 
     if (!installed) {
         const diag = getSageInstallDiagnostics(py, toolDir);
@@ -2933,13 +2085,7 @@ async function installSageAttentionForComfyUIEnhanced() {
                 `VsDevCmd path: ${diag.vsDevCmdPath}`
             ] : [`C++ compiler: ${process.env.CXX || 'not configured'}`])
         ];
-        const cudaMismatch =
-            diag.torchCuda !== 'unknown'
-            && diag.torchCuda !== 'cpu'
-            && diag.cudaToolkit !== 'unknown'
-            && diag.cudaToolkit !== 'not-found'
-            && !diag.torchCuda.startsWith(diag.cudaToolkit.split('.')[0] + '.');
-        if (cudaMismatch) details.push('Detected CUDA toolkit and torch CUDA do not match.');
+        if (cudaMismatch(diag.torchCuda, diag.cudaToolkit)) details.push('Detected CUDA toolkit and torch CUDA do not match.');
         if (lastInstallFailure) details.push(`Last install error: ${lastInstallFailure.split('\n').slice(-8).join(' | ')}`);
         exitWithVerifyFailure(
             'sageattention-install-failed',
@@ -2953,16 +2099,9 @@ async function installSageAttentionForComfyUIEnhanced() {
         );
     }
 
-    const tritonCandidates = [`"${py}" -m pip install --upgrade "${tritonSpec}"`];
-    let tritonInstalled = false;
-    for (const cmd of tritonCandidates) {
-        log('->', `Trying Triton runtime: ${cmd}`);
-        if (runCmdAllowFailure(cmd, toolDir)) {
-            tritonInstalled = true;
-            break;
-        }
-    }
-    if (!tritonInstalled) {
+    const tritonCommand = '"' + py + '" -m pip install --upgrade "' + tritonSpec + '"';
+    log('->', 'Trying Triton runtime: ' + tritonCommand);
+    if (!runCmdAllowFailure(tritonCommand, toolDir)) {
         exitWithVerifyFailure(
             'sageattention-triton-install-failed',
             'Failed to install Triton runtime required by SageAttention.',
@@ -2985,7 +2124,7 @@ async function installSageAttentionForComfyUIEnhanced() {
     });
     const verifyOutput = `${verifyResult.stdout || ''}\n${verifyResult.stderr || ''}`.trim();
     if (verifyOutput) log('->', verifyOutput);
-    if (verifyResult.status !== 0 || !verifyOutput.includes('SAGEATTENTION_LTX2_OK')) {
+    if (!verifiedSage(verifyResult.status, verifyResult.stdout || '')) {
         exitWithVerifyFailure(
             'sageattention-verify-failed',
             'SageAttention installed but does not satisfy LTX2 requirements.',
@@ -3001,177 +2140,137 @@ async function installSageAttentionForComfyUIEnhanced() {
     log('->', 'Restart ComfyUI to apply SageAttention runtime changes.');
 }
 
+function requiredComfyPath(title: string, migrate = false) {
+    return findToolPath(CONFIG.comfyui.search) ?? exitWithVerifyFailure(
+        'comfyui-not-found', title, ['Expected directory under: ' + TOOLS_DIR],
+        [migrate ? 'Install or migrate ComfyUI first.' : 'Install ComfyUI first.']
+    );
+}
+
 async function main() {
     console.log(`\n${c.cyan}+------------------------------------------------+${c.reset}`);
     console.log(`${c.cyan}|${c.reset}  ${c.bold}Umbra Studio - Universal Setup${c.reset}                  ${c.cyan}|${c.reset}`);
     console.log(`${c.cyan}+------------------------------------------------+${c.reset}\n`);
 
-    const arg = process.argv[2]?.toLowerCase();
-    if (arg === 'fizgig' || arg === 'update-fizgig') {
-        const release = joinToolMaintenance(ROOT_DIR, 'fizgig');
-        try { await assertFizgigStopped(ROOT_DIR); await installFizgig(ROOT_DIR, line => log('->', line)); console.log('UMBRA_VERIFY_OK|setup-tools'); } finally { release(); }
-        return;
-    }
-    const aiToolkitActions = new Set(['aitoolkit', 'update-aitoolkit', 'update-python-aitoolkit', 'update-pytorch-aitoolkit']);
-    const independentActions = new Set(['python-helpers', 'waifu-tagger', 'shortcuts', 'umbra-ui-models']);
-    // Direct install-tools callers need the same admission as Setup's UI, before
-    // even preparing runtimes. Unknown actions fall back to ComfyUI below.
-    if (aiToolkitActions.has(arg || '')) {
-        await assertAIToolkitStopped(ROOT_DIR);
-    } else if (!independentActions.has(arg || '')) {
-        const settingsFile = join(ROOT_DIR, 'User', 'Config', 'settings.json');
-        const settings = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, 'utf8').replace(/^\uFEFF/, '')) : {};
-        const port = Number(process.env.UMBRA_PORT || settings.servers?.umbra?.port || 8212);
-        await assertManagedDependencyRepairIdle({ runtimeRoot: ROOT_DIR, origin: `http://127.0.0.1:${port}` });
-    }
-    const pythonNotRequiredActions = new Set([
-        'umbra-ui-models',
-        'umbra-nodes'
-    ]);
-
-    await ensureSetupGit(ROOT_DIR, (line) => log('->', line));
-    if (!runPlatformPreflight()) {
-        exitWithExistingVerifyFailure();
-    }
-
-    const needsComfyBase = !arg || arg === 'all' || arg === 'comfyui' || Boolean(arg?.includes('comfy'));
-    if (needsComfyBase) COMFY_PYTHON = await ensureComfyPython(ROOT_DIR, (line) => log('->', line));
-    if (arg === 'aitoolkit' || Boolean(arg?.includes('aitoolkit'))) AITOOLKIT_PYTHON = await ensureAIToolkitPython(ROOT_DIR, (line) => log('->', line));
-    if (arg === 'all' || arg === 'python-helpers' || arg === 'waifu-tagger') {
-        if (!findPython311Runtime()) {
-            exitWithExistingVerifyFailure();
+    const plan = await planToolCommand(ROOT_DIR, process.argv[2]);
+    let currentComfy: string | null = null;
+    for (const step of setupSequence(plan)) switch (step) {
+        case SetupStep.Fizgig: {
+            const release = joinToolMaintenance(ROOT_DIR, 'fizgig');
+            try { await assertFizgigStopped(ROOT_DIR); await installFizgig(ROOT_DIR, line => log('->', line)); console.log('UMBRA_VERIFY_OK|setup-tools'); } finally { release(); }
+            return;
         }
-        log(`${c.green}OK${c.reset}`, `Using Python 3.11 (${PYTHON_VERSION}): ${PYTHON_CMD}`);
-    }
-
-    if (!arg || !pythonNotRequiredActions.has(arg)) {
-        detectGPU();
-        if (GPU_NAME) {
-            log(`${c.green}OK${c.reset}`, `Detected GPU: ${GPU_NAME}`);
-            if (isBlackwellGPU()) {
-                log('->', 'Blackwell GPU detected - will use CUDA 13.0');
+        case SetupStep.ToolkitIdle:
+            await assertAIToolkitStopped(ROOT_DIR);
+            break;
+        case SetupStep.ComfyIdle: {
+            const settingsFile = join(ROOT_DIR, 'User', 'Config', 'settings.json');
+            const settings = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, 'utf8').replace(/^\uFEFF/, '')) : {};
+            const port = Number(process.env.UMBRA_PORT || settings.servers?.umbra?.port || 8212);
+            await assertManagedDependencyRepairIdle({ runtimeRoot: ROOT_DIR, origin: `http://127.0.0.1:${port}` });
+            break;
+        }
+        case SetupStep.Git:
+            await ensureSetupGit(ROOT_DIR, (line) => log('->', line));
+            break;
+        case SetupStep.Preflight:
+            if (!runPlatformPreflight()) exitWithExistingVerifyFailure();
+            break;
+        case SetupStep.ComfyPython:
+            COMFY_PYTHON = await ensureComfyPython(ROOT_DIR, line => log('->', line));
+            break;
+        case SetupStep.ToolkitPython:
+            AITOOLKIT_PYTHON = await ensureAIToolkitPython(ROOT_DIR, line => log('->', line));
+            break;
+        case SetupStep.HelperPython:
+            if (!findPython311Runtime()) exitWithExistingVerifyFailure();
+            log(`${c.green}OK${c.reset}`, `Using Python 3.11 (${PYTHON_VERSION}): ${PYTHON_CMD}`);
+            break;
+        case SetupStep.GPU:
+            detectGPU();
+            if (GPU_NAME) {
+                log(`${c.green}OK${c.reset}`, `Detected GPU: ${GPU_NAME}`);
+                if (isBlackwellGPU()) {
+                    log('->', 'Blackwell GPU detected - will use CUDA 13.0');
+                }
             }
+            break;
+        case SetupStep.Tools:
+            if (!existsSync(TOOLS_DIR)) mkdirSync(TOOLS_DIR);
+            removeLegacyToolRootShortcuts();
+            break;
+        case SetupStep.Helpers:
+            if (!setupUmbraPythonHelpersVenv()) exitWithExistingVerifyFailure();
+            break;
+        case SetupStep.Comfy:
+        case SetupStep.Toolkit:
+        case SetupStep.Prompt: {
+            const tool = step === SetupStep.Toolkit ? 'aitoolkit' : 'comfyui';
+            const automatic = step !== SetupStep.Prompt;
+            if (!await processTool(tool, automatic, automatic)) exitWithExistingVerifyFailure();
+            break;
         }
+        case SetupStep.Shortcuts:
+            throw new Error('The shortcuts action was removed. Use Umbra to manage ComfyUI models, output, and nodes.');
+        case SetupStep.Umbra: {
+            const comfyDir = requiredComfyPath('ComfyUI install not found for Umbra-Nodes setup.', true);
+            const nodesDir = join(comfyDir, 'custom_nodes');
+            if (!syncUmbraNodesToComfy(nodesDir) || !syncUmbraAnimaCpuNode(nodesDir)) {
+                exitWithVerifyFailure(
+                    'umbra-nodes-sync-failed',
+                    'Umbra custom nodes could not be installed from the public repository.',
+                    [`Target directory: ${nodesDir}`],
+                    ['Check the setup log and retry ComfyUI custom-node setup.']
+                );
+            }
+            break;
+        }
+        case SetupStep.Nodes: {
+            currentComfy = requiredComfyPath('ComfyUI install not found for custom node setup.');
+            if (!await installComfyNodes(currentComfy)) exitWithExistingVerifyFailure();
+            break;
+        }
+        case SetupStep.Node:
+        case SetupStep.H3: {
+            const nodeName = step === SetupStep.H3 ? 'ComfyUI-DaSiWa-Nodes' : String(process.argv[3] || '');
+            if (!COMFY_NODES.some((node) => node.name === nodeName)) {
+                exitWithVerifyFailure(
+                    'unsupported-custom-node',
+                    'The requested managed custom node is not in Umbra Studio setup.',
+                    [`Node: ${nodeName}`],
+                    ['Update Umbra Studio before retrying this dependency.']
+                );
+            }
+            const comfyDir = requiredComfyPath('ComfyUI must be installed before custom nodes.');
+            if (!await installComfyNodes(comfyDir, [nodeName])) exitWithExistingVerifyFailure();
+            break;
+        }
+        case SetupStep.Models: {
+            const comfyDir = currentComfy ?? requiredComfyPath('ComfyUI must be installed before Umbra UI support models.');
+            if (!installUmbraUiSupportModels(comfyDir)) exitWithExistingVerifyFailure();
+            break;
+        }
+        case SetupStep.MigrateComfy: await migrateComfyPython(); break;
+        case SetupStep.UpdateComfy:
+        case SetupStep.UpdateToolkit: {
+            const tool = step === SetupStep.UpdateComfy ? 'comfyui' : 'aitoolkit';
+            if (!await processTool(tool, true, true, false, true)) exitWithExistingVerifyFailure();
+            break;
+        }
+        case SetupStep.BackgroundOnly: await repairBackgroundPackages(true); break;
+        case SetupStep.ManagedComfy: await repairManagedComfyCore(); break;
+        case SetupStep.MigrateToolkit: await migrateAIToolkitPython(); break;
+        case SetupStep.Version: await setComfyUIVersion(String(process.argv[3] || '').trim()); break;
+        case SetupStep.TorchComfy: updatePyTorchForTool('comfyui'); break;
+        case SetupStep.TorchToolkit: updatePyTorchForTool('aitoolkit'); break;
+        case SetupStep.Sage: await installSageAttentionForComfyUIEnhanced(); break;
+        case SetupStep.Background: await repairBackgroundPackages(); break;
+        case SetupStep.Finish:
+            if (VERIFY_FAILURE) exitWithExistingVerifyFailure();
+            console.log('UMBRA_VERIFY_OK|setup-tools');
+            console.log(`\n${c.green}All operations complete!${c.reset}\n`);
+            return;
     }
-
-    if (!existsSync(TOOLS_DIR)) mkdirSync(TOOLS_DIR);
-    removeLegacyToolRootShortcuts();
-    const runRequiredTool = async (toolKey: keyof typeof CONFIG, autoInstall = false, nonInteractive = false) => {
-        const ok = await processTool(toolKey, autoInstall, nonInteractive);
-        if (!ok) exitWithExistingVerifyFailure();
-    };
-
-    if (arg === 'all') {
-        if (!setupUmbraPythonHelpersVenv()) exitWithExistingVerifyFailure();
-        await runRequiredTool('comfyui', true, true);
-    } else if (arg === 'python-helpers' || arg === 'waifu-tagger') {
-        if (!setupUmbraPythonHelpersVenv()) exitWithExistingVerifyFailure();
-    } else if (arg === 'shortcuts') {
-        throw new Error('The shortcuts action was removed. Use Umbra to manage ComfyUI models, output, and nodes.');
-    } else if (arg === 'umbra-nodes') {
-        const comfyDir = findToolPath(CONFIG.comfyui.search);
-        if (!comfyDir) {
-            exitWithVerifyFailure(
-                'comfyui-not-found',
-                'ComfyUI install not found for Umbra-Nodes setup.',
-                [`Expected directory under: ${TOOLS_DIR}`],
-                ['Install or migrate ComfyUI first.']
-            );
-        }
-        const nodesDir = join(comfyDir, 'custom_nodes');
-        if (!syncUmbraNodesToComfy(nodesDir) || !syncUmbraAnimaCpuNode(nodesDir)) {
-            exitWithVerifyFailure(
-                'umbra-nodes-sync-failed',
-                'Umbra custom nodes could not be installed from the public repository.',
-                [`Target directory: ${nodesDir}`],
-                ['Check the setup log and retry ComfyUI custom-node setup.']
-            );
-        }
-    } else if (arg === 'comfy-nodes' || arg === 'comfy-nodes-only') {
-        const comfyDir = findToolPath(CONFIG.comfyui.search);
-        if (!comfyDir) {
-            log(`${c.red}X${c.reset}`, 'ComfyUI not found');
-            exitWithVerifyFailure(
-                'comfyui-not-found',
-                'ComfyUI install not found for custom node setup.',
-                [`Expected directory under: ${TOOLS_DIR}`],
-                ['Install ComfyUI first.']
-            );
-        }
-        if (!installComfyNodes(comfyDir)) {
-            exitWithExistingVerifyFailure();
-        }
-        if (arg === 'comfy-nodes' && !installUmbraUiSupportModels(comfyDir)) {
-            exitWithExistingVerifyFailure();
-        }
-    } else if (arg === 'comfy-h3-nodes' || arg === 'comfy-node') {
-        const nodeName = arg === 'comfy-h3-nodes' ? 'ComfyUI-DaSiWa-Nodes' : String(process.argv[3] || '');
-        if (!COMFY_NODES.some((node) => node.name === nodeName)) {
-            exitWithVerifyFailure(
-                'unsupported-custom-node',
-                'The requested managed custom node is not in Umbra Studio setup.',
-                [`Node: ${nodeName}`],
-                ['Update Umbra Studio before retrying this dependency.']
-            );
-        }
-        const comfyDir = findToolPath(CONFIG.comfyui.search);
-        if (!comfyDir) {
-            exitWithVerifyFailure(
-                'comfyui-not-found',
-                'ComfyUI must be installed before custom nodes.',
-                [`Expected directory under: ${TOOLS_DIR}`],
-                ['Install ComfyUI first.']
-            );
-        }
-        if (!installComfyNodes(comfyDir, [nodeName])) {
-            exitWithExistingVerifyFailure();
-        }
-    } else if (arg === 'umbra-ui-models') {
-        const comfyDir = findToolPath(CONFIG.comfyui.search);
-        if (!comfyDir) {
-            exitWithVerifyFailure(
-                'comfyui-not-found',
-                'ComfyUI must be installed before Umbra UI support models.',
-                [`Expected directory under: ${TOOLS_DIR}`],
-                ['Install ComfyUI first.']
-            );
-        }
-        if (!installUmbraUiSupportModels(comfyDir)) {
-            exitWithExistingVerifyFailure();
-        }
-    } else if (arg === 'update-python-comfyui') {
-        await migrateComfyPython();
-    } else if (arg === 'update-comfyui') {
-        await updateTool('comfyui');
-    } else if (arg === 'background-compatibility') {
-        await repairBackgroundPackages(true);
-    } else if (arg === 'managed-comfyui') {
-        await repairManagedComfyCore();
-    } else if (arg === 'update-python-aitoolkit') {
-        await migrateAIToolkitPython();
-    } else if (arg === 'update-aitoolkit') {
-        await updateTool('aitoolkit');
-    } else if (arg === 'set-comfyui-version' || arg === 'downgrade-comfyui') {
-        const targetRef = String(process.argv[3] || '').trim();
-        await setComfyUIVersion(targetRef);
-    } else if (arg === 'update-pytorch-comfyui') {
-        updatePyTorchForTool('comfyui');
-    } else if (arg === 'update-pytorch-aitoolkit') {
-        updatePyTorchForTool('aitoolkit');
-    } else if (arg === 'install-sageattention-comfyui' || arg === 'install-sage-attention-comfyui') {
-        await installSageAttentionForComfyUIEnhanced();
-    } else if (arg && arg in CONFIG) {
-        await runRequiredTool(arg as keyof typeof CONFIG, true, true);
-    } else {
-        await runRequiredTool('comfyui');
-    }
-
-    if (arg !== 'background-compatibility' && !arg?.startsWith('update-pytorch-') && !arg?.startsWith('install-sage') && arg !== 'update-python-comfyui' && (!arg || arg.includes('comfy') || arg === 'umbra-nodes')) {
-        await repairBackgroundPackages();
-    }
-    if (VERIFY_FAILURE) exitWithExistingVerifyFailure();
-    console.log('UMBRA_VERIFY_OK|setup-tools');
-    console.log(`\n${c.green}All operations complete!${c.reset}\n`);
 }
 
 async function migrateComfyPython(): Promise<void> {
@@ -3191,28 +2290,21 @@ async function rebuildComfyPython(): Promise<void> {
     await assertIdle();
     const nodesRoot = ownedPath(ROOT_DIR, 'Tools', 'ComfyUI', 'custom_nodes');
     const nodeEntries = existsSync(nodesRoot) ? readdirSync(nodesRoot, { withFileTypes: true }) : [];
-    if (nodeEntries.some(entry => entry.isSymbolicLink() && !entry.name.endsWith('.disabled'))) throw new Error('Linked custom nodes require review before Python migration. Their files were preserved.');
-    const nodes = nodeEntries
-        .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== '__pycache__' && !entry.name.endsWith('.disabled'))
+    const nodes = migrationNodes(nodeEntries)
         .map(entry => ({ name: entry.name, path: ownedPath(ROOT_DIR, 'Tools', 'ComfyUI', 'custom_nodes', entry.name) }));
     // Read only known optional accelerators; never replay arbitrary pip freeze/VCS URLs.
     const packages = comfyPackageRoots(ROOT_DIR);
     const optionalProbe = spawnSync(COMFY_PYTHON, ['-I', '-c', "import importlib.metadata as m,json,sys; names=('sageattention','triton','triton-windows','xformers','flash-attn'); print(json.dumps([[d.metadata['Name'],d.version] for d in m.distributions(path=sys.argv[1:]) if d.metadata['Name'].lower().replace('_','-') in names]))", ...packages],
         { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
     if (optionalProbe.status !== 0) throw new Error('Existing attention packages could not be inspected; upgrade held.');
-    const optional: Record<string, string> = {};
-    for (const [rawName, version] of JSON.parse(optionalProbe.stdout) as [string, string][]) {
-        const name = rawName.toLowerCase().replace(/[_\.]/g, '-');
-        if (optional[name] && optional[name] !== version) throw new Error(`Multiple ${name} versions require review before migration.`);
-        optional[name] = version;
-    }
+    const optional = migrationPackages(JSON.parse(optionalProbe.stdout));
     const markers = ['.torch_installed', '.requirements_installed', ...nodes.map(node => `custom_nodes/${node.name}/.umbra-requirements-installed`)];
     await upgradeComfyPython(ROOT_DIR, markers, {
         assertIdle, log: (line) => log('->', line),
         rebuild: async (environment) => {
             const create = spawnSync(COMFY_PYTHON, ['-m', 'venv', environment], { stdio: 'inherit', windowsHide: true });
             if (create.status !== 0) throw new Error('Python 3.13 virtual environment creation failed.');
-            if (!setupPythonEnv(comfy, 'comfyui') || !refreshComfyPinnedPackages(comfy)) throw new Error('ComfyUI Python dependencies failed to install.');
+            if (!setupPythonEnv(comfy, 'comfyui') || !await refreshComfyPinnedPackages(comfy)) throw new Error('ComfyUI Python dependencies failed to install.');
             const constraint = await prepareComfyRebuildBackgroundPackages(MANAGED_SOURCE_ROOT, ROOT_DIR,
                 nodes.map(node => join(node.path, 'requirements.txt')).filter(existsSync), { assertIdle, log: (line) => log('->', line) });
             try {
@@ -3222,8 +2314,7 @@ async function rebuildComfyPython(): Promise<void> {
                     if (!installComfyNodeRequirements(comfy, node.path, node.name, true)) throw new Error(`Python 3.13 requirements failed for ${node.name}. Review that node's dependency error above; the old environment will be restored.`);
                 }
                 const python = getVenvPython(comfy)!;
-                for (const [name, version] of Object.entries(optional).sort(([a], [b]) => Number(a === 'sageattention') - Number(b === 'sageattention'))) {
-                    if (!/^[A-Za-z0-9_.-]+$/.test(name) || !/^[0-9][A-Za-z0-9.!+_-]*$/.test(version)) throw new Error('Unverified attention dependency version.');
+                for (const [name, version] of optional.restore) {
                     await restoreComfyAttention(ROOT_DIR, python, name, version, (line) => log('->', line));
                 }
                 await repairBackgroundPackages();
@@ -3233,10 +2324,10 @@ async function rebuildComfyPython(): Promise<void> {
             const python = getVenvPython(comfy)!;
             const script = "import sys,ssl,torch,torchvision,torchaudio,comfy.utils; assert sys.version_info[:2]==(3,13); print('PYTHON='+sys.version.split()[0]); print('TORCH='+torch.__version__); print('CUDA='+str(torch.version.cuda)); "
                 + (GPU_NAME && /nvidia/i.test(GPU_NAME) ? "assert torch.cuda.is_available(), 'CUDA unavailable'; x=torch.ones(1,device='cuda'); assert float((x+x).cpu()[0])==2; " : '')
-                + Object.keys(optional).map(name => `__import__(${JSON.stringify(name.replace('triton-windows', 'triton').replace('flash-attn', 'flash_attn'))}); `).join('');
+                + optional.imports.map(name => `__import__(${JSON.stringify(name)}); `).join('');
             const verify = spawnSync(python, ['-c', script], { cwd: comfy, stdio: 'inherit', windowsHide: true, timeout: 90_000 });
             if (verify.status !== 0) throw new Error('Python 3.13 / ComfyUI / CUDA / attention verification failed.');
-            if (optional.sageattention) {
+            if (optional.sage) {
                 const sage = spawnSync(python, ['-c', "import torch; from sageattention import sageattn; q=torch.randn(1,4,32,64,device='cuda',dtype=torch.float16); y=sageattn(q,q,q); torch.cuda.synchronize(); assert y.shape==q.shape and torch.isfinite(y).all(); print('SAGE_CUDA_OK')"],
                     { cwd: comfy, stdio: 'inherit', windowsHide: true, timeout: 120_000 });
                 if (sage.status !== 0) throw new Error('SageAttention CUDA kernel verification failed.');
@@ -3248,13 +2339,16 @@ async function rebuildComfyPython(): Promise<void> {
 }
 
 async function repairBackgroundPackages(required = false): Promise<void> {
-    const status = inspectBackgroundRemovalCompatibility(ROOT_DIR);
-    if (status.verified) return;
-    if (!required && !backgroundCompatibilityNeedsAutomaticRepair(status)) {
+    const status = await inspectBackgroundRemovalCompatibility(ROOT_DIR);
+    const plan = () => backgroundRepair(status.verified, required, backgroundCompatibilityNeedsAutomaticRepair(status),
+        status.status, Boolean(process.env.PIP_CONSTRAINT));
+    const action = plan();
+    if (action === 'verified') return;
+    if (action === 'optional') {
         log('->', `Optional background preprocessing: ${status.detail} Continuing the requested update without changing these packages.`);
         return;
     }
-    if (status.status === 'held') throw new Error(status.detail);
+    if (action === 'held') throw new Error(status.detail);
     let servers: Record<string, any> = {};
     const settingsPath = join(ROOT_DIR, 'User', 'Config', 'settings.json');
     if (existsSync(settingsPath)) servers = JSON.parse(readFileSync(settingsPath, 'utf8')).servers || {};
@@ -3262,7 +2356,7 @@ async function repairBackgroundPackages(required = false): Promise<void> {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('The managed Umbra port is unverified; background package repair is held.');
     const assertIdle = () => assertManagedDependencyRepairIdle({ runtimeRoot: ROOT_DIR, origin: `http://127.0.0.1:${port}` });
     await assertIdle();
-    const policy = process.env.PIP_CONSTRAINT || status.status === 'validation-required' ? null : prepareManagedDependencyInstallPolicy(ROOT_DIR, readManagedToolRequirements(MANAGED_SOURCE_ROOT).flatMap((feature) => feature.runtimePackages || []));
+    const policy = plan() !== 'prepare' ? null : await prepareManagedDependencyInstallPolicy(ROOT_DIR, readManagedToolRequirements(MANAGED_SOURCE_ROOT).flatMap((feature) => feature.runtimePackages || []));
     const prior = process.env.PIP_CONSTRAINT;
     if (policy) process.env.PIP_CONSTRAINT = pathToFileURL(policy.path).href;
     try {

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import postcss from 'postcss';
 import tailwindPostcss from '@tailwindcss/postcss';
@@ -12,7 +12,7 @@ import { buildMonacoAssets } from './build-monaco-assets.mjs';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(scriptDir, '..');
 const appPackage = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
-const appVersion = String(appPackage.version || '0.0.0').trim();
+const appVersion = String(appPackage.buildLabel || appPackage.version || '0.0.0').trim();
 const frontendDir = path.join(root, 'frontend');
 const srcDir = path.join(frontendDir, 'src');
 const publicDir = path.join(root, 'public');
@@ -82,6 +82,34 @@ function copyStaticPublic() {
   fs.cpSync(staticPublicDir, activePublicDir, { recursive: true, force: true });
 }
 
+// Match the original family names, weights, fallback behavior and Unicode
+// subsets. Ship only the WOFF2 files used by these declarations.
+function localFontCss() {
+  const weights = {
+    vt323: [400], inter: [400, 500, 600, 700], geist: [400, 500, 600, 700],
+    audiowide: [400], quantico: [400, 700], barriecito: [400], 'micro-5': [400],
+  };
+  const output = path.join(activePublicAssetsDir, 'fonts');
+  fs.mkdirSync(output, { recursive: true });
+  const rules = [];
+  for (const [family, values] of Object.entries(weights)) {
+    const font = path.join(root, 'node_modules', '@fontsource', family);
+    fs.copyFileSync(path.join(font, 'LICENSE'), path.join(output, family + '-LICENSE.txt'));
+    for (const weight of values) {
+      const sheet = fs.readFileSync(path.join(font, weight + '.css'), 'utf8');
+      const rule = sheet.replace(/url\(\.\/files\/([a-z0-9-]+)\.woff2\)/g, (_, stem) => {
+        const content = fs.readFileSync(path.join(font, 'files', stem + '.woff2'));
+        const name = stem + '-' + hashContent(content) + '.woff2';
+        fs.writeFileSync(path.join(output, name), content);
+        return 'url("./fonts/' + name + '")';
+      });
+      if (!rule.includes('./fonts/') || /url\((?!["']\.\/fonts\/)/.test(rule)) throw new Error('Unexpected font CSS for ' + family);
+      rules.push(rule);
+    }
+  }
+  return rules.join('\n');
+}
+
 async function buildCss() {
   const cssEntrypoints = [
     path.join(srcDir, 'app', 'globals.css'),
@@ -95,9 +123,10 @@ async function buildCss() {
   const result = await postcss([tailwindPostcss()]).process(cssSource, {
     from: cssEntrypoints[0],
   });
+  const combined = result.css + '\n' + localFontCss();
   const css = isDevelopmentBuild
-    ? result.css
-    : (await esbuild.transform(result.css, { loader: 'css', minify: true })).code;
+    ? combined
+    : (await esbuild.transform(combined, { loader: 'css', minify: true })).code;
   const fileName = `index-${hashContent(css)}.css`;
   fs.mkdirSync(activePublicAssetsDir, { recursive: true });
   fs.writeFileSync(path.join(activePublicAssetsDir, fileName), css, 'utf-8');
@@ -179,6 +208,16 @@ async function buildJavaScript() {
   const esbuildFrontendPlugin = {
     name: 'umbra-frontend-esbuild',
     setup(build) {
+      // The maintained source tables share columns across languages. Emit
+      // only the requested language's final entries, with no runtime merge.
+      // Watch builds use the source modules so edits invalidate as usual.
+      if (!isDevelopmentBuild) {
+        build.onLoad({ filter: /[/\\]i18n[/\\]catalogs[/\\]\w+UiCatalog\.ts$/ }, async ({ path: file }) => {
+          const { default: catalog } = await import(pathToFileURL(file).href);
+          return { contents: `export default new Map(${JSON.stringify([...catalog])});`, loader: 'js' };
+        });
+      }
+
       const packageAliases = new Map([
         ['react', 'preact/compat'],
         ['react-dom', 'preact/compat'],

@@ -1,0 +1,164 @@
+namespace umbra
+
+// Policy runs on observed facts only. The host owns physical path resolution,
+// process inspection and the atomic, single-use submission capability.
+@derive(std.Json)
+priv struct OfficialSessionRequest {
+    action: str
+    text: str = ""
+    method: str = ""
+    proxy: bool = false
+    pid: u64 = 0
+    start: str = ""
+    observedPid: u64 = 0
+    observedStart: str = ""
+    listeners: Vec<u64> = []
+    host: str = ""
+}
+
+@derive(std.Json)
+priv struct OfficialSessionCommand {
+    entry: str
+    port: str
+    matches: bool
+}
+
+// Preserve the original Windows quoting rules. A run of slashes before a
+// quote contributes one slash per pair. An odd remainder escapes that quote.
+priv fn official_session_args(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let arg = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let quoted = false
+    let started = false
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == 92 {
+            let begin = at
+            while at < text.len() && text.byte(at) == 92 { at += 1 }
+            if at < text.len() && text.byte(at) == 34 {
+                let count = at - begin
+                arg.push_str(text[begin..begin + count / 2])
+                if count % 2 != 0 { arg.push_str("\"") } else { quoted = !quoted }
+                at += 1
+            } else { arg.push_str(text[begin..at]) }
+            started = true
+        } else if byte == 34 {
+            quoted = !quoted
+            started = true
+            at += 1
+        } else {
+            let ch = std.text.decode_char(text, at)
+            let space = (ch.c != 133 && std.text.is_whitespace(ch.c)) || ch.c == 65279
+            if space && !quoted {
+                if started {
+                    out.push(arg.to_str() ?? { return .None })
+                    arg = std.bytes.Bytes.new()
+                    started = false
+                }
+            } else {
+                arg.push_str(text[at..at + ch.len])
+                started = true
+            }
+            at += ch.len
+        }
+    }
+    if quoted { return .None }
+    if started { out.push(arg.to_str() ?? { return .None }) }
+    .Some(move out)
+}
+
+priv fn official_session_python(path: str) -> bool {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == 47 || path.byte(end - 1) == 92) { end -= 1 }
+    let begin = end
+    while begin > 0 && path.byte(begin - 1) != 47 && path.byte(begin - 1) != 92 { begin -= 1 }
+    if begin == 0 && end >= 2 && path.byte(1) == 58 {
+        let first = path.byte(0)
+        if (first >= 65 && first <= 90) || (first >= 97 && first <= 122) { begin = 2 }
+    }
+    let file = std.text.ascii_lower_str(path[begin..end].clone())
+    if file == "python.exe" { return true }
+    if !file.starts_with("python") || !file.ends_with(".exe") { return false }
+    let digits = false
+    for i in 6..file.len() - 4 {
+        let c = file.byte(i)
+        if c >= 48 && c <= 57 { digits = true }
+        else if c == 46 && digits { digits = false }
+        else { return false }
+    }
+    digits
+}
+
+priv fn official_session_option(args: Vec<str>, flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    ""
+}
+
+priv fn official_session_unbracket(host: str) -> str {
+    if host.is_empty() { return "" }
+    let start: u64 = if host.starts_with("[") { 1 } else { 0 }
+    let end = if host.ends_with("]") { host.len() - 1 } else { host.len() }
+    host[start..end].clone()
+}
+
+priv fn official_session_mutation(path: str, method: str, proxy: bool) -> bool {
+    if method == "GET" || method == "HEAD" || method == "OPTIONS" { return false }
+    if proxy || path.starts_with("/comfy/") { return true }
+    if !path.starts_with("/") { return false }
+    let tail = path[1..path.len()]
+    let end = std.text.find(tail, "/") ?? tail.len()
+    let first = tail[0..end]
+    if first == "embeddings" || first == "extensions" || first == "features" || first == "free" || first == "history"
+        || first == "interrupt" || first == "models" || first == "object_info" || first == "prompt" || first == "queue"
+        || first == "settings" || first == "system_stats" || first == "upload" || first == "userdata" || first == "view" { return true }
+    if path == "/api/umbra-ui/upscale" || path == "/api/umbra-ui/inpaint"
+        || path == "/api/umbra-ui/inpaint/control-preprocess" || path == "/api/umbra-ui/inpaint/layer-upscale"
+        || path == "/api/umbra-ui/inpaint/remove-background" || path == "/api/umbrabridge/comfyui/interrupt"
+        || path == "/api/umbrabridge/comfyui/queue/clear" || path == "/api/tools/actions" { return true }
+    if path.starts_with("/api/tools/") && path.ends_with("/version") && path.len() > 19 {
+        return !path[11..path.len() - 8].contains("/")
+    }
+    false
+}
+
+priv fn official_session_command(input: str) -> str {
+    let invalid = failure("request", "Invalid Comfy process inspection response.")
+    let req = std.json.decode<OfficialSessionRequest>(input) ?? { return invalid }
+    if req.action == "mutation" { return std.json.encode(official_session_mutation(req.text, req.method, req.proxy)) }
+    if req.action != "args" && req.action != "identity" { return invalid }
+    if req.action == "identity" && (req.pid == 0 || req.start.is_empty() || req.observedPid != req.pid
+        || req.observedStart != req.start || req.listeners.len() != 1 || req.listeners[0] != req.pid) {
+        return failure("conflict", "Comfy listener identity or process creation time changed.")
+    }
+    if req.text.len() > 1048576 { return invalid }
+    let args = official_session_args(req.text) ?? { return failure("request", "Comfy process command line contains an unmatched quote.") }
+    if req.action == "args" { return std.json.encode(args) }
+    let listen = official_session_unbracket(official_session_option(args, "--listen"))
+    let matches = args.len() >= 2 && official_session_python(args[0])
+        && (listen == "127.0.0.1" || listen == "::1") && listen == official_session_unbracket(req.host)
+    // ECMAScript Number conversion for --port and canonical filesystem
+    // identity for the script must still be checked by the caller.
+    std.json.encode(OfficialSessionCommand {
+        entry: if matches { args[1].clone() } else { "" },
+        port: official_session_option(args, "--port"), matches: matches
+    })
+}
+
+test "official sessions require a versioned or plain Python executable" {
+    assert official_session_python("C:\\Python\\PYTHON3.12.EXE")
+    assert official_session_python("python.exe")
+    assert !official_session_python("python3..10.exe")
+    assert !official_session_python("my_python.exe")
+    assert !official_session_python("pythonw.exe")
+}
+
+test "official session mutation boundaries" {
+    assert !official_session_mutation("/queue", "GET", true)
+    assert !official_session_mutation("/queued", "POST", false)
+    assert official_session_mutation("/queue/delete", "POST", false)
+    assert official_session_mutation("/api/tools/a/version", "PUT", false)
+    assert !official_session_mutation("/api/tools/a/b/version", "PUT", false)
+}

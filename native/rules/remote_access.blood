@@ -1,0 +1,91 @@
+namespace rules
+
+// Saved files predate the enabled field. A new submission, on the other
+// hand, has to opt in explicitly. Signed values are unset, false and true.
+@export("remoteEnabled")
+pub fn remote_enabled(field: i32, saved: u32) -> u32 {
+    if field == 1 || (field < 0 && saved != 0) { 1 } else { 0 }
+}
+
+// Bit zero selects the configured listener instead of loopback. The
+// remaining bits hold the saved port, with zero reserved for "not set".
+// Legacy files treat a numeric zero and an explicit string "0" differently.
+@export("remoteListenerPlan")
+pub fn remote_listener_plan(active: u32, supplied: u32, port: f64) -> u32 {
+    let host: u32 = if active != 0 { 1 } else { 0 }
+    if supplied == 0 { return host }
+    host + 2 * launcher_number(0,port,8212.0).to_u32()
+}
+
+test "disabled remote listeners keep their port but bind to loopback" {
+    assert remote_listener_plan(0,1,8212.0) == 16424
+    assert remote_listener_plan(1,0,0.0) == 1
+    assert remote_listener_plan(1,1,70000.0) == 131071
+}
+
+@export("remoteDays")
+pub fn remote_days(days: f64) -> f64 { integer(days,7.0,1.0,30.0) }
+
+// Restrict new published-build settings to a private VPN. Loading saved
+// settings preserves their display fields; request checks still apply.
+@export("remoteFields")
+pub fn remote_fields(mode: i32, restricted: u32, proxy: u32) -> u32 {
+    if restricted != 0 { return 2 }
+    let plan = 4u32
+    if mode == 1 { plan += 1 }
+    if mode == 2 { plan += 2 }
+    if mode == 3 { plan += 3 }
+    if proxy != 0 { plan += 8 }
+    plan
+}
+
+@export("remotePrivate")
+pub fn remote_private(published: u32, mode: i32) -> u32 {
+    if published != 0 || mode == 2 { 1 } else { 0 }
+}
+
+@export("remoteAdmission")
+pub fn remote_admission(local: u32, enabled: u32, vpn: u32, restricted: u32) -> u32 {
+    if local != 0 { return 0 }
+    if enabled == 0 { return 1 }
+    if restricted != 0 && vpn == 0 { return 2 }
+    0
+}
+
+// Choose one URL slot. A selected transport never silently falls back
+// to another. Auto prefers VPN and uses HTTPS preference to break ties.
+@export("remoteAddress")
+pub fn remote_address(mode: i32, prefer: u32, lan: u32, proxy: u32, https: u32, vpn: u32) -> u32 {
+    if mode == 1 { return 1 }
+    if mode == 3 { return 2 }
+    let secure = if prefer != 0 { https } else { vpn }
+    let plain = if prefer != 0 { vpn } else { https }
+    if secure != 0 { return if prefer != 0 { 3 } else { 4 } }
+    if plain != 0 { return if prefer != 0 { 4 } else { 3 } }
+    if mode == 2 { return 0 }
+    if prefer != 0 && proxy != 0 { return 2 }
+    if lan != 0 { return 1 }
+    if proxy != 0 { return 2 }
+    0
+}
+
+test "Remote admission keeps local, disabled and private-only behavior distinct" {
+    assert remote_enabled(-1,1) == 1
+    assert remote_enabled(-1,0) == 0
+    assert remote_enabled(0,1) == 0
+    assert remote_admission(1,0,0,1) == 0
+    assert remote_admission(0,0,1,1) == 1
+    assert remote_admission(0,1,0,1) == 2
+    assert remote_admission(0,1,1,1) == 0
+    assert remote_fields(3,1,1) == 2
+    assert remote_fields(3,0,1) == 15
+    assert remote_private(1,0) == 1
+    assert remote_days(31.0) == 30.0
+}
+test "Remote address never replaces an explicit mode with a different transport" {
+    assert remote_address(2,1,1,1,0,0) == 0
+    assert remote_address(0,1,1,1,1,1) == 3
+    assert remote_address(0,0,1,1,1,1) == 4
+    assert remote_address(0,1,1,1,0,0) == 2
+    assert remote_address(0,0,1,1,0,0) == 1
+}

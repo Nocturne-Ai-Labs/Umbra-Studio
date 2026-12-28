@@ -1,0 +1,159 @@
+namespace umbra
+
+// A descriptor is metadata only. Use one pass over a graph for all image
+// descriptors, including those that share it with another model family.
+@derive(std.Json)
+priv struct CapsDescriptor { feature: str, adapter: str, family: str, sources: u64 }
+
+@derive(std.Json)
+priv struct CapsControl {
+    support: str = "unsupported"
+    reason: str
+    group: str = ""
+}
+
+@derive(std.Json)
+priv struct CapsLayers {
+    reason: str
+    support: str = "unsupported"
+    maxLayers: u64 = 0
+    nodes: Vec<str> = []
+    methods: Vec<str> = []
+    modes: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct CapsCanvas {
+    control: CapsLayers = CapsLayers { reason: "noControl" }
+    reference: CapsLayers = CapsLayers { reason: "noStyle" }
+    seamless: CapsLayers = CapsLayers { reason: "noSeamless" }
+}
+
+@derive(std.Json)
+priv struct CapsProjection {
+    modelSources: CapsControl
+    flowShift: CapsControl
+    mossSampling: CapsControl
+    mossPromptEnhancer: CapsControl
+    imageOutput: CapsControl
+    negativePrompt: CapsControl
+    loras: CapsControl
+    seed: CapsControl
+    steps: CapsControl
+    guidance: CapsControl
+    mode: str = "none"
+    clipSkip: CapsControl
+    sampler: CapsControl
+    scheduler: CapsControl
+    denoise: CapsControl
+    resolution: CapsControl
+    minimum: u64 = 64
+    hiresFix: CapsControl
+    detailerStages: CapsControl
+    finalModelUpscale: CapsControl
+    canvas: Option<CapsCanvas> = .None
+}
+
+priv fn caps_layers(reason: str, count: u64, nodes: Vec<str>, methods: Vec<str>, modes: Vec<str> = []) -> CapsLayers {
+    CapsLayers { reason: reason.clone(), support: "adjustable", maxLayers: count, nodes: nodes.clone(),
+        methods: methods.clone(), modes: modes.clone() }
+}
+
+priv fn caps_edit_reference(method: str) -> CapsLayers {
+    let nodes: Vec<str> = ["LoadImage"]
+    let count: u64 = 8
+    if method == "flux3_reference" { nodes.push("ReferenceMultiLatent"); count = 9 }
+    else if method == "flux_kontext" || method == "flux2_reference" {
+        nodes.push("VAEEncode")
+        nodes.push("ReferenceLatent")
+    } else if method == "qwen_image21_reference" { nodes.push("TextEncodeQwenImage21"); count = 9 }
+    else if method == "qwen_image_reference" { nodes.push("TextEncodeQwenImageEditPlus"); count = 2 }
+    else if method == "flux_redux" {
+        nodes = ["LoadImage", "CLIPVisionLoader", "CLIPVisionEncode", "StyleModelLoader", "StyleModelApply"]
+    } else if method == "ip_adapter" {
+        nodes = ["LoadImage", "IPAdapterModelLoader", "CLIPVisionLoader", "IPAdapterAdvanced"]
+    } else if method == "hidream_o1_reference" { nodes.push("HiDreamO1ReferenceImages"); count = 9 }
+    else { return CapsLayers { reason: "noNativeReference" } }
+    caps_layers(method, count, nodes, [method.clone()])
+}
+
+priv fn caps_layers_for(f: CapsFacts, d: CapsDescriptor) -> CapsCanvas {
+    let result = CapsCanvas {}
+    if d.adapter == "classic_conditioning" {
+        let methods: Vec<str> = ["controlnet", "t2i_adapter", "control_lora"]
+        let nodes: Vec<str> = []
+        let anima = d.family == "anima"
+        if anima { methods.push("anima_lllite"); nodes.push("AnimaLLLiteApply") }
+        result.control = caps_layers(if anima { "anima" } else { "classic" }, 8, nodes, methods, ["balanced"])
+        result.reference = caps_layers("classicReference", 8,
+            ["LoadImage", "LoadImageMask", "CLIPVisionLoader", "CLIPVisionEncode", "StyleModelLoader", "StyleModelApply",
+                "IPAdapterModelLoader", "IPAdapterAdvanced"], ["style_model", "ip_adapter"])
+        result.seamless = caps_layers("seamless", 0, ["UmbraSeamlessTiling"], ["x", "y"])
+    } else if d.adapter == "native_edit" {
+        let ambiguous = f.references.len() > 1
+        result.control = if f.control { caps_layers("zImage", 4, ["LoadImage", "ModelPatchLoader", "ZImageFunControlnet"],
+            ["z_image_control"], ["balanced"]) }
+            else { CapsLayers { reason: if ambiguous { "ambiguous" } else { "noNativeControl" } } }
+        result.reference = if f.references.len() == 1 { caps_edit_reference(f.references[0]) }
+            else { CapsLayers { reason: if ambiguous { "ambiguous" } else { "noNativeReference" } } }
+    } else if d.adapter == "flux_fill" {
+        result.reference = caps_edit_reference("flux_redux")
+        result.reference.reason = "fluxFill"
+    }
+    move result
+}
+
+priv fn caps_control(group: str, support: str = "adjustable", reason: str = "") -> CapsControl {
+    CapsControl { group: group.clone(), support: support.clone(), reason: if reason.is_empty() { group.clone() } else { reason.clone() } }
+}
+
+priv fn caps_switch(available: bool, group: str, missing: str) -> CapsControl {
+    if available { caps_control(group) } else { CapsControl { reason: missing.clone() } }
+}
+
+priv fn caps_project(f: CapsFacts, d: CapsDescriptor) -> CapsProjection {
+    let paint = d.feature == "inpainting"
+    let turbo = d.family == "iris3bturbo"
+    let cfg = CapsControl { reason: "noGuidance" }
+    let mode = "none"
+    if turbo { cfg = caps_control("basic", "fixed", "turboGuidance") }
+    else if !f.guidance.is_empty() { cfg = caps_control("guidance"); mode = "guidance" }
+    else if !f.cfg.is_empty() { cfg = caps_control("cfg"); mode = "cfg" }
+    else if !f.fixedGuider.is_empty() { cfg = caps_control("fixedGuider", "fixed") }
+    let sampler = caps_switch(!f.sampler.is_empty(), "sampler", "noSampler")
+    let scheduler = caps_switch(!f.scheduler.is_empty(), "scheduler", "noScheduler")
+    let steps = caps_switch(!f.steps.is_empty(), "steps", "noSteps")
+    if turbo {
+        sampler = caps_control("select", "fixed", "turboSampler")
+        scheduler = caps_control("sigmas", "fixed", "turboScheduler")
+        steps = caps_control("sigmas", "fixed", "turboSteps")
+    } else {
+        if f.sampler.is_empty() && !f.fixedSampler.is_empty() { sampler = caps_control("fixedSampler", "fixed") }
+        if f.scheduler.is_empty() && !f.fixedScheduler.is_empty() { scheduler = caps_control("fixedScheduler", "fixed") }
+    }
+    let denoise = if paint { caps_switch(d.adapter == "native_edit" && !f.inpaintDenoise.is_empty(), "inpaintDenoise", "noPaint") }
+        else { caps_switch(d.feature == "img2img" && !f.imageDenoise.is_empty(), "imageDenoise", "noImage") }
+    let detailer = caps_switch(!f.detailer.is_empty(), "detailer", "noDetailer")
+    if !f.blockers.is_empty() { detailer = caps_control("detailer", "unsupported", "blocked") }
+    else if f.nativeDetailer { detailer = caps_control("detailer", "adjustable", "nativeDetailer") }
+    let sources = if d.sources > 1 { "adjustable" } else if d.sources == 1 { "fixed" } else { "unsupported" }
+    CapsProjection {
+        modelSources: caps_control("model", sources, if d.sources > 0 { "model" } else { "noModel" }),
+        flowShift: caps_switch(!f.flow.is_empty(), "flow", "noFlow"),
+        mossSampling: caps_switch(!f.moss.is_empty() && !f.skip.is_empty(), "skip", "noSkip"),
+        mossPromptEnhancer: caps_switch(!f.moss.is_empty(), "moss", "noMoss"),
+        imageOutput: caps_switch(!f.output.is_empty(), "output", "noOutput"),
+        negativePrompt: if f.negative.is_empty() && !f.zero.is_empty() { caps_control("zero", "unsupported") }
+            else { caps_switch(!f.negative.is_empty(), "negative", "noNegative") },
+        loras: caps_switch(!f.loras.is_empty(), "loras", "noLoras"),
+        seed: caps_switch(!f.seed.is_empty(), "seed", "noSeed"),
+        steps: move steps, guidance: move cfg, mode: move mode,
+        clipSkip: caps_switch(!f.clip.is_empty(), "clip", "noClip"),
+        sampler: move sampler, scheduler: move scheduler, denoise: move denoise,
+        resolution: caps_switch(!f.resolution.is_empty(), "dimensions", "noDimensions"),
+        hiresFix: caps_switch(!f.hires.is_empty(), "hires", "noHires"),
+        detailerStages: move detailer,
+        finalModelUpscale: caps_switch(!f.upscale.is_empty(), "upscale", "noUpscale"),
+        canvas: if paint { .Some(caps_layers_for(f, d)) } else { .None }
+    }
+}

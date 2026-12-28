@@ -1,0 +1,421 @@
+namespace umbra
+
+// Only normalized selection facts cross the session. Prompt text, original
+// paths, file names and exact timeline numbers remain in Studio.
+@derive(std.Json)
+priv struct VwItem {
+    kind: str
+    stream: str
+    enabled: bool
+    selected: bool
+    staged: bool
+    note: bool
+    trimmed: bool
+    duration: f64
+}
+
+@derive(std.Json, Copy)
+priv struct VwRef {
+    slot: u64
+    enabled: bool
+    named: bool
+    positive: bool
+    valid: bool
+}
+
+@derive(std.Json)
+priv struct VwDirector {
+    enabled: bool
+    mode: str
+    middle: bool
+    capture: bool
+    session: str
+    source: str
+    hasSource: bool
+    references: bool
+    items: Vec<VwItem>
+    refs: Vec<VwRef>
+}
+
+@derive(std.Json, Copy)
+priv struct VwMedia {
+    index: u64
+    slot: u64
+    dual: bool
+    audioSlot: u64
+}
+
+@derive(std.Json)
+priv struct VwTimeline {
+    issue: str = ""
+    continuity: bool = false
+    refmods: bool = false
+    media: Vec<VwMedia> = []
+    notes: Vec<u64> = []
+}
+
+priv fn vw_identifier(value: str) -> bool {
+    if value.is_empty() || value.len() > 80 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 95 && b != 45 { return false }
+    }
+    true
+}
+
+priv fn vw_references(req: VwDirector, selected: Vec<u64>) -> str {
+    let images: u64 = 0
+    let videos: u64 = 0
+    let audios: u64 = 0
+    let videoTime = 0.0
+    let audioTime = 0.0
+    let badTrim = false
+    for index in selected {
+        let item = req.items[index]
+        if item.kind == "image" { images += 1; continue }
+        if item.trimmed && (item.duration < 2.0 || item.duration > 15.0) { badTrim = true }
+        if item.kind == "video" && item.stream != "audio" {
+            videos += 1
+            videoTime += item.duration
+        }
+        if item.kind == "audio" || item.stream != "video" {
+            audios += 1
+            audioTime += item.duration
+        }
+    }
+    let active = false
+    for item in req.refs { if item.enabled && item.named && item.positive { active = true } }
+    if images + videos == 0 && !active { return "Reference Director mode needs at least one image, video, or RefMod." }
+    if images > 9 || videos > 3 || audios > 3 { return "Director supports up to 9 images, 3 videos and 3 audio clips." }
+    if badTrim { return "Director video and audio trims must be between 2 and 15 seconds." }
+    if videoTime > 15.0 || audioTime > 15.0 { return "Director reference video and audio lanes each have a 15-second total limit." }
+    let slots: Set<u64> = Set.new()
+    for item in req.refs {
+        if item.slot < 1 || item.slot > 8 || slots.contains(item.slot) { return "RefMod slots must be unique numbers from 1 to 8." }
+        slots.insert(item.slot)
+        if item.enabled && (!item.named || !item.valid) { return "RefMod ${item.slot} needs a file and strength between 0 and 1." }
+    }
+    ""
+}
+
+priv fn vw_director(req: VwDirector) -> VwTimeline {
+    if !req.enabled { return VwTimeline { issue: "Enable DaSiWa Director before using its workflow." } }
+    let continuing = !req.source.is_empty()
+    let plan = VwTimeline { continuity: req.capture || continuing }
+    if plan.continuity && !vw_identifier(req.session) {
+        return VwTimeline { issue: "Continuity session must be 1-80 letters, numbers, underscores or hyphens." }
+    }
+    if continuing && !vw_identifier(req.source) { return VwTimeline { issue: "Select a valid H3 continuity checkpoint." } }
+    let inpaint = req.mode == "Image Inpaint"
+    if !inpaint && req.middle {
+        return VwTimeline { issue: "H3 Director supports a first frame or first + last frames, not a middle frame. Switch the frame guide mode." }
+    }
+    let reference = req.mode == "REF2VA"
+    let useItems = !continuing || (reference && req.references)
+    let limit: u64 = if req.mode == "FL2VA" { 2 } else { 1 }
+    let selected: Vec<u64> = []
+    let nonImage = false
+    for i in 0..req.items.len() {
+        let item = req.items[i]
+        if !item.enabled || req.mode == "T2VA" { continue }
+        if item.kind != "image" { nonImage = true }
+        if !reference && (item.kind != "image" || selected.len() >= limit) { continue }
+        if useItems && !item.selected { return VwTimeline { issue: "Choose a file for every enabled Director media slot." } }
+        selected.push(i)
+        // Structured directions still refer to selected media when
+        // continuity suppresses the reference lanes.
+        if item.note { plan.notes.push(i) }
+    }
+    if inpaint {
+        if nonImage || selected.len() != 1 { return VwTimeline { issue: "H3 Image Inpaint needs exactly one image and no video or audio references." } }
+        if req.capture || req.hasSource { return VwTimeline { issue: "H3 continuity is for video. Clear the continuity source and capture option for Image Inpaint." } }
+    }
+    if !useItems { return move plan }
+    if req.mode == "I2VA" && selected.len() != 1 { return VwTimeline { issue: "Image-to-video Director mode needs one first-frame image." } }
+    if req.mode == "L2VA" && selected.len() != 1 { return VwTimeline { issue: "Last-frame Director mode needs one closing image." } }
+    if req.mode == "FL2VA" && selected.len() != 2 { return VwTimeline { issue: "First + Last Director mode needs two images." } }
+    if reference {
+        let issue = vw_references(req, selected)
+        if !issue.is_empty() { return VwTimeline { issue: move issue } }
+        plan.refmods = true
+    }
+    let image: u64 = if req.mode == "L2VA" { 1 } else { 0 }
+    let audio: u64 = 0
+    let video: u64 = 0
+    for index in selected {
+        let item = req.items[index]
+        if !item.staged {
+            let order = plan.media.len() + 1
+            return VwTimeline { issue: "Director media $order was not staged in ComfyUI." }
+        }
+        let slot: u64 = 0
+        if item.kind == "image" { slot = image; image += 1 }
+        else if item.kind == "audio" || item.stream == "audio" { slot = audio; audio += 1 }
+        else { slot = video; video += 1 }
+        let dual = item.kind == "video" && item.stream == "video_audio"
+        plan.media.push(VwMedia { index, slot, dual, audioSlot: audio })
+        if dual { audio += 1 }
+    }
+    move plan
+}
+
+test "H3 continuity identifiers stay portable" {
+    assert vw_identifier("Session_41-r1")
+    assert !vw_identifier("")
+    assert !vw_identifier("x/y")
+    assert !vw_identifier("../workspace")
+}
+
+@derive(std.Json)
+priv struct VwStackEntry {
+    family: str
+    active: bool
+    name: str
+    stage: str = ""
+    zero: bool = false
+    installed: bool = false
+}
+
+@derive(std.Json)
+priv struct VwLink { field: str, source: str }
+
+@derive(std.Json)
+priv struct VwNode { id: str, role: str = "", links: Vec<VwLink> = [] }
+
+@derive(std.Json)
+priv struct VwInsert { id: str, source: str, title: str, index: u64 }
+
+@derive(std.Json)
+priv struct VwRewrite { id: str, field: str, source: str }
+
+@derive(std.Json)
+priv struct VwChain {
+    issue: str = ""
+    insert: Vec<VwInsert> = []
+    rewire: Vec<VwRewrite> = []
+}
+
+priv fn vw_installed(stack: Vec<VwStackEntry>, family: str, catalog: bool) -> str {
+    let selected = false
+    for item in stack {
+        if item.family != family || !item.active { continue }
+        selected = true
+        if item.name.is_empty() { return "Choose a file for each enabled video LoRA, or disable the empty row." }
+    }
+    if !selected { return "" }
+    if !catalog { return "Video LoRA support could not be verified in ComfyUI. Start or update the managed ComfyUI server and refresh its catalog." }
+    for item in stack {
+        if item.family == family && item.active && !item.installed {
+            return "Video LoRA \"${item.name}\" is not installed in the managed ComfyUI runtime. Select an installed LoRA or disable this row."
+        }
+    }
+    ""
+}
+
+priv struct VwStage { name: str, role: str }
+
+priv fn vw_apply(nodes: Vec<VwNode>, stack: Vec<VwStackEntry>, family: str) -> VwChain {
+    let stages: Vec<VwStage> = []
+    if family == "wan22" {
+        stages.push(VwStage { name: "high", role: "wan_high_model" })
+        stages.push(VwStage { name: "low", role: "wan_low_model" })
+    } else if family == "ltx23" { stages.push(VwStage { name: "model", role: "ltx_checkpoint" }) }
+    else if family == "ltx25" { stages.push(VwStage { name: "model", role: "ltx25_model" }) }
+    else if family == "minimax_h3" { stages.push(VwStage { name: "model", role: "minimax_h3_model" }) }
+    let plan = VwChain {}
+    let taken: Set<str> = Set.new()
+    for node in nodes { taken.insert(node.id.clone()) }
+    for stage in stages {
+        let selected: Vec<u64> = []
+        for i in 0..stack.len() {
+            let item = stack[i]
+            if !item.active || item.family != family || item.name.is_empty() || item.zero { continue }
+            if family == "wan22" && item.stage != "both" && item.stage != stage.name { continue }
+            selected.push(i)
+        }
+        if selected.is_empty() { continue }
+        let position = nodes.len()
+        for i in 0..nodes.len() {
+            if nodes[i].role == stage.role { position = i; break }
+        }
+        if position == nodes.len() {
+            plan.issue = "This $family workflow has no ${stage.role} model connection for the video LoRA stack."
+            return move plan
+        }
+        let original = nodes[position].id
+        let source = original.clone()
+        for i in 0..selected.len() {
+            let order = i + 1
+            let id = "umbra_video_lora_${stage.name}_$order"
+            while taken.contains(id) { id = "${id}_" }
+            taken.insert(id.clone())
+            plan.insert.push(VwInsert { id: id.clone(), source: source.clone(), title: "Video LoRA $order", index: selected[i] })
+            source = move id
+        }
+        // Rewire original consumers only. A newly inserted adapter must
+        // keep its original predecessor to avoid a cycle.
+        for node in nodes {
+            for link in node.links {
+                if link.source == original {
+                    plan.rewire.push(VwRewrite { id: node.id.clone(), field: link.field.clone(), source: source.clone() })
+                }
+            }
+        }
+    }
+    move plan
+}
+
+@derive(std.Json)
+priv struct VwMatch {
+    name: str = ""
+    exact: u64 = 0
+    exactIndex: u64 = 0
+    folded: u64 = 0
+    foldedIndex: u64 = 0
+}
+
+@derive(std.Json)
+priv struct VwChoices { issue: str = "", indices: Vec<u64> = [] }
+
+priv fn vw_names(names: Vec<VwMatch>, ltx: bool, catalog: bool) -> VwChoices {
+    let plan = VwChoices {}
+    if !ltx && !names.is_empty() && !catalog {
+        return VwChoices { issue: "Video LoRA names could not be verified against ComfyUI. Refresh its model catalog and try again." }
+    }
+    for item in names {
+        // Linux paths can differ only by case. Standalone model loaders
+        // prefer exact slash-normalized matches. OmniForge requires a
+        // unique case-insensitive match even when an exact file exists.
+        let exact = !ltx && item.exact > 0
+        let count = if exact { item.exact } else { item.folded }
+        if count == 1 {
+            plan.indices.push(if exact { item.exactIndex } else { item.foldedIndex })
+        } else {
+            if ltx {
+                plan.issue = "LTX OmniForge LoRA '${item.name}' is missing or ambiguous. Refresh the catalog and select an installed LoRA."
+            } else if count > 1 {
+                plan.issue = "Video LoRA \"${item.name}\" is ambiguous in ComfyUI."
+            } else {
+                plan.issue = "Video LoRA \"${item.name}\" is not installed in ComfyUI. Refresh the catalog or choose another file."
+            }
+            break
+        }
+    }
+    move plan
+}
+
+test "video LoRA selection distinguishes native path aliases from ambiguous OmniForge entries" {
+    let rows: Vec<VwMatch> = [VwMatch { name: "a", exact: 1, exactIndex: 3, folded: 2 }]
+    assert vw_names(rows, false, true).indices[0] == 3
+    assert !vw_names(rows, true, true).issue.is_empty()
+}
+
+@derive(std.Json)
+priv struct VwField {
+    name: str
+    accepted: bool
+    options: bool = false
+    listed: bool = false
+    value: str = ""
+    matches: u64 = 0
+    number: bool = false
+    requireInteger: bool = false
+    integer: bool = false
+    outside: bool = false
+    issue: str = ""
+}
+
+@derive(std.Json)
+priv struct VwSchema {
+    kind: str
+    missing: bool = false
+    issue: str = ""
+    dynamic: bool = false
+    selector: str = ""
+    required: Vec<str> = []
+    inherited: Vec<str> = []
+    fields: Vec<VwField> = []
+}
+
+@derive(std.Json, Copy)
+priv struct VwCorrection { node: u64, field: u64 }
+
+@derive(std.Json)
+priv struct VwReadiness { issue: str = "", edits: Vec<VwCorrection> = [] }
+
+priv fn vw_missing_node(kind: str) -> str {
+    let repair = "update ComfyUI and install/update the LTX OmniForge pack"
+    if kind == "LTXVSpatioTemporalTiledVAEDecode" { repair = "install/update the LTX OmniForge tiled-decode pack" }
+    else if kind == "UpscaleWithModelAdvanced" { repair = "install/update the LTX OmniForge pixel-upscale pack (WhiteRabbit)" }
+    else if kind == "UnetLoaderGGUF" || kind == "DualCLIPLoaderGGUF" { repair = "install/update GGUF support" }
+    "LTX OmniForge needs $kind. Open Umbra Updater > ComfyUI dependencies, $repair, then restart ComfyUI."
+}
+
+priv fn vw_check_node(schema: VwSchema, node: u64, mut edits: Vec<VwCorrection>) -> str {
+    let kind = schema.kind
+    if schema.missing { return vw_missing_node(kind) }
+    if !schema.issue.is_empty() { return schema.issue.clone() }
+    if schema.dynamic { return "LTX OmniForge $kind: ${schema.selector} is unavailable. Refresh its options." }
+    let present: Set<str> = Set.new()
+    for input in schema.fields { present.insert(input.name.clone()) }
+    for name in schema.required {
+        if !present.contains(name) && !schema.inherited.contains(name) {
+            return "LTX OmniForge node $kind changed its required inputs ($name). Update Umbra and its managed custom nodes together."
+        }
+    }
+    for field in 0..schema.fields.len() {
+        let input = schema.fields[field]
+        let name = input.name
+        if !input.accepted {
+            return "LTX OmniForge node $kind no longer accepts $name. Update Umbra and its managed custom nodes together."
+        }
+        if !input.issue.is_empty() { return input.issue.clone() }
+        if input.options && !input.listed {
+            if input.matches == 1 {
+                edits.push(VwCorrection { node, field })
+                continue
+            }
+            return "LTX OmniForge $kind: $name '${input.value}' is unavailable. Select an installed model/option or refresh the catalog after updating ComfyUI dependencies."
+        }
+        if input.number && (input.outside || (input.requireInteger && !input.integer)) {
+            return "LTX OmniForge $kind: $name is outside this runtime's supported range. Adjust the setting or update ComfyUI dependencies."
+        }
+    }
+    ""
+}
+
+priv fn vw_runtime(schemas: Vec<VwSchema>) -> VwReadiness {
+    let plan = VwReadiness {}
+    for node in 0..schemas.len() {
+        let issue = vw_check_node(schemas[node], node, mut plan.edits)
+        if !issue.is_empty() { plan.issue = move issue; break }
+    }
+    move plan
+}
+
+@derive(std.Json)
+priv struct VwRequest {
+    action: str
+    family: str = ""
+    catalog: bool = false
+    ltx: bool = false
+    names: Vec<VwMatch> = []
+    nodes: Vec<VwNode> = []
+    stack: Vec<VwStackEntry> = []
+    schemas: Vec<VwSchema> = []
+    director: Option<VwDirector> = .None
+}
+
+priv fn video_workflow_command(input: str) -> str {
+    let invalid = failure("request", "Invalid video workflow request.")
+    let req = std.json.decode<VwRequest>(input) ?? { return invalid }
+    if req.action == "director" {
+        let director = req.director ?? { return invalid }
+        return std.json.encode(vw_director(director))
+    }
+    if req.action == "installed" { return std.json.encode(vw_installed(req.stack, req.family, req.catalog)) }
+    if req.action == "apply" { return std.json.encode(vw_apply(req.nodes, req.stack, req.family)) }
+    if req.action == "names" { return std.json.encode(vw_names(req.names, req.ltx, req.catalog)) }
+    if req.action == "runtime" { return std.json.encode(vw_runtime(req.schemas)) }
+    invalid
+}

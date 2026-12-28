@@ -1,29 +1,10 @@
-import { randomBytes } from 'crypto';
-import { basename, dirname, extname, join, resolve } from 'path';
-import * as fs from 'fs/promises';
-import { resolveAllowedGalleryPath } from './GalleryPathAccess';
-
-const REPLACEABLE_IMAGE_EXTENSIONS = new Set([
-  '.avif',
-  '.bmp',
-  '.gif',
-  '.jpeg',
-  '.jpg',
-  '.png',
-  '.tif',
-  '.tiff',
-  '.webp',
-]);
-
-const CONVERTIBLE_IMAGE_EXTENSIONS = new Set([
-  '.avif',
-  '.jpeg',
-  '.jpg',
-  '.png',
-  '.tif',
-  '.tiff',
-  '.webp',
-]);
+import { randomBytes } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import * as fs from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
+import { createGalleryPathAuthorizer } from './GalleryPathAccess';
+import { FileCheck, sameEntry } from './native/FileWorker';
+import { mediaReplacementPlan, replacementKey, type ReplacementPlan } from './native/MediaTransfer';
 
 export interface UmbraUiSourceReplacementOptions {
   originalPath: string;
@@ -40,97 +21,107 @@ export interface UmbraUiSourceReplacementResult {
   converted: boolean;
 }
 
-function normalizeForCompare(pathValue: string): string {
-  const normalized = resolve(pathValue).replace(/\\/g, '/').replace(/\/+$/, '');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+const replacing = new Set<string>();
+const snapshot = (path: string) => fs.lstat(path, { bigint: true });
+
+async function requireCurrent(path: string, before: BigIntStats) {
+  const current = await snapshot(path).catch(() => null);
+  if (!sameEntry(current, before, FileCheck.Open) || current?.ctimeNs !== before.ctimeNs) {
+    throw new Error('Image changed during replacement. Refresh before retrying.');
+  }
 }
 
-function sanitizeStem(pathValue: string): string {
-  const extension = extname(pathValue);
-  return basename(pathValue, extension)
-    .replace(/[^a-z0-9._-]+/gi, '_')
-    .replace(/^[_-]+|[_-]+$/g, '')
-    .slice(0, 120) || 'image';
+async function removeOwned(path: string, expected: BigIntStats) {
+  const current = await snapshot(path).catch(() => null);
+  if (!sameEntry(current, expected, FileCheck.Linked)) return;
+  if (expected.isDirectory()) await fs.rmdir(path);
+  else await fs.unlink(path);
 }
 
-async function writeReplacementFile(resultPath: string, temporaryPath: string, originalExtension: string): Promise<boolean> {
-  const resultExtension = extname(resultPath).toLowerCase();
-  if (resultExtension === originalExtension) {
-    await fs.copyFile(resultPath, temporaryPath);
-    return false;
+async function prepare(result: string, temporary: string, plan: ReplacementPlan) {
+  if (plan.codec === 'copy') {
+    await fs.copyFile(result, temporary, fs.constants.COPYFILE_EXCL);
+    return snapshot(temporary);
   }
-  if (!CONVERTIBLE_IMAGE_EXTENSIONS.has(originalExtension)) {
-    throw new Error(`Cannot replace a ${originalExtension || 'formatless'} source with a ${resultExtension || 'formatless'} result.`);
-  }
-
   const sharp = (await import('sharp')).default;
-  let pipeline = sharp(resultPath, { animated: false }).rotate().withMetadata();
-  if (originalExtension === '.png') pipeline = pipeline.png();
-  else if (originalExtension === '.jpg' || originalExtension === '.jpeg') pipeline = pipeline.jpeg({ quality: 96, chromaSubsampling: '4:4:4' });
-  else if (originalExtension === '.webp') pipeline = pipeline.webp({ quality: 96 });
-  else if (originalExtension === '.avif') pipeline = pipeline.avif({ quality: 90 });
-  else if (originalExtension === '.tif' || originalExtension === '.tiff') pipeline = pipeline.tiff({ quality: 96 });
-  await pipeline.toFile(temporaryPath);
-  return true;
+  const pipeline = sharp(result, { animated: false }).rotate().withMetadata();
+  const quality = plan.quality;
+  if (plan.codec === 'png') pipeline.png();
+  else if (plan.codec === 'jpeg') pipeline.jpeg({ quality, chromaSubsampling: plan.chroma });
+  else pipeline[plan.codec]({ quality });
+  const claim = await fs.open(temporary, 'wx');
+  const owned = await claim.stat({ bigint: true }).finally(() => claim.close());
+  try {
+    await pipeline.toFile(temporary);
+    const prepared = await snapshot(temporary);
+    if (!sameEntry(prepared, owned, FileCheck.Linked)) throw new Error('Replacement file changed during conversion.');
+    return prepared;
+  } catch (error) {
+    await removeOwned(temporary, owned).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function replaceUmbraUiImageSource(
   options: UmbraUiSourceReplacementOptions,
 ): Promise<UmbraUiSourceReplacementResult> {
-  const recoveryRoot = resolve(String(options.recoveryRoot || '').trim());
-  const allowedRoots = options.allowedRoots.map((root) => resolve(root)).filter(Boolean);
-
   if (!options.originalPath || !options.resultPath) throw new Error('Both the original source and completed result paths are required.');
-  const originalPath = await resolveAllowedGalleryPath(resolve(options.originalPath.trim()), allowedRoots);
+  const authorize = await createGalleryPathAuthorizer(options.allowedRoots.map(root => resolve(root)));
+  const source = resolve(options.originalPath.trim()), result = resolve(options.resultPath.trim());
+  const originalPath = await authorize(source);
   if (!originalPath) throw new Error('Original source is outside Umbra\'s configured output and Gallery roots.');
-  const resultPath = await resolveAllowedGalleryPath(resolve(options.resultPath.trim()), allowedRoots);
+  const resultPath = await authorize(result);
   if (!resultPath) throw new Error('Completed result is outside Umbra\'s configured output and Gallery roots.');
-  if (normalizeForCompare(originalPath) === normalizeForCompare(resultPath)) {
-    throw new Error('The completed result already points to the original source file.');
-  }
-
-  const originalExtension = extname(originalPath).toLowerCase();
-  const resultExtension = extname(resultPath).toLowerCase();
-  if (!REPLACEABLE_IMAGE_EXTENSIONS.has(originalExtension)) throw new Error('The original source is not a supported image file.');
-  if (!REPLACEABLE_IMAGE_EXTENSIONS.has(resultExtension)) throw new Error('The completed result is not a supported image file.');
-
-  const [originalStats, resultStats] = await Promise.all([fs.stat(originalPath), fs.stat(resultPath)]);
-  if (!originalStats.isFile() || originalStats.size <= 0) throw new Error('The original source image is missing or empty.');
-  if (!resultStats.isFile() || resultStats.size <= 0) throw new Error('The completed result image is missing or empty.');
-
-  const now = options.now || new Date();
-  const dateFolder = now.toISOString().slice(0, 10);
-  const recoveryFolder = join(recoveryRoot, dateFolder);
-  const nonce = randomBytes(4).toString('hex');
-  const timestamp = now.toISOString().replace(/[:.]/g, '-');
-  const recoveryPath = join(recoveryFolder, `${sanitizeStem(originalPath)}_${timestamp}_${nonce}${originalExtension}`);
-  const temporaryPath = join(dirname(originalPath), `.${basename(originalPath)}.umbra-replace-${nonce}${originalExtension}`);
-  const swapPath = join(dirname(originalPath), `.${basename(originalPath)}.umbra-swap-${nonce}${originalExtension}`);
-
-  await fs.mkdir(recoveryFolder, { recursive: true });
-  await fs.copyFile(originalPath, recoveryPath);
-
-  let converted = false;
+  const key = replacementKey(originalPath);
+  if (replacing.has(key)) throw new Error('Image replacement already in progress.');
+  replacing.add(key);
   try {
-    converted = await writeReplacementFile(resultPath, temporaryPath, originalExtension);
-    const temporaryStats = await fs.stat(temporaryPath);
-    if (!temporaryStats.isFile() || temporaryStats.size <= 0) throw new Error('The replacement image could not be prepared.');
+    const observed = Promise.allSettled([snapshot(originalPath), snapshot(resultPath)]);
+    const plan = await mediaReplacementPlan(originalPath, resultPath,
+      (options.now || new Date()).toISOString(), randomBytes(4).toString('hex'));
+    const [initial, processed] = await observed;
+    if (initial.status === 'rejected') throw initial.reason;
+    if (processed.status === 'rejected') throw processed.reason;
+    const original = initial.value, completed = processed.value;
+    if (!original.isFile() || original.size <= 0n) throw new Error('The original source image is missing or empty.');
+    if (!completed.isFile() || completed.size <= 0n) throw new Error('The completed result image is missing or empty.');
 
-    await fs.rename(originalPath, swapPath);
+    // The configured recovery store is independent of the user's media roots.
+    // Do not follow a substituted date folder or overwrite an earlier backup.
+    const root = resolve(String(options.recoveryRoot || '').trim());
+    const folder = join(root, plan.folder);
+    const recoveryPath = join(folder, plan.recovery);
+    await fs.mkdir(folder, { recursive: true });
+    if (!(await snapshot(folder)).isDirectory()) throw new Error('Invalid recovery folder.');
+    await requireCurrent(originalPath, original);
+    await fs.copyFile(originalPath, recoveryPath, fs.constants.COPYFILE_EXCL);
+    const backup = await snapshot(recoveryPath);
+    if (!backup.isFile() || backup.size !== original.size) throw new Error('Incomplete source recovery copy.');
+    if (plan.rejection) throw new Error(plan.rejection);
+
+    // Keep staging on the source volume. One atomic rename avoids a window
+    // with no original and eliminates destructive rollback of stale swap paths.
+    const stage = await fs.mkdtemp(join(dirname(originalPath), '.umbra-replace-'));
+    const stageOwner = await snapshot(stage);
+    const temporary = join(stage, 'image' + plan.extension);
+    let prepared: BigIntStats | undefined;
+    let published = false;
     try {
-      await fs.rename(temporaryPath, originalPath);
-    } catch (error) {
-      await fs.rename(swapPath, originalPath).catch(() => undefined);
-      throw error;
+      await requireCurrent(resultPath, completed);
+      prepared = await prepare(resultPath, temporary, plan);
+      if (!prepared.isFile() || prepared.size <= 0n) throw new Error('The replacement image could not be prepared.');
+      const [currentSource, currentResult] = await Promise.all([authorize(source), authorize(result)]);
+      if (currentSource !== originalPath || currentResult !== resultPath) throw new Error('Image paths changed during replacement.');
+      await Promise.all([requireCurrent(resultPath, completed), requireCurrent(recoveryPath, backup),
+        requireCurrent(temporary, prepared), requireCurrent(originalPath, original)]);
+      await fs.rename(temporary, originalPath);
+      published = true;
+    } finally {
+      if (!published && prepared) {
+        await requireCurrent(temporary, prepared).then(() => fs.unlink(temporary)).catch(() => undefined);
+      }
+      await removeOwned(stage, stageOwner).catch(() => undefined);
     }
-    await fs.rm(swapPath, { force: true }).catch(() => undefined);
-  } catch (error) {
-    await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
-    const originalExists = await fs.stat(originalPath).then(() => true).catch(() => false);
-    if (!originalExists) await fs.rename(swapPath, originalPath).catch(() => undefined);
-    else await fs.rm(swapPath, { force: true }).catch(() => undefined);
-    throw error;
-  }
-
-  return { originalPath, resultPath, recoveryPath, converted };
+    return { originalPath, resultPath, recoveryPath, converted: plan.codec !== 'copy' };
+  } finally { replacing.delete(key); }
 }

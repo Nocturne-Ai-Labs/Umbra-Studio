@@ -1,0 +1,304 @@
+namespace umbra
+
+// Recover legacy backup-rename transactions under the same project lock
+// used for saves. The original backup remains in place until the replacement
+// has been durably published and verified against the inspected content.
+@derive(std.Eq, Copy)
+priv enum CanvasFileState { Missing, Invalid, Unsupported, Unavailable, Usable }
+
+priv struct CanvasRecoveryFile {
+    name: str
+    state: CanvasFileState = .Unavailable
+    digest: str = ""
+    stamp: i64 = 0
+    revision: u64 = 0
+}
+
+priv struct CanvasRecoveryGroup {
+    name: str
+    backups: Vec<str> = []
+}
+
+priv struct CanvasRecoveryPlan {
+    restore: Option<u64> = .None
+    retain: bool = false
+    remove: Vec<u64> = []
+}
+
+priv fn canvas_deferred(state: CanvasFileState) -> bool {
+    state == .Unavailable || state == .Unsupported
+}
+
+priv fn canvas_recovery_plan(current: CanvasFileState, files: Vec<CanvasRecoveryFile>, workspace: bool) -> CanvasRecoveryPlan {
+    if canvas_deferred(current) || workspace && current == .Usable {
+        return CanvasRecoveryPlan { retain: true }
+    }
+    let plan = CanvasRecoveryPlan {}
+    for i in 0..files.len() {
+        let item = files[i]
+        if canvas_deferred(item.state) { return CanvasRecoveryPlan { retain: true } }
+        if item.state != .Usable { continue }
+        if !workspace { plan.remove.push(i) }
+        if current == .Usable { continue }
+        if plan.restore is .Some(previous) {
+            let best = files[previous]
+            if item.revision < best.revision { continue }
+            if item.revision == best.revision && (item.stamp < best.stamp || (item.stamp == best.stamp && item.name <= best.name)) { continue }
+        }
+        plan.restore = .Some(i)
+    }
+    if plan.restore is .Some(selected) {
+        if workspace { plan.remove.push(selected) }
+    } else if current != .Usable { plan.retain = true }
+    move plan
+}
+
+priv fn canvas_recovery_target(name: str, workspace: bool) -> str {
+    if workspace {
+        let marker = ".umbra-canvas-backup-"
+        let index = std.text.rfind(name, marker) ?? { return "" }
+        let suffix = name[index + marker.len()..name.len()]
+        if suffix.is_empty() { return "" }
+        for b in suffix.chars() { if b < 48 || b > 57 { return "" } }
+        return name[0..index].clone()
+    }
+    for marker in [".umbra-atomic-backup-", ".backup-"] {
+        let index = std.text.rfind(name, marker) ?? { continue }
+        let leaf = name[0..index].clone()
+        if ledger_backup(name, leaf) { return move leaf }
+    }
+    ""
+}
+
+priv fn canvas_recovery_allowed(scope: str, name: str, workspace: bool) -> bool {
+    if scope == "assets" { return workspace_image(name) }
+    if scope.is_empty() { return name == "project.json" || workspace && name == "thumbnail.png" }
+    let key = std.text.strip_suffix(name, ".json") ?? { return false }
+    if workspace { workspace_point_key(key) } else { inpaint_id(key) }
+}
+
+// A syntactically incomplete file may be quarantined. Depth exhaustion,
+// unrepresentable UTF-8 and decoder failures are not schema verdicts.
+priv fn canvas_recovery_document(data: [u8], id: str, name: str, workspace: bool) -> CanvasFileState {
+    if (try data.to_str()) is .Err(_) { return .Unavailable }
+    if (try std.json.Cursor.new(data).raw()) is .Err(problem) {
+        if problem.found == .Open || problem.found == .OpenList || problem.expected.contains("depth") { return .Unavailable }
+        return .Invalid
+    }
+    if !json_one_document(data) { return .Invalid }
+    let document = data
+    if name != "project.json" {
+        let key = std.text.strip_suffix(name, ".json") ?? { return .Invalid }
+        let wrapper = std.json.Cursor.new(data)
+        if (wrapper.str_or("id", "") ?? "") != key { return .Invalid }
+        let nested = wrapper.field("project") ?? { return .Invalid }
+        document = nested.raw() ?? { return .Invalid }
+    }
+    let row = std.json.Cursor.new(document)
+    let highest = if workspace { 8.0 } else { 19.0 }
+    if (try row.field("version")) is .Ok(field) {
+        let version = std.json.decode_bytes<std.json.Value>(field.raw() ?? { return .Unavailable }) ?? { return .Unavailable }
+        if canvas_num(version, 0.0) > highest || canvas_scalar(version).contains("Infinity") { return .Unsupported }
+    }
+    if workspace {
+        let doc = std.json.decode_bytes<WorkspaceDocument>(document) ?? { return .Invalid }
+        if !workspace_valid(doc, id) { return .Invalid }
+        let raw = document.to_str() ?? { return .Unavailable }
+        let result = canvas_document_command(raw)
+        if result.starts_with("{\"code\":") {
+            if result.contains("Invalid Canvas workspace document.") { return .Unavailable }
+            return .Invalid
+        }
+    } else {
+        let raw = document.to_str() ?? { return .Unavailable }
+        let result = project_migrate(raw) ?? { return .Unavailable }
+        if result.starts_with("{\"invalid\":\"version\"") { return .Unsupported }
+        if result.starts_with("{\"invalid\":") { return .Invalid }
+        if !result.starts_with("{\"project\":") { return .Unavailable }
+        let doc = std.json.decode_bytes<InpaintDocument>(document) ?? { return .Unavailable }
+        if !inpaint_valid(doc, id) { return .Invalid }
+    }
+    .Usable
+}
+
+priv fn canvas_recovery_limit(name: str, workspace: bool) -> u64 {
+    if name.ends_with(".json") { return if workspace { WORKSPACE_LIMIT } else { INPAINT_LIMIT } }
+    if workspace && name == "thumbnail.png" { return WORKSPACE_LIMIT }
+    268435456
+}
+
+priv struct CanvasRecoveryFolder { directory: str, id: str, workspace: bool }
+
+priv fn canvas_recovery_inspect(folder: CanvasRecoveryFolder, name: str, target: str) -> CanvasRecoveryFile needs { std.sys.Fs } {
+    let file = CanvasRecoveryFile { name: name.clone() }
+    let path = std.path.join(folder.directory, name)
+    let stat = match try std.sys.Fs.lstat(path) {
+        .Ok(info) => move info,
+        .Err(error) => {
+            if error.kind is .NotFound { file.state = .Missing }
+            return move file
+        }
+    }
+    if stat.kind != .File { return move file }
+    let limit = canvas_recovery_limit(target, folder.workspace)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? { return move file }
+    let after = std.sys.Fs.lstat(path) ?? { return move file }
+    if after.kind != .File || stat.len != after.len || stat.modified.ns != after.modified.ns || bytes.len() != stat.len { return move file }
+    file.digest = std.enc.hex_32(std.hash.blake3(bytes))
+    file.stamp = stat.modified.ns
+    if folder.workspace && name != target {
+        let suffix = std.text.strip_prefix(name, "$target.umbra-canvas-backup-") ?? { return move file }
+        file.stamp = std.num.parse_i64(suffix) ?? { return move file }
+    }
+    file.state = if bytes.is_empty() { .Invalid } else if target.ends_with(".json") {
+        canvas_recovery_document(bytes, folder.id, target, folder.workspace)
+    } else { .Usable }
+    if file.state == .Usable && folder.workspace && target == "project.json" {
+        let revision = std.json.Cursor.new(bytes).field("serverRevision") ?? { return move file }
+        file.revision = std.json.decode_bytes<u64>(revision.raw() ?? { return move file }) ?? 0
+    }
+    move file
+}
+
+priv fn canvas_recovery_matches(path: str, digest: str, limit: u64) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? { return false }
+    std.enc.hex_32(std.hash.blake3(data)) == digest
+}
+
+priv fn canvas_publish_recovery(folder: CanvasRecoveryFolder, current: CanvasRecoveryFile, selected: CanvasRecoveryFile) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder.directory, current.name)
+    let source = std.path.join(folder.directory, selected.name)
+    let limit = canvas_recovery_limit(current.name, folder.workspace)
+    if current.state == .Invalid {
+        let retained = "$path.umbra-unusable-${current.digest}"
+        if !portable_leaf(retained) { return false }
+        if !std.sys.Fs.exists(retained)? {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+            if std.enc.hex_32(std.hash.blake3(bytes)) != current.digest { return false }
+            std.sys.Fs.write_durable(retained, bytes, .Stable)?
+        }
+        if !canvas_recovery_matches(retained, current.digest, limit) { return false }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(source, limit)?
+    if std.enc.hex_32(std.hash.blake3(data)) != selected.digest { return false }
+    if !portable_directory_safe(folder.directory) || !portable_leaf(path) { return false }
+    if current.state == .Missing {
+        if std.sys.Fs.exists(path)? { return false }
+    } else if !canvas_recovery_matches(path, current.digest, limit) { return false }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    canvas_recovery_matches(path, selected.digest, limit)
+}
+
+priv fn canvas_apply_recovery(folder: CanvasRecoveryFolder, group: CanvasRecoveryGroup) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = canvas_recovery_inspect(folder, group.name, group.name)
+    if canvas_deferred(current.state) || folder.workspace && current.state == .Usable { return false }
+    let files: Vec<CanvasRecoveryFile> = []
+    for name in group.backups { files.push(canvas_recovery_inspect(folder, name, group.name)) }
+    let plan = canvas_recovery_plan(current.state, files, folder.workspace)
+    if plan.retain { return false }
+    let limit = canvas_recovery_limit(group.name, folder.workspace)
+    if plan.restore is .Some(index) {
+        if !canvas_publish_recovery(folder, current, files[index])? { return false }
+    } else if !canvas_recovery_matches(std.path.join(folder.directory, group.name), current.digest, limit) { return false }
+    for index in plan.remove {
+        let file = files[index]
+        let path = std.path.join(folder.directory, file.name)
+        if canvas_recovery_matches(path, file.digest, limit) { std.sys.Fs.remove(path) ?? () }
+    }
+    true
+}
+
+// Only legacy, process-scoped project temporaries belong to this protocol.
+// A .tmp extension alone says nothing about who owns a file.
+priv fn canvas_owned_temporary(name: str) -> bool {
+    let suffix = std.text.strip_prefix(name, "project.") ?? { return false }
+    let key = std.text.strip_suffix(suffix, ".tmp") ?? { return false }
+    let delimiter = std.text.find(key, "-") ?? { return false }
+    if delimiter == 0 { return false }
+    for i in 0..delimiter { if key.byte(i) < 48 || key.byte(i) > 57 { return false } }
+    ledger_suffix(key[delimiter + 1..key.len()].clone())
+}
+
+// Commits, recovery and deletes share a sentinel outside the removable
+// directory. '+' cannot occur in a portable project ID.
+priv fn canvas_lock(base: str, id: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    if !portable_leaf(std.path.join(base, ".write+$id.lock")) { return .None }
+    let guard = std.sys.Fs.lock_path_within(std.path.join(base, "write+$id"), std.time.seconds(4)) ?? { return .None }
+    .Some(move guard)
+}
+
+priv fn canvas_recover_folder(root: str, id: str, scope: str, workspace: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let directory = if scope.is_empty() { root.clone() } else { std.path.join(root, scope) }
+    if !portable_directory_safe(directory) || !std.sys.Fs.exists(directory)? { return true }
+    let groups: Vec<CanvasRecoveryGroup> = []
+    let by_name: Map<str, u64> = Map.new()
+    let temps: Vec<str> = []
+    for entry in std.sys.Fs.list(directory)? {
+        if !workspace && scope.is_empty() && entry.kind == .File && canvas_owned_temporary(entry.name) {
+            temps.push(entry.name.clone())
+            continue
+        }
+        let name = canvas_recovery_target(entry.name, workspace)
+        if name.is_empty() || !canvas_recovery_allowed(scope, name, workspace) { continue }
+        if !by_name.contains(name) {
+            by_name.insert(name.clone(), groups.len())
+            groups.push(CanvasRecoveryGroup { name: name.clone() })
+        }
+        let index = by_name.get(name) ?? { continue }
+        groups[index].backups.push(entry.name.clone())
+    }
+    if groups.is_empty() { return true }
+    let base = std.path.parent_in(std.path.host_flavor(), root) ?? { return false }
+    let guard = canvas_lock(base, id) ?? { return false }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(directory) { return false }
+    let folder = CanvasRecoveryFolder { directory: move directory, id: id.clone(), workspace: workspace }
+    let complete = true
+    for group in groups { if !canvas_apply_recovery(folder, group)? { complete = false } }
+    if complete {
+        for name in temps {
+            let file = std.path.join(folder.directory, name)
+            if portable_leaf(file) { std.sys.Fs.remove(file) ?? () }
+        }
+    }
+    complete
+}
+
+priv fn canvas_recover_projects(base: str, workspace: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(base)? { return "true" }
+    let complete = true
+    for entry in std.sys.Fs.list(base)? {
+        if entry.kind != .Dir || (if workspace { !workspace_id(entry.name) } else { !inpaint_id(entry.name) }) { continue }
+        let root = std.path.join(base, entry.name)
+        if !portable_directory_safe(root) { continue }
+        let points = if workspace { "restore-points" } else { "snapshots" }
+        for scope in ["", "assets", points] {
+            if !(canvas_recover_folder(root, entry.name, scope, workspace) ?? false) { complete = false }
+        }
+    }
+    std.json.encode(complete)
+}
+
+// A failed or interrupted recovery must never look like a brand-new
+// project to an expected-revision-zero writer. Called under the commit lock.
+priv fn canvas_has_backup(root: str, workspace: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(root)? { return false }
+    for item in std.sys.Fs.list(root)? {
+        if canvas_recovery_target(item.name, workspace) == "project.json" { return true }
+    }
+    false
+}
+
+test "Canvas recovery refuses blocked candidates and ranks workspace revisions before timestamps" {
+    let newer = CanvasRecoveryFile { name: "new", state: .Usable, stamp: 10, revision: 5 }
+    let older = CanvasRecoveryFile { name: "old", state: .Usable, stamp: 20, revision: 4 }
+    let files: Vec<CanvasRecoveryFile> = [move newer, move older]
+    let plan = canvas_recovery_plan(.Missing, files, true)
+    assert plan.restore == .Some(0) && plan.remove.len() == 1
+    assert canvas_recovery_plan(.Usable, files, true).restore.is_none()
+    assert canvas_recovery_plan(.Unsupported, files, false).retain
+    assert canvas_recovery_plan(.Unavailable, files, false).retain
+    files.push(CanvasRecoveryFile { name: "unavailable" })
+    assert canvas_recovery_plan(.Invalid, files, true).retain
+    assert canvas_recovery_plan(.Usable, files, false).remove.is_empty()
+}

@@ -1,0 +1,117 @@
+namespace rules
+
+// Job IDs are file leaves as well as route parameters. Work on UTF-16
+// units so unusual separators or non-ASCII digits cannot alias an ID.
+@export("setupLogId")
+pub fn setup_log_id(units: [u16]) -> u32 {
+    if units.len() != 36 { return 0 }
+    for i in 0..units.len() {
+        let c = units[i]
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != 45 { return 0 }
+        } else if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return 0 }
+    }
+    1
+}
+
+priv const SETUP_LOG_BODY: u32 = 8388608
+priv const SETUP_LOG_RESERVE: u32 = 32768
+priv const SETUP_LOG_MANIFEST: u32 = 8388608
+priv const SETUP_LOG_LINES: u32 = 500
+priv const SETUP_LOG_WIDTH: u32 = 2048
+
+// The body has its own ceiling. Leave room for a single truncation mark
+// and a complete final line. Sizes arrive as doubles, never wrap at 4 GiB.
+@export("setupLogStorage")
+pub fn setup_log_storage(op: u32, flags: u32, used: f64, extra: f64) -> u32 {
+    if op == 4 {
+        if flags == 0 { return SETUP_LOG_LINES }
+        if flags == 1 { return SETUP_LOG_WIDTH }
+        if flags == 2 { return 16384 }
+        return 0
+    }
+    if !(used >= 0.0 && extra >= 0.0) { return 0 }
+    if op == 0 {
+        // File and status present, no previous error or truncation.
+        if flags != 3 || used > SETUP_LOG_BODY.to_f64() { return 0 }
+        return if used + extra + 1.0 <= SETUP_LOG_BODY.to_f64() { 1 } else { 2 }
+    }
+    if op == 1 { return if used <= SETUP_LOG_MANIFEST.to_f64() { 1 } else { 0 } }
+    let available = (SETUP_LOG_BODY + SETUP_LOG_RESERVE).to_f64() - used
+    if op == 2 { return if available >= 0.0 { 1 } else { 0 } }
+    // The caller already accounted for the header and terminal newline.
+    if op == 3 && available > extra { return (available - extra).to_u32() }
+    0
+}
+
+// Decisions: 0 ignore, 1 request liveness evidence, 2 include, 3 recover,
+// 4 busy, 5 revalidate old manifest, 6 remove, 7 admit a new writer.
+// Flags: matching ID, valid body, eligible PID, open here, known ID,
+// unchanged manifest, probe complete, confirmed absent. PID reuse and
+// access errors are intentionally indistinguishable from a live owner.
+@export("setupLogState")
+pub fn setup_log_state(op: u32, phase: u32, flags: u32, rank: u32) -> u32 {
+    let local = (flags & 8) != 0
+    if op == 5 {
+        if phase != 1 || (flags & 3) != 3 || (flags & 24) != 0 { return 0 }
+        return 7
+    }
+    if op == 3 {
+        if local || rank < 32 { return 0 }
+        return 5
+    }
+    if (flags & 1) == 0 || phase < 1 || phase > 4 { return 0 }
+    // Even a running job with damaged tail metadata can hold the installer.
+    if op != 1 && (flags & 2) == 0 { return 0 }
+    if op == 2 && local { return 2 }
+    if op == 4 && (local || (flags & 32) == 0 || rank < 32) { return 0 }
+    let running = phase == 1
+    let probe = running && (flags & 4) != 0
+    if probe && (flags & 64) == 0 { return 1 }
+    let live = probe && (flags & 128) == 0
+    if op == 0 { return if running && !live { 3 } else { 2 } }
+    if op == 1 { return if live { 4 } else { 0 } }
+    if op == 2 { return if live { 0 } else { 2 } }
+    if op == 4 && !live { return 6 }
+    0
+}
+
+// Scan from the newest line backwards. Carry an unfinished trimmed span
+// across pages and stop as soon as the newest 500 nonblank lines are known.
+// Output is count, left, right, prior lines to discard, then (start, length)
+// pairs in reverse order. Text is never retained by the policy.
+@export("setupLogTail")
+pub fn setup_log_tail(page: [u16], base: u32, prior: u32, mut spans: [u32]) -> u32 {
+    if page.len() > 8192 || spans.len() != (4 + 2 * SETUP_LOG_LINES).to_u64() { return 0 }
+    let count = spans[0]
+    if count > SETUP_LOG_LINES || base > 2147483647 || prior > 2147483647 { return 0 }
+    let left = spans[1]
+    let right = spans[2]
+    let remaining = page.len()
+    loop {
+        if count == SETUP_LOG_LINES { break }
+        let start = remaining == 0
+        if start && base != 0 { break }
+        if !start { remaining -= 1 }
+        let c = if start { 10u16 } else { page[remaining] }
+        if c == 10 || c == 13 {
+            if right > left {
+                let index = 4 + count.to_u64() * 2
+                spans[index] = left
+                spans[index + 1] = if right - left > SETUP_LOG_WIDTH { SETUP_LOG_WIDTH } else { right - left }
+                count += 1
+                left = 0
+                right = 0
+            }
+        } else if !migration_trim(c) {
+            left = base + remaining.to_u32()
+            if right == 0 { right = left + 1 }
+        }
+        if start { break }
+    }
+    spans[0] = count
+    spans[1] = left
+    spans[2] = right
+    spans[3] = if prior + count > SETUP_LOG_LINES { prior + count - SETUP_LOG_LINES } else { 0 }
+    if base == 0 || count == SETUP_LOG_LINES { 2 } else { 1 }
+}

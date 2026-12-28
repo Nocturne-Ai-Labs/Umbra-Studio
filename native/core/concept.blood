@@ -1,0 +1,171 @@
+namespace umbra
+
+// The host has already checked the dataset root. Only the fixed settings
+// leaf can be opened. A folder lock covers validation and atomic replacement,
+// including simultaneous edits from independent Studio processes.
+@derive(std.Json)
+priv struct ConceptRequest {
+    directory: str
+    folder: str
+    write: bool = false
+    settings: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct ConceptSettings {
+    triggerTags: str
+    prependTags: str
+    captionMode: str
+    modelRepo: str
+    naturalModelRepo: str
+    taggerDevice: str
+    naturalDevice: str
+    naturalMaxNewTokens: u64
+    generalThreshold: f64
+    characterThreshold: f64
+    ratingThreshold: f64
+    generalMcutEnabled: bool
+    characterMcutEnabled: bool
+    includeGeneralTags: bool
+    includeStyleTags: bool
+    includeCharacterTags: bool
+    includeCopyrightTags: bool
+    includeArtistTags: bool
+    includeMetaTags: bool
+    includeRatingTags: bool
+    maxTags: u64
+    preserveExisting: bool
+    replaceUnderscoresWithSpaces: bool
+}
+
+priv fn concept_label(folder: str) -> str {
+    let pos = std.text.find(folder, "_") ?? { return std.text.trim(folder) }
+    if pos == 0 || pos + 1 == folder.len() { return std.text.trim(folder) }
+    for i in 0..pos {
+        if folder.byte(i) < 48 || folder.byte(i) > 57 { return std.text.trim(folder) }
+    }
+    let rest = folder[pos + 1..folder.len()].clone()
+    if rest.len() > 4 && rest.starts_with("reg_") { return std.text.trim(rest[4..rest.len()]) }
+    std.text.trim(rest)
+}
+
+priv fn concept_value(input: std.json.Value, key: str) -> str {
+    let value = input.get(key) ?? { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn concept_text(input: std.json.Value, key: str, fallback: str, empty: bool = true) -> str {
+    let value = input.get(key) ?? { return fallback.clone() }
+    if value.is_null() { return fallback.clone() }
+    let text = std.text.trim(value.as_str() ?? std.json.encode(value))
+    if !empty && (text.is_empty() || value.as_bool() == .Some(false) || value.as_f64() == .Some(0.0)) {
+        return fallback.clone()
+    }
+    move text
+}
+
+priv fn concept_device(input: std.json.Value, name: str) -> str {
+    let value = concept_value(input, name)
+    if value == "cuda" || value == "cpu" { return move value }
+    "auto"
+}
+
+priv fn concept_flag(input: std.json.Value, key: str, fallback: bool = false) -> bool {
+    let value = input.get(key) ?? { return fallback }
+    if value.as_bool() is .Some(b) { return b }
+    if value.as_f64() is .Some(n) { return n != 0.0 }
+    let lowered = std.text.ascii_lower_str(std.text.trim(value.as_str() ?? ""))
+    if lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on" { return true }
+    if lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off" { return false }
+    fallback
+}
+
+priv fn concept_number(input: std.json.Value, key: str, fallback: f64, low: f64 = 0.0, high: f64 = 1.0) -> f64 {
+    let value = input.get(key) ?? { return fallback }
+    let number = value.as_f64() ?? (std.num.parse_f64(std.text.trim(value.as_str() ?? "")) ?? fallback)
+    if !std.f64.is_finite(number) { return fallback }
+    std.num.max(low, std.num.min(high, number))
+}
+
+priv fn concept_settings(obj: std.json.Value, folder: str) -> ConceptSettings {
+    ConceptSettings {
+        triggerTags: concept_text(obj, "triggerTags", concept_label(folder)),
+        prependTags: concept_text(obj, "prependTags", ""),
+        captionMode: if concept_value(obj, "captionMode") == "natural" { "natural" } else { "tags" },
+        modelRepo: concept_text(obj, "modelRepo", "SmilingWolf/wd-vit-tagger-v3", false),
+        naturalModelRepo: concept_text(obj, "naturalModelRepo", "prithivMLmods/Qwen2-VL-2B-Abliterated-Caption-it", false),
+        taggerDevice: concept_device(obj, "taggerDevice"),
+        naturalDevice: concept_device(obj, "naturalDevice"),
+        naturalMaxNewTokens: concept_number(obj, "naturalMaxNewTokens", 192.0, 32.0, 512.0).to_u64(),
+        generalThreshold: concept_number(obj, "generalThreshold", 0.35),
+        characterThreshold: concept_number(obj, "characterThreshold", 0.85),
+        ratingThreshold: concept_number(obj, "ratingThreshold", 0.25),
+        generalMcutEnabled: concept_flag(obj, "generalMcutEnabled"),
+        characterMcutEnabled: concept_flag(obj, "characterMcutEnabled"),
+        includeGeneralTags: concept_flag(obj, "includeGeneralTags", true),
+        includeStyleTags: concept_flag(obj, "includeStyleTags", true),
+        includeCharacterTags: concept_flag(obj, "includeCharacterTags", true),
+        includeCopyrightTags: concept_flag(obj, "includeCopyrightTags"),
+        includeArtistTags: concept_flag(obj, "includeArtistTags"),
+        includeMetaTags: concept_flag(obj, "includeMetaTags"),
+        includeRatingTags: concept_flag(obj, "includeRatingTags"),
+        maxTags: concept_number(obj, "maxTags", 120.0, 1.0, 500.0).to_u64(),
+        preserveExisting: false,
+        replaceUnderscoresWithSpaces: concept_flag(obj, "replaceUnderscoresWithSpaces")
+    }
+}
+
+priv fn concept_json(obj: std.json.Value, folder: str, revision: u64) -> str {
+    let result = std.json.encode(concept_settings(obj, folder))
+    if revision == 0 { return move result }
+    let prefix = result[0..result.len() - 1].clone()
+    "$prefix,\"updatedAt\":$revision}"
+}
+
+priv fn concept_access(req: ConceptRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(req.directory, ".umbra-concept-settings.json")
+    let previous = std.json.Value.Null
+    let revision: u64 = 0
+    if std.sys.Fs.exists(path)? {
+        let invalid = failure("damaged", "Invalid concept settings. Restore or repair the settings file before saving.")
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 262144) ?? {
+            return failure("damaged", "Concept settings must be a regular file no larger than 256 KiB.")
+        }
+        previous = std.json.decode_bytes<std.json.Value>(bytes) ?? { return invalid }
+        if !previous.is_object() { return invalid }
+        revision = concept_number(previous, "updatedAt", 0.0, 0.0, 9007199254740991.0).to_u64()
+    }
+    if !req.write { return concept_json(previous, req.folder, revision) }
+    if !req.settings.is_object() { return failure("request", "Invalid concept settings.") }
+    if (try req.settings.get("updatedAt")) is .Ok(expected) {
+        if expected.as_f64() != .Some(revision.to_f64()) {
+            return failure("conflict", "Concept settings changed elsewhere. Reload before saving.")
+        }
+    }
+    let next = std.num.max(revision + 1, std.sys.Clock.wall().ns.to_u64() / 1000000)
+    let result = concept_json(req.settings, req.folder, next)
+    let text = std.json.format_pretty(result) ?? { return failure("request", "Invalid concept settings.") }
+    if text.len() >= 262144 { return failure("large", "Concept settings exceed the 256 KiB limit.") }
+    std.sys.Fs.write_durable(path, "$text\n", .Stable)?
+    move result
+}
+
+priv fn concept_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<ConceptRequest>(input) ?? { return failure("request", "Invalid concept settings request.") }
+    let problem = failure("io", "Unable to access concept settings.")
+    if req.write {
+        let lock = portable_lock(std.path.join(req.directory, "umbra-concept-settings")) ?? { return problem }
+        let guard = lock ?? { return failure("busy", "Concept settings are busy. Please retry.") }
+        defer std.sys.Fs.Lock.release(move guard)
+        return concept_access(req) ?? problem
+    }
+    concept_access(req) ?? problem
+}
+
+test "concept defaults and numeric ranges follow the dataset format" {
+    let obj = std.json.decode<std.json.Value>(r#"{"naturalMaxNewTokens":"12","maxTags":501.7,"includeGeneralTags":"OFF","includeMetaTags":"yes","generalThreshold":-3}"#)?
+    let settings = concept_settings(obj, "15_reg_雲")
+    assert settings.triggerTags == "雲" && settings.naturalMaxNewTokens == 32
+    assert settings.maxTags == 500 && !settings.includeGeneralTags && settings.includeMetaTags
+    assert settings.generalThreshold == 0.0 && settings.characterThreshold == 0.85
+}

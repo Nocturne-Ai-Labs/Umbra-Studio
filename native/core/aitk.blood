@@ -1,0 +1,30 @@
+namespace umbra
+
+// AI Toolkit owns this database. Do not run Studio preparation, migration
+// or journal-mode changes on it. A missing database means Toolkit defaults.
+@derive(std.Json)
+priv struct AitkRequest { directory: str }
+
+@derive(std.Json)
+priv struct AitkFolder { folder: str }
+
+priv fn aitk_command(input: str) -> str needs { std.sys.Fs, Sql } {
+    let req = std.json.decode<AitkRequest>(input) ?? { return failure("request", "Invalid AI Toolkit folder.") }
+    if req.directory.is_empty() { return failure("request", "Missing AI Toolkit folder.") }
+    let path = std.path.join(req.directory, "aitk_db.db")
+    let exists = std.sys.Fs.exists(path) ?? { return failure("io", "Cannot inspect AI Toolkit settings.") }
+    if !exists { return std.json.encode(AitkFolder { folder: "" }) }
+    let db = Sql.readonly(path)
+    if db == 0 { return failure("io", "Cannot open AI Toolkit settings.") }
+    defer Sql.close(db)
+
+    // Keep the scalar bounded even when a foreign database contains a large
+    // value. A NUL is invalid in a path and distinguishes oversized text
+    // from an unset or non-text setting, which should use the default.
+    let folder = scalar(db, "SELECT CASE WHEN typeof(value) <> 'text' THEN '' WHEN octet_length(value) > 131072 THEN char(0) ELSE value END FROM Settings WHERE key = 'DATASETS_FOLDER' LIMIT 1")
+        ?? { return failure("io", "Cannot read AI Toolkit settings.") }
+    for i in 0..folder.len() {
+        if folder.byte(i) == 0 { return failure("damaged", "Invalid AI Toolkit datasets path.") }
+    }
+    std.json.encode(AitkFolder { folder: move folder })
+}

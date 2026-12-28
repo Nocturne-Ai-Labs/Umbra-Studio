@@ -31,6 +31,55 @@ def validate_legacy_updater_bridge(package, platform):
             raise ValueError(f'Retired standalone updater is still packaged: {name}')
 
 
+def validate_studio_runtime(package, platform):
+    windows = platform == 'Windows-x64-BAT'
+    prefix = 'Umbra Studio/resources/app/'
+    native = prefix + 'native/'
+    executable = native + 'bin/umbra-core' + ('.exe' if windows else '')
+    notices = ['blood-LICENSE.txt', 'blood-THIRD-PARTY-NOTICES.txt', 'blood-UNICODE-LICENSE.txt']
+    rules = native + 'bin/umbra-rules.wasm'
+    expected = {executable, rules, *(native + 'licenses/' + name for name in notices)}
+    present = set()
+    for entry in package.infolist():
+        name = entry.filename
+        if name.casefold().rstrip('/').split('/')[1:2] == ['public']:
+            raise ValueError('Unexpected top-level public folder')
+        if name.casefold().startswith(native.casefold()) or name.casefold() == native[:-1].casefold():
+            if entry.is_dir():
+                if name not in {native, native + 'licenses/', native + 'bin/'}:
+                    raise ValueError(f'Unexpected native directory: {name}')
+            else:
+                present.add(name)
+    if present != expected:
+        raise ValueError(f'Incorrect Studio native inventory: {sorted(expected ^ present)}')
+    if not 256 <= package.getinfo(rules).file_size <= 1024 * 1024:
+        raise ValueError('Incorrect Studio generation rules size')
+    module = package.read(rules)
+    if not module.startswith(b'\0asm\x01\0\0\0') or not all(
+        entry in module for entry in (b'h3_frames', b'scanQueue', b'queueSource', b'videoSelection', b'blood_alloc')
+    ):
+        raise ValueError('Invalid Studio generation rules')
+    if not package.getinfo(prefix + 'public/index.html').file_size:
+        raise ValueError('Empty packaged frontend')
+    with package.open(executable) as binary:
+        header = binary.read(4096)
+    if len(header) < 4096:
+        raise ValueError('Truncated Studio core')
+    if windows:
+        pe = int.from_bytes(header[60:64], 'little')
+        if header[:2] != b'MZ' or header[pe:pe+6] != b'PE\0\0\x64\x86':
+            raise ValueError('Expected a Windows x64 Studio core')
+    else:
+        if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\x3e\0':
+            raise ValueError('Expected a Linux x64 Studio core')
+        if not (package.getinfo(executable).external_attr >> 16) & 0o100:
+            raise ValueError('Studio core executable permission missing')
+    for name in notices:
+        original = Path(__file__).resolve().parents[1] / 'native/licenses' / name
+        if package.read(native + 'licenses/' + name) != original.read_bytes():
+            raise ValueError(f'Incorrect Studio core license: {name}')
+
+
 def validate(archive, version, platform):
     if platform not in {'Windows-x64-BAT', 'Linux-x64'}:
         raise ValueError(f'Unsupported release platform: {platform}')
@@ -104,7 +153,9 @@ def validate(archive, version, platform):
         for key in seen:
             if any('/'.join(key.split('/')[:index]) in files for index in range(1, len(key.split('/')))):
                 raise ValueError(f'{archive.name}: file/directory path collision: {key}')
+        validate_studio_runtime(package, platform)
         required = [
+            'resources/app/public/index.html',
             'resources/app/scripts/download-waifu-models.mjs',
             'resources/app/scripts/install-pixai-tagger-deps.mjs',
             'resources/app/scripts/download-caption-models.mjs',

@@ -1,0 +1,72 @@
+namespace umbra
+
+// The configured Comfy input root may intentionally be a link. Resolve it
+// on every pass and bind the physical directory and each child separately.
+// A remote provider, preexisting job or failed observation confers no right
+// to delete. Never recurse into provider-owned directories.
+priv fn stage_provider(req: StageRequest) -> str needs { std.sys.Fs, FsInfo, std.os.Libc } fails { std.sys.IoError } {
+    if !stage_batch_id(req.id, true) || !valid_upload_name(req.name, std.os.windows()) { return "null" }
+    let base = std.sys.Fs.resolve(req.root)?
+    let root = stage_directory(base)?
+    let prepare = req.action == "prepare"
+    if !stage_valid(root) || (!prepare && root != req.lease.root) { return "null" }
+    let outer = std.path.join_in(std.path.host_flavor(), base, "umbra-ui-upscale")
+    let parent = stage_directory(outer)?
+    if parent == "!" || (!prepare && !req.lease.parent.is_empty() && parent != req.lease.parent) { return "null" }
+    let dir = std.path.join_in(std.path.host_flavor(), outer, req.id)
+    let batch = if parent.is_empty() { "" } else { stage_directory(dir)? }
+    let path = std.path.join_in(std.path.host_flavor(), dir, req.name)
+    if prepare {
+        if !batch.is_empty() { return "null" }
+        return std.json.encode(StageLease { path: move path, root: move root, parent: move parent })
+    }
+    if !stage_valid(batch) || path != req.lease.path { return "null" }
+    let file = stage_file(path)?
+    if file.identity == "!" { return "null" }
+    if req.action == "observe" {
+        // A lost upload acknowledgement may authorize removal of an empty
+        // folder only. Never retroactively claim a late file.
+        if !req.lease.batch.is_empty() { return "null" }
+        if !file.identity.is_empty() && (!req.confirmed || std.sys.Fs.lstat(path)?.len != req.size) { return "null" }
+        return std.json.encode(StageLease { path: move path, root: move root, parent: move parent,
+            batch: move batch, file: move file })
+    }
+    if batch != req.lease.batch || parent != req.lease.parent { return "null" }
+    if !file.identity.is_empty() && file != req.lease.file { return "null" }
+    if req.action == "probe" { return "true" }
+    if !file.identity.is_empty() { std.sys.Fs.remove(path)? }
+    if (std.sys.Fs.resolve(req.root) ?? "") == base && stage_directory(base)? == root
+        && stage_directory(outer)? == parent && stage_directory(dir)? == batch {
+        std.os.rmdir(dir) ?? ()
+    }
+    "true"
+}
+
+priv fn upscale_staging_command(input: str) -> str needs { std.sys.Fs, FsInfo, std.os.Libc, PreferenceGuard } {
+    let invalid = failure("request", "Invalid upscale staging request.")
+    if !json_valid_unicode(input) { return invalid }
+    let req = std.json.decode<StageRequest>(input) ?? { return invalid }
+    let flavor = std.path.host_flavor()
+    if !file_task_target(req.root, flavor) && !std.path.is_root_in(flavor, req.root) { return invalid }
+    if req.action == "prepare" || req.action == "observe" || req.action == "probe" || req.action == "retire" {
+        return stage_provider(req) ?? "null"
+    }
+    let io = failure("io", "Unable to access the upscale staging files.")
+    if req.action == "write" || req.action == "claim" || req.action == "clear" {
+        return stage_admit(req) ?? io
+    }
+    if req.action == "publish" || req.action == "discard" { return stage_finish(req) ?? io }
+    if req.action == "read" || req.action == "cleanup" { return stage_use(req) ?? io }
+    invalid
+}
+
+test "upscale staging constrains real batch and provider components" {
+    assert stage_batch_id("Abcd-123")
+    assert !stage_batch_id(" Abcd-123")
+    assert !stage_batch_id("-1234567")
+    assert !stage_batch_id("1234567")
+    assert !stage_batch_id("K2345678")
+    assert stage_batch_id("umbra-upscale-fixture", true)
+    assert !stage_batch_id("umbra-upscale-", true)
+    assert !stage_batch_id("umbra-upscale-../oops", true)
+}

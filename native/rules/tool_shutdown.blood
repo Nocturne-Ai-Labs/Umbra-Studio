@@ -1,0 +1,230 @@
+namespace rules
+
+// Authorization is bound to the observed PID and original child handle.
+// A parent can disappear during shutdown, so surviving family members use
+// the original creation stamp, not a fresh parent link, to prove identity.
+priv fn shutdown_pid(pid: u32, host: u32) -> bool {
+    host > 0 && host <= 2147483647 && pid > 1 && pid <= 2147483647 && pid != host
+}
+
+// Linux may report a zero start tick. CIM requires positive UTC ticks.
+// Compare as decimal text to preserve every bit of a creation stamp.
+priv fn shutdown_stamp(stamp: [u16], windows: u32) -> bool {
+    if stamp.len() == 0 || stamp.len() > 20 { return false }
+    if stamp[0] == 48 && (windows != 0 || stamp.len() != 1) { return false }
+    let limit = if windows != 0 { "3155378975999999999" } else { "18446744073709551615" }
+    if stamp.len() > limit.len() || !process_digits(stamp) { return false }
+    if stamp.len() < limit.len() { return true }
+    for i in 0..stamp.len() {
+        let digit = limit.byte(i).to_u16()
+        if stamp[i] != digit { return stamp[i] < digit }
+    }
+    true
+}
+
+priv fn shutdown_match(pid: u32, captured: u32, observed: u32, original: [u16], latest: [u16], windows: u32) -> bool {
+    if captured != pid || observed != pid || original.len() != latest.len() { return false }
+    if !shutdown_stamp(original,windows) { return false }
+    for i in 0..original.len() {
+        if original[i] != latest[i] { return false }
+    }
+    true
+}
+
+priv const CHILD_DONE: u32 = 16
+priv const CHILD_CANCEL: u32 = 17
+
+// The low byte names the next operation in ToolShutdown.ts. Higher bits
+// specify a command deadline or the grace interval after a direct signal.
+// Both Windows and Linux require fresh parent evidence before the first
+// tree operation. Linux checks identity again after each asynchronous
+// family command, before escalating against the direct child.
+@export("toolShutdownStep")
+pub fn tool_shutdown_step(phase: u32, windows: u32, pid: u32, host: u32, live_pid: u32,
+    absent: u32, exited: u32, current: u32, captured: u32, observed: u32, parent: u32,
+    original: [u16], latest: [u16]) -> u32 {
+    if phase == 0 && absent != 0 { return CHILD_DONE }
+    if phase < 12 && exited != 0 { return CHILD_DONE }
+    if current == 0 || live_pid != pid { return CHILD_CANCEL }
+    if !shutdown_pid(pid, host) || windows > 1 { return 0 }
+    if phase == 0 { return 1 }
+    if phase == 12 {
+        return if captured == pid && shutdown_stamp(original, windows) { 13 } else { 0 }
+    }
+    if windows == 0 && (phase == 3 || phase == 5 || phase == 7 || phase == 9) { return phase + 1 }
+    if !shutdown_match(pid,captured,observed,original,latest,windows) { return 0 }
+    // A surviving member may have been reparented when the launcher exited.
+    if phase == 13 { return if windows != 0 { (4000 << 8) | 14 } else { 15 } }
+    if parent != host { return 0 }
+    if phase == 1 { return if windows != 0 { (4000 << 8) | 2 } else { (8000 << 8) | 3 } }
+    if windows != 0 { return 0 }
+    if phase == 4 { return (4000 << 8) | 5 }
+    if phase == 6 { return (6000 << 8) | 7 }
+    if phase == 8 { return (4000 << 8) | 9 }
+    if phase == 10 { return (3000 << 8) | 11 }
+    0
+}
+
+// One ordered batch. Compact eligible PIDs into the front of the input.
+// Columns: candidate, identity PID or membership, captured and current
+// parent. Only descendants in the original snapshot may survive both
+// filters. The final scan reports survivors but cannot authorize a signal.
+@export("toolShutdownRoster")
+pub fn tool_shutdown_roster(phase: u32, tracked: u32, host: u32, mut rows: [u32]) -> u32 {
+    if rows.len() % 4 != 0 || phase > 4 { return 0 }
+    let count = 0u64
+    for n in 0..(rows.len()/4) {
+        let i = n*4
+        let pid = rows[i]
+        if !shutdown_pid(pid,host) { continue }
+        if phase != 0 && pid == tracked { continue }
+        if phase == 2 && (rows[i+1] != pid || rows[i+2] == 0 || rows[i+2] != rows[i+3]) { continue }
+        if phase >= 3 && rows[i+1] == 0 { continue }
+        rows[count] = pid
+        count += 1
+    }
+    count.to_u32()
+}
+
+// /proc stat and CIM identifiers fit in signed PID space. Creation times
+// need not fit in a JS number: return offsets into the exact source text.
+priv const BAD_PROCESS_FIELD: u32 = 4294967295
+
+priv fn process_number(text: [u16]) -> u32 {
+    if text.len() == 0 { return BAD_PROCESS_FIELD }
+    let value = 0u64
+    for c in text {
+        if c < 48 || c > 57 { return BAD_PROCESS_FIELD }
+        value = value*10 + (c-48).to_u64()
+        if value > 2147483647 { return BAD_PROCESS_FIELD }
+    }
+    value.to_u32()
+}
+
+priv fn process_end(text: [u16], start: u64, delimiter: u16) -> u64 {
+    let end = start
+    while end < text.len() && text[end] != delimiter { end += 1 }
+    end
+}
+
+priv fn process_digits(text: [u16]) -> bool {
+    if text.len() == 0 { return false }
+    for c in text {
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+// Six words per requested PID: PID, Linux record boundaries, parent, and
+// two creation-stamp offsets. Windows records may arrive out of order.
+// Conflicting duplicate records invalidate that identity for the batch.
+@export("toolProcessRecord")
+pub fn tool_process_record(windows: u32, host: u32, text: [u16], mut rows: [u32]) -> u32 {
+    if windows > 1 || rows.len() % 6 != 0 || rows.len() > 384 || text.len() > 262144 { return 0 }
+    let count = rows.len()/6
+    for n in 0..count {
+        rows[n*6+3] = 0
+        rows[n*6+4] = 0
+        rows[n*6+5] = 0
+    }
+    if windows != 0 {
+        let offset = 0u64
+        while offset < text.len() {
+            let start = offset
+            let end = process_end(text,start,10)
+            offset = end + 1
+            while start < end && migration_trim(text[start]) { start += 1 }
+            while end > start && migration_trim(text[end-1]) { end -= 1 }
+            if start == end { continue }
+            let split = process_end(text[start..end],0,32)+start
+            if split >= end { continue }
+            let pid = process_number(text[start..split])
+            if !shutdown_pid(pid,host) { continue }
+            let mid = split+1
+            let stop = process_end(text[mid..end],0,32)+mid
+            if stop+1 >= end { continue }
+            let parent = process_number(text[mid..stop])
+            let stamp = stop+1
+            if parent == BAD_PROCESS_FIELD || !shutdown_stamp(text[stamp..end],1) { continue }
+            for n in 0..count {
+                let r = 6*n
+                if rows[r] != pid { continue }
+                if rows[r+5] != 0 {
+                    let old = rows[r+4].to_u64()
+                    let length = end-stamp
+                    let same = rows[r+3] == parent && old+length == rows[r+5].to_u64()
+                    if same {
+                        for j in 0..length {
+                            if text[old+j] != text[stamp+j] { same = false; break }
+                        }
+                    }
+                    if !same { rows[r+3] = BAD_PROCESS_FIELD }
+                } else {
+                    rows[r+3] = parent
+                    rows[r+4] = stamp.to_u32()
+                    rows[r+5] = end.to_u32()
+                }
+                break
+            }
+        }
+        for n in 0..count {
+            if rows[n*6+3] == BAD_PROCESS_FIELD { rows[n*6+5] = 0 }
+        }
+        return 1
+    }
+
+    for n in 0..count {
+        let r = n*6
+        let a = rows[r+1].to_u64()
+        let b = rows[r+2].to_u64()
+        if a >= b || b > text.len() || !shutdown_pid(rows[r],host) { continue }
+        let record = text[a..b]
+        let first = process_end(record,0,32)
+        if first+1 >= record.len() || record[first+1] != 40 || process_number(record[0..first]) != rows[r] { continue }
+        // The comm field may contain spaces, newlines or right parentheses.
+        let i = record.len()
+        while i > first+2 && record[i-1] != 41 { i -= 1 }
+        if i <= first+2 || i+3 >= record.len() || record[i] != 32 || record[i+2] != 32 { continue }
+        // Reject zombie, dead or malformed process states.
+        let state = record[i+1]
+        let letter = (state >= 65 && state <= 90) || (state >= 97 && state <= 122)
+        if !letter || state == 90 || state == 88 || state == 120 { continue }
+        i += 3
+        let stop = process_end(record,i,32)
+        let parent = process_number(record[i..stop])
+        if parent == BAD_PROCESS_FIELD { continue }
+        // Fields 5..21 separate the parent PID from starttime (field 22).
+        i = stop+1
+        for field in 5..22 {
+            if i >= record.len() { break }
+            let next = process_end(record,i,32)
+            let digits = if record[i] == 45 { i+1 } else { i }
+            if digits >= next || !process_digits(record[digits..next]) { i = record.len(); break }
+            i = next+1
+        }
+        if i >= record.len() { continue }
+        let end = process_end(record,i,32)
+        if !shutdown_stamp(record[i..end],0) { continue }
+        rows[r+3] = parent
+        rows[r+4] = (a+i).to_u32()
+        rows[r+5] = (a+end).to_u32()
+    }
+    1
+}
+
+test "tool shutdown admits only the same attached process on escalation" {
+    let a: [u16; 2] = [49,50]
+    let b: [u16; 2] = [49,51]
+    assert tool_shutdown_step(0,0,1,9,1,0,0,1,0,0,0,a,a) == 0
+    assert tool_shutdown_step(0,0,9,9,9,0,0,1,0,0,0,a,a) == 0
+    assert tool_shutdown_step(0,0,8,9,8,0,0,1,0,0,0,a,a) == 1
+    assert tool_shutdown_step(1,0,8,9,8,0,0,1,8,8,9,a,a) == (8000 << 8) + 3
+    assert tool_shutdown_step(1,1,8,9,8,0,0,1,8,8,9,a,a) == (4000 << 8) + 2
+    assert tool_shutdown_step(4,0,8,9,8,0,0,1,8,8,9,a,b) == 0
+    assert tool_shutdown_step(5,0,8,9,8,0,0,0,8,8,9,a,a) == 17
+    assert tool_shutdown_step(6,0,8,9,8,0,0,1,8,8,9,a,a) == (6000 << 8) + 7
+    assert tool_shutdown_step(10,0,8,9,8,0,0,1,8,8,9,a,a) == (3000 << 8) + 11
+    assert tool_shutdown_step(13,0,8,9,8,0,0,1,8,8,1,a,a) == 15
+    assert tool_shutdown_step(13,0,8,9,8,0,0,1,8,7,1,a,a) == 0
+    assert tool_shutdown_step(13,1,8,9,8,0,0,0,8,8,9,a,a) == 17
+}

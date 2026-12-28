@@ -1,0 +1,73 @@
+namespace rules
+
+// Advance through metadata, base, graph, preview and the single POST.
+// The caller owns a cursor per original sample. Replayed, reordered or
+// stale callbacks cannot consume the next permit. A canceled POST that
+// already left the host still uses the normal prompt receipt transition.
+@export("inpaintLaunch")
+pub fn inpaint_launch(step: u32, cursor: u32, job: u32, item: u32, flags: u32) -> u32 {
+    // Bits 0..2: original job, exact sample slot, intact batch bindings.
+    // Bits 3..5: prompt bound, output reserved, cancellation requested.
+    if step > 4 || cursor != step || (flags & 7) != 7 { return 0 }
+    let decision = inpaint_transition(0, job, item, 1, 1, flags & 8, flags & 16, flags & 32, 0)
+    if decision == 1 { return ((step + 1) << 16) | decision }
+    decision
+}
+
+// Choose the graph before applying the shared image-pipeline transforms.
+// A source-free native edit still uses a blank image and full mask except
+// for MOSS layout, whose base graph already carries the complete layout.
+// 1 classic, 2 native edit, 4 canvas output policy and blank removal.
+@export("inpaintWorkflow")
+pub fn inpaint_workflow(free: u32, native: u32, layout: u32) -> u32 {
+    if free != 0 { return if native != 0 && layout == 0 { 6 } else { 4 } }
+    if native != 0 { 2 } else { 1 }
+}
+
+// Two scans are deliberately separated by shared graph transforms. Canvas
+// prefixes and titles precede them. Explicit destination overrides follow
+// them and apply to both saver types. Never touch third-party saver nodes.
+// One record is [length, 23 UTF-16 units]. Compact indices in place.
+@export("inpaintDestinations")
+pub fn inpaint_destinations(mode: u32, mut rows: [u16]) -> u32 {
+    if mode > 1 || rows.len() % 24 != 0 || rows.len() > 24576 { return 0 }
+    let count = 0u64
+    for i in 0..rows.len()/24 {
+        let at = i * 24
+        let size = rows[at].to_u64()
+        if size != 17 && (mode == 0 || size != 23) { continue }
+        let kind = rows[at+1..at+1+size]
+        if boot_path(kind,"UmbraLabSaveImage") || (mode == 1 && boot_path(kind,"UmbraLabSaveImageSimple")) {
+            rows[count] = i.to_u16()
+            count += 1
+        }
+    }
+    count.to_u32()
+}
+
+test "inpaint launch reserves each ordered sample step exactly once" {
+    assert inpaint_launch(0,0,JOB_STAGE,JOB_STAGE,7) == 65537
+    assert inpaint_launch(1,1,JOB_STAGE,JOB_STAGE,7) == 131073
+    assert inpaint_launch(2,1,JOB_STAGE,JOB_STAGE,7) == 0
+    assert inpaint_launch(4,4,JOB_QUEUE,JOB_STAGE,7) == 327681
+    assert inpaint_launch(4,5,JOB_QUEUE,JOB_STAGE,7) == 0
+    assert inpaint_launch(4,4,JOB_STAGE,JOB_STAGE,3) == 0
+    assert inpaint_launch(4,4,JOB_STAGE,JOB_STAGE,6) == 0
+    assert inpaint_launch(4,4,JOB_STAGE,JOB_STAGE,15) == 0
+    assert inpaint_launch(4,4,JOB_STAGE,JOB_STAGE,23) == 0
+    assert inpaint_launch(4,4,JOB_STAGE,JOB_STAGE,39) == JOB_STOP * 256 + 2
+    assert inpaint_launch(4,4,JOB_DONE,JOB_STAGE,7) == 0
+}
+
+test "inpaint launch preserves native edits and MOSS layout bypass" {
+    assert inpaint_workflow(0,0,0) == 1
+    assert inpaint_workflow(0,1,1) == 2
+    assert inpaint_workflow(1,0,1) == 4
+    assert inpaint_workflow(1,1,0) == 6
+    assert inpaint_workflow(1,1,1) == 4
+    let names: Vec<u16> = [23,85,109,98,114,97,76,97,98,83,97,118,101,73,109,97,103,101,83,105,109,112,108,101,
+        17,85,109,98,114,97,76,97,98,83,97,118,101,73,109,97,103,101,0,0,0,0,0,0]
+    let second = names.clone()
+    assert inpaint_destinations(0,mut names) == 1 && names[0] == 1
+    assert inpaint_destinations(1,mut second) == 2 && second[0] == 0 && second[1] == 1
+}

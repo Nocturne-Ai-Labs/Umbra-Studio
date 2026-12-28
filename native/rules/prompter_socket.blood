@@ -1,0 +1,197 @@
+namespace rules
+
+// Request IDs have separate namespaces per expected response. Assign the
+// operation and its route together before any asynchronous work can start.
+priv fn socket_operation(name: [u8]) -> u32 {
+    if token(name, "queue_pause") { return 1 }
+    if token(name, "queue_resume") { return 2 }
+    if token(name, "queue_cancel") { return 3 }
+    if token(name, "queue_clear_future") { return 4 }
+    if token(name, "queue_interrupt_active") { return 5 }
+    if token(name, "queue_delay_update") { return 6 }
+    if token(name, "queue_reorder") { return 7 }
+    if token(name, "queue_prompt_remove") { return 8 }
+    if token(name, "lora_catalog_request") { return 9 }
+    if token(name, "lora_info_request") { return 10 }
+    if token(name, "model_catalog_request") { return 11 }
+    if token(name, "model_info_request") { return 12 }
+    0
+}
+
+// Explicit pipeline targets always win. Legacy workflow IDs may be bare
+// names, but a live, explicitly addressed bridge must not be mistaken for
+// an unprefixed workflow merely because both accept nonempty strings.
+@export("socketRequestPlan")
+pub fn socket_plan(name: [u8], kind: [u8], address: [u8], legacy: i32, connected: i32, all: i32) -> u32 {
+    let explicit = token(kind, "pipeline") || token(kind, "api_workflow") ||
+        socket_prefix(address, "pipeline:", true) ||
+        (legacy != 0 && socket_prefix(address, "api-workflow:", false))
+    socket_request(name, if explicit { 1 } else { 0 }, legacy, connected, all)
+}
+
+// Only the pipeline scheme is case insensitive. The workflow parser owns
+// the Unicode suffix. Only the first 13 address units are inspected here.
+priv fn socket_prefix(address: [u8], scheme: str, fold: bool) -> bool {
+    if address.len() < scheme.len() { return false }
+    for i in 0..scheme.len() {
+        let c = address[i]
+        if fold && c >= 65 && c <= 90 { c += 32 }
+        if c != scheme.byte(i) { return false }
+    }
+    true
+}
+
+priv fn socket_request(name: [u8], explicit: i32, legacy: i32, connected: i32, all: i32) -> u32 {
+    let op = socket_operation(name)
+    if op == 0 { return 0 }
+    let backend = explicit != 0 || (legacy != 0 && connected == 0)
+    let route = if op < 6 { bridge_route(op, if backend { 1 } else { 0 }, connected, all) }
+        else if op <= 8 && backend { op + 3 }
+        else if connected != 0 { 2u32 }
+        else { 1u32 }
+    let family = if op <= 5 { 256u32 } else if op <= 8 { 512u32 } else if op <= 10 { 3072u32 } else { 1024u32 }
+    // Offline catalog misses must echo an empty request ID. A control
+    // forwarded to one bridge cannot retain a Studio-wide scope. On failure,
+    // pause and resume share a response name but report opposite states.
+    let flags = op + 16 * route + family
+    if op >= 9 && connected == 0 { flags |= 4096 }
+    if op <= 5 && route == 2 && all != 0 { flags |= 8192 }
+    // Failure fields: paused value, paused presence, canceled IDs,
+    // active and cleared IDs, removal status, reorder status.
+    if op == 1 { flags |= 16384 }
+    if op <= 2 { flags |= 32768 }
+    if op == 3 { flags |= 65536 }
+    if op == 4 { flags |= 131072 }
+    if op == 8 { flags |= 262144 }
+    if op == 7 { flags |= 524288 }
+    flags
+}
+
+// A retry from the same socket joins the in-flight operation. No client
+// may replace an outstanding owner or silently change the destination.
+@export("socketClaim")
+pub fn socket_claim(pending: i32, same_source: i32, same_target: i32) -> u32 {
+    if pending == 0 { return 1 }
+    if same_source != 0 && same_target != 0 { return 2 }
+    0
+}
+
+// Kinds are bridgeKind ordinals. Progress, queue outcomes, media and
+// job_idle cannot acknowledge a mutation. Matched terminal results retire
+// one claim only after checking the bridge that received the request.
+// Bits: source (1), subscribers (2), consume (4), accept (8).
+@export("socketDelivery")
+pub fn socket_delivery(kind: u32, id: i32, pending: i32, owner: i32, direct: i32, broadcast: i32) -> u32 {
+    if kind == 0 || kind > 14 { return 0 }
+    let mutation = kind == 2 || kind == 3
+    let catalog = kind == 9 || kind == 10
+    let terminal = mutation || catalog
+    let result = 8u32
+    if terminal && id != 0 {
+        if pending != 0 {
+            if owner == 0 { return 0 }
+            result += 4
+            if direct != 0 { result += 1 }
+        } else { return 0 }
+    }
+    if broadcast != 0 { result += 2 }
+    result
+}
+
+// Preserve exact numeric values on the host. Bits 0..7 mark finite
+// numeric fields, followed by three booleans and two optional arrays.
+@export("socketSummary")
+pub fn socket_summary(numbers: [f64], success: i32, paused: i32, canceled: i32, outputs: i32, active: i32) -> u32 {
+    if numbers.len() != 8 { return 0 }
+    let flags = 0u32
+    let size = 1u32
+    for number in numbers {
+        if std.f64.is_finite(number) { flags += size }
+        size *= 2
+    }
+    if success != 0 { flags += 256 }
+    if paused != 0 { flags += 512 }
+    if canceled != 0 { flags += 1024 }
+    if outputs != 0 { flags += 2048 }
+    if active != 0 { flags += 4096 }
+    flags
+}
+
+// Stage 0 checks the interrupt. Stage 1 folds a page of settled results
+// in submission order. Keep at most five error codes for host formatting,
+// but count failures past that limit across all pages. Stage 2 finalizes.
+@export("socketStop")
+pub fn socket_stop(stage: u32, mut outcomes: [u8], value: u32, count: u32) -> u32 {
+    if stage == 0 {
+        if value == 1 { return 0 }
+        if value == 2 { return 2 }
+        if value == 3 { return 3 }
+        return 1
+    }
+    if stage == 2 {
+        if count != 0 { return 2 }
+        if bridge_result(5, value, 0, count, 0) == 0 { return 1 }
+        return 0
+    }
+    let failures = count
+    for i in 0..outcomes.len() {
+        let outcome = outcomes[i]
+        outcomes[i] = 0
+        if outcome != 1 {
+            if failures < 5 {
+                if i >= value.to_u64() { outcomes[i] = 3 }
+                else if outcome == 2 { outcomes[i] = 2 }
+                else { outcomes[i] = 1 }
+            }
+            failures += 1
+        }
+    }
+    failures
+}
+
+// Previous identities are processed before the next identity is exposed.
+// Retire old client (1), fail bridge claims (2), send client state (4),
+// send bridge state (8), notify the catalog (16).
+@export("socketRole")
+pub fn socket_role(previous: u32, current: u32, same: i32) -> u32 {
+    let flags = 0u32
+    if previous == 1 && current != 1 { flags += 1 }
+    let replaced = previous == 2 && (current != 2 || same == 0)
+    if replaced { flags += 2 }
+    if current == 1 { flags += 4 }
+    if current == 2 { flags += 8 }
+    if current == 2 || replaced { flags += 16 }
+    flags
+}
+
+test "Socket plans distinguish offline catalog IDs, forwarded scope and pause failures" {
+    assert socket_request(b"lora_info_request", 0, 0, 0, 0) & 4096 != 0
+    assert socket_request(b"lora_info_request", 0, 0, 1, 0) & 4096 == 0
+    assert socket_request(b"queue_pause", 0, 0, 1, 1) & 24576 == 24576
+    assert socket_request(b"queue_resume", 0, 0, 1, 1) & 24576 == 8192
+    assert socket_request(b"queue_reorder", 0, 0, 1, 1) & 8192 == 0
+}
+
+test "Socket delivery is bound to target and operation" {
+    assert socket_request(b"queue_cancel", 1, 1, 1, 1) == 65875
+    assert socket_request(b"queue_reorder", 0, 1, 1, 0) == 524839
+    assert socket_request(b"queue_delay_update", 0, 1, 0, 0) == 662
+    assert socket_request(b"model_catalog_request", 1, 1, 1, 0) == 1067
+    assert socket_claim(1, 0, 1) == 0 && socket_claim(1, 1, 1) == 2
+    assert socket_delivery(3, 1, 1, 0, 1, 0) == 0
+    assert socket_delivery(3, 1, 1, 1, 1, 0) == 13
+    assert socket_delivery(8, 1, 1, 1, 1, 1) == 10
+    assert socket_delivery(9, 1, 0, 0, 1, 1) == 0
+    assert socket_delivery(9, 0, 0, 0, 1, 1) == 10
+    assert socket_role(1, 2, 0) == 25 && socket_role(2, 1, 0) == 22
+}
+
+test "Socket target precedence and paged stop reporting" {
+    assert socket_plan(b"queue_pause", b"other", b"PiPeLiNe:x", 0, 1, 0) & 240 == 48
+    assert socket_plan(b"queue_pause", b"other", b"api-workflow:", 0, 1, 0) & 240 == 32
+    assert socket_plan(b"queue_pause", b"other", b"api-workflow:x", 1, 1, 0) & 240 == 48
+    let page: [u8; 5] = [1, 2, 0, 2, 0]
+    assert socket_stop(1, mut page, 3, 2) == 6
+    assert page[0] == 0 && page[1] == 2 && page[2] == 1 && page[3] == 3 && page[4] == 0
+    assert socket_stop(2, mut page, 9, 6) == 2
+}

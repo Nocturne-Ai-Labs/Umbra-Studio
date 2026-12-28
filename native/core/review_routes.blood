@@ -1,0 +1,131 @@
+namespace umbra
+
+// URL and form decoding are host operations. Keep dispatch, request
+// budgets and multipart file policy on the review worker. Neither image
+// bytes nor potentially large brush edits are part of this request.
+@derive(std.Json)
+priv struct ReviewUpload {
+    named: bool = false, readable: bool = false, file: bool = false
+    bytes: f64 = 0.0, extension: str = ""
+}
+
+@derive(std.Json)
+priv struct ReviewRouteRequest {
+    action: str, method: str = "", parts: Vec<str> = []
+    image: ReviewUpload = ReviewUpload {}, mask: ReviewUpload = ReviewUpload {}
+    modelName: str = "", model: str = "", maxDimension: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct ReviewRoutePlan {
+    operation: str, body: str = "none", limit: u64 = 0, message: str = ""
+}
+
+priv fn review_route_json(operation: str) -> ReviewRoutePlan {
+    ReviewRoutePlan { operation: operation.clone(), body: "json", limit: 16777216, message: "Review edits exceed the 16 MB limit." }
+}
+
+priv fn review_route(req: ReviewRouteRequest) -> ReviewRoutePlan {
+    let n = req.parts.len()
+    let get = req.method == "GET"
+    let post = req.method == "POST"
+    let missing = ReviewRoutePlan { operation: "missing" }
+    if n == 0 {
+        if get { return ReviewRoutePlan { operation: "list" } }
+        if post { return review_route_json("create") }
+        return move missing
+    }
+    if n == 1 {
+        if get { return ReviewRoutePlan { operation: "project" } }
+        if req.method == "PATCH" { return review_route_json("rename") }
+        return move missing
+    }
+    if req.parts[1] != "items" { return move missing }
+    if n == 2 {
+        // Allow 1 MiB multipart overhead, while enforcing the 120 MiB
+        // upload limit separately. A selected local path takes precedence.
+        if post {
+            return ReviewRoutePlan {
+                operation: "import", body: "upload", limit: 126877696, message: "Review uploads exceed the 120 MB limit."
+            }
+        }
+        return move missing
+    }
+    if n == 3 {
+        if get { return ReviewRoutePlan { operation: "item" } }
+        if req.method == "DELETE" { return review_route_json("remove") }
+        if req.method == "PUT" { return review_route_json("edit") }
+    }
+    if n >= 4 {
+        let action = req.parts[3]
+        if get && action == "assets" && n >= 5 { return ReviewRoutePlan { operation: "asset" } }
+        if get && action == "export-links" { return ReviewRoutePlan { operation: "links" } }
+        if post && (action == "detect" || action == "render" || action == "approve-uncensored"
+            || action == "review" || action == "export") { return review_route_json(action) }
+    }
+    // Unknown item POSTs still parse their body before reporting a 404.
+    if post { return review_route_json("missing") }
+    move missing
+}
+
+@derive(std.Json)
+priv struct ReviewToolIssue { issue: str }
+
+@derive(std.Json)
+priv struct ReviewLayer { modelName: str, maxDimension: u64 }
+
+@derive(std.Json)
+priv struct ReviewRemoval { model: str }
+
+priv fn rr_upload(file: ReviewUpload) -> bool {
+    file.named && file.readable && file.bytes > 0.0
+}
+
+priv fn rr_issue(issue: str) -> str { std.json.encode(ReviewToolIssue { issue: issue.clone() }) }
+
+priv fn review_routes_command(input: str) -> str {
+    let req = std.json.decode<ReviewRouteRequest>(input) ?? { return failure("request", "Invalid review route.") }
+    if req.action == "route" { return std.json.encode(review_route(req)) }
+    let image = rr_upload(req.image)
+    let supported = rf_extension(req.image.extension)
+    if req.action == "inpaint" {
+        if !image { return rr_issue("Choose an image to inpaint.") }
+        if !rr_upload(req.mask) { return rr_issue("Paint or define an inpaint mask first.") }
+        if !supported { return rr_issue("The inpaint source is not a supported image.") }
+        if !rf_extension(req.mask.extension) { return rr_issue("The inpaint mask is not a supported image.") }
+        return "{}"
+    }
+    if req.action == "layer" {
+        if !image { return rr_issue("Choose a canvas layer to upscale.") }
+        if !supported { return rr_issue("The canvas layer is not a supported image.") }
+        let model = js_trim(req.modelName).replace("\\", "/")
+        if model.is_empty() { return rr_issue("Choose an upscale model.") }
+        return std.json.encode(ReviewLayer {
+            modelName: move model, maxDimension: extras_number(req.maxDimension, 512.0, 16384.0, 4096)
+        })
+    }
+    if req.action == "background" {
+        if !image { return rr_issue("Choose an image for character background removal.") }
+        if !supported { return rr_issue("The character source is not a supported image.") }
+        let model = js_trim(req.model)
+        return std.json.encode(ReviewRemoval { model: if model.is_empty() { "isnet-anime" } else { model.clone() } })
+    }
+    if req.action == "cpu" {
+        if !req.image.file || req.image.bytes <= 0.0 || !supported {
+            return rr_issue("Choose a valid image for Canvas CPU background removal.")
+        }
+        return "{}"
+    }
+    failure("request", "Invalid review route.")
+}
+
+test "review routes preserve multipart overhead, mask order and model normalization" {
+    let request = r#"{"action":"route","parts":["P","items"],"method":"POST"}"#
+    let plan = std.json.decode<ReviewRoutePlan>(review_routes_command(request))?
+    assert plan.operation == "import" && plan.limit == 121 * 1024 * 1024
+    let layer = r#"{"action":"layer","image":{"named":true,"readable":true,"extension":"jpg","bytes":1},"modelName":" a\\b ","maxDimension":1024.5}"#
+    let settings = std.json.decode<ReviewLayer>(review_routes_command(layer))?
+    assert settings.modelName == "a/b" && settings.maxDimension == 1025
+    let mask = r#"{"action":"inpaint","image":{"named":true,"readable":true,"extension":"gif","bytes":1}}"#
+    assert review_routes_command(mask) == rr_issue("Paint or define an inpaint mask first.")
+}

@@ -1,0 +1,235 @@
+namespace rules
+
+// Match workspace_id and inpaint_id before host file operations. An existing
+// project id must never be rewritten into the name of a different directory.
+@export("canvasStoredId")
+pub fn canvas_stored_id(value: [u16], workspace: u32) -> u32 {
+    let n = value.len()
+    if n == 0 || n > 120 || value[n - 1] == 46 || update_reserved(value, 0, n) { return 0 }
+    if workspace != 0 && (value[0] == 45 || value[n - 1] == 45) { return 0 }
+    for c in value {
+        if !(c == 45 || c == 46 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) { return 0 }
+    }
+    1
+}
+
+// The editor submits dimensions as JSON numbers or strings. Coercion,
+// including empty strings, is done before entering this module. The PNG
+// format rounds these fields (generation settings usually floor them).
+priv fn png_round(value: f64, low: f64, high: f64) -> f64 {
+    if value <= low { return low }
+    if value >= high { return high }
+    let floor = std.f64.floor(value)
+    if value - floor >= 0.5 { floor + 1.0 } else { floor }
+}
+
+priv fn canvas_size(n: f64) -> f64 { png_round(n, 1.0, 16384.0) }
+
+priv fn canvas_target(n: f64, size: f64) -> f64 {
+    png_round(if n == 0.0 { size } else { n }, 64.0, 16384.0)
+}
+
+priv fn canvas_edge(n: f64) -> f64 { png_round(n, 0.0, 2048.0) }
+
+priv fn canvas_seed(n: f64) -> f64 {
+    if n <= 0.0 { return 0.0 }
+    if n >= MAX_SAFE { return MAX_SAFE }
+    std.f64.floor(n)
+}
+
+priv fn canvas_steps(n: f64) -> f64 { png_round(n, 1.0, 10000.0) }
+priv fn canvas_clip(n: f64) -> f64 { png_round(n, 1.0, 12.0) }
+priv fn canvas_samples(n: f64) -> f64 { png_round(n, 1.0, 16.0) }
+priv fn canvas_tile(n: f64) -> f64 { png_round(if n == 0.0 { 32.0 } else { n }, 8.0, 512.0) }
+priv fn canvas_count(n: f64) -> f64 { png_round(n, 0.0, 10000.0) }
+
+priv fn canvas_guidance(n: f64) -> f64 {
+    if n <= 0.0 { return 0.0 }
+    if n >= 100.0 { return 100.0 }
+    n
+}
+
+priv fn canvas_denoise(n: f64) -> f64 {
+    if !std.f64.is_finite(n) { return 0.8 }
+    std.num.clamp(n, 0.01, 1.0)
+}
+
+priv fn canvas_strength(n: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(n) { return fallback }
+    std.num.clamp(n, -10.0, 10.0)
+}
+
+@export("canvasFill")
+pub fn canvas_fill(value: [u8]) -> u32 {
+    if token(value, "telea") { return 1 }
+    if token(value, "navier-stokes") { return 2 }
+    if token(value, "color") { return 3 }
+    if token(value, "tile") { return 4 }
+    if token(value, "lama") { return 5 }
+    0
+}
+@export("canvasScale")
+pub fn canvas_scale(value: [u8]) -> u32 {
+    if token(value, "auto") { return 1 }
+    if token(value, "manual") { return 2 }
+    0
+}
+@export("canvasCoherence")
+pub fn canvas_coherence(value: [u8]) -> u32 {
+    if token(value, "gaussian") { return 1 }
+    if token(value, "box") { return 2 }
+    if token(value, "staged") { return 3 }
+    0
+}
+@export("canvasOperation")
+pub fn canvas_operation(value: [u8]) -> u32 {
+    if token(value, "outpaint") { 1 } else { 0 }
+}
+
+test "Canvas export rounds dimensions and preserves separate crop limits" {
+    assert canvas_size(63.5) == 64.0
+    assert canvas_size(3.49) == 3.0
+    assert canvas_target(0.0, 8.0) == 64.0
+    assert canvas_target(0.0, 256.0) == 256.0
+    assert canvas_tile(0.0) == 32.0
+    assert canvas_seed(100.5) == 100.0
+}
+
+// Compact numeric page, in the order documented by the CanvasExport
+// projection. Dimensions feed both the requested crop and the final PNG.
+// The last seven slots contain a CSS color in UTF-16, or zero for invalid.
+@export("canvasExportPlan")
+pub fn canvas_export_plan(mut fields: [f64]) -> u32 {
+    if fields.len() < 28 { return 0 }
+    fields[0] = canvas_size(fields[0])
+    fields[1] = canvas_size(fields[1])
+    fields[2] = canvas_target(fields[2], fields[0])
+    fields[3] = canvas_target(fields[3], fields[1])
+    fields[4] = canvas_edge(fields[4])
+    fields[5] = canvas_edge(fields[5])
+    fields[6] = canvas_seed(fields[6])
+    fields[7] = canvas_steps(fields[7])
+    fields[8] = canvas_guidance(fields[8])
+    fields[9] = canvas_clip(fields[9])
+    fields[10] = canvas_samples(fields[10])
+    fields[11] = canvas_denoise(fields[11])
+    fields[12] = canvas_edge(fields[12])
+    fields[13] = canvas_edge(fields[13])
+    fields[14] = rule_fraction(fields[14], 0.0)
+    fields[15] = canvas_tile(fields[15])
+    fields[16] = rule_fraction(fields[16], 0.0)
+    fields[17] = rule_fraction(fields[17], 1.0)
+    fields[18] = canvas_count(fields[18])
+    fields[19] = canvas_count(fields[19])
+    fields[20] = 8355711.0
+    if fields[21] != 35.0 { return 1 }
+    let color: f64 = 0.0
+    for i in 22..28 {
+        let c = fields[i]
+        color *= 16.0
+        if c >= 48.0 && c <= 57.0 { color += c - 48.0 }
+        else if c >= 65.0 && c <= 70.0 { color += c - 55.0 }
+        else if c >= 97.0 && c <= 102.0 { color += c - 87.0 }
+        else { return 1 }
+    }
+    fields[20] = color
+    1
+}
+
+// Input rows contain a trimmed name length and two optional strengths.
+// Replace the length with the original row index when compacting. Keep
+// the source index for generated IDs even across gaps and page boundaries.
+@export("canvasExportLoras")
+pub fn canvas_export_loras(mut rows: [f64], prior: u32) -> u32 {
+    if rows.len() % 3 != 0 || prior >= 256 { return 0 }
+    let keep = 0u64
+    for i in 0..(rows.len() / 3) {
+        let source = i * 3
+        if rows[source] == 0.0 { continue }
+        let dest = keep * 3
+        let model = canvas_strength(rows[source + 1], 1.0)
+        rows[dest] = i.to_f64()
+        rows[dest + 1] = model
+        rows[dest + 2] = canvas_strength(rows[source + 2], model)
+        keep += 1
+        if keep + prior.to_u64() == 256 { break }
+    }
+    keep.to_u32()
+}
+
+// The declared length is checked before reading the upload. Compare
+// only the two signature words. Keep the existing validation precedence.
+@export("canvasExportGate")
+pub fn canvas_export_gate(stage: u32, amount: f64, first: u32, second: u32) -> u32 {
+    if stage == 0 {
+        if amount <= 0.0 { return 1 }
+        if amount > 268435456.0 { return 2 }
+    } else if stage == 1 {
+        if amount < 8.0 || first != 0x89504e47 || second != 0x0d0a1a0a { return 3 }
+    } else if stage == 2 {
+        if amount > 262144.0 { return 4 }
+    } else if stage == 3 {
+        if amount == 0.0 || first != 0 { return 5 }
+    } else { return 5 }
+    0
+}
+
+// First call: units 0..4 hold the final extension, 4..14 the task.
+// On subsequent calls: [written, retained, in-invalid-run, task] followed
+// by 120 output characters and a page of raw UTF-16 starting at 124.
+// Track the last non-trimmable character independently of the slice cap.
+// Thus a long run of '-' at the cap can still be retained if followed by
+// a valid letter. Never rescan the same run or allocate the entire name.
+@export("canvasExportName")
+pub fn canvas_export_name(mut units: [u16], initialize: u32, length: u32) -> u32 {
+    if units.len() < 124 { return 0 }
+    if initialize != 0 {
+        let png = length >= 4 && units[0] == 46 && (units[1] | 32) == 112 && (units[2] | 32) == 110 && (units[3] | 32) == 103
+        let inpaint = units[4] == 105 && units[5] == 110 && units[6] == 112 && units[7] == 97 && units[8] == 105 && units[9] == 110 && units[10] == 116 && units[11] == 105 && units[12] == 110 && units[13] == 103
+        units[0] = 0
+        units[1] = 0
+        units[2] = 0
+        units[3] = if inpaint { 1 } else { 0 }
+        return if png { length - 4 } else { length }
+    }
+    if units[0] > 120 || length.to_u64() > units.len() - 124 { return 0 }
+    let written = units[0].to_u64()
+    let retained = units[1].to_u64()
+    let invalid = units[2] != 0
+    for i in 124..(124 + length.to_u64()) {
+        let c = units[i]
+        let literal = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46
+        let bad = !literal && c != 45 && c != 95
+        if invalid && bad { continue }
+        invalid = bad
+        if written == 0 && !literal { continue }
+        if written < 120 {
+            units[4 + written] = if bad { 95 } else { c }
+            written += 1
+        }
+        if literal { retained = written }
+        if retained == 120 { break }
+    }
+    units[0] = written.to_u16()
+    units[1] = retained.to_u16()
+    units[2] = if invalid { 1 } else { 0 }
+    retained.to_u32()
+}
+
+// A positive offset splits the source PNG after IHDR. If truncated,
+// the two legacy prepends instead split the first inserted text chunk.
+@export("canvasExportChunks")
+pub fn canvas_export_chunks(size: f64, first: f64, details: f64) -> f64 {
+    let offset = first + 20.0
+    if offset <= size { offset } else { -std.num.min(offset - size, details) }
+}
+
+test "Canvas save budget, signature and truncated insertion order" {
+    assert canvas_export_gate(0, 268435456.0, 0, 0) == 0
+    assert canvas_export_gate(0, 268435457.0, 0, 0) == 2
+    assert canvas_export_gate(1, 8.0, 0x89504e47, 0x0d0a1a0a) == 0
+    assert canvas_export_gate(2, 262145.0, 0, 0) == 4
+    assert canvas_export_chunks(100.0, 13.0, 20.0) == 33.0
+    assert canvas_export_chunks(22.0, 13.0, 20.0) == -11.0
+    assert canvas_export_chunks(12.0, 4294967295.0, 20.0) == -20.0
+}

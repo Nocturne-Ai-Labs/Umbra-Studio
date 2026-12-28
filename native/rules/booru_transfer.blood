@@ -1,0 +1,123 @@
+namespace rules
+
+// All hops, including the first, require a standard HTTP(S) origin from
+// the existing provider set. Never copy paths, queries or secrets into WASM.
+@export("booruTarget")
+pub fn booru_target(host: [u16], web: u32, credentials: u32, custom_port: u32) -> u32 {
+    if web == 0 || credentials != 0 || custom_port != 0 { return 0 }
+    dataset_media(host,0)
+}
+
+// A single deadline covers every hop and the response. Originals also
+// include verification before installing the new file.
+@export("booruDeadline")
+pub fn booru_deadline(original: u32) -> u32 {
+    if original != 0 { 120000 } else { 20000 }
+}
+
+// Both consumers use the importer's redirect counter. The explicit target
+// check comes first even on the last hop. A redirect to an unapproved host
+// must fail before any network I/O, including when the original is missing.
+// Next: 0 location unparsed, 1 rejected, 2 approved.
+// Result: 0 admit headers, 1 parse Location, 2 follow. Negative values
+// specify a download failure or the negated HTTP status for a preview.
+@export("booruExchange")
+pub fn booru_exchange(original: u32, status: u32, hop: u32, next: u32, aborted: u32) -> i32 {
+    if aborted != 0 { return -6 }
+    let mode = if original != 0 { 3u32 } else { 1u32 }
+    let action = dataset_http([],mode,status,hop)
+    if action == 1 || action == -3 {
+        if next == 0 { return 1 }
+        if next != 2 { return -5 }
+        return if action == 1 { 2 } else { -3 }
+    }
+    if original != 0 || action == 0 { return action }
+    if status >= 400 && status <= 599 { return -status.to_i32() }
+    -502
+}
+
+// Preview MIME is an exact allow list. Originals accept binary payloads
+// from the supported providers and verify the checksum and format later.
+@export("booruHeader")
+pub fn booru_header(value: [u16], field: u32) -> u32 {
+    if field == 0 {
+        if dataset_equals(value,"image/jpeg") || dataset_equals(value,"image/png") ||
+            dataset_equals(value,"image/webp") || dataset_equals(value,"image/gif") ||
+            dataset_equals(value,"image/avif") || dataset_equals(value,"image/bmp") ||
+            dataset_equals(value,"video/mp4") || dataset_equals(value,"video/webm") ||
+            dataset_equals(value,"video/quicktime") { return 1 }
+        return 0
+    }
+    if field == 1 {
+        if dataset_equals(value,"content-type") || dataset_equals(value,"content-length") ||
+            dataset_equals(value,"content-range") || dataset_equals(value,"accept-ranges") ||
+            dataset_equals(value,"last-modified") || dataset_equals(value,"etag") { return 1 }
+        return 0
+    }
+    if field == 2 { return dataset_media(value,3) }
+    0
+}
+
+// 0 preview admission, 1 original admission, 2 original chunk, 3 original
+// EOF. A compressed Content-Length describes wire bytes, not decoded bytes.
+// Results: 1 relay, 2 open output, 3 write, 4 complete, 5 empty preview.
+// A canceled read always wins over an apparent EOF from reader.cancel().
+@export("booruStream")
+pub fn booru_stream(phase: u32, accepted: u32, body: u32, encoded: u32, bytes: f64, declared: f64, aborted: u32) -> i32 {
+    if aborted != 0 { return -4 }
+    if phase == 0 {
+        if accepted == 0 { return -1 }
+        return if body == 0 { 5 } else { 1 }
+    }
+    if phase == 1 {
+        if transfer_response(1,1,accepted,body,declared) != 0 { return -1 }
+        return 2
+    }
+    if phase == 2 {
+        if dataset_bytes(0,bytes,0.0,268435456.0) != 0 { return -2 }
+        return 3
+    }
+    if phase == 3 {
+        let mode = if encoded != 0 { 2u32 } else { 1u32 }
+        if dataset_bytes(mode,bytes,declared,268435456.0) != 0 { return -3 }
+        return 4
+    }
+    -1
+}
+
+test "booru transfer allows only configured origins and typed preview headers" {
+    let host: [u16; 8] = [101,54,50,49,46,110,101,116]
+    assert booru_target(host,1,0,0) == 1
+    assert booru_target(host,0,0,0) == 0
+    assert booru_target(host,1,1,0) == 0
+    assert booru_target(host,1,0,1) == 0
+    assert booru_header([105,109,97,103,101,47,112,110,103],0) == 1
+    assert booru_header([101,116,97,103],1) == 1
+    assert booru_header([101,116,97,103],0) == 0
+    assert booru_header([104,116,109,108],2) == 0
+}
+
+test "booru transfer resolves the last redirect and separates HTTP failures" {
+    assert booru_exchange(0,302,4,0,0) == 1
+    assert booru_exchange(0,302,4,1,0) == -5
+    assert booru_exchange(1,301,4,2,0) == -3
+    assert booru_exchange(0,307,3,2,0) == 2
+    assert booru_exchange(0,206,4,0,0) == 0
+    assert booru_exchange(1,206,4,0,0) == -1
+    assert booru_exchange(0,410,0,0,0) == -410
+    assert booru_exchange(1,410,0,0,0) == -4
+    assert booru_exchange(1,410,0,0,1) == -6
+    assert booru_exchange(0,200,0,0,1) == -6
+}
+
+test "booru transfer bounds original bytes before write and validates EOF" {
+    assert booru_stream(0,1,0,0,0.0,0.0,0) == 5
+    assert booru_stream(1,1,0,0,0.0,0.0,0) == -1
+    assert booru_stream(1,1,1,0,0.0,268435457.0,0) == -1
+    assert booru_stream(2,1,1,0,268435456.0,0.0,0) == 3
+    assert booru_stream(2,1,1,0,268435457.0,0.0,0) == -2
+    assert booru_stream(3,1,1,0,123.0,120.0,0) == -3
+    assert booru_stream(3,1,1,1,123.0,120.0,0) == 4
+    assert booru_stream(3,1,1,1,0.0,120.0,0) == -3
+    assert booru_stream(3,1,1,0,120.0,120.0,1) == -4
+}

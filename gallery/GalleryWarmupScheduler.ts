@@ -1,103 +1,96 @@
-import { Database } from 'bun:sqlite';
+import { closeBloodLane, runBlood } from '../backend/native/BloodSession';
 
-type Entry = { path: string; cursor: number; failures: number };
+type Registration = { path: string; priority: boolean; expires: number };
+type Reply = { count: number; next: { path: string; cursor: number } | null };
 
-// SQLite's temporary store bounds the page cache without discarding pending
-// folders. It contains scheduling metadata only and is removed on connection exit.
+// Blood owns the temporary queue. The bridge coalesces synchronous bursts
+// from directory discovery and lets the gallery visit one folder at a time.
 export class GalleryWarmupScheduler {
-  private db?: Database;
+  private readonly lane = crypto.randomUUID();
   private running = false;
+  private closing?: Promise<void>;
+  private sequence = 0;
   private count = 0;
-  private stamp = 0;
-  private preferPriority = true;
+  private initial?: Set<string> = new Set();
+  private entries: Registration[] = [];
+  private scheduled = false;
 
   constructor(
     private readonly priorityLimit = 64,
     private readonly intervalMs = 60_000,
     private readonly clock = Date.now,
-  ) {
-    try {
-      this.db = new Database(':memory:');
-      this.db.exec(`
-        PRAGMA temp_store=FILE;
-        CREATE TEMP TABLE warmup (
-          path TEXT PRIMARY KEY, due INTEGER NOT NULL DEFAULT 0,
-          failures INTEGER NOT NULL DEFAULT 0, cursor INTEGER NOT NULL DEFAULT 0,
-          visited INTEGER NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 0,
-          stamp INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL DEFAULT 0
-        );
-        PRAGMA temp.cache_size=-1024;
-        CREATE INDEX temp.warmup_due ON warmup(priority, visited, due);
-        CREATE INDEX temp.warmup_priority ON warmup(priority, stamp DESC);
-        CREATE INDEX temp.warmup_expiry ON warmup(expires);
-      `);
-    } catch { this.disable(); }
-  }
+  ) {}
 
   register(path: string, priority = false, expires = 0): boolean {
-    if (!this.db || !path) return false;
-    try {
-      const result = this.db.query('INSERT OR IGNORE INTO warmup (path, expires) VALUES (?, ?)').run(path, expires);
-      this.count += result.changes;
-      if (!result.changes) {
-        // Managed-output discovery is permanent for this process. A later UI
-        // interest refresh must not downgrade that registration to a lease.
-        this.db.query('UPDATE warmup SET expires=? WHERE path=? AND expires<>0 AND expires<>?')
-          .run(expires, path, expires);
-      }
-      if (priority) {
-        this.db.query('UPDATE warmup SET priority=1, stamp=? WHERE path=?').run(++this.stamp, path);
-        this.db.query(`UPDATE warmup SET priority=0 WHERE priority=1 AND path NOT IN (
-          SELECT path FROM warmup WHERE priority=1 ORDER BY stamp DESC LIMIT ?
-        )`).run(Math.max(1, this.priorityLimit));
-      }
-      return true;
-    } catch { this.disable(); return false; }
+    if (this.closing || !path) return false;
+    this.initial?.add(path);
+    this.entries.push({ path, priority, expires });
+    if (this.entries.length === 128) this.flush();
+    if (!this.scheduled) {
+      this.scheduled = true;
+      queueMicrotask(() => {
+        this.scheduled = false;
+        this.flush();
+      });
+    }
+    return true;
   }
 
-  get size() { return this.count; }
+  // Report the initial unique roots immediately, then the last confirmed
+  // count. Never keep an unbounded second copy of the native inventory.
+  get size() { return this.initial?.size ?? this.count; }
+
+  private flush() {
+    if (this.closing || !this.entries.length) return;
+    const entries = this.entries;
+    this.entries = [];
+    void this.request({ action: 'register', entries, priorityLimit: this.priorityLimit });
+  }
+
+  private async request(command: object) {
+    if (this.closing) return null;
+    try {
+      const reply = await runBlood<Reply>('warmup', { ...command, sequence: this.sequence++ },
+        { lane: this.lane, keepAlive: true });
+      if (this.closing) return null;
+      this.initial = undefined;
+      this.count = reply.count;
+      return reply.next;
+    } catch {
+      if (!this.closing) {
+        void this.close();
+        console.warn('[Gallery] Background discovery unavailable; on-demand browsing remains enabled.');
+      }
+      return null;
+    }
+  }
 
   async tick(busy: boolean, visit: (path: string, cursor: number) => Promise<number>, now = this.clock()) {
-    if (!this.db || this.running || busy) return;
-    let next: Entry | null;
-    try {
-      const expired = this.db.query(`DELETE FROM warmup WHERE path IN (
-        SELECT path FROM warmup WHERE expires>0 AND expires<=? LIMIT 64
-      )`).run(now);
-      this.count -= expired.changes;
-      const select = this.db.query(`SELECT path, cursor, failures FROM warmup
-        WHERE priority=? AND due<=? AND (expires=0 OR expires>?) ORDER BY visited, due LIMIT 1`);
-      next = select.get(Number(this.preferPriority), now, now) as Entry | null;
-      next ??= select.get(Number(!this.preferPriority), now, now) as Entry | null;
-    } catch { this.disable(); return; }
-    if (!next) return;
-    this.preferPriority = !this.preferPriority;
+    if (this.closing || this.running || busy) return;
     this.running = true;
-    const started = this.clock();
-    let cursor = next.cursor;
-    let failures = 0;
-    try { cursor = await visit(next.path, cursor); }
-    catch { failures = next.failures + 1; }
-    finally {
-      try {
-        const delay = failures ? Math.min(600_000, 30_000 * 2 ** Math.min(5, failures - 1)) : this.intervalMs;
-        const completed = now + Math.max(0, this.clock() - started);
-        this.db?.query('UPDATE warmup SET cursor=?, failures=?, due=?, visited=1 WHERE path=?')
-          .run(cursor, failures, completed + delay, next.path);
-      } catch { this.disable(); }
+    try {
+      // The lane runs commands in order, including registrations made
+      // during visit(). No timer can start a second scan while we wait.
+      this.flush();
+      const next = await this.request({ action: 'next', now });
+      if (!next || this.closing) return;
+      const started = this.clock();
+      let cursor = next.cursor;
+      let failed = false;
+      try { cursor = await visit(next.path, cursor); }
+      catch { failed = true; }
+      const completed = now + Math.max(0, this.clock() - started);
+      this.flush();
+      await this.request({ action: 'complete', failed, cursor, now: completed, intervalMs: this.intervalMs });
+    } finally {
       this.running = false;
     }
   }
 
-  private disable() {
-    this.close();
-    console.warn('[Gallery] Background discovery unavailable; on-demand browsing remains enabled.');
-  }
-
-  close() {
-    const db = this.db;
-    this.db = undefined;
+  close(): Promise<void> {
+    this.initial = undefined;
     this.count = 0;
-    try { db?.close(); } catch { /* Disposable cache; never block browsing or shutdown. */ }
+    this.entries = [];
+    return this.closing ??= closeBloodLane('warmup', this.lane).catch(() => undefined);
   }
 }

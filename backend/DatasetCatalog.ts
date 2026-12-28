@@ -1,7 +1,6 @@
 import * as fs from 'fs/promises';
 import { isAbsolute, join, relative, sep } from 'path';
-
-const IMAGE_EXTENSION = /\.(jpg|jpeg|png|webp|bmp|gif|avif)$/i;
+import { datasetFolder, datasetImages, datasetLayout, newestFirst } from './native/DatasetCatalog';
 
 function isInside(root: string, candidate: string): boolean {
   const path = relative(root, candidate);
@@ -40,14 +39,10 @@ export async function listDatasetCatalog(datasetsDir: string, summaryOnly = fals
         fs.readdir(datasetPath, { withFileTypes: true }),
       ]);
       if (!datasetStats.isDirectory()) return null;
-      const directImages = subEntries.filter(entry => entry.isFile() && IMAGE_EXTENSION.test(entry.name));
-      const flatMatch = dir.name.match(/^(\d+)_(reg_)?(.+)$/);
+      const direct = datasetImages(subEntries, summaryOnly);
       const concepts = await mapBounded(subEntries.filter(entry => entry.isDirectory()), 8, async (conceptDir) => {
-        const match = conceptDir.name.match(/^(\d+)_(reg_)?(.+)$/);
-        if (!match) return null;
-        const [, repeatsStr, regPrefix, name] = match;
-        const repeats = Number(repeatsStr);
-        if (!Number.isSafeInteger(repeats) || repeats < 1) return null;
+        const label = datasetFolder(conceptDir.name, 'nested');
+        if (!label) return null;
         const conceptPath = join(datasetPath, conceptDir.name);
         try {
           const canonicalConcept = await fs.realpath(conceptPath);
@@ -57,15 +52,9 @@ export async function listDatasetCatalog(datasetsDir: string, summaryOnly = fals
             fs.readdir(conceptPath, { withFileTypes: true }),
           ]);
           if (!conceptStats.isDirectory()) return null;
-          const imageFiles = files.filter(entry => entry.isFile() && IMAGE_EXTENSION.test(entry.name));
           return {
-            name,
-            repeats,
-            isReg: Boolean(regPrefix),
-            folder: conceptDir.name,
-            modifiedMs: conceptStats.mtimeMs,
-            imageCount: imageFiles.length,
-            ...(summaryOnly ? {} : { images: imageFiles.map(entry => ({ filename: entry.name })) }),
+            ...label, folder: conceptDir.name, modifiedMs: conceptStats.mtimeMs,
+            ...datasetImages(files, summaryOnly),
           };
         } catch (error) {
           if (isGone(error)) return null;
@@ -73,36 +62,28 @@ export async function listDatasetCatalog(datasetsDir: string, summaryOnly = fals
         }
       });
       const nestedConcepts = concepts.filter((concept): concept is NonNullable<typeof concept> => concept !== null);
-      const flatRepeats = flatMatch ? Number(flatMatch[1]) : 1;
-      const flatConcept = directImages.length > 0 || nestedConcepts.length === 0
-        ? {
-            name: flatMatch?.[3] || dir.name,
-            repeats: Number.isSafeInteger(flatRepeats) && flatRepeats > 0 ? flatRepeats : 1,
-            isReg: Boolean(flatMatch?.[2]),
-            folder: dir.name,
-            modifiedMs: datasetStats.mtimeMs,
-            imageCount: directImages.length,
-            ...(summaryOnly ? {} : { images: directImages.map(entry => ({ filename: entry.name })) }),
-          }
-        : null;
+      const layout = datasetLayout(direct.imageCount, nestedConcepts.length);
+      if (layout & 1) {
+        nestedConcepts.unshift({
+          ...datasetFolder(dir.name, 'flat')!, folder: dir.name, modifiedMs: datasetStats.mtimeMs, ...direct,
+        });
+      }
       return {
         name: dir.name,
         path: datasetPath,
-        layout: flatConcept && nestedConcepts.length === 0 ? 'flat' as const : 'legacy' as const,
+        layout: layout === 1 ? 'flat' as const : 'legacy' as const,
         modifiedMs: datasetStats.mtimeMs,
         archive: archiveStats?.isFile() ? {
           path: join(datasetsDir, `${dir.name}.zip`),
           size: archiveStats.size,
           modifiedMs: archiveStats.mtimeMs,
         } : null,
-        concepts: [...(flatConcept ? [flatConcept] : []), ...nestedConcepts]
-          .sort((a, b) => b.modifiedMs - a.modifiedMs),
+        concepts: newestFirst(nestedConcepts),
       };
     } catch (error) {
       if (isGone(error)) return null;
       throw error;
     }
   });
-  return datasets.filter((dataset): dataset is NonNullable<typeof dataset> => dataset !== null)
-    .sort((a, b) => b.modifiedMs - a.modifiedMs);
+  return newestFirst(datasets.filter((dataset): dataset is NonNullable<typeof dataset> => dataset !== null));
 }

@@ -12,7 +12,7 @@ Object.assign(controls, {
   audioVae: 'LTX23_audio_vae_bf16.safetensors',
   latentUpscaleModel: 'ltx-2.3-spatial-upscaler-x2-1.1.safetensors',
 });
-const graph = buildLtx23OmniForgeWorkflow({
+const graph = await buildLtx23OmniForgeWorkflow({
   controls, prompt: 'A scenic mountain lake at sunrise, a gentle camera move and natural ambient sound.',
   negativePrompt: '', width: 1280, height: 704, frames: 121, fps: 24, seed: 0,
 });

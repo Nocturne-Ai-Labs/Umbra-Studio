@@ -1,0 +1,85 @@
+namespace rules
+
+// First matching positions, one based. The host compares the exact request
+// strings without sending text or folding long identifiers into numeric keys.
+// Bit 1 is the source, bit 2 is the proposed destination. An alias can
+// match both in one slot. Stop as soon as all requested slots are known.
+@export("groupLocate")
+pub fn group_locate(mut page: [u32], offset: u32, wanted: u32) -> u32 {
+    if page.len() < 2 || wanted == 0 || wanted > 3 { return 0 }
+    if offset == 0 {
+        page[0] = 0
+        page[1] = 0
+    }
+    for i in 2..page.len() {
+        let match_bits = page[i]
+        if match_bits == 0 { continue }
+        let position = offset + i.to_u32() - 1
+        if (match_bits & 1) != 0 && page[0] == 0 { page[0] = position }
+        if (match_bits & 2) != 0 && page[1] == 0 { page[1] = position }
+        if (wanted == 2 || page[0] != 0) && (wanted == 1 || page[1] != 0) { return 2 }
+    }
+    1
+}
+
+// Admission checks all three ID owners, irrespective of queue priority.
+// Cleanup uses exact object ownership, not just ID equality. Releasing an
+// unrelated destination is forbidden even after the removal is durable.
+// Output 0 stale, 1 keep source as anchor, 2 retire it, 3 use its old slot,
+// +4 destination slides one slot to the left after source retirement.
+@export("groupSettlement")
+pub fn group_settlement(stage: u32, source: i32, destination: i32, worker: u32,
+                        same: u32, owned: u32, retire: u32) -> u32 {
+    if stage == 1 {
+        return if worker != 0 || source >= 0 || destination >= 0 { 1 } else { 0 }
+    }
+    if stage != 2 || destination < 0 || owned == 0 || source == destination { return 0 }
+    if source < 0 { return 3 }
+    // Preserve a same-ID successor's position. It can anchor placement,
+    // but the old reservation can never retire its replacement.
+    if same == 0 || retire == 0 { return 1 }
+    if source < destination { 6 } else { 2 }
+}
+
+// Stage 1 projects the retained prefix and edited suffix. Metadata comes
+// from the live worker (2), waiting work (3), or the saved revision (4).
+// Keep the saved seed column verbatim. Only waiting work synthesizes a seed
+// group ID when its previous label is empty. Never use fresh positions to
+// address old metadata. Logical indices are held by the host as JS numbers.
+@export("groupRevisionRows")
+pub fn group_revision_rows(mut rows: [f64], stage: u32, offset: u32, prefix: u32) -> u32 {
+    if stage == 0 || stage > 4 || rows.len() % 4 != 0 { return 0 }
+    for i in 0..(rows.len() / 4) {
+        let at = i * 4
+        let locked = offset + i.to_u32() < prefix
+        let mask = 0u32
+        if stage == 1 {
+            if locked {
+                mask = 1
+                if rows[at] != 0.0 { mask += 2 }
+                if rows[at + 1] != 0.0 { mask += 4 }
+                if rows[at + 2] != 0.0 { mask += 8 }
+            } else {
+                let seed = rows[at + 3]
+                rows[at + 3] = if seed > 0.0 { std.f64.floor(seed) } else { 0.0 }
+            }
+        } else if locked {
+            mask = 1
+            if rows[at] != 0.0 { mask += 2 }
+            if stage == 4 || (stage == 3 && rows[at + 1] != 0.0) { mask += 4 }
+            if stage == 3 && rows[at + 1] == 0.0 { mask += 8 }
+        }
+        rows[at] = mask.to_f64()
+    }
+    1
+}
+
+test "group destination admission and exact owner retirement" {
+    assert group_settlement(1,-1,-1,0,0,0,0) == 0
+    assert group_settlement(1,-1,0,0,0,0,0) == 1
+    assert group_settlement(2,0,2,0,1,1,1) == 6
+    assert group_settlement(2,1,0,0,1,1,1) == 2
+    assert group_settlement(2,0,2,0,0,1,1) == 1
+    assert group_settlement(2,0,2,0,1,0,1) == 0
+}
+

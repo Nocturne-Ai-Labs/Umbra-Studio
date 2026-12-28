@@ -1,0 +1,97 @@
+namespace rules
+
+// Flat rows hold variant ID, slot, membership and text flags, followed by
+// the three boundaries for links and blocks. Slots have two one-based row
+// indices (current and previous). IDs have a candidate and a pass marker.
+// The host interns only existing IDs and never sends the prompt text.
+pub fn document_prompt(mut words: [u32], rows: u32, slots: u32, ids: u32, active: u32) -> u32 {
+    let n = rows.to_u64()
+    let picks = n * 6
+    let candidates = picks + slots.to_u64() * 2
+    let edges = candidates + ids.to_u64() * 2
+    if edges > words.len() || active > 30 || slots > rows || ids > rows { return 0 }
+    for i in picks..edges { words[i] = 0 }
+    for i in edges..words.len() { if words[i] > ids { return 0 } }
+    let has_links = false
+    for i in 0..n {
+        let card = i * 6
+        let id = words[card]
+        let slot = words[card + 1]
+        let flags = words[card + 2]
+        let start = words[card + 3].to_u64()
+        let split = words[card + 4].to_u64()
+        let stop = words[card + 5].to_u64()
+        if slot >= slots || id >= ids || start < edges || start > split || split > stop || stop > words.len() { return 0 }
+        let text = flags & 1 != 0
+        if active != 0 && (!text || flags & (1u32 << active) == 0) { continue }
+        let at = picks + slot.to_u64() * 2
+        if words[at] == 0 {
+            words[at] = i.to_u32() + 1
+            if start != split { has_links = true }
+        }
+        if !text { continue }
+        let ref_at = candidates + id.to_u64() * 2
+        let prior = words[ref_at]
+        // Slot-major traversal decides duplicate variant IDs, including
+        // interleaved variants in a document sorted by card order.
+        if prior == 0 || slot < words[(prior.to_u64() - 1) * 6 + 1] { words[ref_at] = i.to_u32() + 1 }
+    }
+    if has_links {
+        for pass in 1..33 {
+            let marker = pass.to_u32()
+            for i in 0..slots.to_u64() {
+                let pos = picks + i * 2
+                let row = words[pos]
+                words[pos + 1] = row
+                if row == 0 { continue }
+                let id = words[(row.to_u64() - 1) * 6]
+                words[candidates + id.to_u64() * 2 + 1] = marker
+            }
+            let changed = false
+            for i in 0..slots.to_u64() {
+                let row = words[picks + i * 2 + 1]
+                if row == 0 { continue }
+                let at = (row.to_u64() - 1) * 6
+                for k in words[at + 3].to_u64()..words[at + 4].to_u64() {
+                    let id = words[k]
+                    // The extra index represents every dangling link. It
+                    // still keeps the row from being replaced implicitly.
+                    if id == ids { continue }
+                    let target = candidates + id.to_u64() * 2
+                    let next = words[target]
+                    if next == 0 || words[target + 1] == marker { continue }
+                    let slot = words[(next.to_u64() - 1) * 6 + 1]
+                    let index = picks + slot.to_u64() * 2
+                    let old = words[index]
+                    if old != 0 {
+                        let other = (old.to_u64() - 1) * 6
+                        if words[other] != id && words[other + 3] != words[other + 4] { return 2 }
+                    }
+                    words[index] = next
+                    words[target + 1] = marker
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+    }
+    // Compute all blocks before dropping any selection. A blocked variant
+    // can itself block a third variant in the same projection.
+    for i in 0..slots.to_u64() {
+        let row = words[picks + i * 2]
+        if row == 0 { continue }
+        let at = (row.to_u64() - 1) * 6
+        for k in words[at + 4].to_u64()..words[at + 5].to_u64() {
+            let id = words[k]
+            if id != ids && id != words[at] { words[candidates + id.to_u64() * 2 + 1] = 33 }
+        }
+    }
+    for i in 0..slots.to_u64() {
+        let pos = picks + i * 2
+        let row = words[pos]
+        if row == 0 { continue }
+        let id = words[(row.to_u64() - 1) * 6]
+        if words[candidates + id.to_u64() * 2 + 1] == 33 { words[pos] = 0 }
+    }
+    1
+}

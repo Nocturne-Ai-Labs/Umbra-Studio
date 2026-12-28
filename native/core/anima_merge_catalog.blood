@@ -1,0 +1,150 @@
+namespace umbra
+
+// A warm session retains only the family projection. Header bytes are
+// dropped after each read. Include file identity and change time, so an
+// atomic replacement with preserved length and mtime cannot reuse a row.
+priv struct MergeCached { stamp: str, header: str }
+
+priv fn merge_cached(path: str, info: std.sys.Stat, mut cache: Map<str, MergeCached>)
+    -> str needs { std.sys.Fs } {
+    let stamp = h3_stamp(info)
+    if cache.get_view(path) is .Some(cached) && cached.stamp == stamp { return cached.header.clone() }
+    let header = merge_read_header(path, false)
+    let after = std.sys.Fs.lstat(path) ?? { return "null" }
+    if after.kind != .File || h3_stamp(after) != stamp { return "null" }
+    if cache.len() >= 1000 { cache.clear() }
+    cache.insert(path.clone(), MergeCached { stamp: move stamp, header: header.clone() })
+    move header
+}
+
+@derive(std.Json)
+priv struct MergeCatalogRow {
+    id: str
+    name: str
+    bytes: u64
+    @std.Json(omit_empty) family: str = ""
+    @std.Json(omit_empty) blueprintId: str = ""
+    @std.Json(omit_empty) umbra: Option<bool> = .None
+}
+
+priv fn merge_inventory(root: str, lora: bool, mut cache: Map<str, MergeCached>) -> str needs { std.sys.Fs } {
+    let rows = Vec.new<MergeCatalogRow>()
+    let pending: Vec<str> = if lora { ["loras"] } else { ["diffusion_models", "checkpoints", "unet"] }
+    while !pending.is_empty() {
+        let folder = pending.pop() ?? { break }
+        let directory = merge_join(root, folder)
+        if !portable_directory_safe(directory) { continue }
+        let children = std.sys.Fs.list(directory) ?? { continue }
+        for item in children {
+            if !portable_file_segment(item.name) { continue }
+            let id = "$folder/${item.name}"
+            if item.kind == .Dir { pending.push(move id); continue }
+            if item.kind != .File || !std.text.ascii_lower_str(item.name).ends_with(".safetensors") { continue }
+            let path = merge_join(directory, item.name)
+            let info = std.sys.Fs.lstat(path) ?? { continue }
+            if info.kind != .File { continue }
+            let row = MergeCatalogRow { id: move id, name: item.name.clone(), bytes: info.len }
+            if !lora {
+                let header = std.json.decode<MergeHeader>(merge_cached(path, info, mut cache)) ?? { continue }
+                row.family = header.family.clone()
+                row.blueprintId = header.blueprintId.clone()
+                row.umbra = .Some(header.umbra)
+            }
+            rows.push(move row)
+        }
+    }
+    std.json.encode(rows)
+}
+
+priv struct MergeTags {
+    values: Vec<str> = []
+    seen: Set<str>
+    folds: Map<str, str>
+    missing: Vec<str> = []
+}
+
+priv fn merge_add_tag(mut tags: MergeTags, raw: str) {
+    let word = js_trim(raw)
+    if word.is_empty() || tags.values.len() >= 120 { return }
+    let key = dataset_lower(word, tags.folds)
+    // Keep a single pending fold per distinct word. Repeated tags in a
+    // large sidecar should not repeat requests for the same context.
+    if word.contains("Σ") && !tags.folds.contains(word) {
+        tags.missing.push(word.clone())
+        tags.folds.insert(word.clone(), key.clone())
+    }
+    if !tags.seen.contains(key) {
+        tags.values.push(move word)
+        tags.seen.insert(move key); ()
+    }
+}
+
+priv fn merge_word_parts(mut tags: MergeTags, text: str) {
+    let start = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 44 || c == 59 || c == 10 {
+            if i > start { merge_add_tag(mut tags, text[start..i].clone()) }
+            if tags.values.len() >= 120 { return }
+            start = i + 1
+        }
+    }
+    if start < text.len() { merge_add_tag(mut tags, text[start..text.len()].clone()) }
+}
+
+priv fn merge_direct(mut tags: MergeTags, value: std.json.Value, depth: u64 = 0) {
+    if depth > 256 || tags.values.len() >= 120 { return }
+    if value is .List { items } {
+        for i in 0..items.len() {
+            merge_direct(mut tags, items.get(i), depth + 1)
+            if tags.values.len() >= 120 { break }
+        }
+    } else if value is .Object { keys, .. } {
+        // Object.keys visits array-index keys first in numeric order.
+        let numeric = Vec.new<u64>()
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key.is_empty() || key.len() > 10 || !std.text.is_ascii_digit(key.byte(0)) { continue }
+            let n = std.num.parse_u64(key) ?? { continue }
+            if n < 4294967295 && "$n" == key { numeric.push(n) }
+        }
+        numeric.sort()
+        for n in numeric {
+            merge_add_tag(mut tags, "$n")
+            if tags.values.len() >= 120 { return }
+        }
+        for i in 0..keys.len() {
+            merge_add_tag(mut tags, keys.get(i))
+            if tags.values.len() >= 120 { break }
+        }
+    } else if value.as_str() is .Some(raw) {
+        let text = js_trim(raw)
+        if text.starts_with("[") || text.starts_with("{") {
+            if (try std.json.Value.parse(text)) is .Ok(nested) {
+                merge_direct(mut tags, nested, depth + 1)
+                return
+            }
+        }
+        merge_word_parts(mut tags, text)
+    }
+}
+
+priv fn merge_words(req: MergeRequest, path: str) -> str needs { std.sys.Fs } {
+    let invalid = failure("request", "Invalid LoRA header.")
+    let meta = std.json.Value.parse(merge_read_header(path, true)) ?? { return invalid }
+    if !meta.is_object() { return invalid }
+    let tags = MergeTags { seen: Set.new(), folds: Map.new() }
+    for fold in req.folds { tags.folds.insert(fold.text.clone(), fold.lower.clone()) }
+    let sidecar = "${path[0..path.len() - 12]}.civitai.info"
+    if (try std.sys.Fs.read_regular_bounded_nofollow(sidecar, 16777216)) is .Ok(data) {
+        if json_one_document(data) && (try std.json.Cursor.new(data).field("trainedWords")) is .Ok(field) {
+            merge_direct(mut tags, field.decode<std.json.Value>() ?? .Null)
+        }
+    }
+    for key in ["trainedWords", "trained_words", "activation text", "activation_text",
+        "trigger_words", "triggerWords", "modelspec.trigger_phrase"] {
+        if meta.get_view(key) is .Some(value) { merge_direct(mut tags, value) }
+    }
+    if !tags.missing.is_empty() { return "{\"missing\":${std.json.encode(tags.missing)}}" }
+    "{\"triggers\":${std.json.encode(tags.values)}}"
+}

@@ -1,0 +1,193 @@
+namespace umbra
+
+// UMP1: u32le width, u32le height, u8 block (zero means overlay),
+// u8 flags (1 mask, 2 prior destination), u8 sequence, u8 reserved.
+// Flags 4 with block 0 selects the grayscale mask union extension. Its
+// input is two one-byte planes and output is one plane. Coverage refers
+// to the new mask alone so an empty segmentation can never pass silently.
+// Planes are tightly packed RGBA, optional mask, optional prior RGBA.
+// A complete response echoes the header with a coverage flag in byte 15
+// and the resulting RGBA plane. The caller waits before sending more.
+priv const MEDIA_TILE_PIXELS: u64 = 262144
+
+// Validate the wire format independently of the host planner. In particular
+// check each dimension before multiplying untrusted u32 values, and reject
+// all unused mode bits before reading a payload.
+@derive(Copy)
+priv struct MediaFrame {
+    width: u64
+    height: u64
+    count: u64
+    block: u64
+    flags: u8
+    request: u64
+    response: u64
+}
+
+priv fn media_frame(header: [u8]) -> Option<MediaFrame> {
+    if header.len() < 16 || !std.bytes.eq(header[0..4], b"UMP1") || header[15] != 0 { return .None }
+    let width = std.bytes.load_u32_le(header, 4).to_u64()
+    let height = std.bytes.load_u32_le(header, 8).to_u64()
+    if width == 0 || width > MEDIA_TILE_PIXELS || height == 0 || height > MEDIA_TILE_PIXELS / width { return .None }
+    let block = header[12].to_u64()
+    let flags = header[13]
+    let count = width * height
+    let channels: u64 = if flags == 4 { 1 } else { 4 }
+    let payload: u64 = 0
+    if flags == 8 {
+        // A grain tile is a linear run. Its payload holds a spread,
+        // alpha and seed rather than a source plane.
+        if block != 0 || height != 1 { return .None }
+        payload = 13
+    } else if flags == 4 {
+        if block != 0 { return .None }
+        payload = 2 * count
+    } else {
+        if (block == 0 && flags != 1) || block == 1 || block > 160 { return .None }
+        if flags == 0 { payload = 4 * count }
+        else if flags == 1 { payload = 5 * count }
+        else if flags == 3 { payload = 9 * count }
+        else { return .None }
+    }
+    .Some(MediaFrame { width: width, height: height, count: count, block: block, flags: flags,
+        request: 16 + payload, response: 16 + count * channels })
+}
+
+// Match Math.round even for the float immediately below a half. Adding
+// 0.5 first can itself round up. All arguments are nonnegative byte values.
+priv fn media_round(value: f64) -> u8 {
+    let whole = std.f64.floor(value)
+    if value - whole >= 0.5 { return (whole + 1.0).to_u8() }
+    whole.to_u8()
+}
+
+priv fn media_overlay(mut data: [u8], count: u64) -> bool {
+    let covered = false
+    for i in 0..count {
+        let mask = data[count * 4 + i]
+        if mask != 0 { covered = true }
+        let alpha = i * 4 + 3
+        data[alpha] = media_round(data[alpha].to_f64() * mask.to_f64() / 255.0)
+    }
+    covered
+}
+
+priv fn media_mosaic(mut data: [u8], width: u64, height: u64, block: u64, flags: u8) -> bool {
+    let mask = width * height * 4
+    let prior = if flags == 3 { mask + width * height } else { 0 }
+    let covered = flags == 0
+    let top = 0u64
+    while top < height {
+        let bottom = std.num.min(height, top + block)
+        let left = 0u64
+        while left < width {
+            let right = std.num.min(width, left + block)
+            let red = 0.0
+            let green = 0.0
+            let blue = 0.0
+            let total = 0.0
+            // Keep the source accumulation order and two independent
+            // roundings. A masked transparent pixel contributes no weight.
+            for y in top..bottom {
+                for x in left..right {
+                    let i = y * width + x
+                    let p = i * 4
+                    let coverage = if flags == 0 { 1.0 } else { data[mask + i].to_f64() / 255.0 }
+                    if coverage > 0.0 { covered = true }
+                    let weight = coverage * data[p + 3].to_f64() / 255.0
+                    red += data[p].to_f64() * weight
+                    green += data[p + 1].to_f64() * weight
+                    blue += data[p + 2].to_f64() * weight
+                    total += weight
+                }
+            }
+            let rgb: [u8; 3] = [0, 0, 0]
+            if total != 0.0 {
+                rgb[0] = media_round(red / total)
+                rgb[1] = media_round(green / total)
+                rgb[2] = media_round(blue / total)
+            }
+            // Each source block is now consumed and can hold its output.
+            // With no contributing pixels the source colour is unchanged,
+            // but overlapping regions still blend it into the prior result.
+            for y in top..bottom {
+                for x in left..right {
+                    let i = y * width + x
+                    let p = i * 4
+                    let coverage = if flags == 0 { 1.0 } else { data[mask + i].to_f64() / 255.0 }
+                    for channel in 0..3 {
+                        let index = p + channel
+                        let color = if total == 0.0 { data[index] } else { rgb[channel] }
+                        data[index] = media_round(data[prior + index].to_f64() * (1.0 - coverage) + color.to_f64() * coverage)
+                    }
+                    if prior != 0 { data[p + 3] = data[prior + p + 3] }
+                }
+            }
+            left = right
+        }
+        top = bottom
+    }
+    covered
+}
+
+priv fn media_union(mut data: [u8], count: u64) -> bool {
+    let covered = false
+    for i in 0..count {
+        let level = data[count + i]
+        if level != 0 { covered = true }
+        if level > data[i] { data[i] = level }
+    }
+    covered
+}
+
+test "image tools mask union requires new coverage" {
+    let data: [u8; 6] = [10, 150, 20, 0, 0, 0]
+    assert !media_union(mut data, 3)
+    data[4] = 5
+    data[5] = 244
+    assert media_union(mut data, 3)
+    assert data[0] == 10 && data[1] == 150 && data[2] == 244
+}
+
+priv fn serve_media_pixels() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    let grain = std.bytes.Bytes.new()
+    let reserved = 0u64
+    loop {
+        frame.clear()
+        while frame.len() < 16 {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return if frame.is_empty() { 0 } else { 2 } }
+        }
+        let .Some(spec) = media_frame(frame.view_of()) else { return 2 }
+        while frame.len() < spec.request {
+            if std.sys.Stdio.read_in(mut frame)? == 0 { return 2 }
+        }
+        if frame.len() != spec.request { return 2 }
+        if spec.flags == 8 {
+            if reserved < spec.response {
+                reserved = std.num.min(16 + 4 * MEDIA_TILE_PIXELS, std.num.max(2 * reserved, spec.response))
+                grain = std.bytes.Bytes.with_capacity(reserved)
+            }
+            if !thumbnail_grain(frame.view_of(), spec.count, mut grain) { return 2 }
+            std.sys.Stdio.write_out_no_sigpipe(grain.view_of())?
+            continue
+        }
+        let covered = if spec.flags == 4 {
+            media_union(mut frame.slice_mut(16, spec.request), spec.count)
+        } else if spec.block == 0 {
+            media_overlay(mut frame.slice_mut(16, spec.request), spec.count)
+        } else {
+            media_mosaic(mut frame.slice_mut(16, spec.request), spec.width, spec.height, spec.block, spec.flags)
+        }
+        let status = frame.slice_mut(15, 16)
+        status[0] = if covered { 1 } else { 0 }
+        std.sys.Stdio.write_out_no_sigpipe(frame.view_of()[0..spec.response])?
+    }
+}
+
+test "media pixels keep alpha and ignore transparent colour" {
+    let samples: [u8; 8] = [200, 50, 0, 255, 0, 50, 200, 0]
+    assert media_mosaic(mut samples, 2, 1, 2, 0)
+    assert samples[4] == 200 && samples[5] == 50 && samples[6] == 0 && samples[7] == 0
+    assert media_round(0.49999999999999994) == 0 && media_round(0.5) == 1
+}

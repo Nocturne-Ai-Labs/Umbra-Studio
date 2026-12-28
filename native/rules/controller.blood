@@ -1,0 +1,178 @@
+namespace rules
+
+// Fold one row per controller group. Stable ties preserve controller order.
+// Keep the best visible live candidate separate from the globally selected
+// request: a hidden group may displace a visible empty fallback later.
+priv const VIEW_HEADER: u64 = 12
+priv const VIEW_ROW: u64 = 6
+
+@export("controllerView")
+pub fn controller_view(mut words: [u32], offset: u32, admissions: u32) -> u32 {
+    if words.len() < VIEW_HEADER || (words.len() - VIEW_HEADER) % VIEW_ROW != 0 { return 0 }
+    if offset == 0 {
+        for i in 0..VIEW_HEADER { words[i] = 0 }
+        words[0] = 4
+        words[3] = 5
+    }
+    for i in 0..((words.len() - VIEW_HEADER) / VIEW_ROW) {
+        let at = VIEW_HEADER + i * VIEW_ROW
+        let index = offset + i.to_u32() + 1
+        let rank = words[at]
+        let phase = words[at + 1]
+        let hidden = words[at + 2].to_i32()
+        let priority = queue_rank(rank, phase, 0, 0, 0)
+        let visible = queue_rank(rank, phase, 1, hidden, 0)
+        words[at] = visible
+        if priority < words[0] {
+            words[0] = priority
+            words[1] = index
+            words[2] = if visible == 0 { 0 } else { index }
+        }
+        if visible != 0 && visible < words[3] {
+            words[3] = visible
+            words[4] = index
+        }
+        if rank >= 3 { continue }
+        words[5] = 1
+        if visible == 0 || words[at + 3] == 0 { continue }
+        // Delay comes from worker insertion order, then queued placement,
+        // then controller order. Umbra UI jobs never supply the PP delay.
+        let worker = words[at + 4]
+        let queued = words[at + 5]
+        if worker != 0 && (words[6] == 0 || worker < words[6]) {
+            words[6] = worker
+            words[7] = index
+        }
+        if queued != 0 && (words[8] == 0 || queued < words[8]) {
+            words[8] = queued
+            words[9] = index
+        }
+        if words[10] == 0 { words[10] = index }
+    }
+    words[11] = if admissions == 0 && words[5] == 0 { 1 } else { 0 }
+    1
+}
+
+// Bits 1 replace, 2 preserve pause, 4 keep delay, 8 resolve delay,
+// 16 create durable history, 32 publish video reviews.
+@export("controllerStart")
+pub fn controller_start(pp: u32, existing: u32, delay: u32, preserve: u32,
+                        history: u32, gated: u32) -> u32 {
+    let result: u32 = 0
+    if existing != 0 { result += 1 }
+    if preserve != 0 { result += 2 }
+    if pp != 0 {
+        if existing != 0 && delay != 0 { result += 4 } else { result += 8 }
+        if history == 0 { result += 16 }
+    }
+    if gated == 0 { result += 32 }
+    result
+}
+
+// Initial tombstones and post-planner removal actions. Validate every
+// selected position on the applying turn before touching any controller.
+// A missing controller slot may still exist in the worker's longer array.
+@export("controllerRows")
+pub fn controller_rows(mut words: [u32], stage: u32, worker: u32, finished: u32) -> u32 {
+    if stage == 1 {
+        for state in mut words { state = if state != 0 { 6 } else { 1 } }
+        return 1
+    }
+    if stage != 2 { return 0 }
+    for slot in mut words {
+        if slot == 1 { slot = if worker == 0 { 1 } else { 3 } }
+        else if slot == 2 && worker != 0 { slot = 2 }
+        else { return 0 }
+    }
+    if finished != 0 { 2 } else { 1 }
+}
+
+// 1 resume loop, 2 idle release, 3 defer release.
+// Resume never announces a stale worker after cancellation or replacement.
+@export("controllerPause")
+pub fn controller_pause(stage: u32, paused: u32, blocked: u32, announced: u32, canceled: u32,
+                        stale: u32, stopped: u32, live: u32, orphan: u32,
+                        busy: u32, admitting: u32) -> u32 {
+    if stage == 1 {
+        if canceled != 0 || stale != 0 { return 1 }
+        if paused == 0 && blocked == 0 { return if announced != 0 { 2 } else { 0 } }
+        if stopped != 0 { return 0 }
+        return if announced == 0 { 3 } else { 4 }
+    }
+    if paused == 0 { return 0 }
+    if stage == 2 {
+        if live != 0 || orphan != 0 || busy != 0 || admitting != 0 { return 0 }
+        return 5
+    }
+    if stage == 3 && busy != 0 { return 6 }
+    0
+}
+
+// 1 read, 2 after required revision, 3 after durable progress and resume,
+// 4 exception. A late rejection cannot pause the replacement worker.
+@export("controllerMarker")
+pub fn controller_marker(stage: u32, canceled: u32, stale: u32, request: u32, history: u32,
+                         current: u32, revision: u32, epoch: u32, removing: u32,
+                         stopped: u32) -> u32 {
+    if canceled != 0 || stale != 0 { return 1 }
+    // No durable marker can be used after stop. The caller's dispatch
+    // guard finishes the worker. Retrying a rejected revision would spin.
+    if stopped != 0 { return 9 }
+    if stage != 1 && (current == 0 || revision == 0 || epoch == 0) { return 2 }
+    if stage == 4 { return 3 }
+    if request == 0 || history == 0 { return 4 }
+    if removing != 0 { return 6 }
+    if stage == 1 { return 7 }
+    if stage == 2 { return 8 }
+    5
+}
+
+// Whole-batch selection is atomic even across pages. Result 2 cancels
+// uploads, 3 targets one upload and 4 applies both, in that order.
+@export("controllerBatch")
+pub fn controller_batch(mut words: [u32], clear: i32, name_size: u32) -> i32 {
+    if name_size > 256 || words.len() % 4 != 0 { return -2 }
+    let named: i32 = if name_size == 0 { 0 } else { 1 }
+    for i in 0..(words.len() / 4) {
+        let at = i * 4
+        let action = batch_admission(clear, words[at].to_i32(), words[at + 1].to_i32(),
+                                     named, words[at + 2], words[at + 3])
+        if action < 0 { return -1 }
+        words[at] = action.to_u32()
+    }
+    if clear != 0 { return if named != 0 { 4 } else { 2 } }
+    if named != 0 { 3 } else { 1 }
+}
+
+// Gate lifecycle. Rejected admissions may roll back, never publish. Delete
+// a durable row only for this admission after its own writes have settled.
+@export("controllerGate")
+pub fn controller_gate(stage: u32, state: u32, history: u32, owned: u32, work: u32,
+                       foreign: u32, running: u32, created: u32, current: u32) -> u32 {
+    if stage == 1 { return if state == 1 { 1 } else { 0 } }
+    if stage == 2 { return if state == 2 { 0 } else { 2 } }
+    if stage == 3 {
+        if foreign != 0 || running != 0 || (history != 0 && owned == 0) { return 0 }
+        return if owned != 0 || work != 0 { 3 } else { 0 }
+    }
+    if stage == 4 {
+        if created == 0 || history != 0 || work != 0 || running != 0 || current != 0 { return 0 }
+        return 4
+    }
+    if stage == 5 {
+        if work == 0 || (history != 0 && owned == 0) || running != 0 { return 0 }
+        return 5
+    }
+    0
+}
+
+test "controller gate decisions and marker precedence" {
+    assert controller_start(1, 1, 1, 1, 1, 0) == 39
+    assert controller_start(1, 0, 0, 0, 0, 1) == 24
+    assert controller_pause(1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0) == 1
+    assert controller_marker(4, 0, 1, 1, 1, 1, 1, 1, 0, 0) == 1
+    assert controller_marker(4, 0, 0, 1, 1, 1, 0, 1, 0, 0) == 2
+    assert controller_marker(4, 0, 0, 1, 1, 1, 1, 1, 0, 1) == 9
+    assert controller_gate(3, 3, 1, 0, 1, 0, 0, 0, 1) == 0
+    assert controller_gate(4, 3, 0, 0, 0, 0, 0, 1, 0) == 4
+}

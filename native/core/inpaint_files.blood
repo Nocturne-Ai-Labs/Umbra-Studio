@@ -1,0 +1,183 @@
+namespace umbra
+
+// Provider storage is optional. A configured input or output root can
+// itself be a link. Bind its resolved identity and refuse redirected
+// staging children. No image bytes travel over the command channel.
+@derive(std.Json)
+priv struct InpaintInput {
+    name: str
+    size: u64
+    digest: str = ""
+    file: StageFile = StageFile {}
+}
+
+@derive(std.Json)
+priv struct InpaintTicket {
+    job: str = ""
+    root: str = ""
+    parent: str = ""
+    batch: str = ""
+    files: Vec<InpaintInput> = []
+}
+
+@derive(std.Json)
+priv struct InpaintDestination {
+    filename: str = ""
+    subfolder: str = ""
+    fullpath: str = ""
+}
+
+@derive(std.Json)
+priv struct InpaintFiles {
+    action: str
+    root: str
+    job: str = ""
+    files: Vec<InpaintInput> = []
+    ticket: InpaintTicket = InpaintTicket {}
+    outputs: Vec<InpaintDestination> = []
+}
+
+priv fn inpaint_leaf(name: str, job: str) -> bool {
+    if !valid_upload_name(name, std.os.windows()) || fs_classify(name) != "image" { return false }
+    if job.starts_with("umbra-inpaint-") {
+        return name.starts_with("source_") || name.starts_with("mask_") ||
+            name.starts_with("control_") || name.starts_with("reference_")
+    }
+    if job.starts_with("background-removal-") { return name.starts_with("cutout_") }
+    if job.starts_with("layer-upscale-") { return name.starts_with("layer_") }
+    job.starts_with("control-preview-") && name.starts_with("control_")
+}
+
+priv struct InpaintFolder { base: str, parent: str, dir: str }
+
+priv fn inpaint_bound(configured: str, folder: InpaintFolder, ticket: InpaintTicket) -> bool needs { std.sys.Fs, FsInfo } {
+    stage_valid(ticket.root) && stage_valid(ticket.parent) && stage_valid(ticket.batch) &&
+        (std.sys.Fs.resolve(configured) ?? "") == folder.base &&
+        (stage_directory(folder.base) ?? "") == ticket.root &&
+        (stage_directory(folder.parent) ?? "") == ticket.parent &&
+        (stage_directory(folder.dir) ?? "") == ticket.batch
+}
+
+priv fn inpaint_provider(req: InpaintFiles) -> str needs { std.sys.Fs, FsInfo, std.os.Libc } fails { std.sys.IoError } {
+    if !tool_id(req.job) || req.job.len() > 128 { return "null" }
+    let flavor = std.path.host_flavor()
+    let base = std.sys.Fs.resolve(req.root)?
+    let root = stage_directory(base)?
+    let prepare = req.action == "prepare"
+    if !stage_valid(root) { return "null" }
+    let outer = std.path.join_in(flavor, base, "umbra-ui-inpaint")
+    let parent = stage_directory(outer)?
+    let dir = std.path.join_in(flavor, outer, req.job)
+    let batch = if stage_valid(parent) { stage_directory(dir)? } else { "" }
+    if prepare {
+        if parent == "!" || !batch.is_empty() {
+            return failure("conflict", "The Inpaint staging folder is redirected or already in use.")
+        }
+        let names = Set.new<str>()
+        if req.files.is_empty() { return "null" }
+        for item in req.files {
+            if !inpaint_leaf(item.name, req.job) || !names.insert(item.name.clone()) { return "null" }
+        }
+        return std.json.encode(InpaintTicket { job: req.job.clone(), root: move root,
+            parent: move parent, files: req.files.clone() })
+    }
+    let ticket = req.ticket
+    if req.job != ticket.job || root != ticket.root || !stage_valid(parent) || !stage_valid(batch) ||
+        (!ticket.parent.is_empty() && parent != ticket.parent) { return "null" }
+    let folder = InpaintFolder { base: move base, parent: move outer, dir: move dir }
+    if req.action == "observe" {
+        if !ticket.batch.is_empty() { return "null" }
+        let observed = InpaintTicket { job: req.job.clone(), root: move root, parent: move parent, batch: move batch }
+        for item in ticket.files {
+            if !inpaint_leaf(item.name, req.job) { return "null" }
+            let path = std.path.join_in(flavor, folder.dir, item.name)
+            let info = request_file_info(path)? ?? { continue }
+            if info.len != item.size { continue }
+            let file = stage_stamp(path, info)
+            // A provider can reject an upload after a different file of
+            // the same length arrived. Never adopt it for later deletion.
+            if !stage_valid(file.identity) || item.digest.len() != 64 ||
+                (stable_file_digest(path, info) ?? "") != item.digest { continue }
+            observed.files.push(InpaintInput { name: item.name.clone(), size: item.size, digest: item.digest.clone(), file: move file })
+        }
+        if !inpaint_bound(req.root, folder, observed) { return "null" }
+        return std.json.encode(observed)
+    }
+    if !inpaint_bound(req.root, folder, ticket) { return "null" }
+    // A missing upload or a sharing violation can leave only part of the
+    // batch behind. Never acquire a file first seen on a later retry.
+    for item in ticket.files {
+        if !inpaint_leaf(item.name, req.job) || !stage_valid(item.file.identity) { return "null" }
+        let path = std.path.join_in(flavor, folder.dir, item.name)
+        let now = stage_file(path)?
+        if !now.identity.is_empty() && now != item.file { return "null" }
+    }
+    if req.action == "probe" { return "true" }
+    if req.action != "retire" { return "null" }
+    for item in ticket.files {
+        let path = std.path.join_in(flavor, folder.dir, item.name)
+        if !inpaint_bound(req.root, folder, ticket) { return "null" }
+        let now = stage_file(path)?
+        if now.identity.is_empty() { continue }
+        if now != item.file || item.digest.len() != 64 { return "null" }
+        let info = std.sys.Fs.lstat(path)?
+        if stage_stamp(path, info) != item.file || (stable_file_digest(path, info) ?? "") != item.digest ||
+            !inpaint_bound(req.root, folder, ticket) || stage_file(path)? != item.file { return "null" }
+        std.sys.Fs.remove(path)?
+    }
+    // Empty-only, never recursive. Unrelated files and links stay untouched.
+    if inpaint_bound(req.root, folder, ticket) && std.sys.Fs.list(folder.dir)?.is_empty() {
+        std.os.rmdir(folder.dir) ?? { return "false" }
+    }
+    "true"
+}
+
+priv fn inpaint_destinations(req: InpaintFiles) -> str needs { std.sys.Fs, FsInfo } {
+    let scratch = std.bytes.Bytes.zeroed(131072)
+    let root = h3_physical(req.root, mut scratch) ?? { return "[]" }
+    let flavor = std.path.host_flavor()
+    let seen = Set.new<str>()
+    let paths: Vec<str> = []
+    for output in req.outputs {
+        let path = js_trim(output.fullpath)
+        if path.is_empty() {
+            if !valid_upload_name(output.filename, std.os.windows()) { continue }
+            let sub = output.subfolder.replace("\\", "/")
+            if sub.starts_with("/") || sub.contains(":") || sub.contains("\0") { continue }
+            let parent = req.root.clone()
+            let valid = for part in sub.split("/") {
+                if part.is_empty() || part == "." { continue }
+                if !valid_upload_name(part, std.os.windows()) { break false }
+                parent = std.path.join_in(flavor, parent, part)
+            } else { true }
+            if !valid { continue }
+            path = std.path.join_in(flavor, parent, output.filename)
+        }
+        if !file_task_target(path, flavor) || !remote_inside(remote_key(req.root), remote_key(path)) { continue }
+        let ext = archive_extension(path)
+        if ext != "png" && ext != "jpg" && ext != "jpeg" { continue }
+        let info = std.sys.Fs.lstat(path) ?? { continue }
+        if info.kind != .File || info.nlink != 1 { continue }
+        let resolved = h3_physical(path, mut scratch) ?? { continue }
+        if h3_relative(root, resolved).is_none() || !file_task_safe(resolved) || !seen.insert(resolved.clone()) { continue }
+        paths.push(move resolved)
+    }
+    std.json.encode(paths)
+}
+
+priv fn inpaint_files(input: str) -> str needs { std.sys.Fs, FsInfo, std.os.Libc } {
+    let invalid = failure("request", "Invalid inpaint storage request.")
+    if !json_valid_unicode(input) { return invalid }
+    let req = std.json.decode<InpaintFiles>(input) ?? { return invalid }
+    let flavor = std.path.host_flavor()
+    if !file_task_target(req.root, flavor) && !std.path.is_root_in(flavor, req.root) { return invalid }
+    if req.action == "destinations" { return inpaint_destinations(req) }
+    inpaint_provider(req) ?? "false"
+}
+
+test "inpaint upload observations require owned names" {
+    assert inpaint_leaf("mask_1_snow.png", "umbra-inpaint-a")
+    assert !inpaint_leaf("photo.png", "umbra-inpaint-a")
+    assert !inpaint_leaf("mask_..\\bad.png", "umbra-inpaint-a")
+    assert !inpaint_leaf("source_file.png", "layer-upscale-1")
+}

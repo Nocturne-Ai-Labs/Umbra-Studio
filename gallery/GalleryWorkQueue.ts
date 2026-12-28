@@ -1,3 +1,5 @@
+import { generationRules } from '../backend/native/GenerationRules';
+
 type WorkerTask<T> = {
   key: string;
   background: boolean;
@@ -62,6 +64,7 @@ export class GalleryWorkQueue {
           const index = this.queue.findIndex(task => task.key === current.queueKey);
           if (index >= 0) {
             const [waiting] = this.queue.splice(index, 1);
+            this.inFlight.delete(waiting.key);
             waiting.reject(current.controller.signal.reason);
             this.pump();
           }
@@ -103,25 +106,28 @@ export class GalleryWorkQueue {
     return results;
   }
 
-  private enqueue<T>(key: string, run: () => Promise<T>, background: boolean): Promise<T> {
+  private enqueue<T>(key: string, run: () => Promise<T>, background: false): Promise<T>;
+  private enqueue<T>(key: string, run: () => Promise<T>, background: true): Promise<T> | undefined;
+  private enqueue<T>(key: string, run: () => Promise<T>, background: boolean): Promise<T> | undefined {
     const normalizedKey = String(key || '').trim();
     if (!normalizedKey) return Promise.reject(new Error('Worker task key is required'));
     const existing = this.inFlight.get(normalizedKey);
-    if (existing) {
-      if (!background) {
-        const waiting = this.queue.find(task => task.key === normalizedKey);
-        if (waiting) { waiting.background = false; this.pump(); }
-      }
-      return existing as Promise<T>;
+    const decision = generationRules().galleryWorkAdmission(+!!existing, +background, this.queue.length, this.maxQueued);
+    if (decision === 0) return;
+    if (decision === 4) {
+      const waiting = this.queue.find(task => task.key === normalizedKey);
+      if (waiting) { waiting.background = false; this.pump(); }
     }
-    if (this.queue.length >= this.maxQueued && !background) {
-      const speculative = this.queue.findLastIndex(task => task.background);
-      if (speculative >= 0) {
-        const [discarded] = this.queue.splice(speculative, 1);
-        discarded.reject(new Error('Gallery prefetch superseded by a visible request'));
-      }
+    if (existing) return existing as Promise<T>;
+    if (decision === 2) {
+      const index = this.queue.findLastIndex(task => task.background);
+      if (index < 0) return Promise.reject(new Error('Gallery worker queue is busy'));
+      const [discarded] = this.queue.splice(index, 1);
+      // A visible request for this key may arrive before the rejection's
+      // finally handler. Retire the old promise before admitting that call.
+      this.inFlight.delete(discarded.key);
+      discarded.reject(new Error('Gallery prefetch superseded by a visible request'));
     }
-    if (this.queue.length >= this.maxQueued) return Promise.reject(new Error('Gallery worker queue is busy'));
     let task!: WorkerTask<T>;
     const taskPromise = new Promise<T>((resolve, reject) => {
       task = { key: normalizedKey, background, run, resolve, reject };
@@ -135,8 +141,7 @@ export class GalleryWorkQueue {
   }
 
   schedule<T>(key: string, run: () => Promise<T>) {
-    if (this.queue.length >= this.maxQueued) return;
-    this.enqueue(key, run, true).catch(() => undefined);
+    this.enqueue(key, run, true)?.catch(() => undefined);
   }
 
   stats() {
@@ -145,14 +150,11 @@ export class GalleryWorkQueue {
   }
 
   private pump() {
-    while (this.active < this.concurrency && this.queue.length > 0) {
-      let index = this.queue.findIndex(task => !task.background);
-      // Leave decode capacity available for visible requests. A running native
-      // decode cannot be preempted, but queued prefetch must not delay the UI.
-      if (index < 0) {
-        if (this.backgroundActive > 0) return;
-        index = 0;
-      }
+    const rules = generationRules();
+    while (this.queue.length) {
+      const visible = this.active < this.concurrency ? this.queue.findIndex(task => !task.background) : -1;
+      const index = rules.galleryWorkNext(this.active, this.concurrency, this.queue.length, visible, this.backgroundActive);
+      if (index < 0) break;
       const [next] = this.queue.splice(index, 1);
       if (!next) continue;
       this.active += 1;

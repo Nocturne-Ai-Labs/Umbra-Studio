@@ -1,15 +1,6 @@
 import { isAbsolute, relative, sep } from 'node:path';
-import { assertPowerPrompterCardStorageRevision, assertPowerPrompterSessionRevision, PowerPrompterSessionConflictError } from './PowerPrompterSessionGate';
-
-export function isPowerPrompterRawWriteCandidate(path: string): boolean {
-  const lower = path.toLowerCase();
-  return lower.endsWith('.txt') || lower.endsWith('.ppcards.json');
-}
-
-export function getPowerPrompterRawCardLogicalFile(path: string): string {
-  const extension = '.ppcards.json';
-  return path.toLowerCase().endsWith(`.txt${extension}`) ? path.slice(0, -extension.length) : path;
-}
+import { PowerPrompterSessionConflictError } from './PowerPrompterSessionGate';
+import { generationRules } from './native/GenerationRules';
 
 export function isPowerPrompterRawWritePhysicalTarget(
   logicalPath: string,
@@ -78,18 +69,21 @@ export async function runGuardedPowerPrompterRawWrite<T>(options: {
   write: () => Promise<T>;
   publishActiveWrite: (written: T) => Promise<number>;
 }): Promise<{ written: T; sessionRevision: number | null }> {
-  if (options.kind === 'text' && options.textHasOtherHardlinks) {
+  // This must stay synchronous. A second request must never be able to
+  // advance the session between the revision decision and write dispatch.
+  const decision = generationRules().fsWriteDecision(+(options.kind === 'text'), +options.active,
+    +!!options.textHasOtherHardlinks, +!!options.textHasCardSidecar, options.currentRevision,
+    typeof options.expectedRevision === 'number' ? options.expectedRevision : NaN,
+    +(options.storageRevision === 'missing'), +(options.expectedStorageRevision !== undefined),
+    +(typeof options.expectedStorageRevision === 'string' && options.expectedStorageRevision === options.storageRevision));
+  if (decision === 2) {
     throw new PowerPrompterSessionConflictError('This Power Prompter text file is linked to another file and cannot be written through the raw file API.');
   }
-  if (options.kind === 'text' && (options.active || options.textHasCardSidecar)) {
+  if (decision === 3) {
     throw new PowerPrompterSessionConflictError('Power Prompter card text must be updated through its document or card editor.');
   }
-  if (options.active) {
-    assertPowerPrompterSessionRevision(options.currentRevision, options.expectedRevision);
-  } else if (options.storageRevision !== 'missing' || options.expectedStorageRevision !== undefined) {
-    assertPowerPrompterCardStorageRevision(options.storageRevision, options.expectedStorageRevision);
-  }
+  if (decision !== 0 && decision !== 1) throw new PowerPrompterSessionConflictError();
   const written = await options.write();
-  const sessionRevision = options.active ? await options.publishActiveWrite(written) : null;
+  const sessionRevision = decision === 1 ? await options.publishActiveWrite(written) : null;
   return { written, sessionRevision };
 }

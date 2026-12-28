@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.92.0-Blood-Rewrite - 2026-12-28
+
+> [!WARNING]
+> **0.92.000-Blood_Rewrite requires a fresh install.** Do not use the in-app updater or extract the ZIP over your existing installation. **Back up both `User` and `Tools` before migrating.** Migration moves them out of the old installation, leaving it incomplete.
+
+### TL;DR - Setup After Updating
+
+**Umbra Remote mobile is supported in Beta. Further usability and device-compatibility improvements are ongoing.**
+
+**Canvas is experimental on desktop and tablet and is not ready for feedback. Phone Remote does not expose Canvas. Background removal runs exclusively on CPU and was checked on illustrated fixtures with soft alpha and request-scoped cancellation. Photographic subjects, fresh GPU generation, physical touch interaction, and complete localization remain unqualified.**
+
+**Video generation is in beta and is not ready for feedback. MiniMax H3 is somewhat usable; other video models remain experimental and less reliable.**
+
+1. Finish active jobs. Close Umbra Studio, ComfyUI, Fizgig and AI Toolkit. Make a separate backup of your existing `User` and `Tools` folders, including your models and outputs. Keep that backup until you have checked the new installation.
+2. Download the **Fresh-Install** ZIP for your platform. Extract the entire archive to a new, empty location outside the old installation. Leave the old launchers, `resources` and `Runtime` behind.
+3. Launch the new copy with `UmbraStudio.bat` on Windows or `./start-umbra.sh` on Linux. Returning users should choose **Migrate a previous build** → **Choose previous build** and select the old **Umbra Studio** folder containing both `User` and `Tools`. Confirm the detected folders, then choose **Migrate and restart**. First-time users can select **Start fresh**.
+4. Keep the migration page open until Studio reconnects. A move across drives can take longer and needs enough free space for both folders. Studio downloads a fresh copy of Umbra-Nodes for managed ComfyUI. Keep internet access available.
+5. Verify your settings, gallery, models and tools before deleting anything. If a tool needs repair, open `UmbraSetup.bat` on Windows or `./umbra-setup.sh` on Linux. Restart ComfyUI after node changes. If migration fails, keep both installations and your backups intact.
+
+### What changed
+
+The Blood rewrite moves core database operations and workflow rules into native code while retaining the existing Studio interface. Gallery, Editor, model records and other Studio data now share `User/Config/GalleryDb.db`. The first launch can take longer while existing records are imported. Leave Studio running until it finishes.
+
+The archives include Studio's runtime. Models and optional trainers are separate downloads. Existing users can bring their installed tools and models forward through migration.
+
+### Fixes And Quality-of-Life Recap
+
+- Improved how Studio handles competing database writes by limiting how long routine saves wait for a lock.
+- Fixed queue checks so a cancellation or removal rechecks the intended item after a reorder.
+- Improved managed tool startup and shutdown checks so Studio can identify which processes it owns.
+
 ## v0.91.15 - 2026-12-09
 
 ### TL;DR - Setup After Updating

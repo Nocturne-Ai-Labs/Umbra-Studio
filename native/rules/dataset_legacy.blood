@@ -1,0 +1,183 @@
+namespace rules
+
+// Negative codes are ordered input failures. Host path resolution, regular
+// file checks and native caption revision checks remain separate authorities.
+@export("datasetLegacyGate")
+pub fn dataset_legacy_gate(phase: u32, facts: u32, count: u32, field: [u16]) -> i32 {
+    if phase == 0 { return if (facts & 7) == 7 { 1 } else { -1 } }
+    if phase == 1 {
+        if (facts & 1) == 0 { return -2 }
+        if (facts & 2) == 0 { return 1 }
+        return if (facts & 4) == 0 { -3 } else { 2 }
+    }
+    if phase == 2 {
+        if (facts & 1) == 0 { return -5 }
+        if (facts & 2) == 0 || dataset_source(field,0,0,0.0,0) <= 0 { return -6 }
+        return 1
+    }
+    if phase == 3 {
+        if (facts & 1) == 0 { return -7 }
+        if (facts & 2) == 0 { return -8 }
+        return 1
+    }
+    if phase == 4 {
+        if (facts & 1) == 0 { return -9 }
+        if (facts & 6) != 6 || count == 0 || count > 100 { return -10 }
+        return 1
+    }
+    // The import service already decoded and checked these bytes. Only
+    // its verified MIME can select the extension, never the remote header.
+    if phase == 5 {
+        if !update_matches(field,0,"image/") { return 0 }
+        let name = field[6..field.len()]
+        if dataset_equals(name,"avif") { return 6 }
+        let format = dataset_format(name,1,0)
+        return if format > 0 { format } else { 0 }
+    }
+    if phase == 6 { return if (facts & 1) == 0 { -4 } else { 1 } }
+    // Aborted batches propagate the original error. Once the destination
+    // has changed no subsequent row can be committed to this directory.
+    if phase == 7 {
+        if (facts & 1) != 0 { return 0 }
+        return if (facts & 2) != 0 { count.to_i32() } else { 1 }
+    }
+    0
+}
+
+// Slots: Danbooru, Gelbooru, Rule34, e621, Civitai. Only presence flags
+// reach this function, never the user names, keys, tokens or masked text.
+// For the four account providers, use two-bit selectors for each field:
+// 0 empty, 1 retain current, 2 use incoming. Bit 4 means write the account.
+// The token-only provider accepts the legacy apiKey and prefers apiToken.
+@export("datasetLegacyKeys")
+pub fn dataset_legacy_keys(mode: u32, mut fields: [u16]) -> u32 {
+    if fields.len() != 5 || mode > 2 { return 0 }
+    for i in 0..5 {
+        let flags = fields[i]
+        fields[i] = 0
+        if mode == 2 {
+            if (flags & 128) != 0 { fields[i] = 1 }
+            continue
+        }
+        if mode == 1 && (flags & 4) == 0 { continue }
+        if i == 4 {
+            if mode == 1 && (flags & 64) != 0 { fields[i] = 4 }
+            else if mode == 1 && (flags & 16) != 0 { fields[i] = 3 }
+            else if (flags & 32) != 0 { fields[i] = 2 }
+            else if (flags & 2) != 0 { fields[i] = 1 }
+        } else if mode == 0 {
+            if (flags & 1) != 0 { fields[i] = flags & 3 }
+        } else {
+            let id: u16 = if (flags & 8) != 0 { 2 } else { flags & 1 }
+            let key: u16 = if (flags & 16) != 0 { 8 } else { (flags & 2) << 1 }
+            fields[i] = 16 | id | key
+        }
+    }
+    1
+}
+
+// One packed page covers the whole selection. A rejected row does not
+// discard the rest of a batch. Never put URLs or network metadata in it.
+// Each record starts with ID length and flags, followed by 128 ID units.
+// Output flags: 1 accepted, 2 caption present, 4 prefer fullUrl.
+@export("datasetLegacySelection")
+pub fn dataset_legacy_selection(mut rows: [u16]) -> u32 {
+    if rows.len() % 130 != 0 || rows.len() > 13000 { return 0 }
+    let n = rows.len() / 130
+    for i in 0..n {
+        let start = i*130
+        let count = rows[start].to_u64()
+        let flags = rows[start+1]
+        rows[i] = 0
+        if count == 0 || count > 128 || (flags & 1) == 0 { continue }
+        let valid = for c in rows[start+2..start+2+count] {
+            if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+                || c == 45 || c == 95 { continue }
+            break false
+        } else { true }
+        if valid { rows[i] = flags & 7 }
+    }
+    n.to_u32()
+}
+
+// Pack each string as [length, starts-another-tag, units...]. Reuse the
+// two prefix cells for comma-space. A tag may cross an arbitrary page
+// boundary, even in the middle of a surrogate pair. Do not trim/dedup.
+@export("datasetLegacyTags")
+pub fn dataset_legacy_tags(mut words: [u16]) -> i32 {
+    let read = 0u64
+    let write = 0u64
+    while read < words.len() {
+        if words.len() - read < 2 { return -1 }
+        let n = words[read].to_u64()
+        let comma = words[read+1] != 0
+        read += 2
+        if n > words.len() - read { return -1 }
+        if comma {
+            words[write] = 44
+            words[write+1] = 32
+            write += 2
+        }
+        for i in read..read+n {
+            let c = words[i]
+            words[write] = if c == 95 { 32 } else { c }
+            write += 1
+        }
+        read += n
+    }
+    write.to_i32()
+}
+
+// Preserve directory enumeration order, including unnumbered concepts.
+// Legacy nested listings provide names only and count matching suffixes.
+// Direct listings include file kinds. Compact concept indices in place.
+@export("datasetLegacyCatalog")
+pub fn dataset_legacy_catalog(mut rows: [u16]) -> u32 {
+    if rows.len() % 6 != 0 || rows.len() > 12288 { return 0 }
+    let folders = 0u64
+    let images = 0u32
+    for i in 0..rows.len()/6 {
+        let start = i*6
+        let kind = rows[start]
+        if kind == 2 {
+            rows[folders] = i.to_u16()
+            folders += 1
+        } else if kind == 1 && local_image_format(rows[start+1..start+6]) != 0 {
+            images += 1
+        }
+    }
+    (folders.to_u32() << 16) | images
+}
+
+test "legacy dataset caption and import precedence" {
+    assert dataset_legacy_gate(0,3,0,[]) == -1
+    assert dataset_legacy_gate(1,3,0,[]) == -3
+    assert dataset_legacy_gate(2,0,0,[]) == -5
+    assert dataset_legacy_gate(2,7,0,[46,112,110,103]) == 1
+    assert dataset_legacy_gate(3,0,0,[]) == -7
+    assert dataset_legacy_gate(3,1,0,[]) == -8
+    assert dataset_legacy_gate(4,7,100,[]) == 1
+    assert dataset_legacy_gate(4,7,101,[]) == -10
+    assert dataset_legacy_gate(6,0,0,[]) == -4
+    assert dataset_legacy_gate(7,0,9,[]) == 1
+    assert dataset_legacy_gate(7,2,9,[]) == 9
+    assert dataset_legacy_gate(7,3,9,[]) == 0
+}
+
+test "legacy dataset credential selectors preserve blank patch fields" {
+    let view: Vec<u16> = [1,2,3,0,34]
+    assert dataset_legacy_keys(0,mut view) == 1
+    assert view[0] == 1 && view[1] == 0 && view[2] == 3 && view[4] == 2
+    let merge: Vec<u16> = [15,23,3,4,118]
+    assert dataset_legacy_keys(1,mut merge) == 1
+    assert merge[0] == 22 && merge[1] == 25 && merge[2] == 0 && merge[3] == 16 && merge[4] == 4
+}
+
+test "legacy dataset packs captions and selects only direct images and directories" {
+    let tags: Vec<u16> = [2,0,65,95,1,1,66,0,1]
+    assert dataset_legacy_tags(mut tags) == 7
+    assert tags[1] == 32 && tags[2] == 44 && tags[4] == 66 && tags[5] == 44
+    let rows: Vec<u16> = [1,65,46,80,78,71,2,65,46,112,110,103,0,65,46,112,110,103]
+    assert dataset_legacy_catalog(mut rows) == 65537
+    assert rows[0] == 1
+}

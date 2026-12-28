@@ -1,0 +1,126 @@
+namespace rules
+
+priv fn runtime_slash(c: u16) -> bool { c == 47 || c == 92 }
+
+priv fn runtime_segment(data: [u16], prior: u32) -> u32 {
+    // A pretrimmed segment. Consecutive dots are invalid anywhere,
+    // including across frames. A single literal dot is not a name.
+    if data.is_empty() || (prior == 2 && data.len() == 1 && data[0] == 46) { return 0 }
+    let dot = prior == 1
+    for c in data {
+        if c == 0 || runtime_slash(c) || (dot && c == 46) { return 0 }
+        dot = c == 46
+    }
+    return 1
+}
+
+// Preserve arbitrary UTF-16 code units. No encoding change or locale folding
+// is safe for a logical filename. Each frame contains at most 32768 units.
+@export("runtimePath")
+pub fn runtime_path(mut data: [u16], mode: u32, prior: u32) -> u32 {
+    if data.len() > 32768 { return 0 }
+    if mode == 0 {
+        // Last nonseparator offset, slash rewrite flag, embedded NUL flag.
+        let end = 0u32
+        let flags = 0u32
+        for i in 0..data.len() {
+            if data[i] == 92 { data[i] = 47; flags |= 65536 }
+            if data[i] == 0 { flags |= 131072 }
+            if data[i] != 47 { end = (i + 1).to_u32() }
+        }
+        return flags | end
+    }
+    if mode == 1 {
+        return runtime_segment(data, prior)
+    }
+    if mode != 2 { return 0 }
+
+    // Compact a relative dataset path in place. Empty components are
+    // skipped; an all-whitespace name between separators is invalid.
+    let first = 0u64
+    let last = data.len()
+    while first < last && runtime_slash(data[first]) { first += 1 }
+    while last > first && runtime_slash(data[last - 1]) { last -= 1 }
+    while first < last && migration_trim(data[first]) { first += 1 }
+    while last > first && migration_trim(data[last - 1]) { last -= 1 }
+    let out = 0u64
+    while first < last {
+        if runtime_slash(data[first]) { first += 1; continue }
+        let end = first
+        while end < last && !runtime_slash(data[end]) { end += 1 }
+        let left = first
+        let right = end
+        while left < right && migration_trim(data[left]) { left += 1 }
+        while right > left && migration_trim(data[right - 1]) { right -= 1 }
+        if left == right || (right == left + 1 && data[left] == 46) { return 0 }
+        if out != 0 { data[out] = 47; out += 1 }
+        let dot = false
+        for at in left..right {
+            let c = data[at]
+            if c == 0 || (dot && c == 46) { return 0 }
+            dot = c == 46
+            data[out] = c
+            out += 1
+        }
+        first = end
+    }
+    out.to_u32()
+}
+
+// 0 classify absolute and bare drive spellings. 1 verify a matching
+// prefix ends on a complete path component. 2 select the client root.
+// Filesystem access still requires physical authorization by the caller.
+@export("runtimeScope")
+pub fn runtime_scope(mode: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if mode == 0 {
+        if ((a >= 65 && a <= 90) || (a >= 97 && a <= 122)) && b == 58 {
+            if c == 65536 { return 2 }
+            if c == 47 || c == 92 { return 1 }
+        }
+        return if d != 0 { 1 } else { 0 }
+    }
+    // Portable spelling accepts both separator styles even on POSIX.
+    // Physical authorization (mode 1) keeps backslashes literal.
+    if mode == 1 || mode == 3 {
+        if a == 0 || b > c { return 0 }
+        if b == c { return 1 }
+        return if d == 47 || (mode == 3 && d == 92) { 2 } else { 0 }
+    }
+    if mode == 2 {
+        // Trash aliases take priority even when the configured location is
+        // a descendant of the project. 5 requests an external-root lookup.
+        if a == 1 { return 2 }
+        if a == 2 { return 3 }
+        if b != 0 { return 1 }
+        if c != 0 || d == 1 { return 4 }
+        if d == 0 { return 5 }
+    }
+    if mode == 4 {
+        // Host-relative physical path. A different drive is absolute.
+        // Reject a parent component but allow names like "..draft".
+        if a != 0 || (c != 0 && (b == 2 || d != 0)) { return 0 }
+        return 1
+    }
+    0
+}
+
+test "Runtime paths keep component boundaries and drive roots" {
+    assert runtime_scope(0, 88, 58, 65536, 0) == 2
+    assert runtime_scope(0, 67, 58, 92, 0) == 1
+    assert runtime_scope(1, 1, 4, 6, 46) == 0
+    assert runtime_scope(2, 2, 2, 0, 0) == 3
+    assert runtime_scope(2, 0, 0, 0, 2) == 0
+    let parts: Vec<u16> = [32, 97, 92, 47, 98, 32]
+    assert runtime_path(mut parts, 2, 0) == 3
+    assert parts[0] == 97 && parts[1] == 47 && parts[2] == 98
+    let bad: Vec<u16> = [46, 97]
+    assert runtime_path(mut bad, 1, 1) == 0
+}
+
+test "Physical roots reject drive switches and complete parent components" {
+    assert runtime_scope(4, 1, 6, 0, 0) == 0
+    assert runtime_scope(4, 0, 0, 0, 0) == 1
+    assert runtime_scope(4, 0, 2, 1, 0) == 0
+    assert runtime_scope(4, 0, 7, 1, 1) == 0
+    assert runtime_scope(4, 0, 7, 1, 0) == 1
+}

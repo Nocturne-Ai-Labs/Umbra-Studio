@@ -1,0 +1,92 @@
+namespace umbra
+
+// Text is lowercased by the host to preserve ECMAScript Unicode semantics.
+// Return positions in the caller's page so a positive match never confers
+// filesystem access, nor changes metadata on a record.
+@derive(std.Json)
+priv struct SearchPageRow {
+    name: str
+    path: str = ""
+    stem: str = ""
+    parent: str = ""
+    tags: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct SearchPageRequest {
+    mode: str
+    query: str
+    contains: bool
+    rows: Vec<SearchPageRow>
+    shared: str = ""
+}
+
+@derive(std.Json, Copy)
+priv struct SearchPageMatch { index: u64, priority: u64 }
+
+priv fn search_word(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+}
+
+priv fn search_token(value: str, query: str, words: bool) -> bool {
+    if !words || value.len() < query.len() { return false }
+    let boundary = true
+    for i in 0..value.len() {
+        let word = search_word(value.byte(i))
+        if boundary && word && value[i..value.len()].starts_with(query) { return true }
+        boundary = !word
+    }
+    false
+}
+
+priv fn search_gallery_text(text: str, query: str, contains: bool, words: bool) -> bool {
+    if contains { text.contains(query) } else { search_token(text, query, words) }
+}
+
+priv fn search_tag_score(tags: Vec<str>, req: SearchPageRequest, words: bool) -> u64 {
+    let score: u64 = 0
+    for tag in tags {
+        if tag.is_empty() { continue }
+        // Editor deliberately uses the FIRST matching tag. Gallery retains
+        // the best score, with an extra bucket for a token prefix.
+        if req.mode == "editor" {
+            if tag == req.query { return 3 }
+            if tag.starts_with(req.query) { return 2 }
+            if tag.contains(req.query) { return 1 }
+        } else {
+            if tag == req.query { return 4 }
+            if tag.starts_with(req.query) { score = 3 }
+            else if score < 2 && search_token(tag, req.query, words) { score = 2 }
+            else if score < 1 && req.contains && tag.contains(req.query) { score = 1 }
+        }
+    }
+    score
+}
+
+priv fn search_page_command(input: str) -> str {
+    let req = std.json.decode<SearchPageRequest>(input) ?? { return failure("request", "Invalid media search page.") }
+    if req.mode != "editor" && req.mode != "gallery" && req.mode != "text" { return failure("request", "Unknown media search mode.") }
+    if req.query.is_empty() { return failure("request", "Empty media search query.") }
+    let words = for i in 0..req.query.len() { if !search_word(req.query.byte(i)) { break false } } else { true }
+    let shared = req.mode == "text" && search_gallery_text(req.shared, req.query, req.contains, words)
+    let matches: Vec<SearchPageMatch> = []
+    for i in 0..req.rows.len() {
+        let row = req.rows[i]
+        let score = search_tag_score(row.tags, req, words)
+        let found = if score > 0 || shared { true }
+            else if req.mode == "editor" { row.name.contains(req.query) || row.path.contains(req.query) }
+            else if req.mode == "text" { search_gallery_text(row.name, req.query, req.contains, words) || search_gallery_text(row.path, req.query, req.contains, words) }
+            else { search_gallery_text(row.name, req.query, req.contains, words) || search_gallery_text(row.stem, req.query, req.contains, words) || search_gallery_text(row.parent, req.query, req.contains, words) || (req.contains && row.path.contains(req.query)) }
+        if found { matches.push(SearchPageMatch { index: i, priority: score }) }
+    }
+    std.json.encode(matches)
+}
+
+test "search separates editor tag order from gallery tokens" {
+    let gallery = r#"{"mode":"gallery","query":"ca","contains":false,"rows":[{"name":"cat.png","tags":["local","blue_car","ca"]},{"name":"local"},{"name":"é-cat","tags":["local","x-cat"]}]}"#
+    let hits = std.json.decode<Vec<SearchPageMatch>>(search_page_command(gallery))?
+    assert hits.len() == 2 && hits[0].priority == 4 && hits[1].priority == 2
+    let editor = r#"{"mode":"editor","query":"ca","contains":true,"rows":[{"name":"","tags":["local","ca"]},{"name":"local"}]}"#
+    let first = std.json.decode<Vec<SearchPageMatch>>(search_page_command(editor))?
+    assert first.len() == 2 && first[0].priority == 1 && first[1].priority == 0
+}

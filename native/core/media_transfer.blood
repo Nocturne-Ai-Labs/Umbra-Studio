@@ -1,0 +1,180 @@
+namespace umbra
+
+// The host retains actual paths and case-folds Windows keys (including
+// Unicode context). Each pair contributes a stem and a complete name.
+// Replies refer to those slots, never to paths from the transfer journal.
+@derive(std.Json)
+priv struct MediaTransferRequest {
+    action: str
+    sources: Vec<str> = []
+    targets: Vec<str> = []
+    media: Vec<str> = []
+    moving: bool = false
+    directory: str = ""
+    leaf: str = ""
+    original: str = ""
+    result: str = ""
+    same: bool = false
+    iso: str = ""
+    nonce: str = ""
+}
+
+@derive(std.Json)
+priv struct MediaTransferSource { source: u64, targets: Vec<u64> = [], release: bool = false }
+
+@derive(std.Json)
+priv struct MediaTransferBatch { extensions: Vec<str>, groups: Vec<MediaTransferSource> = [] }
+
+priv fn media_transfer_groups(req: MediaTransferRequest, present: Vec<bool>) -> MediaTransferBatch {
+    let batch = MediaTransferBatch { extensions: [".txt", ".json", ".caption", ".yaml", ".yml"] }
+    let owners = Map.new<str, u64>()
+    let slots = Map.new<str, u64>()
+    for i in 0..req.sources.len() {
+        if !present[i / 2] { continue }
+        let source = req.sources[i]
+        let target = req.targets[i]
+        if source == target { continue }
+        let index = owners.get(source) ?? batch.groups.len()
+        if index == batch.groups.len() {
+            owners.insert(source.clone(), index)
+            batch.groups.push(MediaTransferSource { source: i, release: req.moving })
+        }
+        // As with Map.set, preserve first position and latest spelling.
+        let key = "$index:$target"
+        let pos = slots.get(key) ?? batch.groups[index].targets.len()
+        if pos < batch.groups[index].targets.len() {
+            batch.groups[index].targets[pos] = i
+        } else {
+            slots.insert(move key, batch.groups[index].targets.len())
+            batch.groups[index].targets.push(i)
+        }
+    }
+    move batch
+}
+
+priv fn media_transfer_split(name: str) -> u64 {
+    let at = std.text.rfind(name, ".") ?? name.len()
+    if at == 0 || name == ".." { name.len() } else { at }
+}
+
+// Check at the time of release. A cached negative answer could miss a
+// sibling which arrived during a slow copy. Confirm ownership with a
+// no-follow lookup. Return only ambiguous Windows leaves for case folding
+// by the host. Never infer absence from an unsuccessful lookup.
+priv fn media_transfer_siblings(req: MediaTransferRequest) -> str needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    let names: Vec<str> = []
+    let dir = std.os.DirFd.open_dir(req.directory)?
+    defer dir.close_quiet()
+    let entries: Vec<std.sys.DirEntry> = []
+    dir.list_dir_into(mut entries)?
+    let windows = std.os.windows()
+    let target = if windows { std.text.ascii_lower_str(req.leaf) } else { req.leaf.clone() }
+    let verify = windows && !std.text.is_ascii(target)
+    for entry in entries {
+        let name = entry.name
+        let kind = fs_classify(name)
+        if kind != "image" && kind != "gif" && kind != "video" { continue }
+        let key = if windows { std.text.ascii_lower_str(name) } else { name.clone() }
+        if key == target || key[0..media_transfer_split(key)] == target {
+            let info = std.sys.Fs.lstat(std.path.join(req.directory, name)) ?? {
+                return failure("io", "Could not confirm sibling media identity; source retained")
+            }
+            if info.kind == .File { return "true" }
+        } else if verify || windows && !std.text.is_ascii(name) {
+            names.push(name.clone())
+        }
+    }
+    std.json.encode(names)
+}
+
+priv fn media_recovery_stem(name: str) -> str {
+    let stem = ""
+    let invalid = false
+    for c in name.chars() {
+        let alnum = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        if stem.is_empty() && !alnum && c != 46 { continue }
+        let valid = alnum || c == 45 || c == 46 || c == 95
+        if valid { stem.push_char(c) }
+        else if !invalid { stem.push("_") }
+        invalid = !valid
+    }
+    let end = stem.len()
+    while end > 0 && (stem.byte(end - 1) == 95 || stem.byte(end - 1) == 45) { end -= 1 }
+    if end == 0 { return "image" }
+    stem[0..std.num.min(end, 120)].clone()
+}
+
+@derive(std.Json)
+priv struct MediaReplacement {
+    extension: str
+    folder: str
+    recovery: str
+    codec: str = "copy"
+    quality: u64 = 0
+    chroma: str = ""
+    rejection: str = ""
+}
+
+priv fn media_replacement(req: MediaTransferRequest) -> str {
+    if req.same { return failure("request", "The completed result already points to the original source file.") }
+    let at = media_transfer_split(req.original)
+    let src = std.text.ascii_lower_str(req.original[at..req.original.len()].clone())
+    let dst = std.text.ascii_lower_str(req.result[media_transfer_split(req.result)..req.result.len()].clone())
+    if !image_still(src) && src != ".gif" { return failure("request", "The original source is not a supported image file.") }
+    if !image_still(dst) && dst != ".gif" { return failure("request", "The completed result is not a supported image file.") }
+    if req.iso.len() < 10 || !std.text.is_ascii(req.iso) || req.nonce.len() != 8 { return failure("request", "Invalid recovery name.") }
+    let stamp = req.iso.replace(":", "-").replace(".", "-")
+    let stem = media_recovery_stem(req.original[0..at])
+    let plan = MediaReplacement {
+        extension: src.clone(), folder: req.iso[0..10].clone(),
+        recovery: "${stem}_${stamp}_${req.nonce}$src",
+    }
+    if src != dst {
+        if src == ".png" { plan.codec = "png" }
+        else if src == ".webp" { plan.codec = "webp"; plan.quality = 96 }
+        else if src == ".jpg" || src == ".jpeg" {
+            plan.codec = "jpeg"; plan.quality = 96; plan.chroma = "4:4:4"
+        } else if src == ".avif" { plan.codec = "avif"; plan.quality = 90 }
+        else if src == ".tif" || src == ".tiff" { plan.codec = "tiff"; plan.quality = 96 }
+        else { plan.rejection = "Cannot replace a $src source with a $dst result." }
+    }
+    std.json.encode(plan)
+}
+
+priv fn media_transfer_command(input: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let req = std.json.decode<MediaTransferRequest>(input) ?? { return failure("request", "Invalid media transfer.") }
+    if req.action == "groups" && req.sources.len() == req.targets.len() && req.sources.len() == req.media.len() * 2 {
+        // Probe each destination once for both slots. Missing, linked or
+        // incomplete transfers must never contribute an owner or copy.
+        let present: Vec<bool> = []
+        for path in req.media {
+            if !file_task_target(path, std.path.host_flavor()) { return failure("request", "Invalid media target.") }
+            let info = std.sys.Fs.lstat(path) ?? { present.push(false); continue }
+            present.push(info.kind == .File)
+        }
+        return std.json.encode(media_transfer_groups(req, present))
+    }
+    if req.action == "replacement" { return media_replacement(req) }
+    if req.action == "siblings" && std.path.is_abs_in(std.path.host_flavor(), req.directory)
+        && !req.directory.contains("\0") && !req.leaf.is_empty() {
+        match try media_transfer_siblings(req) {
+            .Ok(names) => { return move names },
+            .Err(error) => { return failure("io", "Could not inspect sibling media: ${error.name()}") },
+        }
+    }
+    failure("request", "Invalid media transfer operation.")
+}
+
+test "sidecar owners preserve ordering and replacement names are bounded" {
+    let grouped = media_transfer_groups(MediaTransferRequest {
+        action: "groups", sources: ["a", "a.png", "a", "a.gif", "a", "a.jpg"],
+        targets: ["b", "b.png", "c", "c.gif", "b", "a.jpg"], moving: true,
+    }, [true, true, true])
+    assert grouped.groups.len() == 3
+    assert grouped.groups[0].targets.len() == 2
+    assert grouped.groups[0].targets[0] == 4 && grouped.groups[0].targets[1] == 2
+    assert grouped.groups[0].release
+    assert media_recovery_stem("-__  snow.. a##b-_") == "snow.._a_b"
+    assert media_recovery_stem("🔥__-") == "image"
+    assert media_transfer_split(".png") == 4
+}

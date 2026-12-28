@@ -1,265 +1,142 @@
-import { join } from 'path';
-import { spawn, type ChildProcess } from 'child_process';
+import { runBlood } from './native/BloodSession';
 
-type ModelRootDescriptor = {
+export type ModelRootDescriptor = {
   key: 'user' | 'comfyui' | 'aitoolkit';
   label: string;
   path: string;
   fullPath: string;
 };
 
-type ModelIndexWorkerRequest =
-  | {
-      id: string;
-      type: 'roots';
-      payload: {
-        roots: ModelRootDescriptor[];
-      };
-    }
-  | {
-      id: string;
-      type: 'tree';
-      payload: {
-        path: string;
-        fullPath: string;
-        includeMetadata?: boolean;
-      };
-    }
-  | {
-      id: string;
-      type: 'list';
-      payload: {
-        path: string;
-        fullPath: string;
-        includeMetadata?: boolean;
-      };
-    }
-  | {
-      id: string;
-      type: 'summary';
-      payload: {
-        path: string;
-        fullPath: string;
-      };
-    }
-  | {
-      id: string;
-      type: 'invalidate';
-      payload: {
-        fullPaths: string[];
-      };
-    };
+type Folder = { path: string; fullPath: string; includeMetadata?: boolean };
+type Row = { name: string; path: string };
+type Summary = { path: string; folderCount: number; fileCount: number };
+type Tree = { path: string; folders: (Row & { hasChildren: boolean })[] };
+type ModelFile = Row & {
+  size: number; modifiedMs: number; extension: string; modelType: string;
+  snapshot?: Record<string, unknown>;
+};
+type Listing = {
+  path: string; folders: (Row & Summary)[]; files: ModelFile[];
+  counts: { folders: number; files: number }; complete: boolean;
+};
+type Recursive = { path: string; recursive: true; folders: number; files: ModelFile[]; counts: { files: number } };
+type Operation = 'root' | 'tree' | 'summary' | 'list' | 'recursive' | 'repair-folders' | 'repair-inventory' | 'inpaint';
 
-type ModelIndexWorkerResponse =
-  | { id: string; ok: true; result: unknown }
-  | { id: string; ok: false; error: string; stack?: string };
-
-type PendingRequest = {
-  resolve: (value: unknown) => void;
-  reject: (reason?: unknown) => void;
-  timeout: ReturnType<typeof setTimeout>;
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+const byName = (a: Row, b: Row) => collator.compare(a.name, b.name);
+const clientPath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
+const cachePath = (path: string) => {
+  const key = clientPath(path);
+  return process.platform === 'win32' ? key.toLowerCase() : key;
 };
 
-const WORKER_REQUEST_TIMEOUT_MS = 60_000;
-
+// All scans and snapshot reads run in Blood. Preserve the user's locale for
+// name sorting, and share a scan across simultaneous requests for one folder.
 export class ModelIndexWorkerService {
-  private child: ChildProcess | null = null;
-  private buffer = '';
-  private nextRequestId = 1;
-  private readonly pending = new Map<string, PendingRequest>();
-  private readonly workerScriptPath: string;
-  private readonly cwd: string;
-  private readonly env: NodeJS.ProcessEnv;
-  private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private readonly cache = new Map<string, { folder: string; expires: number; result: Promise<unknown> }>();
 
-  constructor(options: { sourceRoot: string; runtimeRoot: string }) {
-    this.cwd = options.sourceRoot;
-    this.workerScriptPath = join(options.sourceRoot, 'backend', 'ModelIndexWorkerProcess.ts');
-    this.env = {
-      ...process.env,
-      UMBRA_ROOT: options.runtimeRoot,
-    };
+  constructor(private readonly options: { sourceRoot: string }) {}
+
+  private async scan<T>(operation: Operation, folder: Folder, sort?: (value: T) => void): Promise<T> {
+    if (this.disposed) throw new Error('Model index worker service has been disposed');
+    const path = clientPath(folder.path);
+    const fullPath = folder.fullPath;
+    const includeMetadata = folder.includeMetadata !== false;
+    const normalized = cachePath(fullPath);
+    const key = JSON.stringify([operation, normalized, path, includeMetadata]);
+    const now = performance.now();
+    const cached = this.cache.get(key);
+    if (cached && cached.expires > now) return cached.result as Promise<T>;
+
+    const recursive = operation === 'recursive' || operation === 'repair-folders' || operation === 'inpaint';
+    const result = runBlood<T>('model-index', { operation, path, fullPath, includeMetadata }, {
+      sourceRoot: this.options.sourceRoot,
+      lane: recursive ? 'model-recursive' : 'model-index',
+      timeoutMs: recursive ? 120_000 : 60_000,
+    }).then(value => {
+      if (this.disposed) throw new Error('Model index worker disposed');
+      sort?.(value);
+      return value;
+    });
+    if (recursive || operation === 'root' || operation === 'repair-inventory') return result;
+
+    // Cache the promise before awaiting it. Invalidation removes the promise
+    // itself, so an older scan cannot repopulate the cache after a mutation.
+    const entry = { folder: normalized, expires: Infinity, result };
+    this.cache.set(key, entry);
+    for (const [id, previous] of this.cache) {
+      if (previous.expires <= now || this.cache.size > 256) this.cache.delete(id);
+    }
+    try {
+      const value = await result;
+      entry.expires = performance.now() + 7_500;
+      return value;
+    } catch (error) {
+      if (this.cache.get(key) === entry) this.cache.delete(key);
+      throw error;
+    }
   }
 
   async getRoots(roots: ModelRootDescriptor[]) {
-    return this.sendRequest({ type: 'roots', payload: { roots } });
+    const rows = await Promise.all(roots.map(async root => {
+      const summary = await this.scan<Summary | null>('root', root);
+      return {
+        ...root, path: clientPath(root.path), exists: !!summary,
+        folderCount: summary?.folderCount ?? 0, fileCount: summary?.fileCount ?? 0,
+      };
+    }));
+    return { roots: rows };
   }
 
-  async tree(payload: Extract<ModelIndexWorkerRequest, { type: 'tree' }>['payload']) {
-    return this.sendRequest({ type: 'tree', payload });
+  tree(folder: Folder) {
+    return this.scan<Tree>('tree', folder, row => row.folders.sort(byName));
   }
 
-  async list(payload: Extract<ModelIndexWorkerRequest, { type: 'list' }>['payload']) {
-    return this.sendRequest({ type: 'list', payload });
+  list(folder: Folder) {
+    return this.scan<Listing>('list', folder, row => {
+      row.folders.sort(byName);
+      row.files.sort(byName);
+    });
   }
 
-  async summary(payload: Extract<ModelIndexWorkerRequest, { type: 'summary' }>['payload']) {
-    return this.sendRequest({ type: 'summary', payload });
+  recursive(folder: Folder) {
+    return this.scan<Recursive>('recursive', folder, row => row.files.sort((a, b) => collator.compare(a.path, b.path)));
+  }
+
+  repairFolders(fullPath: string) {
+    return this.scan<string[]>('repair-folders', { fullPath, path: '' });
+  }
+
+  repairInventory(fullPath: string, includeMetadata: boolean) {
+    return this.scan<{
+      models: string[]; snapshots: string[];
+      thumbnails: Array<{ owner: string; modern: boolean; leaf: string }>;
+    }>('repair-inventory', { fullPath, path: '', includeMetadata });
+  }
+
+  async inpaint(fullPath: string) {
+    const names = await this.scan<string[]>('inpaint', { fullPath, path: '' });
+    return Array.from(new Set(names)).sort((a, b) => a.localeCompare(b));
+  }
+
+  summary(folder: Folder) {
+    return this.scan<Summary>('summary', folder);
   }
 
   async invalidatePaths(fullPaths: string[]) {
-    if (!Array.isArray(fullPaths) || fullPaths.length <= 0) return { success: true };
-    return this.sendRequest({
-      type: 'invalidate',
-      payload: { fullPaths },
-    });
+    for (const path of fullPaths) {
+      const key = cachePath(path);
+      if (!key) continue;
+      for (const [id, entry] of this.cache) {
+        if (entry.folder === key || entry.folder.startsWith(key + '/')) this.cache.delete(id);
+      }
+    }
+    return { success: true };
   }
 
   dispose() {
     this.disposed = true;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-    this.failPending(new Error('Model index worker disposed'));
-    if (this.child && !this.child.killed) {
-      try {
-        this.child.kill('SIGTERM');
-      } catch {
-        // best effort
-      }
-    }
-    this.child = null;
-  }
-
-  private failPending(error: Error) {
-    for (const [, pending] of this.pending) {
-      clearTimeout(pending.timeout);
-      pending.reject(error);
-    }
-    this.pending.clear();
-  }
-
-  private ensureWorker() {
-    if (this.disposed) {
-      throw new Error('Model index worker service has been disposed');
-    }
-    if (this.child && !this.child.killed && this.child.exitCode === null && this.child.signalCode === null && this.child.stdin && !this.child.stdin.destroyed) {
-      return this.child;
-    }
-
-    const bunExecutable = process.execPath;
-    const previousChild = this.child;
-    if (previousChild) {
-      this.child = null;
-      this.failPending(new Error('Model index worker connection was lost'));
-      if (previousChild.exitCode === null && !previousChild.killed) previousChild.kill('SIGTERM');
-    }
-    const child = spawn(bunExecutable, [this.workerScriptPath], {
-      cwd: this.cwd,
-      env: this.env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    this.child = child;
-    this.buffer = '';
-
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      if (this.child !== child) return;
-      this.buffer += String(chunk);
-      while (true) {
-        const newlineIndex = this.buffer.indexOf('\n');
-        if (newlineIndex === -1) break;
-        const line = this.buffer.slice(0, newlineIndex).trim();
-        this.buffer = this.buffer.slice(newlineIndex + 1);
-        if (!line) continue;
-
-        try {
-          const response = JSON.parse(line) as ModelIndexWorkerResponse;
-          const pending = this.pending.get(response.id);
-          if (!pending) continue;
-
-          this.pending.delete(response.id);
-          clearTimeout(pending.timeout);
-          if (response.ok === true) {
-            pending.resolve(response.result);
-          } else {
-            const error = new Error(response.error || 'Model index worker error');
-            if (response.stack) {
-              (error as Error & { stack?: string }).stack = response.stack;
-            }
-            pending.reject(error);
-          }
-        } catch (error) {
-          console.error('[ModelIndexWorkerService] Failed to parse worker response:', error, line);
-        }
-      }
-    });
-
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      const text = String(chunk).trim();
-      if (!text) return;
-      console.error(`[ModelIndexWorker] ${text}`);
-    });
-
-    const onWorkerError = (error: Error) => {
-      if (this.child !== child) return;
-      this.child = null;
-      this.failPending(error);
-      if (child.exitCode === null && !child.killed) {
-        try { child.kill('SIGTERM'); } catch { /* The process may already be gone. */ }
-      }
-    };
-    child.on('error', onWorkerError);
-    child.stdin?.on('error', onWorkerError);
-
-    child.on('exit', (code, signal) => {
-      if (this.child !== child) return;
-      const exitMessage = `Model index worker exited (code=${code}, signal=${signal})`;
-      if (this.disposed) {
-        this.failPending(new Error(exitMessage));
-        return;
-      }
-
-      this.child = null;
-      this.failPending(new Error(exitMessage));
-
-      if (!this.restartTimer) {
-        this.restartTimer = setTimeout(() => {
-          this.restartTimer = null;
-          try {
-            this.ensureWorker();
-          } catch (error) {
-            console.error('[ModelIndexWorkerService] Failed to restart worker:', error);
-          }
-        }, 300);
-      }
-    });
-
-    return child;
-  }
-
-  private sendRequest<TRequestType extends ModelIndexWorkerRequest['type']>(
-    request: Omit<Extract<ModelIndexWorkerRequest, { type: TRequestType }>, 'id'>,
-  ) {
-    const child = this.ensureWorker();
-    const id = `model-index-${this.nextRequestId++}`;
-    const payload = { ...request, id } as ModelIndexWorkerRequest;
-    const encoded = `${JSON.stringify(payload)}\n`;
-
-    return new Promise<any>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Model index worker request timed out: ${request.type}`));
-      }, WORKER_REQUEST_TIMEOUT_MS);
-
-      this.pending.set(id, { resolve, reject, timeout });
-
-      if (!child.stdin || child.stdin.destroyed) {
-        clearTimeout(timeout);
-        this.pending.delete(id);
-        reject(new Error('Model index worker stdin is unavailable'));
-        return;
-      }
-
-      child.stdin.write(encoded, (error) => {
-        if (!error) return;
-        clearTimeout(timeout);
-        this.pending.delete(id);
-        reject(error);
-      });
-    });
+    this.cache.clear();
   }
 }
-
-export type { ModelRootDescriptor };

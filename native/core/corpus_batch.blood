@@ -1,0 +1,272 @@
+namespace umbra
+
+// Preparing a network page must not monopolize Studio's HTTP event loop.
+// Reuse the same Unicode token rules as FTS sampling. Keep one occurrence
+// per post, in source order, including tags outside the BMP.
+// Echo the native page plan with the HTTP bodies. No credentials, host
+// JSON decoding, retained indices or host-authored cursor updates.
+@derive(std.Json, Copy)
+priv struct CorpusWindow {
+    cursor: u64
+    previous: u64
+    remaining: u64
+    requests: u64
+    requestCount: u64
+    scannedPosts: u64
+}
+
+@derive(std.Json)
+priv struct IngestInput {
+    directory: str
+    expected: str
+    revision: str
+    catalog: CorpusCatalogSource
+    posts: Vec<std.json.Value> = []
+    window: Option<CorpusWindow> = .None
+    payloads: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct IngestRow {
+    id: u64
+    score: i64
+    rating: str
+    createdAt: str
+    tags: str
+    count: u64
+    characters: Option<Vec<str>>
+    copyrights: str
+}
+
+priv struct PreparedCorpus {
+    rows: Vec<IngestRow>
+    lastPostId: Option<u64>
+    candidates: Vec<CorpusCandidate>
+}
+
+@derive(std.Json)
+priv struct MatrixTag { tag: str, count: u64, classifiers: Vec<str>, explicit: bool }
+
+@derive(std.Json)
+priv struct IngestMatrix {
+    updatedAt: Option<u64>
+    sampledPosts: u64
+    cursorId: Option<u64>
+    tags: Vec<MatrixTag> = []
+    cells: Vec<Vec<u64>> = []
+    maxPairCount: u64 = 0
+}
+
+priv fn ingest_tags(line: str) -> Vec<str> {
+    let found = CorpusCounts { positions: Map.new(), counts: [], seen: [] }
+    count_row(mut found, line, 1)
+    let tags: Vec<str> = []
+    for word in found.positions.keys_view() { tags.push(word.clone()) }
+    move tags
+}
+
+priv fn ingest_string(obj: std.json.Value, key: str) -> str {
+    let field = obj.get(key) ?? { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn ingest_number(obj: std.json.Value, key: str) -> f64 {
+    let field = obj.get(key) ?? { return 0.0 }
+    field.as_f64() ?? (std.num.parse_f64(std.text.trim(field.as_str() ?? "")) ?? 0.0)
+}
+
+priv fn corpus_id(post: std.json.Value) -> Option<u64> {
+    let raw = ingest_number(post, "id")
+    if !(raw >= 1.0 && raw <= 9007199254740991.0) || raw != std.f64.floor(raw) { return .None }
+    .Some(raw.to_u64())
+}
+
+priv struct IngestProgress {
+    changes: std.json.Value = .Null
+    complete: bool = false
+}
+
+// Select valid IDs before tag filtering. Empty-tag records still advance
+// pagination. Range scans count all responses, including sparse windows.
+priv fn corpus_advance(window: CorpusWindow, payloads: Vec<str>, mut posts: Vec<std.json.Value>, mut plan: IngestProgress) -> Option<str> {
+    if !posts.is_empty() || payloads.len() != window.requests || window.requests < 1 || window.requests > 6 ||
+        window.remaining == 0 || (window.cursor == 0 && window.requests != 1) || window.cursor >= window.previous {
+        return .Some("Invalid tag index scan window.")
+    }
+    let cursor = window.cursor
+    for payload in payloads {
+        let page = std.json.decode<Vec<std.json.Value>>(payload) ?? { return .Some("Danbooru returned an invalid corpus response.") }
+        if window.cursor == 0 && page.is_empty() {
+            plan.complete = true
+            return .None
+        }
+        for post in move page {
+            if window.cursor == 0 {
+                if posts.len() >= window.remaining { break }
+                let .Some(id) = corpus_id(post) else { continue }
+                if cursor == 0 || id < cursor { cursor = id }
+            }
+            if posts.len() >= 1200 { return .Some("A tag index batch accepts at most 1200 posts.") }
+            posts.push(move post)
+        }
+    }
+    if cursor == 0 || cursor >= window.previous {
+        return .Some("Danbooru corpus pagination stopped advancing. The partial corpus was preserved.")
+    }
+    vp_u(mut plan.changes, "last_post_id", cursor)
+    vp_u(mut plan.changes, "request_count", window.requestCount + window.requests)
+    vp_u(mut plan.changes, "last_batch_size", posts.len())
+    vp_u(mut plan.changes, "scanned_posts", window.scannedPosts + posts.len())
+    vp_str(mut plan.changes, "error", "")
+    .None
+}
+
+priv fn prepare_corpus(data: IngestInput) -> PreparedCorpus {
+    let rows = Vec.new<IngestRow>()
+    let frequencies = Map.new<str, u64>()
+    let cursor: Option<u64> = .None
+    for post in data.posts {
+        let .Some(id) = corpus_id(post) else { continue }
+        cursor = .Some(std.num.min(cursor ?? id, id))
+        let tags = ingest_tags(ingest_string(post, "tag_string_general"))
+        if tags.is_empty() { continue }
+        for tag in tags {
+            let n = frequencies.get(tag) ?? 0
+            frequencies.insert(tag.clone(), n + 1)
+        }
+        let people: Option<Vec<str>> = .None
+        if (try post.get("tag_string_character")) is .Ok(field) {
+            if field.as_str() is .Some(chars) { people = .Some(ingest_tags(chars)) }
+        }
+        let rating = ingest_string(post, "rating")
+        let end: u64 = 0
+        let units: u64 = 0
+        while end < rating.len() && units < 2 {
+            let ch = std.text.decode_char(rating, end)
+            units += if ch.c > 65535 { 2 } else { 1 }
+            if units <= 2 { end += ch.len }
+        }
+        let score = ingest_number(post, "score")
+        rows.push(IngestRow {
+            id: id,
+            score: if std.f64.is_finite(score) { std.f64.floor(std.num.max(-1000000.0, std.num.min(1000000.0, score))).to_i64() } else { 0 },
+            rating: rating[0..end].clone(), createdAt: ingest_string(post, "created_at"),
+            tags: std.text.join(tags, " "), count: tags.len(), characters: move people,
+            copyrights: std.text.join(ingest_tags(ingest_string(post, "tag_string_copyright")), " ")
+        })
+    }
+    let candidates = Vec.new<CorpusCandidate>()
+    for key in frequencies.keys_view() {
+        candidates.push(CorpusCandidate { tag: key.clone(), cooccurrenceCount: frequencies.get(key) ?? 0 })
+    }
+    candidates.sort_by { a, b => b.cooccurrenceCount.cmp(a.cooccurrenceCount) }
+    PreparedCorpus { rows: move rows, lastPostId: move cursor, candidates: move candidates }
+}
+
+// Build cells from the same normalized rows used for FTS. No second JSON
+// decode and no open SQLite handle while waiting on the host's ICU order.
+priv fn corpus_matrix(batch: PreparedCorpus, winners: Vec<ClassifiedTag>, now: u64) -> str {
+    let n = winners.len()
+    let matrix = IngestMatrix {
+        updatedAt: if n == 0 { .None } else { .Some(now) }, sampledPosts: batch.rows.len(),
+        cursorId: if n == 0 { .None } else { batch.lastPostId }
+    }
+    let positions = Map.new<str, u64>()
+    for i in 0..n {
+        positions.insert(winners[i].tag.clone(), i)
+        matrix.tags.push(MatrixTag {
+            tag: winners[i].tag.clone(), count: winners[i].cooccurrenceCount,
+            classifiers: winners[i].classifiers.clone(), explicit: winners[i].explicit
+        })
+        let row = Vec.new<u64>()
+        for j in 0..n { row.push(0) }
+        matrix.cells.push(move row)
+    }
+    for row in batch.rows {
+        let present = Vec.new<u64>()
+        for tag in row.tags.split(" ") {
+            if (try positions.get(tag)) is .Ok(index) { present.push(index) }
+        }
+        for a in present {
+            for b in present {
+                matrix.cells[a][b] += 1
+                if a != b { matrix.maxPairCount = std.num.max(matrix.maxPairCount, matrix.cells[a][b]) }
+            }
+        }
+    }
+    std.json.encode(matrix)
+}
+
+@derive(std.Json)
+priv struct CorpusApproval {
+    revision: str
+    updatedAt: u64
+}
+
+priv fn ingest_approved(data: IngestInput, batch: PreparedCorpus, winners: Vec<ClassifiedTag>, mut plan: IngestProgress, line: str) -> str needs { Sql, std.sys.Clock } {
+    let approval = std.json.decode<CorpusApproval>(line) ?? { return failure("request", "Invalid tag index confirmation.") }
+    if approval.revision != data.revision { return failure("conflict", "Stale tag index confirmation.") }
+    // An exhausted sample changes status only. Keep its last matrix,
+    // search revision and cursor, using the same approval barrier.
+    if plan.complete {
+        corpus_completion(mut plan.changes, approval.updatedAt)
+        let request = CorpusMetaRequest {
+            directory: data.directory.clone(), expected: data.expected.clone(), changes: std.json.encode(plan.changes)
+        }
+        return corpus_meta(request) ?? failure("io", "Could not access the tag index status.")
+    }
+    if data.window is .Some(_) { vp_u(mut plan.changes, "updated_at", approval.updatedAt) }
+    let records = std.json.encode(batch.rows)
+    if records.len() > 67108864 { return failure("large", "Tag index batch exceeds 64 MiB.") }
+    let request = CorpusBatch {
+        directory: data.directory.clone(), action: "ingest", records: move records,
+        expected: data.expected.clone(), revision: data.revision.clone(),
+        metadata: if data.window is .Some(_) { std.json.encode(plan.changes) } else { "{}" },
+        matrix: corpus_matrix(batch, winners, approval.updatedAt)
+    }
+    corpus_command(request) ?? failure("io", "Tag index update failed. The previous batch and cursor were retained.")
+}
+
+priv fn serve_corpus_ingest() -> u8 needs { Sql, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let data = std.json.decode<IngestInput>(line) ?? {
+            write_session_reply(failure("request", "Invalid tag index batch."))?
+            continue
+        }
+        if data.directory.is_empty() || data.revision.is_empty() || data.revision == data.expected {
+            write_session_reply(failure("request", "Invalid tag index operation."))?
+            continue
+        }
+        if data.posts.len() > 1200 {
+            write_session_reply(failure("large", "A tag index batch accepts at most 1200 posts."))?
+            continue
+        }
+        let catalog = corpus_catalog(data.catalog) ?? {
+            write_session_reply(failure("request", "Invalid tag classifier catalog."))?
+            continue
+        }
+        let plan = IngestProgress {}
+        if data.window is .Some(window) {
+            if corpus_advance(window, data.payloads, mut data.posts, mut plan) is .Some(message) {
+                write_session_reply(failure("request", message))?
+                continue
+            }
+        } else if !data.payloads.is_empty() {
+            write_session_reply(failure("request", "Invalid tag index scan window."))?
+            continue
+        }
+        let batch = prepare_corpus(data)
+        let id = std.json.encode(data.revision)
+        let winners = corpus_classify(id, batch.candidates, 10, catalog, 0, true, true) ?? {
+            write_session_reply(failure("request", "Invalid tag matrix order."))?
+            continue
+        }
+        let cursor = std.json.encode(batch.lastPostId)
+        let n = batch.rows.len()
+        let complete = plan.complete
+        write_session_reply("{\"id\":$id,\"sampledPosts\":$n,\"lastPostId\":$cursor,\"complete\":$complete}")?
+        let confirmation = read_session_request()? ?? { return 0 }
+        write_session_reply(ingest_approved(data, batch, winners, mut plan, confirmation))?
+    }
+}

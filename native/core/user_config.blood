@@ -1,0 +1,192 @@
+namespace umbra
+
+priv struct UserConfigRequest {
+    name: str
+    path: str
+    action: str
+    key: str
+    value: std.json.Value = .Null
+}
+
+priv fn config_session(key: str) -> bool {
+    key == "gallery-ui-session" || key == "remote-ui-session" || key == "powerprompter-ui"
+}
+
+priv fn config_folder(obj: std.json.Value, key: str) -> str {
+    let value = obj.get(key) ?? { return "" }
+    let folder = std.text.replace(value.as_str() ?? "", "\\", "/")
+    let end = folder.len()
+    while end > 0 && folder.byte(end - 1) == 47 { end -= 1 }
+    std.text.trim(folder[0..end])
+}
+
+priv fn config_time(obj: std.json.Value) -> u64 {
+    let value = obj.get("updatedAt") ?? { return 0 }
+    let n = value.as_f64() ?? (std.num.parse_f64(std.text.trim(value.as_str() ?? "")) ?? 0.0)
+    if n >= 1.0 && n <= 9007199254740991.0 { return n.to_u64() }
+    0
+}
+
+priv fn config_reply(req: UserConfigRequest, value: std.json.Value, stale: bool = false, recovered: bool = false) -> str {
+    let notify = config_session(req.key) && req.action != "read" && !stale
+    let encoded = std.json.encode(value)
+    let data = if req.action == "delete" { "" } else { ",\"value\":$encoded" }
+    let suffix = if stale { ",\"stale\":true" } else { "" }
+    let name = req.name
+    "{\"body\":{\"success\":true,\"key\":$name$data$suffix},\"notify\":$notify,\"recovered\":$recovered}"
+}
+
+priv fn config_locked(req: UserConfigRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(req.path)?
+    if req.action == "delete" {
+        if exists { std.sys.Fs.remove(req.path)? }
+        return config_reply(req, .Null)
+    }
+    let session = config_session(req.key)
+    let old = std.json.Value.Null
+    let recovered = false
+    if exists && (req.action == "read" || session) {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(req.path, 67108864)?
+        if (try std.json.decode_bytes<std.json.Value>(bytes)) is .Ok(obj) { old = move obj }
+        else {
+            if !session { return failure("damaged", "Invalid user configuration. The original file was preserved.") }
+            // Recovery is restricted to the three rebuildable session files.
+            // Verify the backup and recheck the source before replacing it.
+            let digest = std.enc.hex_32(std.hash.blake3(bytes))
+            let backup = "${req.path}.corrupt-${std.sys.Clock.wall().ns}-$digest.bak"
+            if !std.sys.Fs.exists(backup)? { std.sys.Fs.write_durable(backup, bytes, .Stable)? }
+            if std.enc.hex_32(std.hash.blake3(std.sys.Fs.read_regular_bounded_nofollow(backup, 67108864)?)) != digest
+                || std.enc.hex_32(std.hash.blake3(std.sys.Fs.read_regular_bounded_nofollow(req.path, 67108864)?)) != digest {
+                return failure("conflict", "Session configuration changed during recovery.")
+            }
+            if req.action == "read" { std.sys.Fs.write_durable(req.path, "null", .Stable)? }
+            recovered = true
+        }
+    }
+    if req.action == "read" {
+        if exists && req.key == "video-controls" && !(old is .Object { keys: _, values: _ }) {
+            return failure("damaged", "Invalid saved video controls")
+        }
+        return config_reply(req, old, false, recovered)
+    }
+    let value = req.value.clone()
+    if session && value.is_object() {
+        let incoming = config_time(value)
+        if incoming > 0 && config_time(old) > incoming { return config_reply(req, old, true) }
+        if req.key == "gallery-ui-session" {
+            let current = config_folder(value, "currentFolder")
+            let focused = config_folder(value, "focusedFolder")
+            if !current.is_empty() && !focused.is_empty() && focused != current && current == config_folder(old, "currentFolder") {
+                json_replace_field(mut value, "currentFolder", .Str { value: move focused })
+            }
+        }
+    }
+    let data = std.json.encode_pretty(value)
+    let result = config_reply(req, value, false, recovered)
+    if data.len() > 67108864 || result.len() > 67108864 { return failure("large", "User configuration exceeds 64 MiB.") }
+    std.sys.Fs.write_durable(req.path, data, .Stable)?
+    move result
+}
+
+priv fn config_access(req: UserConfigRequest) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let directory = std.path.parent(req.path) ?? { return failure("request", "Invalid user configuration path.") }
+    let invalid = failure("io", "Invalid user configuration location.")
+    if !portable_directory_safe(directory) || !portable_leaf(req.path) { return invalid }
+    if !std.sys.Fs.exists(directory)? {
+        if req.action != "write" { return config_reply(req, .Null) }
+        std.sys.Fs.make_dir_all(directory)?
+    }
+    if req.action == "read" && !config_session(req.key) { return config_locked(req)? }
+    let guard = portable_lock(req.path)? ?? { return failure("busy", "User configuration is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(directory) || !portable_leaf(req.path) { return invalid }
+    config_locked(req)?
+}
+
+// Resolve only known keys under the server's User directory. The caller
+// supplies host authorization separately from the parsed request body.
+@derive(std.Json)
+priv struct ConfigEnvelope {
+    root: str
+    action: str
+    host: bool = false
+    key: std.json.Value = .Null
+    @std.Json(raw) value: str = ""
+}
+
+priv fn config_path(key: str) -> str {
+    if key == "gallery-ui-session" { return "Config/UmbraRemote/gallery-ui-session.json" }
+    if key == "remote-ui-session" { return "Config/UmbraRemote/ui-session.json" }
+    if key == "powerprompter-presets" { return "PowerPrompter/Presets/presets.json" }
+    if key == "umbra-ui-image-controls" { return "UmbraUI/image-controls.json" }
+    if key == "umbra-ui-prompt-history" { return "UmbraUI/prompt-history.json" }
+    if key == "umbra-ui-lora-presets" { return "UmbraUI/lora-presets.json" }
+    if key == "umbra-ui-video-prompt-history" { return "UmbraUI/video-prompt-history.json" }
+    if key == "waifu-prepend-presets" || key == "powerprompter-card-clipboard"
+        || key == "editor-export-settings" || key == "editor-watermark-settings"
+        || key == "library-preferences" || key == "powerprompter-ui" || key == "powerprompter-thumbnail-overrides"
+        || key == "local-server-apps" || key == "model-manager-browser" || key == "board-preferences" {
+        return "Config/$key.json"
+    }
+    ""
+}
+
+priv fn user_config_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<ConfigEnvelope>(input) ?? { return failure("request", "Invalid user configuration.") }
+    let action = req.action.clone()
+    let raw_key = req.key.as_str() ?? ""
+    if action == "write" && (req.key.as_str().is_none() || req.value.is_empty()) {
+        return failure("request", "Expected a config key and an explicit value.")
+    }
+    let key = std.text.ascii_lower_str(js_trim(raw_key))
+    let leaf = config_path(key)
+    if action == "video-read" || action == "video-write" {
+        // The separate video service owns this key. It is never available on
+        // the public GET, POST or DELETE routes.
+        action = if action == "video-read" { "read" } else { "write" }
+        key = "video-controls"
+        leaf = "Config/umbra-ui-video-controls.json"
+    } else if action != "read" && action != "write" && action != "delete" {
+        return failure("request", "Unknown user configuration operation.")
+    }
+    if key == "umbra-ui-agent-instructions" && action != "delete" {
+        return r#"{"status":410,"body":{"success":false,"code":"UMBRA_AGENT_RETIRED","error":"Umbra Agent Mode has been retired."}}"#
+    }
+    if leaf.is_empty() { return failure("request", "Unknown user config key") }
+    if key == "local-server-apps" && action != "read" && !req.host {
+        return failure("forbidden", "Local apps can only be configured from the host PC.")
+    }
+    if !std.path.OsPath.from_str(req.root).is_absolute() || req.root.contains("\0") {
+        return failure("request", "Invalid user configuration location.")
+    }
+    let path = std.path.join(req.root, leaf)
+    let name = if action == "read" { std.json.encode(raw_key) } else { std.json.encode(key) }
+    if action == "write" && key == "umbra-ui-lora-presets" {
+        let data = std.json.Cursor.new(req.value).raw() ?? { return failure("request", "Invalid or oversized LoRA preset library.") }
+        let saved = save_lora_presets(path, data)
+        if saved != "true" { return move saved }
+        let payload = req.value
+        return "{\"body\":{\"success\":true,\"key\":$name,\"value\":$payload}}"
+    }
+    let value = std.json.Value.Null
+    if action == "write" {
+        value = std.json.decode<std.json.Value>(req.value) ?? { return failure("request", "Invalid user configuration.") }
+    }
+    let op = UserConfigRequest { action: move action, key: move key, path: move path, name: move name, value: move value }
+    config_access(op) ?? failure("io", "Could not access the user configuration file.")
+}
+
+test "only portable app keys are reachable from user config" {
+    assert config_path("powerprompter-presets") == "PowerPrompter/Presets/presets.json"
+    assert config_path("remote-ui-session") == "Config/UmbraRemote/ui-session.json"
+    assert config_path("video-controls").is_empty()
+    assert config_path("../settings").is_empty()
+    assert config_path("__proto__").is_empty()
+}
+
+test "session timestamps and gallery folder comparison" {
+    let doc = std.json.decode<std.json.Value>(r#"{"currentFolder":"Photos\\雪///","updatedAt":"101.5"}"#)?
+    assert config_folder(doc, "currentFolder") == "Photos/雪"
+    assert config_time(doc) == 101
+    assert config_session("powerprompter-ui") && !config_session("powerprompter-presets")
+}

@@ -1,0 +1,128 @@
+namespace rules
+
+// Comfy staging is narrower than the Gallery player and metadata reader.
+// A GIF is an image here. Bits 8..15 select the video response MIME type.
+priv fn comfy_stage_suffix(key: [u16]) -> u32 {
+    if key.len() != 4 && key.len() != 5 { return 0 }
+    if dataset_equals(key,".avi") { return 2 | (1 << 8) }
+    if dataset_equals(key,".mp4") || dataset_equals(key,".m4v") { return 2 | (2 << 8) }
+    if dataset_equals(key,".mkv") { return 2 | (3 << 8) }
+    if dataset_equals(key,".mov") { return 2 | (4 << 8) }
+    if dataset_equals(key,".webm") { return 2 | (5 << 8) }
+    if dataset_equals(key,".aac") || dataset_equals(key,".flac") || dataset_equals(key,".m4a")
+        || dataset_equals(key,".mp3") || dataset_equals(key,".ogg") || dataset_equals(key,".opus")
+        || dataset_equals(key,".wav") { return 3 }
+    if dataset_equals(key,".avif") || dataset_equals(key,".bmp") || dataset_equals(key,".gif")
+        || dataset_equals(key,".jpeg") || dataset_equals(key,".jpg") || dataset_equals(key,".png")
+        || dataset_equals(key,".tif") || dataset_equals(key,".tiff") || dataset_equals(key,".webp") { return 1 }
+    0
+}
+
+// Path basename and extname remain platform operations. Inspect UTF-16
+// code units so the stage-name limit and replacement preserve astral text.
+@export("comfyStageName")
+pub fn comfy_stage_name(mut key: [u16], mode: u32) -> u32 {
+    if mode == 0 {
+        if key.len() == 0 { return 0 }
+        for i in 0..key.len() { if key[i] < 97 || key[i] > 122 { return 4 } }
+        if dataset_equals(key, "image") { return 1 }
+        if dataset_equals(key, "video") { return 2 }
+        if dataset_equals(key, "audio") { return 3 }
+        return 4
+    }
+    if mode == 1 { return comfy_stage_suffix(key) }
+    if mode == 2 && (key.len() == 0 || key.len() > 255) { return 0 }
+    if mode != 2 && mode != 3 { return 0 }
+    for c in mut key {
+        if c <= 31 || output_reserved(c) || update_slash(c) {
+            if mode == 2 { return 0 }
+            c = 95
+        }
+    }
+    1
+}
+
+// Route 0 copy image, 1 copy media, 2 ensure, 3 metadata. The ensure route
+// reuses a valid staged file even when its original source disappeared.
+// Source facts describe the result of a physical Gallery check, never a
+// decision inferred from a caller-provided path.
+@export("comfyStageRequest")
+pub fn comfy_stage_request(route: u32, phase: u32, kind: u32, detected: u32, facts: u32) -> u32 {
+    // JSON metadata only. The binary upload uses a separate streaming budget.
+    if phase == 0 { return 262144 }
+    if phase == 1 {
+        // 1 requests an input-root lookup. 4 indicates an invalid requested kind.
+        if route == 3 { return if detected == 2 { 1 } else { 400 } }
+        if route == 2 {
+            if kind == 0 || kind > 3 { return 4 }
+            if facts != 0 { return if detected == kind { 1 } else { 400 } }
+        }
+        return 0
+    }
+    if phase == 2 {
+        if route == 2 && (facts & 1) != 0 { return 1 }
+        if (facts & 2) == 0 { return if route == 2 { 409 } else { 400 } }
+        return 0
+    }
+    if phase == 3 {
+        if (facts & 1) == 0 { return if route == 2 { 409 } else { 403 } }
+        if (facts & 2) == 0 { return 404 }
+        if detected == 0 || detected > 3 || (route == 0 && detected != 1) || (route != 0 && kind != 0 && detected != kind) {
+            return if route == 2 { 404 } else { 400 }
+        }
+        return detected
+    }
+    400
+}
+
+// Lengths are doubles, since 4 GiB wraps a 32-bit integer to zero. A
+// missing Content-Length is distinct from zero. Reject oversize chunks
+// before writing, and never publish short or cancelled requests at EOF.
+@export("comfyStageUpload")
+pub fn comfy_stage_upload(phase: u32, kind: u32, declared: f64, total: f64, chunk: f64, aborted: u32) -> u32 {
+    if kind == 0 || kind > 3 { return 400 }
+    if aborted != 0 { return 499 }
+    let limit = if kind == 2 { 4294967296.0 } else { 536870912.0 }
+    if declared > limit || total > limit || chunk > limit - total { return 413 }
+    if !(declared >= -1.0 && declared == declared.floor() && total >= 0.0 && chunk >= 0.0) { return 400 }
+    if declared != -1.0 && total + chunk > declared { return 400 }
+    if phase == 2 {
+        if total == 0.0 { return 204 }
+        if declared != -1.0 && total != declared { return 400 }
+    }
+    0
+}
+
+// Only retain a newest-first prefix that will pass the same byte ceiling
+// on the next read. Replacement uses the physical root plus exact name.
+@export("comfyPreviewGrant")
+pub fn comfy_preview_grant(event: u32, flags: u32, size: f64, count: u32, limit: f64) -> u32 {
+    if event == 0 { return if limit >= 1.0 && limit <= 4096.0 && limit == limit.floor() { 1 } else { 0 } }
+    if event == 1 { return if flags == 1 && size >= 0.0 && size <= 2097152.0 { 1 } else { 0 } }
+    if event == 2 {
+        if (flags & 1) != 0 { return 0 }
+        if count.to_f64() >= limit || size > 2097152.0 { return 2 }
+        return 1
+    }
+    // Matching physical path, identity, metadata, regular file, revision.
+    if event == 3 { return if flags == 31 && size > 0.0 { 1 } else { 0 } }
+    0
+}
+
+test "Staging restoration distinguishes denied Gallery sources and unavailable files" {
+    assert comfy_stage_request(0, 3, 0, 2, 3) == 400
+    assert comfy_stage_request(1, 3, 0, 2, 3) == 2
+    assert comfy_stage_request(2, 3, 2, 2, 0) == 409
+    assert comfy_stage_request(2, 3, 2, 1, 3) == 404
+    assert comfy_stage_request(2, 2, 2, 0, 1) == 1
+    assert comfy_stage_request(3, 1, 2, 1, 0) == 400
+}
+
+test "Staging never truncates 4 GiB or accepts a stale grant" {
+    assert comfy_stage_upload(2, 2, -1.0, 4294967296.0, 0.0, 0) == 0
+    assert comfy_stage_upload(1, 2, -1.0, 4294967296.0, 1.0, 0) == 413
+    assert comfy_stage_upload(2, 3, 28.0, 27.0, 0.0, 0) == 400
+    assert comfy_stage_upload(2, 1, -1.0, 7.0, 0.0, 1) == 499
+    assert comfy_preview_grant(2, 0, 2097153.0, 0, 1024.0) == 2
+    assert comfy_preview_grant(3, 29, 512.0, 0, 0.0) == 0
+}

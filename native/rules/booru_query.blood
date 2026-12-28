@@ -1,0 +1,41 @@
+namespace rules
+
+// IDs match the provider transport. Reject unknown keys before dispatch.
+@export("booruQuerySource")
+pub fn booru_query_source(value: [u16]) -> i32 {
+    if value.is_empty() || dataset_equals(value,"danbooru") { return 0 }
+    if dataset_equals(value,"gelbooru") { return 1 }
+    if dataset_equals(value,"e621") { return 2 }
+    if dataset_equals(value,"rule34") { return 3 }
+    -1
+}
+
+// Keep the page as f64 through the bridge. Zero signals invalid input.
+// Validate before capping so unsafe limits are still rejected.
+@export("booruPagination")
+pub fn booru_pagination(limit: u32, supplied: u32, value: f64) -> f64 {
+    if supplied == 0 { return if limit == 0 { 1.0 } else { 40.0 } }
+    if !(value >= 1.0 && value <= 9007199254740991.0 && std.f64.floor(value) == value) { return 0.0 }
+    if limit != 0 && value > 100.0 { 100.0 } else { value }
+}
+
+@export("booruAutocomplete")
+pub fn booru_autocomplete(source: i32, units: u32) -> u32 {
+    if source < 0 || source > 3 || units < 2 { return 0 }
+    10
+}
+
+test "booru query defaults, source dispatch and autocomplete admission" {
+    assert booru_query_source([]) == 0
+    assert booru_query_source([101,54,50,49]) == 2
+    assert booru_query_source([101,54,50,49,32]) == -1
+    assert booru_autocomplete(-1,2) == 0
+    assert booru_autocomplete(3,1) == 0
+    assert booru_autocomplete(3,2) == 10
+    assert booru_pagination(0,0,0.0) == 1.0
+    assert booru_pagination(1,0,0.0) == 40.0
+    assert booru_pagination(0,1,9007199254740991.0) == 9007199254740991.0
+    assert booru_pagination(1,1,101.0) == 100.0
+    assert booru_pagination(1,1,100.5) == 0.0
+    assert booru_pagination(1,1,9007199254740992.0) == 0.0
+}

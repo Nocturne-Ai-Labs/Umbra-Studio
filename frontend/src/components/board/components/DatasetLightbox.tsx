@@ -5,7 +5,7 @@ import type { DatasetImage } from '../types';
 import { datasetImageUrl, isProtectedDatasetImage } from '../datasetMedia';
 import { DatasetRedownloadButton } from './DatasetRedownloadButton';
 import { NsfwPrivacyShield, useNsfwPrivacy } from '@/components/privacy/NsfwPrivacyProvider';
-import { useCaptionDraft } from '../hooks/useCaptionDraft';
+import { useCaptionDraft, type SavedCaption } from '../hooks/useCaptionDraft';
 
 interface DatasetLightboxProps {
   images: DatasetImage[];
@@ -15,7 +15,7 @@ interface DatasetLightboxProps {
   flaggedForDeletion: Set<string>;
   onToggleFlag: (filename: string) => void;
   onClose: () => void;
-  onSaveCaption?: (filename: string, caption: string) => Promise<boolean>;
+  onSaveCaption?: (filename: string, caption: string, revision: string) => Promise<SavedCaption>;
   onRedownload: (image: DatasetImage) => void;
   isRedownloading: (filename: string) => boolean;
 }
@@ -38,9 +38,9 @@ export function DatasetLightbox({
   const [hasError, setHasError] = useState(false);
 
   const currentImage = images[currentIndex];
-  const { caption, setCaption, isSaving, isDirty: hasChanges, error: captionError, save: handleSaveCaption } = useCaptionDraft(
-    JSON.stringify([datasetName, conceptFolder, currentImage?.filename]), currentImage?.caption || '',
-    currentImage && onSaveCaption ? value => onSaveCaption(currentImage.filename, value) : undefined,
+  const { caption, setCaption, isSaving, conflict, discard, isDirty: hasChanges, error: captionError, save: handleSaveCaption } = useCaptionDraft(
+    JSON.stringify([datasetName, conceptFolder, currentImage?.filename]), currentImage?.caption || '', currentImage?.captionRevision || '',
+    currentImage && onSaveCaption ? (value, revision) => onSaveCaption(currentImage.filename, value, revision) : undefined,
   );
   const { locked } = useNsfwPrivacy();
   const protectedMedia = isProtectedDatasetImage(currentImage);
@@ -288,7 +288,9 @@ export function DatasetLightbox({
                 placeholder="Enter caption..."
                 className="umbra-input custom-scrollbar w-full flex-1 resize-none rounded px-3 py-2 text-sm placeholder:text-zinc-500 focus:border-cyan-400/60 focus:outline-none"
               />
-              {captionError && <p role="alert" className="text-xs text-red-300">{captionError}</p>}
+              {captionError && <p role="alert" className="text-xs text-red-300">{captionError}{' '}
+                {conflict && <button type="button" onClick={discard} className="underline">Discard draft and use saved caption</button>}
+              </p>}
               <button
                 onClick={handleSaveCaption}
                 disabled={!hasChanges || isSaving || !onSaveCaption}

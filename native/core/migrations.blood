@@ -1,0 +1,127 @@
+namespace umbra
+
+// Legacy databases are read-only attachments. A transaction publishes the rows
+// and the one-time marker together. A crash or a failed check leaves the import
+// eligible for retry. Never unlink a user's prior database during startup.
+priv fn read_only_uri(path: str) -> str {
+    let value = std.text.replace(path, "\\", "/")
+    value = std.text.replace(value, "%", "%25")
+    value = std.text.replace(value, "?", "%3f")
+    value = std.text.replace(value, "#", "%23")
+    if !value.starts_with("/") { value = "/$value" }
+    "file:$value?mode=ro"
+}
+
+priv fn installed(db: u64, id: str) -> bool needs { Sql } fails { DbError } {
+    scalar(db, "SELECT 1 FROM studio_migrations WHERE name=?", id)? == "1"
+}
+
+priv fn mark_installed(db: u64, id: str) needs { Sql } fails { DbError } {
+    execute(db, "INSERT INTO studio_migrations(name,completed_at) VALUES(?,unixepoch())", id)?
+}
+
+priv fn corpus_schema(db: u64) needs { Sql } fails { DbError } {
+    execute(db, "CREATE TABLE IF NOT EXISTS danbooru_corpus_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS danbooru_corpus_posts(id INTEGER PRIMARY KEY, score INTEGER NOT NULL DEFAULT 0, rating TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '', tag_count INTEGER NOT NULL DEFAULT 0)")?
+    execute(db, "CREATE VIRTUAL TABLE IF NOT EXISTS danbooru_corpus_fts USING fts5(tags,tokenize='unicode61 tokenchars ''_''')")?
+    execute(db, "CREATE TABLE IF NOT EXISTS danbooru_corpus_related_cache(cache_key TEXT PRIMARY KEY,payload TEXT NOT NULL,updated_at INTEGER NOT NULL)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS danbooru_corpus_context(post_id INTEGER PRIMARY KEY,copyrights TEXT NOT NULL)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS danbooru_corpus_characters(character TEXT NOT NULL,post_id INTEGER NOT NULL,PRIMARY KEY(character,post_id)) WITHOUT ROWID")?
+    execute(db, "CREATE INDEX IF NOT EXISTS danbooru_corpus_character_post ON danbooru_corpus_characters(post_id)")?
+}
+
+priv fn import_table(db: u64, table: str, fields: str, optional: bool) needs { Sql } fails { DbError } {
+    if scalar(db, "SELECT 1 FROM old.sqlite_schema WHERE name=? AND type='table'", table)? != "1" {
+        if optional { return }
+        fail DbError { code: 11 }
+    }
+    if scalar(db, "SELECT 1 FROM main.$table LIMIT 1")? == "1" { fail DbError { code: 19 } }
+    execute(db, "INSERT INTO main.$table($fields) SELECT $fields FROM old.$table")?
+    if scalar(db, "SELECT (SELECT count(*) FROM old.$table)=(SELECT count(*) FROM main.$table)")? != "1" {
+        fail DbError { code: 11 }
+    }
+}
+
+priv fn copy_corpus(db: u64) needs { Sql } fails { DbError } {
+    let previous_usage = corpus_usage(db)?
+    import_table(db, "danbooru_corpus_meta", "key,value", false)?
+    import_table(db, "danbooru_corpus_posts", "id,score,rating,created_at,tag_count", false)?
+    import_table(db, "danbooru_corpus_fts", "rowid,tags", false)?
+    // FTS integrity-check validates its own index. It cannot detect that a
+    // valid, but truncated, legacy virtual table no longer matches the posts.
+    if scalar(db, "SELECT (SELECT count(*) FROM danbooru_corpus_posts)=(SELECT count(*) FROM danbooru_corpus_fts)")? != "1"
+        || scalar(db, "SELECT 1 FROM danbooru_corpus_fts f LEFT JOIN danbooru_corpus_posts p ON p.id=f.rowid WHERE p.id IS NULL LIMIT 1")? == "1" {
+        fail DbError { code: 11 }
+    }
+    import_table(db, "danbooru_corpus_context", "post_id,copyrights", true)?
+    import_table(db, "danbooru_corpus_characters", "character,post_id", true)?
+    import_table(db, "danbooru_corpus_related_cache", "cache_key,payload,updated_at", true)?
+    execute(db, "INSERT INTO danbooru_corpus_fts(danbooru_corpus_fts) VALUES('integrity-check')")?
+    seed_corpus(db)?
+    execute(db, "UPDATE danbooru_corpus_meta SET value=(SELECT count(*) FROM danbooru_corpus_posts) WHERE key='indexed_posts'")?
+    execute(db, "UPDATE danbooru_corpus_meta SET value=max(0,?1-?2) WHERE key='corpus_bytes'", corpus_usage(db)?, previous_usage)?
+}
+
+priv fn copy_downloads(db: u64) needs { Sql } fails { DbError } {
+    if scalar(db, "SELECT 1 FROM studio_downloads LIMIT 1")? == "1" { fail DbError { code: 19 } }
+    if scalar(db, "SELECT 1 FROM old.jobs WHERE json_valid(receipt)=0 OR json_extract(receipt,'$.job.jobId') IS NOT id OR coalesce(json_extract(receipt,'$.phase'),'') NOT IN ('ready','copying','downloading','published') LIMIT 1")? == "1" {
+        fail DbError { code: 11 }
+    }
+    execute(db, "INSERT INTO studio_downloads(id,receipt) SELECT id,json_set(json_remove(receipt,'$.job.civitaiToken','$.civitaiToken','$.snapshot'),'$.job.downloadUrl','') FROM old.jobs ORDER BY rowid")?
+    if scalar(db, "SELECT (SELECT count(*) FROM old.jobs)=(SELECT count(*) FROM studio_downloads)")? != "1" {
+        fail DbError { code: 11 }
+    }
+}
+
+priv fn import_source(db: u64, path: str, id: str) needs { Sql, std.sys.Fs } fails { DbError, std.sys.IoError } {
+    if installed(db, id)? { return }
+    let exists = std.sys.Fs.exists(path)?
+    if exists {
+        if std.sys.Fs.lstat(path)?.kind != .File { fail DbError { code: 14 } }
+        execute(db, "ATTACH DATABASE ? AS old", read_only_uri(path))?
+    }
+    // Deferred because the attached source is read-only. Take the writer
+    // slot on main before importing and recheck the marker under that lock.
+    execute(db, "BEGIN")?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    execute(db, "UPDATE studio_migrations SET completed_at=completed_at WHERE 0")?
+    if !installed(db, id)? {
+        if id == "data-forge-v1" { corpus_schema(db)? }
+        if exists {
+            if scalar(db, "PRAGMA old.quick_check(1)")? != "ok" { fail DbError { code: 11 } }
+            if id == "data-forge-v1" { copy_corpus(db)? }
+            else if id == "model-downloads-v1" { copy_downloads(db)? }
+            else if id == "editor-v1" { copy_editor(db)? }
+            else { fail DbError { code: 21 } }
+        }
+        mark_installed(db, id)?
+    }
+    execute(db, "COMMIT")?
+    if exists { execute(db, "DETACH DATABASE old")? }
+}
+
+// Installations which already have a legacy guard must interoperate
+// with older workers. Never create it or take exclusive control of Studio.
+priv fn guard_legacy_downloads(directory: str) -> u64 needs { Sql, std.sys.Fs } fails { DbError, std.sys.IoError } {
+    let name = std.path.join(directory, "ModelManager/Downloads/owner.sqlite")
+    if !std.sys.Fs.exists(name)? { return 0 }
+    let db = Sql.existing(name)
+    if db == 0 { fail DbError { code: 14 } }
+    errdefer Sql.close(db)
+    execute(db, "BEGIN EXCLUSIVE")?
+    db
+}
+
+priv fn migrate_storage(db: u64, directory: str) needs { Sql, std.sys.Fs } fails { DbError, std.sys.IoError } {
+    import_source(db, std.path.join(directory, "DataForge/DanbooruTagCorpus.db"), "data-forge-v1")?
+    corpus_counters(db)?
+    if installed(db, "model-downloads-v1")? { return }
+    let old = guard_legacy_downloads(directory)?
+    defer Sql.close(old)
+    import_source(db, std.path.join(directory, "ModelManager/Downloads/jobs.sqlite"), "model-downloads-v1")?
+}
+
+test "read-only URIs preserve spaces and escape filename delimiters" {
+    assert read_only_uri("C:\\set%1\\a #1.db") == "file:/C:/set%251/a %231.db?mode=ro"
+    assert read_only_uri("/home/test?#.db") == "file:/home/test%3f%23.db?mode=ro"
+}

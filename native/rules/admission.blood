@@ -1,0 +1,71 @@
+namespace rules
+
+// Queue order is observable. Skip held work, compact rejected entries, and
+// stop at the first runnable item or priority barrier. Each input row packs
+// placement (0 interrupt, 1 next, 2 end), status (0 accepted, 1 pending,
+// 2 rejected), and a policy hold. Output is an ordered list of removals.
+@export("queueHead")
+pub fn queue_head(mut slots: [u32], before: u32) -> u32 {
+    if slots.len() > 128 || before > 3 { return 4 }
+    let count = 0u64
+    for index in 0..slots.len() {
+        let row = slots[index]
+        if (row & 16) != 0 { continue }
+        if (row & 3) >= before { return 3 + (count.to_u32() << 8) }
+        let status = (row >> 2) & 3
+        if status == 3 { return 4 }
+        if status == 2 {
+            slots[count] = index.to_u32()
+            count += 1
+            continue
+        }
+        return status + 1 + (count.to_u32() << 8) + (index.to_u32() << 16)
+    }
+    count.to_u32() << 8
+}
+
+// Saved work stays paused until its complete initial history is durable.
+// On error, restore the prior pause only if no later control owns it.
+@export("savedAdmission")
+pub fn saved_admission(step: u32, flags: u32, prepared: u32, accepted: u32) -> u32 {
+    // Load check: pending admission, active prompt.
+    if step == 0 {
+        if (flags & 1) != 0 { return 1 }
+        if (flags & 2) != 0 { return 2 }
+        return 0
+    }
+    // Insertion: accepted, owned work, owned history. A partial insertion
+    // participates in rollback even when the host threw before returning.
+    if step == 1 {
+        if (flags & 1) != 0 { return 1 }
+        if (flags & 6) != 0 { return 2 }
+        return 0
+    }
+    // Publication: failure, closed gate.
+    if step == 2 {
+        if (flags & 3) != 0 || prepared == 0 || prepared != accepted { return 0 }
+        return 1
+    }
+    // Pause disposition: owns intent, successful load, previously paused.
+    if step == 3 {
+        if (flags & 1) == 0 { return 0 }
+        return if (flags & 6) != 0 { 2 } else { 1 }
+    }
+    // Durable owner: same record and commit, deleted, same gate.
+    if step == 4 {
+        if (flags & 1) == 0 || (flags & 2) != 0 || (flags & 4) == 0 { return 0 }
+        return 1
+    }
+    0
+}
+
+test "A saved queue cannot publish partial admissions or restore an obsolete pause intent" {
+    assert saved_admission(0,3,0,0) == 1
+    assert saved_admission(1,4,0,0) == 2
+    assert saved_admission(2,0,3,2) == 0
+    assert saved_admission(2,0,3,3) == 1
+    assert saved_admission(3,6,0,0) == 0
+    assert saved_admission(3,1,0,0) == 1
+    assert saved_admission(4,5,0,0) == 1
+    assert saved_admission(4,7,0,0) == 0
+}

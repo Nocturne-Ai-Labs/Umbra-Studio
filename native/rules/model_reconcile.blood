@@ -1,0 +1,92 @@
+namespace rules
+
+// The folder join already supplies distinct validated aliases in priority
+// order. A terminal name lookup may only follow at least one such alias.
+// No stale response can start another request or become a snapshot.
+@export("reconcileRecovery")
+pub fn reconcile_recovery(cursor: u32, aliases: u32, enabled: u32, current: u32, found: u32) -> u32 {
+    if enabled == 0 || current == 0 || aliases == 0 || cursor > aliases { return 0 }
+    if found != 0 { return if cursor == aliases { 4 } else { 3 } }
+    if cursor == aliases { 2 } else { 1 }
+}
+
+// Choose the snapshot patch without transporting payloads or URLs. Do
+// not overwrite non-null provider metadata. Retain only object downloads.
+// Only a preview belonging to the exact model may be published.
+@export("reconcilePreview")
+pub fn reconcile_preview(phase: u32, flags: u32, tail: [u8]) -> u32 {
+    if phase == 0 {
+        let patch = 0u32
+        if (flags & 1) != 0 {
+            patch |= 1
+            if (flags & 2) != 0 { patch |= 2 }
+        }
+        if (flags & 4) != 0 { patch |= 4 }
+        if (flags & 8) == 0 { patch |= 8 }
+        if (flags & 16) == 0 { patch |= 16 }
+        if (flags & 32) == 0 { patch |= 32 }
+        return patch
+    }
+    // Same parent, exact owner, authorized destination, current model.
+    if phase != 1 || flags != 15 { return 0 }
+    let marker = ".umbra-model-thumb."
+    if tail.len() <= marker.len() || !token(tail[0..marker.len()], marker) { return 0 }
+    let ext = tail[marker.len()..tail.len()]
+    for suffix in ["jpg","jpeg","png","webp","gif","bmp","avif","tif","tiff","heic","heif","jxl",
+                   "mp4","webm","mov","mpg","mpeg","ogg","ogv","bin"] {
+        if ext.len() != suffix.len() { continue }
+        let matches = for i in 0..ext.len() {
+            let c = ext[i]
+            if c >= 65 && c <= 90 { c += 32 }
+            if c != suffix.byte(i) { break false }
+        } else { true }
+        if matches { return 1 }
+    }
+    0
+}
+
+// Compare bigint observations on the host without ever rounding an inode.
+// A Windows last-write timestamp may be finalized on close. After a move
+// both the source identity and the content clock must still match.
+@export("reconcileRevision")
+pub fn reconcile_revision(phase: u32, identity: u32, size: u32, birth: u32, modified: u32) -> u32 {
+    if identity == 0 || size == 0 || birth == 0 { return 0 }
+    if phase == 0 || (phase == 1 && modified != 0) { 1 } else { 0 }
+}
+
+// Local repair checks a stable model, absent prior owner, free target and
+// an authorized artifact directory. A reversal also needs the very same
+// transfer result, never a replacement. Recovery first reserves a preview,
+// then validates the model, sidecar names and preview before and after the
+// exclusive snapshot write. Rollback only touches uncommitted owned files.
+@export("reconcileCommit")
+pub fn reconcile_commit(phase: u32, flags: u32) -> u32 {
+    if phase == 0 { return if flags == 15 { 1 } else { 0 } }
+    if phase == 1 { return if flags == 7 { 1 } else { 0 } }
+    if phase == 2 { return if flags == 7 { 1 } else { 0 } }
+    if phase == 3 { return if flags == 15 { 1 } else { 0 } }
+    if phase == 4 { return if flags == 2 { 1 } else { 0 } }
+    if phase == 5 {
+        // A lost reply still has an inode receipt. A copy fallback has
+        // a new inode, so also require success and byte comparison.
+        if (flags & 1) == 0 { return 0 }
+        if (flags & 2) != 0 { return 1 }
+        if (flags & 12) == 12 { return 2 }
+    }
+    0
+}
+
+test "snapshot fallback and ownership" {
+    assert reconcile_recovery(0, 0, 1, 1, 0) == 0
+    assert reconcile_recovery(0, 2, 1, 1, 0) == 1
+    assert reconcile_recovery(2, 2, 1, 1, 0) == 2
+    assert reconcile_recovery(2, 2, 1, 1, 1) == 4
+    assert reconcile_recovery(0, 2, 1, 0, 1) == 0
+    assert reconcile_revision(1, 1, 1, 1, 0) == 0
+    assert reconcile_commit(3, 15) == 1
+    assert reconcile_commit(3, 11) == 0
+    assert reconcile_commit(4, 3) == 0
+    assert reconcile_commit(5, 3) == 1
+    assert reconcile_commit(5, 9) == 0
+    assert reconcile_commit(5, 13) == 2
+}

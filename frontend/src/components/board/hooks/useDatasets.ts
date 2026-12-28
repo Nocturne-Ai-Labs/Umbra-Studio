@@ -183,7 +183,8 @@ export function useDatasets() {
   ): Promise<DatasetImage[] | null> => {
     try {
       const response = await fetch(
-        `/api/datasets/${encodeURIComponent(datasetName)}/concept/${encodeURIComponent(conceptFolder)}/images`
+        `/api/datasets/${encodeURIComponent(datasetName)}/concept/${encodeURIComponent(conceptFolder)}/images`,
+        { cache: 'no-store', signal: AbortSignal.timeout(90_000) },
       );
 
       if (!response.ok) throw new Error(await getResponseError(response, 'Failed to fetch images'));
@@ -246,20 +247,29 @@ export function useDatasets() {
     datasetName: string,
     conceptFolder: string,
     imageName: string,
-    caption: string
-  ): Promise<boolean> => {
+    caption: string,
+    captionRevision: string,
+  ): Promise<import('./useCaptionDraft').SavedCaption> => {
     const response = await fetch('/api/dataset/save-caption', {
       method: 'POST',
+      signal: AbortSignal.timeout(30_000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         dataset: datasetName,
         concept: conceptFolder,
         image: imageName,
         caption,
+        captionRevision,
       }),
     });
-    if (!response.ok) throw new Error(await getResponseError(response, 'Could not save caption.'));
-    return true;
+    if (!response.ok) {
+      throw Object.assign(new Error(await getResponseError(response, 'Could not save caption.')), { status: response.status });
+    }
+    const saved = await response.json();
+    if (typeof saved?.captionRevision !== 'string' || !saved.captionRevision || typeof saved.caption !== 'string') {
+      throw new Error('Could not confirm the saved caption.');
+    }
+    return { caption: saved.caption, captionRevision: saved.captionRevision };
   }, []);
 
   // Move images between concepts

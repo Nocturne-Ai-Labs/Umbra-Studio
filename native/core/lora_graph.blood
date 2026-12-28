@@ -1,0 +1,131 @@
+namespace umbra
+
+// The host supplies the ECMAScript spelling and case fold once per choice.
+// This keeps Unicode case mappings identical to the copied prompt tokens.
+@derive(std.Json)
+priv struct LoraName { name: str, folded: str, foldedStem: str = "" }
+
+@derive(std.Json)
+priv struct LoraTag { name: str, strength: f64 }
+
+@derive(std.Json)
+priv struct LoraRequest {
+    action: str
+    family: str
+    occupied: Vec<str> = []
+    tags: Vec<LoraTag> = []
+    choices: Vec<LoraName> = []
+    selected: Vec<LoraName> = []
+}
+
+@derive(std.Json)
+priv struct LoraNode { id: str, tag: u64, title: str }
+
+@derive(std.Json)
+priv struct LoraPlan {
+    nodes: Vec<LoraNode> = []
+    nodeType: str = ""
+    role: str = ""
+    invalid: i64 = -1
+    matches: Vec<i64> = []
+}
+
+priv fn lora_assemble(req: LoraRequest) -> LoraPlan {
+    let anima = req.family == "anima"
+    let label = if anima { "Anima 3.8B" } else { "Wulver" }
+    let prefix = if anima { "umbra_anima38_lora_" } else { "umbra_wulver_lora_" }
+    let result = LoraPlan {
+        nodeType: if anima { "Anima38LoRALoaderModelOnly" } else { "LoraLoaderModelOnly" },
+        role: if anima { "lora_stack" } else { "wulver_lora_stack" }
+    }
+    let used: Set<str> = Set.new()
+    for id in req.occupied { used.insert(id.clone()) }
+    let seen: Set<str> = Set.new()
+    for i in 0..req.tags.len() {
+        let tag = req.tags[i]
+        if tag.name.is_empty() || !tag.strength.is_finite() || tag.strength < -10.0 || tag.strength > 10.0 {
+            result.invalid = i.to_i64()
+            return move result
+        }
+        if tag.strength == 0.0 { continue }
+        let key = std.json.encode(tag)
+        if seen.contains(key) { continue }
+        seen.insert(move key)
+        let index = result.nodes.len() + 1
+        let id = "$prefix$index"
+        while used.contains(id) { id.push("_") }
+        result.nodes.push(LoraNode { id: move id, tag: i, title: "$label LoRA $index" })
+    }
+    move result
+}
+
+priv fn lora_stem(name: str) -> str {
+    let extensions: Vec<str> = [".safetensors", ".ckpt", ".pt", ".pth", ".bin"]
+    let lower = std.text.ascii_lower_str(name)
+    for ext in extensions {
+        if lower.ends_with(ext) { return name[0..name.len()-ext.len()].clone() }
+    }
+    name.clone()
+}
+
+priv fn lora_basename(name: str) -> str {
+    let i = name.len()
+    while i > 0 && name.byte(i - 1) != 47 { i -= 1 }
+    name[i..name.len()].clone()
+}
+
+priv fn lora_index(mut table: Map<str, i64>, key: str, position: i64) {
+    if table.contains(key) { table.insert(key.clone(), -2) }
+    else { table.insert(key.clone(), position) }
+}
+
+// 0/1 full name, 2/3 path without extension, 4/5 explicit basename,
+// 6/7 basename without extension. Duplicate aliases are never guessed.
+priv fn lora_match(req: LoraRequest) -> LoraPlan {
+    let table: Map<str, i64> = Map.new()
+    for i in 0..req.choices.len() {
+        let choice = req.choices[i]
+        let pos = i.to_i64()
+        let stem = lora_stem(choice.name)
+        let folded = if choice.foldedStem.is_empty() { lora_stem(choice.folded) } else { choice.foldedStem.clone() }
+        lora_index(mut table, "0${choice.name}", pos)
+        lora_index(mut table, "1${choice.folded}", pos)
+        lora_index(mut table, "2${stem}", pos)
+        lora_index(mut table, "3${folded}", pos)
+        lora_index(mut table, "4${lora_basename(choice.name)}", pos)
+        lora_index(mut table, "5${lora_basename(choice.folded)}", pos)
+        lora_index(mut table, "6${lora_basename(stem)}", pos)
+        lora_index(mut table, "7${lora_basename(folded)}", pos)
+    }
+    let result = LoraPlan {}
+    for selection in req.selected {
+        let full = selection.name
+        let lower = selection.folded
+        let explicit = lora_stem(full) != full
+        let pos = table.get("0${full}") ?? (table.get("1${lower}") ?? -1)
+        if pos == -1 && !explicit { pos = table.get("2${full}") ?? (table.get("3${lower}") ?? -1) }
+        if pos == -1 && !full.contains("/") {
+            pos = if explicit { table.get("4${full}") ?? (table.get("5${lower}") ?? -1) }
+                else { table.get("6${full}") ?? (table.get("7${lower}") ?? -1) }
+        }
+        result.matches.push(pos)
+    }
+    move result
+}
+
+priv fn lora_graph_command(input: str) -> str {
+    let invalid = failure("request", "Invalid LoRA plan.")
+    let req = std.json.decode<LoraRequest>(input) ?? { return invalid }
+    if req.family != "anima" && req.family != "wulver" { return invalid }
+    if req.action == "assemble" { return std.json.encode(lora_assemble(req)) }
+    if req.action == "resolve" { return std.json.encode(lora_match(req)) }
+    invalid
+}
+
+test "explicit LoRA file extensions never match other formats" {
+    let req = LoraRequest { action: "resolve", family: "anima",
+        choices: [LoraName { name: "a/X.pt", folded: "a/x.pt" }, LoraName { name: "b/X.pt", folded: "b/x.pt" }],
+        selected: [LoraName { name: "X", folded: "x" }, LoraName { name: "X.bin", folded: "x.bin" }, LoraName { name: "a/x", folded: "a/x" }] }
+    let plan = lora_match(req)
+    assert plan.matches[0] == -2 && plan.matches[1] == -1 && plan.matches[2] == 0
+}

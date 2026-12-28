@@ -1,0 +1,259 @@
+namespace umbra
+
+// Canvas Studio v1 has its own artboard and shelf format. Decode only the
+// index and concurrency fields. Preserve the original nested JSON tokens,
+// including generation settings and metadata, when archiving or restoring.
+priv const STUDIO_REVISION_LIMIT: u64 = 16778240
+
+@derive(std.Json)
+priv struct StudioRequest {
+    directory: str
+    action: str
+    id: str = ""
+    revisionId: str = ""
+}
+
+@derive(std.Json)
+priv struct StudioItem { id: str = "" }
+
+@derive(std.Json)
+priv struct StudioDocument {
+    id: str
+    version: u64 = 1
+    name: str = ""
+    artboards: Vec<StudioItem> = []
+    shelf: Vec<StudioItem> = []
+    activeArtboardId: str = ""
+    revision: u64 = 0
+    createdAt: u64 = 0
+    updatedAt: u64 = 0
+}
+
+@derive(std.Json)
+priv struct StudioSnapshot { id: str, createdAt: u64, project: StudioDocument }
+
+@derive(std.Json)
+priv struct StudioSummary {
+    id: str
+    name: str
+    revision: u64
+    artboardCount: u64
+    shelfCount: u64
+    activeArtboardId: str
+    updatedAt: u64
+}
+
+@derive(std.Json)
+priv struct StudioRevision {
+    id: str
+    name: str
+    revision: u64
+    artboardCount: u64
+    shelfCount: u64
+    createdAt: u64
+}
+
+priv fn studio_key(key: str) -> bool {
+    if !key.starts_with("r") || key.len() > 250 { return false }
+    let parts = key[1..key.len()].clone().split("-")
+    parts.len() == 3 && archive_digits(parts[0], false) && archive_digits(parts[1], false)
+        && parts[2].len() == 8 && archive_digits(parts[2], true)
+}
+
+priv fn studio_valid(doc: StudioDocument, id: str) -> bool {
+    doc.version == 1 && doc.id == id && doc.revision <= WORKSPACE_LAST_REVISION
+        && doc.updatedAt <= WORKSPACE_LAST_REVISION && doc.createdAt <= WORKSPACE_LAST_REVISION
+        && doc.artboards.len() <= 64 && doc.shelf.len() <= 4096
+}
+
+priv fn studio_name(doc: StudioDocument) -> str {
+    let name = std.text.trim(doc.name)
+    if name.is_empty() { "Untitled Studio Project" } else { name.clone() }
+}
+
+priv fn studio_index(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<StudioSummary> = []
+    for entry in std.sys.Fs.list(base)? {
+        if entry.kind != .Dir || !workspace_id(entry.name) { continue }
+        let root = std.path.join(base, entry.name)
+        if !portable_directory_safe(root) { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, "project.json"), WORKSPACE_LIMIT) ?? { continue }
+        let doc = std.json.decode_bytes<StudioDocument>(data) ?? { continue }
+        if !studio_valid(doc, entry.name) { continue }
+        let active = if doc.artboards.is_empty() { "" } else { doc.artboards[0].id.clone() }
+        for board in doc.artboards {
+            if board.id == doc.activeArtboardId { active = board.id.clone(); break }
+        }
+        rows.push(StudioSummary {
+            id: entry.name.clone(), name: studio_name(doc), revision: doc.revision, activeArtboardId: move active,
+            artboardCount: doc.artboards.len(), shelfCount: doc.shelf.len(), updatedAt: std.num.max(doc.updatedAt, doc.createdAt)
+        })
+    }
+    std.json.encode(rows)
+}
+
+priv fn studio_snapshot(bytes: [u8], id: str, key: str) -> Option<StudioRevision> {
+    let saved = std.json.decode_bytes<StudioSnapshot>(bytes) ?? { return .None }
+    if saved.id != key || !studio_valid(saved.project, id) { return .None }
+    let doc = saved.project
+    .Some(StudioRevision { id: key.clone(), name: studio_name(doc), revision: doc.revision, createdAt: saved.createdAt,
+        artboardCount: doc.artboards.len(), shelfCount: doc.shelf.len() })
+}
+
+priv fn studio_revisions(dir: str, id: str, prune: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return "[]" }
+    let entries = std.sys.Fs.list(dir)?
+    if prune && entries.len() <= 50 { return "true" }
+    let rows: Vec<StudioRevision> = []
+    for entry in entries {
+        if entry.kind != .File { continue }
+        let key = std.text.strip_suffix(entry.name, ".json") ?? { continue }
+        if !studio_key(key) { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, entry.name), STUDIO_REVISION_LIMIT) ?? { continue }
+        let row = studio_snapshot(bytes, id, key) ?? { continue }
+        rows.push(move row)
+    }
+    rows.sort_by { a, b =>
+        if a.createdAt != b.createdAt { b.createdAt.cmp(a.createdAt) } else { b.revision.cmp(a.revision) }
+    }
+    if !prune { return std.json.encode(rows) }
+    // Only a valid envelope for this project and filename can expire.
+    if rows.len() > 50 {
+        for i in 50..rows.len() {
+            let key = rows[i].id
+            let path = std.path.join(dir, "$key.json")
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, STUDIO_REVISION_LIMIT) ?? { continue }
+            if studio_snapshot(bytes, id, key) is .Some(_) { std.sys.Fs.remove(path)? }
+        }
+    }
+    "true"
+}
+
+// Replace just the two top-level fields, including escaped spellings.
+priv fn studio_stamp(raw: [u8], revision: u64, stamp: u64) -> Option<str> {
+    let fields = std.json.Cursor.new(raw)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    loop {
+        let field = (fields.next_field() ?? { return .None }) ?? { break }
+        if field.key_eq("revision") || field.key_eq("updatedAt") { continue }
+        out.push_str("\"")
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        out.push_bytes(field.value.raw() ?? { return .None })
+        out.push_str(",")
+    }
+    out.push_str("\"revision\":$revision,\"updatedAt\":$stamp}")
+    let text = out.to_str() ?? { return .None }
+    .Some(std.json.format_pretty_with(text, std.json.PrettyOptions { max_output: WORKSPACE_LIMIT }) ?? { return .None })
+}
+
+priv fn studio_commit(req: StudioRequest, input: str, path: str, dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("request", "The Canvas Studio project file is invalid or oversized.")
+    let large = failure("large", "The Canvas Studio project exceeds the 16 MB limit.")
+    let current = 0u64
+    let last = 0u64
+    let previous = ""
+    if std.sys.Fs.exists(path)? {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, WORKSPACE_LIMIT) ?? { return invalid }
+        let old = std.json.decode_bytes<StudioDocument>(data) ?? { return invalid }
+        if old.version > 1 { return failure("request", "This Canvas Studio project was saved by a newer Umbra Studio build.") }
+        if !studio_valid(old, req.id) || !json_one_document(data) { return invalid }
+        previous = data.to_str() ?? { return invalid }
+        if req.action == "read" { return "{\"project\":$previous}" }
+        current = old.revision
+        last = std.num.max(old.updatedAt, old.createdAt)
+    } else if req.action == "read" { return "null" }
+    if current >= WORKSPACE_LAST_REVISION || last >= WORKSPACE_LAST_REVISION { return invalid }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1000000
+    let revision = current + 1
+    let stamp = std.num.max(now, last + 1)
+    let body = ""
+    if req.action == "restore" {
+        let key = req.revisionId
+        if !studio_key(key) { return failure("request", "Invalid Canvas Studio revision id.") }
+        if previous.is_empty() { return failure("missing", "The Canvas Studio project was not found.") }
+        let source = std.path.join(dir, "$key.json")
+        if !std.sys.Fs.exists(source)? { return failure("missing", "The Canvas Studio revision was not found.") }
+        let bad = failure("request", "The Canvas Studio revision is invalid or does not match this project.")
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(source, STUDIO_REVISION_LIMIT) ?? { return bad }
+        if studio_snapshot(bytes, req.id, key) is .None { return bad }
+        let raw = (std.json.Cursor.new(bytes).field("project") ?? { return bad }).raw() ?? { return bad }
+        let doc = std.json.decode_bytes<StudioDocument>(raw) ?? { return bad }
+        if !studio_valid(doc, req.id) { return bad }
+        body = studio_stamp(raw, revision, stamp) ?? { return large }
+    } else {
+        let raw = (std.json.Cursor.new(input).field("project") ?? { return invalid }).raw() ?? { return invalid }
+        if raw.len() > WORKSPACE_LIMIT { return large }
+        let doc = std.json.decode_bytes<StudioDocument>(raw) ?? { return invalid }
+        if !studio_valid(doc, req.id) { return invalid }
+        if doc.revision != current {
+            return failure("conflict", "This Canvas Studio project changed elsewhere. Reload it before saving.")
+        }
+        body = studio_stamp(raw, revision, stamp) ?? { return large }
+    }
+    if !previous.is_empty() {
+        if !portable_directory(dir)? { return invalid }
+        let seed = std.sys.Clock.now()
+        let digest = std.enc.hex_32(std.crypto.sha256("$current-$now-$seed"))
+        let suffix = digest[0..8].clone()
+        let key = "r$current-$now-$suffix"
+        let target = std.path.join(dir, "$key.json")
+        if !portable_leaf(target) || std.sys.Fs.exists(target)? { return invalid }
+        let snapshot = "{\"id\":\"$key\",\"createdAt\":$now,\"project\":$previous}"
+        std.sys.Fs.write_durable(target, snapshot, .Stable)?
+    }
+    std.sys.Fs.write_durable(path, body, .Stable)?
+    // Cleanup must never turn a committed save into a reported failure.
+    if !previous.is_empty() { let _cleanup = studio_revisions(dir, req.id, true) ?? "" }
+    if req.action == "restore" { return "{\"project\":$body}" }
+    "{\"revision\":$revision,\"updatedAt\":$stamp}"
+}
+
+priv fn studio_run(req: StudioRequest, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let base = req.directory
+    let invalid = failure("forbidden", "Invalid or redirected Canvas Studio project path.")
+    if !std.path.OsPath.from_str(base).is_absolute() || !base.ends_with("/UmbraUI/CanvasStudioProjects")
+        || base.contains("/../") || base.contains("/./") || base.contains("\0") || !portable_directory_safe(base) { return invalid }
+    if req.action == "list" {
+        if !portable_directory(base)? { return invalid }
+        return studio_index(base)?
+    }
+    if !workspace_id(req.id) { return failure("request", "A valid Canvas Studio project id is required.") }
+    let root = std.path.join(base, req.id)
+    let path = std.path.join(root, "project.json")
+    let dir = std.path.join(root, "revisions")
+    if !portable_directory_safe(root) || !portable_leaf(path) { return invalid }
+    if req.action == "read" { return studio_commit(req, input, path, dir)? }
+    if !portable_directory_safe(dir) { return invalid }
+    if req.action == "revisions" { return studio_revisions(dir, req.id, false)? }
+    if req.action != "save" && req.action != "restore" && req.action != "delete" { return invalid }
+    if !portable_directory(base)? { return invalid }
+    // Keep the sentinel outside the project folder so delete cannot unlink
+    // an active lock. '+' is excluded from valid project names.
+    let id = req.id
+    if !portable_leaf(std.path.join(base, ".write+$id.lock")) { return invalid }
+    let lock = std.sys.Fs.lock_path_within(std.path.join(base, "write+$id"), std.time.seconds(4)) ?? {
+        return failure("busy", "Canvas Studio project storage is busy. Please retry.")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if !portable_directory_safe(dir) || !portable_leaf(path) { return invalid }
+    if req.action == "delete" {
+        if std.sys.Fs.exists(root)? { std.sys.Fs.remove_tree(root)? }
+        return "true"
+    }
+    if req.action == "save" && !portable_directory(root)? { return invalid }
+    studio_commit(req, input, path, dir)?
+}
+
+priv fn studio_projects_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<StudioRequest>(input) ?? { return failure("request", "Invalid Canvas Studio request.") }
+    if std.os.windows() { req.directory = req.directory.replace("\\", "/") }
+    studio_run(req, input) ?? failure("io", "Could not access Canvas Studio project files.")
+}
+
+test "Canvas Studio revision keys are single portable filenames" {
+    assert studio_key("r1-123456-0123acdf")
+    assert !studio_key("r-1-01234567") && !studio_key("r1-2-abcdefg0")
+    assert !studio_key("../r1-2-01234567") && !studio_key("r1-2-01234567.json")
+}

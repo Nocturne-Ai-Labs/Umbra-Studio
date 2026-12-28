@@ -1,0 +1,84 @@
+namespace umbra
+
+// Session documents arrive in JSON.stringify order. Keep their exact numeric,
+// escape and property spelling for compatibility with legacy SHA-256 receipts.
+priv fn draft_cards(doc: std.json.Cursor, file: str) -> bool {
+    if file.is_empty() || editor_text(doc, "file") != file { return false }
+    let rows = doc.field("cards") ?? { return false }
+    let found = false
+    loop {
+        let row = (rows.next_elem() ?? { return false }) ?? { break }
+        let id = editor_text(row, "id")
+        if js_trim(id).is_empty() { return false }
+        let text = row.field("text") ?? { return false }
+        if (text.raw() ?? { return false })[0] != 34 { return false }
+        let kind = editor_text(row, "type")
+        if kind != "character" && kind != "location" && kind != "expression"
+            && kind != "action" && kind != "style" && kind != "custom" { return false }
+        found = true
+    }
+    found
+}
+
+priv fn draft_clock(row: std.json.Cursor, key: str) -> Option<u64> {
+    let raw = editor_raw(row, key)
+    let value = std.num.parse_u64(raw) ?? { return .None }
+    if value > 9007199254740991 { return .None }
+    .Some(value)
+}
+
+priv fn draft_record(row: std.json.Cursor, save: bool) -> Option<str> {
+    if !save && editor_raw(row, "version") != "1" { return .None }
+    let revision = draft_clock(row, "revision") ?? { return .None }
+    let saved = draft_clock(row, "lastSavedAt") ?? { return .None }
+    let updated = draft_clock(row, "updatedAt") ?? { return .None }
+    let source = row.field("file") ?? { return .None }
+    let file = if editor_raw(row, "file") == "null" { "" }
+        else { js_trim(source.as_str() ?? { return .None }).replace("\\", "/") }
+    let name = if file.is_empty() { "null" } else { std.json.encode(file) }
+    let header = "{\"version\":1,\"file\":$name,\"revision\":$revision,\"lastSavedAt\":$saved,\"updatedAt\":$updated"
+    let dirty = editor_raw(row, "dirty")
+    if dirty.is_empty() || dirty == "false" {
+        if (row.get_field("document") ?? .None).is_some() || (row.get_field("documentChecksum") ?? .None).is_some()
+            || (row.get_field("storageToken") ?? .None).is_some() { return .None }
+        return .Some("$header}")
+    }
+    if dirty != "true" { return .None }
+    let token = editor_text(row, "storageToken")
+    if token.is_empty() { return .None }
+    let doc = row.field("document") ?? { return .None }
+    if !draft_cards(doc, file) { return .None }
+    let raw = editor_raw(row, "document")
+    let receipt = row.get_field("documentChecksum") ?? { return .None }
+    let suffix = ""
+    if save || receipt.is_some() {
+        let digest = std.enc.hex_32(std.crypto.sha256(raw))
+        if !save && editor_text(row, "documentChecksum") != digest { return .None }
+        suffix = ",\"documentChecksum\":\"$digest\""
+    }
+    let storage = std.json.encode(token)
+    .Some("$header,\"dirty\":true,\"document\":$raw$suffix,\"storageToken\":$storage}")
+}
+
+// Restore wraps the complete record, including the generated checksum, in
+// {"record":...}. Never publish a draft that cannot fit the recovery frame.
+priv fn draft_fits(bytes: u64) -> bool { bytes <= 67108864 - 11 }
+
+test "Recovery size includes the complete record and parse envelope" {
+    assert draft_fits(67108853)
+    assert !draft_fits(67108854)
+}
+
+priv fn card_session_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock, PreferenceGuard } {
+    let req = std.json.Cursor.new(input)
+    let row = req.field("record") ?? { return "null" }
+    let save = (req.get_field("path") ?? .None).is_some()
+    let record = draft_record(row, save) ?? {
+        if save { return failure("request", "A dirty Power Prompter session needs a saved card and a storage token.") }
+        return "null"
+    }
+    if !save { return move record }
+    if !draft_fits(record.len()) { return failure("large", "Session exceeds the 64 MiB recovery limit.") }
+    let target = CardStorage { action: "text", path: editor_text(req, "path"), text: move record }
+    card_storage_access(target) ?? failure("io", "Unable to save the Power Prompter session.")
+}

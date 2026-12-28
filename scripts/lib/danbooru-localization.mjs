@@ -1,96 +1,72 @@
+import { acceptAlias, collectionCsvRows, languageCode } from './danbooru-collection-progress.mjs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const DANBOORU_LOCALIZATION_URL =
   'https://huggingface.co/datasets/newtextdoc1111/danbooru-tag-csv/resolve/main/danbooru_tags.csv';
 
+const languages = ['', 'canonical', 'ja', 'zh-CN'];
+function languageId(value) {
+  const id = languageCode(String(value || 'canonical').trim().toLowerCase());
+  if (!id) throw new Error('--output-language must be canonical, ja, or zh-CN.');
+  return id;
+}
+
 export function normalizeOutputLanguage(value) {
-  const normalized = String(value || 'canonical').trim().toLowerCase();
-  if (normalized === 'canonical') return 'canonical';
-  if (normalized === 'ja' || normalized === 'japanese') return 'ja';
-  if (normalized === 'zh-cn' || normalized === 'zh' || normalized === 'chinese') return 'zh-CN';
-  throw new Error('--output-language must be canonical, ja, or zh-CN.');
+  return languages[languageId(value)];
 }
 
+// The enrichment command needs the materialized table. Alias imports below
+// consume the same scanner one row at a time.
 export function parseCsvRows(content) {
-  const rows = [];
-  let row = [];
-  let cell = '';
-  let quoted = false;
+  return Array.from(collectionCsvRows(content, 'standalone'));
+}
 
-  for (let index = 0; index < content.length; index += 1) {
-    const char = content[index];
-    if (quoted) {
-      if (char === '"' && content[index + 1] === '"') {
-        cell += '"';
-        index += 1;
-      } else if (char === '"') {
-        quoted = false;
-      } else {
-        cell += char;
-      }
-      continue;
+const kana = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const han = /\p{Script=Han}/u;
+const hangul = /\p{Script=Hangul}/u;
+function aliasesForLanguage(aliasText, language) {
+  const text = String(aliasText || '');
+  const selected = new Set();
+  for (let start = 0; start < text.length;) {
+    const end = text.indexOf(',', start);
+    const value = text.slice(start, end < 0 ? text.length : end).trim();
+    if (acceptAlias(language, kana.test(value), han.test(value), hangul.test(value), selected.has(value))) {
+      selected.add(value);
     }
-
-    if (char === '"') quoted = true;
-    else if (char === ',') {
-      row.push(cell.trim());
-      cell = '';
-    } else if (char === '\n' || char === '\r') {
-      if (char === '\r' && content[index + 1] === '\n') index += 1;
-      row.push(cell.trim());
-      if (row.some(Boolean)) rows.push(row);
-      row = [];
-      cell = '';
-    } else {
-      cell += char;
-    }
+    if (end < 0) break;
+    start = end + 1;
   }
-
-  row.push(cell.trim());
-  if (row.some(Boolean)) rows.push(row);
-  if (rows[0]?.[0]) rows[0][0] = rows[0][0].replace(/^\uFEFF/, '');
-  return rows;
-}
-
-function isJapaneseAlias(value) {
-  return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(value);
-}
-
-function isChineseAlias(value) {
-  return /\p{Script=Han}/u.test(value)
-    && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(value);
+  return [...selected];
 }
 
 export function selectLocalizedAliases(aliasText, outputLanguage) {
-  const language = normalizeOutputLanguage(outputLanguage);
-  if (language === 'canonical') return [];
-  const matchesLanguage = language === 'ja' ? isJapaneseAlias : isChineseAlias;
-  return Array.from(new Set(
-    String(aliasText || '')
-      .split(',')
-      .map((value) => value.trim())
-      .filter((value) => value && matchesLanguage(value)),
-  ));
+  return aliasesForLanguage(aliasText, languageId(outputLanguage));
+}
+
+function* localization(content, outputLanguage) {
+  const rows = collectionCsvRows(content, 'aliases');
+  const headers = (rows.next().value || []).map(value => value.toLowerCase());
+  const tag = headers.indexOf('tag'), alias = headers.indexOf('alias');
+  if (tag < 0 || alias < 0) throw new Error('The multilingual Danbooru alias CSV has an unsupported format.');
+  const language = languageId(outputLanguage);
+  const result = new Map();
+  let count = 0;
+  for (const row of rows) {
+    if (count++ % 2048 === 0) yield;
+    const key = (row[tag] || '').toLowerCase();
+    if (!key) continue;
+    const list = aliasesForLanguage(row[alias], language);
+    if (list.length) result.set(key, list);
+  }
+  return result;
 }
 
 export function buildLocalizationMap(content, outputLanguage) {
-  const rows = parseCsvRows(content);
-  const headers = (rows.shift() || []).map((value) => value.toLowerCase());
-  const tagIndex = headers.indexOf('tag');
-  const aliasIndex = headers.indexOf('alias');
-  if (tagIndex < 0 || aliasIndex < 0) {
-    throw new Error('The multilingual Danbooru alias CSV has an unsupported format.');
-  }
-
-  const result = new Map();
-  for (const row of rows) {
-    const tag = String(row[tagIndex] || '').trim().toLowerCase();
-    if (!tag) continue;
-    const aliases = selectLocalizedAliases(row[aliasIndex], outputLanguage);
-    if (aliases.length > 0) result.set(tag, aliases);
-  }
-  return result;
+  const iterator = localization(content, outputLanguage);
+  let step;
+  do { step = iterator.next(); } while (!step.done);
+  return step.value;
 }
 
 export async function loadDanbooruLocalizationMap({
@@ -123,7 +99,16 @@ export async function loadDanbooruLocalizationMap({
   }
 
   await waitForControl();
-  return buildLocalizationMap(content, language);
+  const iterator = localization(content, language);
+  let step = iterator.next();
+  while (!step.done) {
+    await waitForControl();
+    // Give cancellation and timers the same opportunity to run as the
+    // former asynchronous worker request, without a per-page IPC copy.
+    await new Promise(resolve => setImmediate(resolve));
+    step = iterator.next();
+  }
+  return step.value;
 }
 
 export function getLocalizedTag(localizationMap, tag) {

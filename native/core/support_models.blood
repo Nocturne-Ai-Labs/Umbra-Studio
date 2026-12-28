@@ -1,0 +1,198 @@
+namespace umbra
+
+// Both command line installers use the same manifest. Keep the host in
+// charge of prompts and network/disk I/O. Return indexes into its original
+// array to preserve license notices, URLs and metadata without copying them.
+@derive(std.Json)
+priv struct SupportProfile { noDownload: bool = false, requiresProfiles: Vec<str> = [] }
+@derive(std.Json)
+priv struct SupportFile {
+    destination: str
+    sourcePath: str = ""
+    url: str = ""
+    bytes: u64 = 0
+    sha256: str = ""
+}
+@derive(std.Json)
+priv struct SupportModel {
+    id: str = ""
+    installPolicy: str = ""
+    profiles: Vec<str>
+    files: Vec<SupportFile>
+    requiredForProfile: bool = false
+    repository: str = ""
+    revision: str = ""
+}
+@derive(std.Json)
+priv struct SupportRequest {
+    schemaVersion: u64
+    ids: Vec<str>
+    profiles: Vec<SupportProfile>
+    models: Vec<SupportModel>
+    action: str
+    requested: Vec<str> = []
+    stateFile: str = "support-models.json"
+}
+@derive(std.Json, Copy)
+priv struct SupportCount { groups: u64 = 0, bytes: u64 = 0 }
+@derive(std.Json)
+priv struct SupportPlan {
+    summary: Vec<SupportCount> = []
+    automatic: Vec<u64> = []
+    manual: Vec<u64> = []
+    required: Vec<u64> = []
+    install: Vec<str> = []
+    skipped: Vec<str> = []
+    files: u64 = 0
+    bytes: u64 = 0
+    destinations: Vec<Vec<str>> = []
+    sources: Vec<Vec<str>> = []
+}
+
+priv fn support_path(value: str) -> str {
+    let path = value.replace("\\", "/")
+    let relative = std.text.strip_prefix(path, "./") ?? path.clone()
+    for part in relative.split("/") { if !portable_file_segment(part) { return "" } }
+    move relative
+}
+
+priv fn support_expand(req: SupportRequest, ids: Map<str, u64>, mut plan: SupportPlan) -> str {
+    if req.action == "list" { return "" }
+    let families = req.action == "families"
+    if !families && req.action != "models" { return "Unknown model selection mode." }
+    let selected = Set.new<str>()
+    let order = Vec.new<u64>()
+    let requested = req.requested.clone()
+    if requested.is_empty() && !families { requested.push("core") }
+    for value in requested {
+        if value == "all" || (families && std.text.ascii_lower_str(value) == "all") {
+            for i in 0..req.ids.len() {
+                if !families || !req.profiles[i].noDownload { plan.install.push(req.ids[i].clone()) }
+            }
+            return ""
+        }
+    }
+    for id in requested {
+        if selected.contains(id) { continue }
+        let n = ids.get(id) ?? {
+            if families { return "Unknown model family: $id" }
+            return "Unknown model profile: $id"
+        }
+        order.push(n)
+        selected.insert(id.clone())
+    }
+    // Iterative depth-first expansion. All explicit selections precede
+    // dependencies. Mark when visiting, so cycles close in original order.
+    let pending = order.clone()
+    pending.reverse()
+    let expanded = Set.new<u64>()
+    while !pending.is_empty() {
+        let n = pending.pop() ?? { break }
+        if expanded.contains(n) { continue }
+        expanded.insert(n)
+        if !selected.contains(req.ids[n]) {
+            order.push(n)
+            selected.insert(req.ids[n].clone())
+        }
+        let k = req.profiles[n].requiresProfiles.len()
+        while k > 0 {
+            k -= 1
+            let dependency = req.profiles[n].requiresProfiles[k]
+            if !selected.contains(dependency) { pending.push(ids.get(dependency) ?? { return "Unknown model family." }) }
+        }
+    }
+    for i in order {
+        if families && req.profiles[i].noDownload { plan.skipped.push(req.ids[i].clone()) }
+        else { plan.install.push(req.ids[i].clone()) }
+    }
+    ""
+}
+
+priv fn support_models_command(input: str) -> str {
+    let req = std.json.decode<SupportRequest>(input) ?? { return failure("request", "Invalid model manifest.") }
+    if req.schemaVersion != 1 { return failure("request", "Unsupported Umbra UI model manifest schema.") }
+    if req.ids.len() != req.profiles.len() { return failure("request", "Model profiles are missing.") }
+    if req.models.is_empty() { return failure("request", "No support models are defined.") }
+    if !portable_file_segment(req.stateFile) { return failure("request", "Unsafe state file: ${req.stateFile}") }
+    let ids = Map.new<str, u64>()
+    let plan = SupportPlan {}
+    for i in 0..req.ids.len() {
+        let id = req.ids[i]
+        if id.is_empty() || ids.contains(id) { return failure("request", "Invalid model family: $id") }
+        ids.insert(id.clone(), i)
+        plan.summary.push(SupportCount {})
+    }
+    for i in 0..req.ids.len() {
+        for id in req.profiles[i].requiresProfiles {
+            if !ids.contains(id) { return failure("request", "Unknown required model family $id on ${req.ids[i]}") }
+        }
+    }
+    let issue = support_expand(req, ids, mut plan)
+    if !issue.is_empty() { return failure("request", issue) }
+    let all = req.action == "models" && req.requested.contains("all")
+    let names = Set.new<str>()
+    let destinations = Set.new<str>()
+    for i in 0..req.models.len() {
+        let model = req.models[i]
+        let id = model.id
+        if id.is_empty() { return failure("request", "Duplicate or missing model id: (empty)") }
+        if names.contains(id) { return failure("request", "Duplicate or missing model id: $id") }
+        names.insert(id.clone())
+        let automatic = model.installPolicy == "automatic"
+        if !automatic && model.installPolicy != "manual" { return failure("request", "Invalid installPolicy for $id") }
+        let chosen = all
+        let manual = false
+        for profile in model.profiles {
+            if !ids.contains(profile) { return failure("request", "Unknown profile $profile on $id") }
+            if plan.install.contains(profile) { chosen = true }
+            if req.requested.contains(profile) { manual = true }
+        }
+        if model.files.is_empty() { return failure("request", "No files defined for $id") }
+        let bytes = 0u64
+        let targets = Vec.new<str>()
+        let sources = Vec.new<str>()
+        for file in model.files {
+            let target = support_path(file.destination)
+            if target.is_empty() { return failure("request", "Unsafe $id destination: ${file.destination}") }
+            let key = portable_lower(target, "")
+            if destinations.contains(key) { return failure("request", "Duplicate model destination: $target") }
+            destinations.insert(move key)
+            let source = ""
+            if automatic {
+                if file.bytes == 0 || file.bytes > 9007199254740991 { return failure("request", "Invalid byte count for $target") }
+                if file.sha256.len() != 64 || !archive_digits(std.text.ascii_lower_str(file.sha256), true) {
+                    return failure("request", "Invalid SHA-256 for $target")
+                }
+                if file.url.is_empty() {
+                    if model.repository.is_empty() || model.revision.is_empty() || file.sourcePath.is_empty() {
+                        return failure("request", "No pinned download source for $target")
+                    }
+                    source = support_path(file.sourcePath)
+                    if source.is_empty() { return failure("request", "Unsafe $id source: ${file.sourcePath}") }
+                }
+                bytes += file.bytes
+            }
+            targets.push(move target)
+            sources.push(move source)
+        }
+        plan.destinations.push(move targets)
+        plan.sources.push(move sources)
+        if automatic {
+            for j in 0..req.ids.len() {
+                if model.profiles.contains(req.ids[j]) {
+                    plan.summary[j].groups += 1
+                    plan.summary[j].bytes += bytes
+                }
+            }
+            if chosen {
+                plan.automatic.push(i)
+                plan.files += model.files.len()
+                plan.bytes += bytes
+            }
+        } else {
+            plan.manual.push(i)
+            if req.action == "models" && manual && model.requiredForProfile { plan.required.push(i) }
+        }
+    }
+    std.json.encode(plan)
+}

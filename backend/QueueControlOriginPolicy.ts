@@ -1,3 +1,5 @@
+import { browserRoute, queueOriginDecision } from './native/OriginPolicy';
+
 /** Browser queue controls must come from an Umbra address, not another local site. */
 export interface QueueControlOriginPolicyInput {
   origin: string | null;
@@ -10,15 +12,7 @@ export interface QueueControlOriginPolicyInput {
 }
 
 export function requiresQueueControlBrowserOrigin(path: string): boolean {
-  return path === '/ws/prompter'
-    || path.startsWith('/api/powerprompter/queue')
-    || path === '/api/powerprompter/backend-queue-debug'
-    || path === '/api/umbra-ui/queue/control'
-    || path === '/api/umbra-ui/media-tools/cancel'
-    || path === '/api/umbra-ui/inpaint/jobs'
-    || path.startsWith('/api/umbra-ui/inpaint/jobs/')
-    || path === '/api/umbra-ui/upscale/jobs'
-    || path.startsWith('/api/umbra-ui/upscale/jobs/');
+  return browserRoute(path) === 1;
 }
 
 function parseOrigin(value: string): URL | null {
@@ -48,8 +42,24 @@ function hostname(value: string): string {
   return value.toLowerCase().replace(/^\[|\]$/g, '');
 }
 
-function isLoopbackHostname(value: string): boolean {
-  return value === 'localhost' || value === '::1' || value === '127.0.0.1';
+// Compare canonical URLs in a single pass. A saved origin matching the
+// browser and sharing the target authority also proves the remote target.
+// No per-address rule calls or second URL parse of the configured set.
+function decide(input: QueueControlOriginPolicyInput): number {
+  const absent = input.origin == null;
+  const origin = absent ? null : parseOrigin(input.origin!.trim());
+  const target = origin ? parseHost(String(input.host || '').trim()) : null;
+  let local = false, configured = false;
+  if (origin && target && Number.isSafeInteger(input.listenerPort)) {
+    const name = hostname(target.hostname);
+    for (const value of input.localHosts || []) {
+      if (hostname(String(value).trim()) === name) local = true;
+    }
+    for (const value of input.remoteOrigins || []) {
+      if (parseOrigin(String(value).trim())?.origin === origin.origin) configured = true;
+    }
+  }
+  return queueOriginDecision(origin, absent, target, input.listenerPort, local, configured);
 }
 
 /**
@@ -57,25 +67,7 @@ function isLoopbackHostname(value: string): boolean {
  * authentication still apply. Browser handshakes require a vetted target Host.
  */
 export function isAllowedQueueControlBrowserOrigin(input: QueueControlOriginPolicyInput): boolean {
-  if (input.origin == null) return true;
-  const origin = parseOrigin(input.origin.trim());
-  const target = parseHost(String(input.host || '').trim());
-  if (!origin || !target || !Number.isSafeInteger(input.listenerPort)) return false;
-
-  const targetHostname = hostname(target.hostname);
-  const localHostnames = new Set(Array.from(input.localHosts || [], (value) => hostname(String(value).trim())));
-  const localTarget = (isLoopbackHostname(targetHostname) || localHostnames.has(targetHostname))
-    && Number(target.port || (origin.protocol === 'https:' ? 443 : 80)) === input.listenerPort;
-  const remoteOrigins = new Set(Array.from(input.remoteOrigins || [], (value) => parseOrigin(String(value).trim())?.origin)
-    .filter((value): value is string => !!value));
-  const remoteTarget = Array.from(remoteOrigins).some((value) => new URL(value).host === target.host);
-  if (!localTarget && !remoteTarget) return false;
-
-  // Local browser tabs use the exact Umbra address and port. A configured
-  // remote origin can also reach a local target through a trusted front door.
-  if (localTarget && origin.host === target.host) return true;
-  if (remoteOrigins.has(origin.origin) && (localTarget || remoteTarget && origin.host === target.host)) return true;
-  return false;
+  return decide(input) === 1;
 }
 
 /** Resolve locally verified runtime addresses only when saved addresses do not match.
@@ -86,8 +78,8 @@ export async function isAllowedQueueControlBrowserOriginWithDiscovery(
   input: QueueControlOriginPolicyInput,
   discoverOrigins: () => Promise<Iterable<string>>,
 ): Promise<boolean> {
-  if (isAllowedQueueControlBrowserOrigin(input)) return true;
-  if (!input.origin || !parseOrigin(input.origin.trim())) return false;
+  const decision = decide(input);
+  if (decision !== 2) return decision === 1;
   try {
     const discovered = await discoverOrigins();
     return isAllowedQueueControlBrowserOrigin({

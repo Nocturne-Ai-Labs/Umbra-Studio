@@ -1,0 +1,103 @@
+namespace rules
+
+// Validate the exact planner output before changing any live arrays.
+// Locked rows retain their original callbacks. Pending holes in that prefix
+// become tombstones. Fresh slots use their original, unfiltered metadata.
+// Row: valid source, strictly ordered, pending/populated, hole, generation,
+// object entry, named seed group. Result: retain (1), hole (2), fresh (4),
+// use row generation (8), retain entry (16), named group (32).
+@export("revisionLayout")
+pub fn revision_layout(mut words: [u32], offset: u32, locked: u32) -> u32 {
+    if words.len() % 7 != 0 { return 0 }
+    for i in 0..(words.len() / 7) {
+        let at = i * 7
+        if words[at] == 0 || words[at + 1] == 0 { return 0 }
+        if offset + i.to_u32() < locked {
+            if words[at + 2] != words[at + 3] { return 0 }
+            words[at] = if words[at + 3] != 0 { 2 } else { 1 }
+        } else {
+            if words[at + 2] == 0 || words[at + 3] != 0 { return 0 }
+            let action: u32 = 4
+            if words[at + 4] != 0 { action += 8 }
+            if words[at + 5] != 0 { action += 16 }
+            if words[at + 6] != 0 { action += 32 }
+            words[at] = action
+        }
+    }
+    1
+}
+
+// Incoming group columns may already have been compacted by the sender.
+// Reindex the original vectors together when sanitization dropped rows.
+// Entries shorter than the original collection retain their existing
+// positional fallback unless they extend past the compacted tail.
+@export("revisionColumns")
+pub fn revision_columns(mut sizes: [u32], raw: u32, kept: u32) -> u32 {
+    if kept > raw { return 0 }
+    for size in mut sizes {
+        size = if raw != kept && size > kept { 1 } else { 0 }
+    }
+    1
+}
+
+// A queued item can start while its revision is being persisted. Allow
+// that exact transition only. No stale reply may acknowledge a different
+// owner or pause a newer worker. 0 stale, 1 ok, 2 current write failed.
+@export("revisionOwnerCheck")
+pub fn revision_owner_check(failed: u32, request: u32, same: u32, previous: u32,
+                            task: u32, retained: u32, work: u32, prompts: u32,
+                            history: u32, revision: u32, deleted: u32,
+                            gate: u32, rejected: u32) -> u32 {
+    let unchanged = same != 0 && (task == 0 || retained != 0)
+    let promoted = request != 0 && previous == 0 && work != 0 && task != 0 && prompts != 0
+    if !unchanged && !promoted { return 0 }
+    if history == 0 || revision == 0 || deleted != 0 || gate == 0 || rejected != 0 { return 0 }
+    if failed != 0 { 2 } else { 1 }
+}
+
+// A matching status alone is insufficient. Another mutation may have
+// installed a different canceled row or a new marker set during the await.
+// Restore the original pending slot and clear only our own worker marker.
+@export("revisionRestore")
+pub fn revision_restore(mut words: [u32], source: u32, worker: u32) -> u32 {
+    if words.len() % 4 != 0 { return 0 }
+    for i in 0..(words.len() / 4) {
+        let at = i * 4
+        let owned: u32 = if source != 0 && words[at] != 0 { 1 } else { 0 }
+        words[at] = group_restore(owned, words[at + 1], words[at + 2], worker, words[at + 3])
+    }
+    1
+}
+
+// Stage 1 validate an exact removal plan, 2 bind a new progress promise,
+// 3 recover from an exception. Recovery actions are ordered by the host:
+// restore owned rows (1), unlink destination (2), reject (4), rollback (8),
+// requeue (16), release (32), drain (64), return confirmed request (128).
+// The existing mutation_transfer rule classifies ownership and conflicts.
+@export("revisionTransfer")
+pub fn revision_transfer(stage: u32, count: u32, same: u32, durable: u32,
+                         applied: u32, recovery: u32) -> u32 {
+    if stage == 1 || stage == 2 {
+        return group_finish(stage, count, same, 0, 0, durable, 0, 0, 0)
+    }
+    if stage != 3 { return 0 }
+    if durable == 0 || recovery == 6 {
+        let actions: u32 = if recovery == 6 { 6 } else { 10 }
+        if durable == 0 && applied != 0 { actions += 1 }
+        return actions
+    }
+    if recovery == 7 { return 192 }
+    if recovery == 5 { return 240 }
+    if recovery == 4 { return 224 }
+    6
+}
+
+test "group revisions bind exact history and transfer ownership" {
+    assert revision_owner_check(1, 1, 0, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0) == 2
+    assert revision_owner_check(1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0) == 0
+    assert revision_owner_check(0, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0) == 0
+    assert revision_transfer(2, 5, 0, 0, 1, 0) == 0
+    assert revision_transfer(3, 5, 0, 0, 1, 3) == 11
+    assert revision_transfer(3, 5, 0, 1, 1, 6) == 6
+    assert revision_transfer(3, 5, 0, 1, 1, 5) == 240
+}

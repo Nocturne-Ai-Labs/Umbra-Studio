@@ -1,0 +1,99 @@
+namespace rules
+
+// A PNG record has a big-endian length and type followed by data and CRC.
+// Return copy, text, end, too large, truncated, or scan limit. Keep the raw
+// pixel data on the host. Counts include non-text and zero-length chunks.
+@export("pngRecord")
+pub fn png_record(kind: u32, bytes: f64, available: f64, index: u32, export_mode: u32) -> u32 {
+    if export_mode != 0 && index >= 100000 { return 5 }
+    if bytes > 268435456.0 { return 3 }
+    if available < bytes + 12.0 { return 4 }
+    if kind == 1229278788 { return 2 } // IEND
+    if kind == 1767135348 || kind == 1950701684 || kind == 2052348020 { return 1 } // iTXt, tEXt, zTXt
+    0
+}
+
+// Text that will be replaced is not retained. Charge both encoded and
+// decoded text, reserving the remaining space before any inflation.
+@export("pngAllowance")
+pub fn png_allowance(wire: f64, decoded: f64, maximum: f64) -> f64 {
+    if wire > maximum || decoded > maximum { return -1.0 }
+    maximum - decoded
+}
+
+// The host reads by open handle, prepares an exclusive sibling and checks
+// both identities immediately before renaming. Fail closed on stale files.
+@export("stampRevision")
+pub fn stamp_revision(regular: u32, same: u32, identity: u32, before: f64, after: f64) -> u32 {
+    if regular == 0 || identity == 0 || same == 0 || before != after { return 0 }
+    1
+}
+
+test "PNG text replacement checks the exact end and expansion budgets" {
+    assert png_record(1229278788,0.0,12.0,99999,1) == 2
+    assert png_record(1229278788,0.0,12.0,100000,1) == 5
+    assert png_record(1767135348,27.0,39.0,0,0) == 1
+    assert png_record(2052348020,27.0,38.0,0,0) == 4
+    assert png_record(0,4294967295.0,5000000000.0,0,0) == 3
+    assert png_allowance(64.0,64.0,64.0) == 0.0
+    assert png_allowance(65.0,0.0,64.0) < 0.0
+    assert png_allowance(1.0,65.0,64.0) < 0.0
+}
+
+test "Metadata publication rechecks revision and identity" {
+    assert stamp_revision(1,1,1,10.0,10.0) == 1
+    assert stamp_revision(1,1,0,10.0,10.0) == 0
+    assert stamp_revision(1,0,1,10.0,10.0) == 0
+    assert stamp_revision(0,1,1,10.0,10.0) == 0
+    assert stamp_revision(1,1,1,10.0,11.0) == 0
+}
+
+// Validate a retained text chunk before handing the payload to zlib.
+// Flags 1 and 2 mean compressed and international. Missing header bytes
+// are sent as 256 so they cannot alias any valid compression method.
+@export("pngTextHeader")
+pub fn png_text_header(kind: u32, separator: i32, flag: u32, method: u32) -> i32 {
+    if separator < 1 || separator > 79 { return -1 }
+    if kind == 0x7a545874 { return if flag == 0 { 1 } else { -2 } }
+    if kind != 0x69545874 { return 0 }
+    if flag > 1 || (flag == 1 && method != 0) { return -3 }
+    if flag == 0 { 2 } else { 3 }
+}
+
+test "PNG export distinguishes absent bytes from uncompressed international text" {
+    assert png_text_header(0x69545874, 1, 0, 255) == 2
+    assert png_text_header(0x69545874, 79, 1, 0) == 3
+    assert png_text_header(0x69545874, 80, 0, 0) == -1
+    assert png_text_header(0x69545874, 1, 1, 256) == -3
+    assert png_text_header(0x7a545874, 3, 256, 256) == -2
+    assert png_text_header(0x7a545874, 3, 0, 256) == 1
+    assert png_text_header(0x74455874, 3, 0, 256) == 0
+}
+
+// Records 0..5 are the optional structured chunks, bit 6 the source.
+// Flags 7..15 select positive, negative, model, seed, sampler, scheduler,
+// CFG, width and height. Return the exact controls as a second bitset.
+@export("metadataExport")
+pub fn metadata_export(flags: u32) -> u32 {
+    let mask = flags & 127
+    if (flags & 1920) == 0 { return mask }
+    // Parameters, Steps and optional prompt lines.
+    mask |= 384
+    if (flags & 2048) != 0 { mask |= 512 }
+    if (flags & 4096) != 0 { mask |= 1024 }
+    if (flags & 8192) != 0 { mask |= 2048 }
+    if (flags & 1024) != 0 { mask |= 4096 }
+    if (flags & 512) != 0 { mask |= 8192 }
+    if (flags & 49152) == 49152 { mask |= 16384 }
+    if (flags & 128) != 0 { mask |= 32768 }
+    if (flags & 256) != 0 { mask |= 65536 }
+    mask
+}
+
+test "Generation metadata omits empty controls but retains seed zero and negative-only prompts" {
+    assert metadata_export(0) == 0
+    assert metadata_export(32+64+2048+4096) == 96
+    assert metadata_export(1024+8192+16384) == 384+4096+2048
+    assert metadata_export(256+16384+32768) == 384+65536+16384
+    assert metadata_export(65535) == 131071
+}

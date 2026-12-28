@@ -1,3 +1,5 @@
+import { sessionOwner, sessionWrite } from './native/DocumentSession';
+
 /** Keep document opens, saves, and live edits in request order across file I/O. */
 export function createPowerPrompterSessionGate() {
   let tail: Promise<void> = Promise.resolve();
@@ -16,24 +18,23 @@ export class PowerPrompterSessionConflictError extends Error {
 }
 
 export function assertPowerPrompterSessionFile(activeFile: string | null, requestedFile: string): void {
-  if (activeFile !== requestedFile) {
+  if (!sessionOwner('file', activeFile === requestedFile)) {
     throw new PowerPrompterSessionConflictError('The active Power Prompter document changed. Reopen the file before saving.');
   }
 }
 
 export function assertPowerPrompterSessionRevision(currentRevision: number, expectedRevision: unknown): void {
-  if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision)
-    || expectedRevision !== currentRevision) {
+  if (!sessionOwner('revision', true, false, false, currentRevision, expectedRevision)) {
     throw new PowerPrompterSessionConflictError();
   }
 }
 
 export function shouldReusePowerPrompterSession(activeFile: string | null, requestedFile: string, hasDocument: boolean): boolean {
-  return hasDocument && activeFile === requestedFile;
+  return sessionOwner('reuse', activeFile === requestedFile, hasDocument) === 1;
 }
 
 export function assertPowerPrompterSessionCanOpen(activeFile: string | null, requestedFile: string, dirty: boolean): void {
-  if (dirty && activeFile !== requestedFile) {
+  if (!sessionOwner('open', activeFile === requestedFile, false, dirty)) {
     throw new PowerPrompterSessionConflictError('Save the current Power Prompter document before opening another file.');
   }
 }
@@ -45,16 +46,33 @@ export function assertPowerPrompterCardEditorRevision(
   currentRevision: number,
   expectedRevision: unknown,
 ): boolean {
-  const active = shouldReusePowerPrompterSession(activeFile, requestedFile, hasDocument);
-  if (active || expectedRevision !== null) {
-    if (!active) throw new PowerPrompterSessionConflictError();
-    assertPowerPrompterSessionRevision(currentRevision, expectedRevision);
-  }
-  return active;
+  const owner = sessionOwner('editor', activeFile === requestedFile, hasDocument, false, currentRevision, expectedRevision);
+  if (!owner) throw new PowerPrompterSessionConflictError();
+  return owner === 1;
 }
 
 export function assertPowerPrompterCardStorageRevision(currentRevision: string, expectedRevision: unknown): void {
-  if (typeof expectedRevision !== 'string' || expectedRevision !== currentRevision) {
+  if (!sessionOwner('storage', typeof expectedRevision === 'string' && expectedRevision === currentRevision)) {
     throw new PowerPrompterSessionConflictError();
+  }
+}
+
+export function planPowerPrompterSessionWrite(...args: Parameters<typeof sessionWrite>) {
+  const plan = sessionWrite(...args);
+  switch (plan) {
+    case 'dirty':
+      throw new PowerPrompterSessionConflictError('The card changed on disk. The unsaved draft remains in the session file.');
+    case 'stale':
+      throw new PowerPrompterSessionConflictError('The card changed on disk. Reload it before saving.');
+    case 'missing':
+      throw new PowerPrompterSessionConflictError('The card changed on disk. Save or reopen it before editing.');
+    case 'intent':
+      throw new Error('Session saves require an explicit editor/session intent.');
+    case 'duplicate':
+      throw new PowerPrompterSessionConflictError('A card file with that name already exists.');
+    case 'invalid':
+      throw new PowerPrompterSessionConflictError();
+    default:
+      return plan;
   }
 }

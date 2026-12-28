@@ -1,0 +1,180 @@
+namespace rules
+
+// In-process decisions only. All state read by one transition must belong
+// to the same host turn as its mutation. The high byte is the item phase
+// to commit, or zero to leave the phase alone.
+//
+// Events: prepare, receipt, staging error, start history, poll history,
+// reserve, publish, monitor error, retire. The POST receipt is different
+// from prepare: an ID arriving after cancel must still be claimed so we
+// can target that exact request.
+@export("inpaintTransition")
+pub fn inpaint_transition(event: u32, job: u32, state: u32, owner: u32, bound: u32,
+    prompt: u32, saved: u32, cancel: u32, count: u32) -> u32 {
+    if owner == 0 || bound == 0 { return 0 }
+    if event == 8 { return 10 }
+    if !job_live(job) { return 0 }
+    if event <= 2 {
+        if state != JOB_STAGE || prompt != 0 || saved != 0 { return 0 }
+        if event == 2 { return JOB_FAIL * 256 + 4 }
+        if event == 1 {
+            // Receipt evidence in count: bit 0 nonempty, bit 1 already
+            // claimed. A stale callback owns neither an error nor a stop.
+            if (count & 1) == 0 { return 12 }
+            if (count & 2) != 0 { return 13 }
+            if cancel != 0 { return JOB_QUEUE * 256 + 14 }
+            return JOB_QUEUE * 256 + 3
+        }
+        if cancel != 0 { return JOB_STOP * 256 + 2 }
+        return 1
+    }
+    if event > 7 { return 0 }
+    if event == 3 && count != 0 { return 0 }
+    // Starting and polling share the observation guard. Reserve and publish
+    // must see the same saved-output facts as a competing stop request.
+    let action: u32 = if event <= 4 { 0 } else if event == 7 { 5 } else { event - 4 }
+    let step = job_action(action, job, state, prompt, saved, count, cancel, 0)
+    if step == 1 {
+        if event == 3 { return JOB_RUN * 256 + 5 }
+        return 6
+    }
+    if step == 2 { return 7 }
+    if step == 3 { return JOB_DONE * 256 + 8 }
+    if step == 5 { return JOB_FAIL * 256 + 9 }
+    if step == 6 { return JOB_FAIL * 256 + 11 }
+    0
+}
+
+// Job-wide boundaries: prepare inputs, start history, finish history,
+// request cancel, settle cancel, collect staged files, finish staging.
+// Only a terminal owner can release staged files. The host rechecks this
+// after retry delays and filesystem awaits, including the final unlink.
+@export("inpaintBatch")
+pub fn inpaint_batch(event: u32, job: u32, owner: u32, cancel: u32, busy: u32) -> u32 {
+    if owner == 0 { return 0 }
+    if event == 5 { return if inpaint_phase(job, 0.0, 0.0) != 0 && busy == 0 { 7 } else { 0 } }
+    if event == 4 { return 6 }
+    if event == 6 { return if busy != 0 { 0 } else { 8 } }
+    if !job_live(job) { return if event == 1 { 3 } else { 0 } }
+    if event == 0 {
+        if busy != 0 { return 0 }
+        return if cancel != 0 { 2 } else { 1 }
+    }
+    if event == 1 { return if busy == 0 { 4 } else { 0 } }
+    if event == 2 { return if busy == 0 { 5 } else { 0 } }
+    if event == 3 { return 9 }
+    0
+}
+
+// Stop routes: select, reply, aggregate, late submission stop. The stop
+// promise is shared but a skip must not report success when a previous
+// caller already canceled the row. A replaced row owns neither a late
+// acknowledgement nor a late provider error.
+@export("inpaintRoute")
+pub fn inpaint_route(event: u32, job: u32, state: u32, owner: u32, bound: u32, prompt: u32,
+    saved: u32, single: u32, result: u32) -> u32 {
+    if owner == 0 || bound == 0 { return 0 }
+    // A waiting preview handshake can be released immediately. If the
+    // POST is already in flight this just resolves a settled promise.
+    if event == 0 && single == 0 && state == JOB_STAGE && prompt == 0 && job_live(job) { return 8 }
+    if prompt == 0 { return 0 }
+    if event == 2 || event == 3 {
+        if result == 1 { return 0 }
+        return if result == 2 { 6 } else { 5 }
+    }
+    if event > 1 { return 0 }
+    if event == 1 && single != 0 && result == 0 { return 4 }
+    if state == JOB_STOP { return if single == 0 { 2 } else { 0 } }
+    if event == 0 {
+        return if job_action(0, job, state, prompt, saved, 0, 0, 0) == 1 { 1 } else { 0 }
+    }
+    if result == 0 || job_action(3, job, state, prompt, saved, 0, 0, 0) != 4 { return 0 }
+    if single != 0 { 7 } else { 3 }
+}
+
+// Bulk claim in the same host turn as the corresponding mutations. The
+// adapter projects identity and exact prompt equality but never ships
+// provider strings, images or preview frames across linear memory. One
+// word per row: phase, owned, bound, has prompt, saved, already observed.
+// Actions: 1 target, 2 wake, 3 observe and enter running, 4 drop metadata.
+@export("inpaintClaims")
+pub fn inpaint_claims(mode: u32, job: u32, cancel: u32, mut rows: [u32]) -> u32 {
+    if mode > 2 || rows.len() > 512 { return 0 }
+    let selected = false
+    for row in mut rows {
+        let word = row
+        let state = word & 7
+        let owner = word & 8
+        let bound = word & 16
+        let prompt = word & 32
+        let saved = word & 64
+        let busy = word & 128
+        row = 0
+        if mode == 2 {
+            if busy != 0 { continue }
+            let claim = inpaint_transition(3, job, state, owner, bound, prompt, saved, cancel, 0)
+            row = if claim == JOB_RUN * 256 + 5 { 3 } else { 4 }
+        } else if !selected {
+            let route = inpaint_route(0, job, state, owner, bound, prompt, saved, mode, 0)
+            if route == 8 { row = 2 }
+            if route == 1 {
+                row = 1
+                selected = mode == 1
+            }
+        }
+    }
+    1
+}
+
+test "inpaint bulk claims cannot stop a saved result or observe a busy sample" {
+    let rows: Vec<u32> = [25, 58, 59, 123, 51]
+    assert inpaint_claims(0, JOB_RUN, 0, mut rows) == 1
+    assert rows[0] == 2 && rows[1] == 1 && rows[2] == 1 && rows[3] == 0 && rows[4] == 0
+    let selected: Vec<u32> = [25, 58, 59]
+    assert inpaint_claims(1, JOB_RUN, 0, mut selected) == 1
+    assert selected[0] == 0 && selected[1] == 1 && selected[2] == 0
+    let active: Vec<u32> = [25, 58, 187, 123, 51]
+    assert inpaint_claims(2, JOB_RUN, 0, mut active) == 1
+    assert active[0] == 4 && active[1] == 3 && active[2] == 0 && active[3] == 4 && active[4] == 4
+}
+
+// Preview state is shared by all samples of a job. A pending Blob can
+// complete after a newer image or after another sample took the display.
+// A newer progress event on the same sample may coexist with that image.
+// Bits: publish, retain the same sample's fields, update the image.
+@export("inpaintPreview")
+pub fn inpaint_preview(job: u32, state: u32, owner: u32, bound: u32, detached: u32,
+    saved: u32, cancel: u32, prompt: u32, source: u32, same_row: u32, prior: u32,
+    image: u32, serial: f64, previous: f64, latest: f64) -> u32 {
+    // A frame captured before the POST receipt cannot follow it to a
+    // different binding. An anonymous provider frame is still admissible.
+    if owner == 0 || bound == 0 || detached != 0 || inpaint_phase(job, 0.0, 0.0) != 0 { return 0 }
+    if !job_live(state) || saved != 0 || (prompt != 0 && source == 0) { return 0 }
+    let same = same_row != 0 && (prompt == 0 || prior != 0)
+    if state == JOB_STAGE && cancel != 0 { return 0 }
+    if image != 0 && (serial <= previous || (!same && serial < latest)) { return 0 }
+    let flags = if same { 3u32 } else { 1u32 }
+    if image != 0 { flags += 4 }
+    flags
+}
+
+test "inpaint asynchronous boundaries retain exact owners" {
+    assert inpaint_transition(0, JOB_STAGE, JOB_STAGE, 1, 1, 0, 0, 1, 0) == JOB_STOP * 256 + 2
+    assert inpaint_transition(1, JOB_STAGE, JOB_STAGE, 1, 1, 0, 0, 0, 1) == JOB_QUEUE * 256 + 3
+    assert inpaint_transition(1, JOB_STAGE, JOB_STAGE, 1, 1, 0, 0, 1, 1) == JOB_QUEUE * 256 + 14
+    assert inpaint_transition(1, JOB_STAGE, JOB_STAGE, 1, 1, 0, 0, 1, 0) == 12
+    assert inpaint_transition(1, JOB_STAGE, JOB_STAGE, 1, 1, 0, 0, 1, 3) == 13
+    assert inpaint_transition(1, JOB_STAGE, JOB_STAGE, 0, 1, 0, 0, 1, 0) == 0
+    assert inpaint_transition(5, JOB_RUN, JOB_RUN, 1, 1, 1, 0, 0, 0) == JOB_FAIL * 256 + 11
+    assert inpaint_route(0, JOB_STAGE, JOB_STAGE, 1, 1, 0, 0, 0, 0) == 8
+    assert inpaint_route(1, JOB_RUN, JOB_RUN, 1, 1, 1, 1, 0, 1) == 0
+    assert inpaint_route(1, JOB_RUN, JOB_RUN, 1, 1, 1, 0, 1, 1) == 7
+    assert inpaint_batch(5, JOB_PART, 0, 0, 0) == 0
+    assert inpaint_batch(5, JOB_RUN, 1, 0, 0) == 0
+    assert inpaint_batch(5, JOB_DONE, 1, 0, 0) == 7
+    assert inpaint_preview(JOB_RUN, JOB_DONE, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1.0, 0.0, 0.0) == 0
+    assert inpaint_preview(JOB_DONE, JOB_RUN, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1.0, 0.0, 0.0) == 0
+    assert inpaint_preview(JOB_RUN, JOB_RUN, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1.0, 0.0, 2.0) == 0
+    assert inpaint_preview(JOB_RUN, JOB_RUN, 1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1.0, 0.0, 2.0) == 0
+    assert inpaint_preview(JOB_RUN, JOB_RUN, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1.0, 0.0, 2.0) == 7
+}

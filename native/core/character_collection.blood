@@ -1,0 +1,235 @@
+namespace umbra
+
+// The CSV generator's portable resume files travel with the output CSV.
+// They and its disposable samples cache are separate from Studio schema.
+// The supplied corpus is an input only, including when it is GalleryDb.db.
+@derive(std.Json)
+priv struct CcRequest {
+    action: str
+    path: str
+    policy: str = ""
+    resume: bool = false
+    key: str = ""
+    value: str = ""
+    after: u64 = 0
+    batch: u64 = 0
+    records: str = "[]"
+    searches: Vec<CcSearch> = []
+}
+
+@derive(std.Json)
+priv struct CcSearch { character: str, limit: u64, tokens: Vec<CcToken> }
+
+@derive(std.Json)
+priv struct CcToken { word: str, literal: bool }
+
+priv fn cc_meta(db: u64, key: str, value: str) needs { Sql } fails { DbError } {
+    execute(db, "INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)", key, value)?
+}
+
+priv fn cc_init(db: u64, req: CcRequest) -> str needs { Sql } fails { DbError } {
+    if req.action == "openCache" {
+        execute(db, "CREATE TABLE IF NOT EXISTS samples(key TEXT PRIMARY KEY, expires INTEGER NOT NULL, payload TEXT NOT NULL)")?
+        execute(db, "DELETE FROM samples WHERE expires < ?", req.value)?
+        return "null"
+    }
+    execute(db, "CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS entries(tag TEXT PRIMARY KEY, payload TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0)")?
+    execute(db, "CREATE TABLE IF NOT EXISTS cursors(category INTEGER PRIMARY KEY, payload TEXT NOT NULL)")?
+    if !req.resume {
+        execute(db, "DELETE FROM entries")?
+        execute(db, "DELETE FROM cursors")?
+        execute(db, "DELETE FROM metadata")?
+        cc_meta(db, "policy", req.policy)?
+        cc_meta(db, "batchNumber", "1")?
+    }
+    "null"
+}
+
+priv fn cc_policy(db: u64, policy: str) -> str needs { Sql } fails { DbError } {
+    let current = scalar(db, "SELECT value FROM metadata WHERE key='policy'")?
+    if current.is_empty() { return failure("missing", "This CSV has no resumable collection state. Start a fresh collection with a new filename; the existing CSV is preserved.") }
+    if current != policy { return failure("conflict", "Collection settings changed. Use a new filename for a fresh collection, or restore the original settings to resume. Existing results are preserved.") }
+    ""
+}
+
+priv fn cc_read(db: u64, req: CcRequest) -> str needs { Sql } fails { DbError } {
+    if req.action == "cacheGet" {
+        return scalar(db, "SELECT json_group_array((SELECT payload FROM samples WHERE key = json_extract(r.value,'$.key') AND expires > json_extract(r.value,'$.now'))) FROM json_each(?) r", req.records)?
+    }
+    if req.action == "meta" {
+        let value = scalar(db, "SELECT json_quote(value) FROM metadata WHERE key=?", req.key)?
+        return if value.is_empty() { "null" } else { move value }
+    }
+    if req.action == "cursor" {
+        let value = scalar(db, "SELECT json_quote(payload) FROM cursors WHERE category=?", req.key)?
+        return if value.is_empty() { "null" } else { move value }
+    }
+    let condition = if req.key == "processed" { "processed=1" }
+        else if req.key == "active" { "processed=0 AND active=1" } else { "processed=0 AND active=0" }
+    let query = "SELECT json_group_array(json_array(rid,payload)) FROM (SELECT rowid rid,payload FROM entries WHERE rowid > ? AND $condition ORDER BY rowid LIMIT 1024)"
+    scalar(db, query, std.json.encode(req.after))?
+}
+
+priv fn cc_write(db: u64, req: CcRequest) -> str needs { Sql } fails { DbError } {
+    if req.action == "cachePut" {
+        execute(db, "INSERT OR REPLACE INTO samples(key,expires,payload) SELECT json_extract(value,'$.key'),json_extract(value,'$.now') + CASE WHEN json_array_length(json_extract(value,'$.payload'))>0 THEN 604800000 ELSE 86400000 END,json_extract(value,'$.payload') FROM json_each(?)", req.records)?
+    } else if req.action == "setMeta" {
+        cc_meta(db, req.key, req.value)?
+    } else if req.action == "recordPage" {
+        // UNIQUE failure means discovery has seen this tag already. Keep its
+        // first payload and insertion order, even on a partially replayed page.
+        execute(db, "INSERT INTO entries(tag,payload) SELECT json_extract(value,'$.tag'),json_extract(value,'$.payload') FROM json_each(?) WHERE 1 ON CONFLICT(tag) DO NOTHING", req.records)?
+        execute(db, "INSERT OR REPLACE INTO cursors(category,payload) VALUES (?,?)", req.key, req.value)?
+    } else if req.action == "beginBatch" {
+        cc_meta(db, "batchNumber", std.json.encode(req.batch))?
+        execute(db, "UPDATE entries SET active=1 WHERE tag IN (SELECT value FROM json_each(?))", req.records)?
+    } else if req.action == "finishSaved" {
+        // Each sampled profile is already durable. Never make an uncollected
+        // character visible if cancellation fell between sample and commit.
+        let unfinished = scalar(db, "SELECT 1 FROM entries WHERE tag IN (SELECT value FROM json_each(?)) AND processed=0 AND json_extract(payload,'$.category')=4 LIMIT 1", req.records)?
+        if !unfinished.is_empty() { return failure("conflict", "Character samples are still pending.") }
+        execute(db, "UPDATE entries SET active=0,processed=1 WHERE tag IN (SELECT value FROM json_each(?))", req.records)?
+        execute(db, "UPDATE entries SET active=0 WHERE processed=1 AND active=1")?
+        cc_meta(db, "batchNumber", std.json.encode(req.batch + 1))?
+    } else if req.action == "completeRows" || req.action == "completeBatch" {
+        execute(db, "UPDATE entries SET payload=json_extract(r.value,'$.payload'),processed=1 FROM json_each(?) r WHERE entries.tag=json_extract(r.value,'$.tag')", req.records)?
+        if req.action == "completeBatch" {
+            execute(db, "UPDATE entries SET active=0 WHERE processed=1 AND active=1")?
+            cc_meta(db, "batchNumber", std.json.encode(req.batch + 1))?
+        }
+    } else { return failure("request", "Unsupported collection operation.") }
+    "null"
+}
+
+priv fn cc_access(db: u64, req: CcRequest, opening: bool) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    let cache = req.action == "openCache" || req.action == "cacheGet" || req.action == "cachePut"
+    let reading = req.action == "cacheGet" || req.action == "meta" || req.action == "cursor" || req.action == "rows"
+    if opening {
+        let unexpected = if cache {
+            scalar(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT IN ('samples','sqlite_stat1','sqlite_stat4') LIMIT 1")?
+        } else {
+            scalar(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT IN ('metadata','entries','cursors','sqlite_stat1','sqlite_stat4') LIMIT 1")?
+        }
+        if !unexpected.is_empty() { return failure("conflict", "Refusing to replace an unrelated database.") }
+        if scalar(db, "PRAGMA journal_mode=WAL")? != "wal" { fail DbError { code: 10 } }
+    }
+    if reading {
+        execute(db, "PRAGMA busy_timeout=1000")?
+        execute(db, "BEGIN")?
+    } else {
+        // A new connection per operation owns the transaction. Closing an
+        // uncommitted handle rolls back the whole page, row group or batch.
+        execute(db, "PRAGMA synchronous=FULL")?
+        begin_write(db, std.sys.Clock.now() + 3000000000)?
+    }
+    if opening { let _ = cc_init(db, req)? }
+    if !cache {
+        let problem = cc_policy(db, req.policy)?
+        if !problem.is_empty() { return move problem }
+    }
+    let answer = if opening { "null" } else if reading { cc_read(db, req)? } else { cc_write(db, req)? }
+    execute(db, "COMMIT")?
+    move answer
+}
+
+priv fn cc_empty(reason: str) -> str {
+    let message = std.json.encode(reason)
+    "{\"posts\":[],\"reason\":$message}"
+}
+
+priv fn cc_rating(value: str) -> str {
+    if value == "g" || value == "general" { return "g" }
+    if value == "s" || value == "sensitive" { return "s" }
+    if value == "q" || value == "questionable" { return "q" }
+    if value == "e" || value == "explicit" { return "e" }
+    ""
+}
+
+// Only fixed comparison operators, indices and the validated integer limit
+// enter SQL text. Tags and values stay in the two bound arguments.
+priv fn cc_search(db: u64, request: CcSearch) -> str needs { Sql } {
+    let where = ""
+    let values = Vec.new<str>()
+    for token in request.tokens {
+        let word = token.word
+        if word == "none" { continue }
+        let pos = values.len()
+        let parameter = "json_extract(?2,'$[$pos]')"
+        let excluded = word.starts_with("-")
+        let term = if excluded { word[1..word.len()].clone() } else { word.clone() }
+        let lower = std.text.ascii_lower_str(term)
+        if lower.starts_with("rating:") {
+            let rating = cc_rating(lower[7..lower.len()].clone())
+            if !rating.is_empty() {
+                values.push(move rating)
+                where.push(if excluded { " AND p.rating != $parameter" } else { " AND p.rating = $parameter" })
+                continue
+            }
+        } else if word.starts_with("score:") {
+            let score = word[6..word.len()].clone()
+            let start: u64 = 0
+            let op = "="
+            for candidate in [">=","<=",">","<","="] {
+                if score.starts_with(candidate) {
+                    start = candidate.len()
+                    op = candidate.clone()
+                    break
+                }
+            }
+            let digits = score[start..score.len()].clone()
+            let index: u64 = if digits.starts_with("-") { 1 } else { 0 }
+            while index < digits.len() && digits.byte(index) >= 48 && digits.byte(index) <= 57 { index += 1 }
+            if index == digits.len() && digits != "-" && !digits.is_empty() {
+                values.push(move digits)
+                where.push(" AND p.score $op CAST($parameter AS NUMERIC)")
+                continue
+            }
+        } else if token.literal {
+            values.push(" $term ")
+            where.push(if excluded { " AND instr(' '||f.tags||' ', $parameter)=0" } else { " AND instr(' '||f.tags||' ', $parameter)>0" })
+            continue
+        }
+        return cc_empty("Filter $word needs live Danbooru search")
+    }
+    if db == 0 { return cc_empty("Corpus unavailable (cannot open database)") }
+    let has_characters = scalar(db, "SELECT name FROM sqlite_master WHERE name='danbooru_corpus_characters'")
+        ?? { return cc_empty("Corpus unavailable (cannot inspect schema)") }
+    if has_characters.is_empty() { return cc_empty("This older corpus has no character associations") }
+    let limit = request.limit
+    let query = "WITH matches AS (SELECT p.id,p.score,p.rating,f.tags,x.copyrights FROM danbooru_corpus_characters c JOIN danbooru_corpus_posts p ON p.id=c.post_id JOIN danbooru_corpus_fts f ON f.rowid=c.post_id JOIN danbooru_corpus_context x ON x.post_id=c.post_id WHERE c.character=?1$where ORDER BY c.post_id DESC LIMIT $limit) SELECT json_object('posts',json_group_array(json_object('id',id,'score',score,'rating',rating,'tag_string_general',tags,'tag_string_copyright',copyrights)), 'reason',count(*)||'/$limit matching posts available locally') FROM matches"
+    scalar(db, query, request.character, std.json.encode(values)) ?? { cc_empty("Corpus unavailable (cannot read matching posts)") }
+}
+
+priv fn cc_corpus(req: CcRequest) -> str needs { Sql, std.sys.Fs } {
+    if req.searches.len() > 32 { return failure("request", "Too many concurrent character searches.") }
+    let exists = !req.path.is_empty() && (std.sys.Fs.exists(req.path) ?? false)
+    let db = if exists { Sql.readonly(req.path) } else { 0 }
+    defer Sql.close(db)
+    if db != 0 { execute(db, "PRAGMA busy_timeout=1000") ?? () }
+    let output = "["
+    for search in req.searches {
+        if output.len() > 1 { output.push(",") }
+        if exists { output.push(cc_search(db, search)) }
+        else { output.push(cc_empty("No local corpus database")) }
+    }
+    output.push("]")
+    move output
+}
+
+priv fn character_collection_command(input: str) -> str needs { Sql, std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<CcRequest>(input) ?? { return failure("request", "Invalid collection database request.") }
+    if req.action == "corpus" { return cc_corpus(req) }
+    let opening = req.action == "openStore" || req.action == "openCache"
+    let flavor = std.path.host_flavor()
+    let invalid = failure("request", "Invalid collection state path.")
+    if !std.path.is_abs_in(flavor, req.path) || !std.text.ascii_lower_str(req.path).ends_with(".sqlite") { return invalid }
+    if opening {
+        let parent = std.path.parent_in(flavor, req.path) ?? { return invalid }
+        std.sys.Fs.make_dir_all(parent) ?? { return failure("io", "Could not create the collection state directory.") }
+    }
+    let db = if opening { Sql.open(req.path) } else { Sql.existing(req.path) }
+    if db == 0 { return failure("io", "Could not open the collection database.") }
+    defer Sql.close(db)
+    cc_access(db, req, opening) ?? { failure("io", "Could not complete the collection transaction. Check file access and retry.") }
+}

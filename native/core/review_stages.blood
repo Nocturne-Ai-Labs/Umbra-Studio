@@ -1,0 +1,118 @@
+namespace umbra
+
+// These are app-owned filenames, never paths to the original user media.
+// The host also checks real paths before opening any reference on disk.
+priv fn rs_id(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for c in value.chars() {
+        if !(c == 45 || c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct RsIndex {
+    expected: str, id: str, itemIds: Vec<str>, item: Option<str> = .None
+}
+
+priv fn rs_index(input: str) -> str {
+    let bad_index = failure("damaged", "Review project does not match its storage.")
+    let req = std.json.decode<RsIndex>(input) ?? { return bad_index }
+    if req.expected != req.id || !rs_id(req.id) { return bad_index }
+    if req.item is .Some(item) {
+        if !rs_id(item) { return failure("request", "Invalid review identifier.") }
+        if !req.itemIds.contains(item) { return failure("missing", "Review image not found.") }
+    }
+    "true"
+}
+
+@derive(std.Json)
+priv struct RsItem {
+    expected: str, id: str, sourceFile: str, previewFile: str = "", maskFile: str = ""
+    masks: Vec<Option<str>>
+}
+
+priv fn rs_item(input: str) -> str {
+    let bad = failure("damaged", "Review image does not match its storage.")
+    let req = std.json.decode<RsItem>(input) ?? { return bad }
+    if req.expected != req.id || !rs_id(req.id) { return bad }
+    let unsafe_asset = failure("forbidden", "Invalid review asset.")
+    if !rf_asset_name(req.sourceFile) { return unsafe_asset }
+    if !req.previewFile.is_empty() && !rf_asset_name(req.previewFile) { return unsafe_asset }
+    if !req.maskFile.is_empty() && !rf_asset_name(req.maskFile) { return unsafe_asset }
+    for name in req.masks {
+        if name is .Some(file) && !file.is_empty() && !rf_asset_name(file) { return unsafe_asset }
+    }
+    "true"
+}
+
+@derive(std.Json)
+priv struct RsRegion {
+    id: str, x: f64, y: f64, width: f64, height: f64, score: f64, target: str, maskKind: str
+    @std.Json(omit_empty) maskFile: Option<str> = .None
+    enabled: bool = true, reviewOnly: bool = false
+}
+
+// A detection with no binary mask may still carry mask metadata. Bind
+// generated files by detection index, independently of label or geometry.
+priv fn rs_detections(row: std.json.Value) -> str {
+    let result: Vec<RsRegion> = []
+    let unique: Set<str> = Set.new()
+    if row.get_view("regions") is .Some(.List { items }) {
+        for index in 0..items.len() {
+            let r = items.get(index)
+            let id = canvas_literal(r, "id")
+            if !rs_id(id) || !unique.insert(id.clone()) { return failure("request", "Invalid review identifier.") }
+            let kind = canvas_literal(r, "maskKind")
+            result.push(RsRegion {
+                id: id.clone(), x: image_get(r, "x"), y: image_get(r, "y"),
+                width: image_get(r, "width"), height: image_get(r, "height"), score: image_get(r, "score"),
+                target: canvas_literal(r, "target"), maskKind: if kind.is_empty() { "box-fallback" } else { kind.clone() },
+                maskFile: if canvas_bool(r, "hasMask") { .Some("$id.png") } else { .None },
+                reviewOnly: canvas_bool(r, "reviewOnly")
+            })
+        }
+        return std.json.encode(result)
+    }
+    failure("request", "Invalid review detections.")
+}
+
+@derive(std.Json)
+priv struct RsRender { maskFile: str, previewFile: str, coverage: str }
+
+priv fn rs_render(row: std.json.Value) -> str {
+    let token = canvas_literal(row, "token")
+    if !rs_id(token) { return failure("request", "Invalid review identifier.") }
+    let format = canvas_literal(row, "format")
+    if format != "jpeg" && format != "webp" && format != "png" { return failure("request", "Invalid review format.") }
+    let ext = if format == "jpeg" { "jpg" } else { format.clone() }
+    let coverage = if !canvas_bool(row, "covered") { "empty" } else if canvas_literal(row, "mode") == "overlay" { "overlay" } else { "full" }
+    std.json.encode(RsRender { maskFile: "$token-mask.png", previewFile: "$token.$ext", coverage: move coverage })
+}
+
+priv fn review_stages_command(input: str) -> str {
+    let invalid = failure("request", "Invalid review stage.")
+    let action = std.json.Cursor.new(input).field("action") ?? { return invalid }
+    let key = action.as_str() ?? { return invalid }
+    if key == "index" { return rs_index(input) }
+    if key == "item" { return rs_item(input) }
+    let row = std.json.decode<std.json.Value>(input) ?? { return invalid }
+    if key == "detections" { return rs_detections(row) }
+    if key == "render" { return rs_render(row) }
+    if key == "source" {
+        if image_get(row, "bytes") != image_get(row, "copied") || image_get(row, "before") != image_get(row, "after") {
+            return failure("request", "Source changed during import. Retry once it has finished writing.")
+        }
+        return "true"
+    }
+    invalid
+}
+
+test "review stages refuse unsafe references and unbound detections" {
+    assert rs_id("00112233-4455-6677-8899-aabbccddeeff")
+    assert !rs_id("00112233/4455-6677-8899-aabbccddeeff")
+    let item = r#"{"action":"item","expected":"00112233-4455-6677-8899-aabbccddeeff","id":"00112233-4455-6677-8899-aabbccddeeff","sourceFile":"source.png","masks":[null,"../other.png"]}"#
+    assert review_stages_command(item) == failure("forbidden", "Invalid review asset.")
+    let request = r#"{"action":"detections","regions":[{"id":"broken"}]}"#
+    assert review_stages_command(request) == failure("request", "Invalid review identifier.")
+}

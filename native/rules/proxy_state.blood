@@ -1,0 +1,103 @@
+namespace rules
+
+// URL parsing, DNS and peer identity belong to the host. Never grant
+// access to a local target by port alone, including wildcard aliases.
+@export("proxyTargetStep")
+pub fn proxy_target_step(event: u32, value: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    if event == 0 { return if value > 0 && value <= 2048 { 1 } else { 0 } }
+    if event == 1 {
+        if a == 0 || b == 0 || (c != 0 && d != 0) { return 0 }
+        return 1
+    }
+    // The selected origin owns the cookie scope and may not be changed
+    // while resolving a path. Do not accept credentials in that path.
+    if event == 2 { return if a != 0 && b != 0 && c == 0 { 1 } else { 0 } }
+    // 0 deny, 1 allow, 2 compare the configured Toolkit, 3 read saved apps.
+    if event == 3 {
+        if a != 0 { return 0 }
+        return if b != 0 { 2 } else { 1 }
+    }
+    if event == 4 { return if a != 0 { 1 } else { 3 } }
+    if event == 5 { return if value < 48 { value } else { 48 } }
+    // Only non-loopback HTTPS targets can use the browser WS directly.
+    if event == 6 { return if a != 0 && b == 0 { 1 } else { 0 } }
+    // Local redirects require a valid LAN target. Comfy redirects must
+    // belong to the same pinned origin. Leave opaque locations untouched.
+    if event == 7 { return if a != 0 { b } else { c } }
+    0
+}
+
+// Header names only. Values, cookies and authorization stay on the host.
+@export("proxyHttpHeader")
+pub fn proxy_http_header(name: [u8], response: u32, local: u32) -> u32 {
+    if response == 0 {
+        if token(name, "host") || token(name, "origin") || token(name, "referer") ||
+            proxy_prefix(name, "x-forwarded-") || token(name, "forwarded") || token(name, "x-real-ip") ||
+            token(name, "cf-connecting-ip") || token(name, "true-client-ip") || token(name, "x-client-ip") ||
+            token(name, "x-cluster-client-ip") || token(name, "fastly-client-ip") ||
+            token(name, "x-original-forwarded-for") || token(name, "x-envoy-external-address") ||
+            (local != 0 && token(name, "cookie")) { return 1 }
+        return 0
+    }
+    if token(name, "content-security-policy") || token(name, "x-frame-options") { return 1 }
+    if local != 0 && (token(name, "content-encoding") || token(name, "content-length") ||
+        token(name, "access-control-allow-origin") || token(name, "access-control-allow-credentials") ||
+        token(name, "access-control-allow-methods") || token(name, "access-control-allow-headers") ||
+        token(name, "content-security-policy-report-only") || token(name, "cross-origin-opener-policy") ||
+        token(name, "cross-origin-embedder-policy")) { return 1 }
+    0
+}
+
+// Request flags: forward body, require the explicit session, use the
+// cookie-scoped local transfer. Disconnected clients never receive late
+// responses. Recheck Comfy origin after awaits, including HTML rewriting.
+@export("proxyHttpStep")
+pub fn proxy_http_step(event: u32, local: u32, official: u32, read: u32, aborted: u32, same: u32) -> u32 {
+    if event == 0 {
+        let flags: u32 = if read == 0 { 1 } else { 0 }
+        if local != 0 { return flags + 4 }
+        return if official != 0 { flags + 2 } else { flags }
+    }
+    if event == 1 {
+        if aborted != 0 { return 499 }
+        if local == 0 && same == 0 { return 502 }
+        return 0
+    }
+    if event == 2 {
+        if read == 0 || aborted != 0 { return 0 }
+        return if same != 0 { 6 } else { 0 }
+    }
+    0
+}
+
+// The caller owns one reader. 0 discard a late completion, 1 publish,
+// 2 EOF, 3 oversize, 4 timed out or canceled. Never apply an aggregate
+// timeout or byte cap to the live stream (event 3).
+@export("proxyTransferStep")
+pub fn proxy_transfer_step(event: u32, bytes: f64, limit: f64, owned: u32, aborted: u32, done: u32) -> u32 {
+    if event == 0 { return 33554432 }
+    if event == 1 { return 20971520 }
+    if owned == 0 { return 0 }
+    if aborted != 0 { return 4 }
+    if event == 2 && bytes > limit { return 3 }
+    if done != 0 { 2 } else { 1 }
+}
+
+test "proxy state denies stale origin and foreign target before dispatch" {
+    assert proxy_target_step(0, 2048, 0, 0, 0, 0) == 1
+    assert proxy_target_step(0, 2049, 0, 0, 0, 0) == 0
+    assert proxy_target_step(1, 0, 1, 1, 1, 1) == 0
+    assert proxy_target_step(2, 0, 1, 0, 0, 0) == 0
+    assert proxy_target_step(3, 0, 1, 0, 0, 0) == 0
+    assert proxy_target_step(5, 50, 0, 0, 0, 0) == 48
+    assert proxy_http_step(0, 0, 1, 0, 0, 1) == 3
+    assert proxy_http_step(1, 0, 1, 0, 0, 0) == 502
+    assert proxy_http_step(1, 0, 1, 0, 1, 0) == 499
+}
+
+test "proxy state bounds decoded buffers and preserves active streams" {
+    assert proxy_transfer_step(2, 1025.0, 1024.0, 1, 0, 0) == 3
+    assert proxy_transfer_step(2, 1024.0, 1024.0, 1, 0, 1) == 2
+    assert proxy_transfer_step(3, 1025.0, 1024.0, 1, 0, 0) == 1
+    assert proxy_transfer_step(3, 1.0, 0.0, 0, 1, 0) == 0
+}

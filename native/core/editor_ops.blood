@@ -1,0 +1,272 @@
+namespace umbra
+
+// One WAL snapshot per read batch, or one durable commit for a bounded
+// burst of writes. The host supplies data and operation names only.
+@derive(std.Json)
+priv struct EditorOperation {
+    action: str
+    key: str = ""
+    value: str = ""
+    api: bool = false
+}
+
+@derive(std.Json)
+priv struct EditorBatch {
+    directory: str
+    write: bool
+    waitMs: u64
+    commands: Vec<EditorOperation>
+}
+
+priv fn editor_error(code: i64) -> str {
+    if code == 5 || code == 6 { return failure("busy", "Studio storage is busy. Please retry.") }
+    if code == 18 { return failure("large", "The Editor response is too large.") }
+    if code == 19 { return failure("conflict", "A duplicate entry or a missing tag prevented the Editor update.") }
+    if code == 20 { return failure("request", "Invalid Editor operation or data.") }
+    failure("io", "Could not access the Studio Editor database. Check storage and permissions.")
+}
+
+priv fn editor_read(db: u64, op: EditorOperation) -> str needs { Sql } fails { DbError } {
+    let action = op.action
+    if action == "config" {
+        return scalar(db, "SELECT json_quote((SELECT value FROM editor_config WHERE key=?))", op.key)?
+    }
+    if action == "adjustment" {
+        return scalar(db, "SELECT json_quote((SELECT sidecar_json FROM editor_adjustments WHERE path=?))", op.key)?
+    }
+    if action == "adjustment-state" {
+        return scalar(db, "SELECT json_object('sidecar',(SELECT sidecar_json FROM editor_adjustments WHERE path=?1),'ignored',json(CASE WHEN EXISTS(SELECT 1 FROM editor_db_meta WHERE key='ignore-sidecar:'||?1) THEN 'true' ELSE 'false' END))", op.key)?
+    }
+    if action == "ignore-legacy" {
+        return scalar(db, "SELECT CASE WHEN EXISTS(SELECT 1 FROM editor_db_meta WHERE key='ignore-sidecar:'||?) THEN 'true' ELSE 'false' END", op.key)?
+    }
+    if action == "order" {
+        return scalar(db, "SELECT json_group_array(image_id) FROM (SELECT image_id FROM custom_order WHERE folder_path=? ORDER BY position)", op.key)?
+    }
+    if action == "folders" {
+        return scalar(db, "SELECT json_group_array(DISTINCT folder_path) FROM custom_order")?
+    }
+    if action == "presets" || action == "preset-id" || action == "preset-name" {
+        let row = "json_object('id',id,'name',name,'category',category,'adjustments',adjustments,'created_at',created_at,'updated_at',updated_at)"
+        if action == "presets" {
+            return scalar(db, "SELECT json_group_array($row ORDER BY name) FROM presets")?
+        }
+        if action == "preset-id" {
+            return scalar(db, "SELECT coalesce((SELECT $row FROM presets WHERE id=?),'null')", op.key)?
+        }
+        return scalar(db, "SELECT coalesce((SELECT $row FROM presets WHERE name=?),'null')", op.key)?
+    }
+    let tags = "json_group_array(json_object('id',t.id,'name',t.name,'color',t.color) ORDER BY t.name)"
+    if action == "tags" { return scalar(db, "SELECT $tags FROM editor_tags t")? }
+    let by_path = "SELECT $tags FROM editor_image_tags i JOIN editor_tags t ON t.id=i.tag_id WHERE i.image_path="
+    if action == "image-tags" {
+        return scalar(db, "SELECT ($by_path?1)", op.key)?
+    }
+    if action == "image-tags-batch" {
+        // A single bound array avoids SQLite's parameter limit. The index
+        // lookup for each unique path also returns [] for untagged images.
+        return scalar(db, "WITH paths(path) AS (SELECT DISTINCT value FROM json_each(?)) SELECT json_group_object(path,json(($by_path paths.path))) FROM paths", op.value)?
+    }
+    if action == "search" || action == "search-images" {
+        let matches = "SELECT DISTINCT i.image_path FROM editor_image_tags i JOIN editor_tags t ON t.id=i.tag_id WHERE lower(t.name) LIKE '%'||?1||'%' ORDER BY i.image_path LIMIT "
+        if action == "search" {
+            return scalar(db, "SELECT json_group_array(image_path) FROM ($matches?2)", op.key, op.value)?
+        }
+        // The global candidate window precedes root filtering. Retain
+        // duplicate spellings normalized to the same path and binary order.
+        let page = "WITH candidates AS MATERIALIZED ($matches(?2->>0)), scoped AS (SELECT image_path,replace(image_path,char(92),'/') AS path,?2->>1 AS root FROM candidates)"
+        return scalar(db, "$page SELECT json_group_array(path ORDER BY image_path) FROM scoped WHERE root='' OR path=root OR instr(path,root||'/')=1", op.key, op.value)?
+    }
+    if action == "search-names" {
+        // Only visible page rows cross the pipe. Bind by ordinal so that
+        // duplicate paths and object property names remain ordinary data.
+        let names = "SELECT json_group_array(t.name ORDER BY t.name) FROM editor_image_tags i JOIN editor_tags t ON t.id=i.tag_id WHERE i.image_path=p.value"
+        return scalar(db, "SELECT json_group_array(json(($names)) ORDER BY p.key) FROM json_each(?) p", op.value)?
+    }
+    fail DbError { code: 20 }
+}
+
+priv fn editor_preset(db: u64, op: EditorOperation) -> str needs { Sql } fails { DbError } {
+    let now = "CAST(unixepoch('subsec')*1000 AS INTEGER)"
+    let update = "UPDATE presets SET name=?1->>'$.name', adjustments=?1->>'$.adjustments', category=coalesce(?1->>'$.category',category), updated_at=$now WHERE id=?2"
+    if op.action == "update-preset" {
+        execute(db, update, op.value, op.key)?
+        return "null"
+    }
+    if op.action == "upsert-preset" {
+        // The outer BEGIN IMMEDIATE makes this lookup and mutation atomic
+        // even when another Studio process creates the same preset.
+        let id = scalar(db, "SELECT id FROM presets WHERE name=(?1->>'$.name')", op.value)?
+        if !id.is_empty() {
+            execute(db, update, op.value, id)?
+            return "{\"id\":$id,\"created\":false}"
+        }
+    }
+    let id = scalar(db, "INSERT INTO presets(name,category,adjustments,created_at,updated_at) VALUES(?1->>'$.name',?1->>'$.category',?1->>'$.adjustments',$now,$now) RETURNING id", op.value)?
+    if op.action == "create-preset" { return id }
+    "{\"id\":$id,\"created\":true}"
+}
+
+priv fn editor_write(db: u64, op: EditorOperation) -> str needs { Sql } fails { DbError } {
+    let action = op.action
+    let now = "CAST(unixepoch('subsec')*1000 AS INTEGER)"
+    if action == "set-config" {
+        execute(db, "INSERT INTO editor_config(key,value,updated_at) VALUES(?,?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", op.key, op.value)?
+    } else if action == "set-adjustment" {
+        execute(db, "INSERT INTO editor_adjustments(path,sidecar_json,created_at,updated_at) VALUES(?,?,$now,$now) ON CONFLICT(path) DO UPDATE SET sidecar_json=excluded.sidecar_json,updated_at=excluded.updated_at", op.key, op.value)?
+    } else if action == "reset-adjustment" {
+        execute(db, "DELETE FROM editor_adjustments WHERE path=?", op.key)?
+        execute(db, "INSERT OR IGNORE INTO editor_db_meta(key,value) VALUES('ignore-sidecar:'||?,'1')", op.key)?
+    } else if action == "import-adjustment" {
+        // An explicit save or reset after the host started reading a
+        // portable sidecar takes precedence over the stale file.
+        execute(db, "INSERT INTO editor_adjustments(path,sidecar_json,created_at,updated_at) SELECT ?1,?2,$now,$now WHERE NOT EXISTS(SELECT 1 FROM editor_db_meta WHERE key='ignore-sidecar:'||?1) ON CONFLICT(path) DO NOTHING", op.key, op.value)?
+        return scalar(db, "SELECT json_quote((SELECT sidecar_json FROM editor_adjustments WHERE path=?))", op.key)?
+    } else if action == "set-order" || action == "clear-order" {
+        execute(db, "DELETE FROM custom_order WHERE folder_path=?", op.key)?
+        if action == "set-order" {
+            execute(db, "INSERT INTO custom_order(folder_path,image_id,position,updated_at) SELECT ?1,value,key,$now FROM json_each(?2)", op.key, op.value)?
+        }
+    } else if action == "upsert-preset" || action == "create-preset" || action == "update-preset" {
+        return editor_preset(db, op)?
+    } else if action == "delete-preset" {
+        execute(db, "DELETE FROM presets WHERE id=?", op.key)?
+    } else if action == "create-tag" {
+        execute(db, "INSERT INTO editor_tags(name,color) VALUES(?,?) ON CONFLICT(name) DO NOTHING", op.key, op.value)?
+        return scalar(db, "SELECT id FROM editor_tags WHERE name=?", op.key)?
+    } else if action == "delete-tag" {
+        execute(db, "DELETE FROM editor_image_tags WHERE tag_id=?", op.key)?
+        execute(db, "DELETE FROM editor_tags WHERE id=?", op.key)?
+    } else if action == "set-tags" {
+        execute(db, "DELETE FROM editor_image_tags WHERE image_path=?", op.key)?
+        execute(db, "INSERT INTO editor_image_tags(image_path,tag_id) SELECT ?1,value FROM json_each(?2)", op.key, op.value)?
+    } else if action == "add-tag" {
+        execute(db, "INSERT OR IGNORE INTO editor_image_tags(image_path,tag_id) VALUES(?,?)", op.key, op.value)?
+    } else if action == "remove-tag" {
+        execute(db, "DELETE FROM editor_image_tags WHERE image_path=? AND tag_id=?", op.key, op.value)?
+    } else { fail DbError { code: 20 } }
+    "null"
+}
+
+priv fn editor_item(db: u64, op: EditorOperation, write: bool) -> str needs { Sql } fails { DbError } {
+    if op.api && op.action.is_empty() { return op.value.clone() }
+    if write { execute(db, "SAVEPOINT editor_item")? }
+    let result = try {
+        if op.api {
+            if write { editor_api_write(db, op)? } else { editor_api_read(db, op)? }
+        } else {
+            let value = if write { editor_write(db, op)? } else { editor_read(db, op)? }
+            if value.is_empty() { fail DbError { code: 11 } }
+            "{\"value\":$value}"
+        }
+    } catch {
+        DbError { code } => {
+            // RAISE(ROLLBACK), I/O and disk-full errors can abort the
+            // transaction itself. A missing savepoint fails the entire group.
+            if write { execute(db, "ROLLBACK TO editor_item")? }
+            editor_error(code)
+        }
+    }
+    if write { execute(db, "RELEASE editor_item")? }
+    result
+}
+
+// A burst of independent config pairs can use one prepared SQL statement.
+// Keep the slow path for mixed edits, large values and unusual text.
+priv fn config_burst(batch: EditorBatch) -> str {
+    if !batch.write || batch.commands.len() < 2 { return "" }
+    for item in batch.commands {
+        if item.action != "set-config" || item.key.len() + item.value.len() > 16384
+            || item.key.contains("\0") || item.value.contains("\0") { return "" }
+    }
+    std.json.encode(batch.commands)
+}
+
+priv fn save_config_burst(db: u64, rows: str) -> bool needs { Sql } fails { DbError } {
+    if rows.is_empty() { return false }
+    // Run custom triggers under individual savepoints. A trigger can fail
+    // with an arbitrary SQL error, even for otherwise valid input.
+    if scalar(db, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='editor_config' COLLATE NOCASE)")? != "0" { return false }
+    execute(db, "SAVEPOINT editor_burst")?
+    let ok = true
+    try {
+        execute(db, "INSERT INTO editor_config(key,value,updated_at) SELECT json_extract(value,'$.key'),json_extract(value,'$.value'),datetime('now') FROM json_each(?) WHERE true ORDER BY key ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", rows)?
+    } catch {
+        DbError { code } => {
+            // Keep valid neighbors if a constraint blocks one change.
+            if code != 19 { fail DbError { code } }
+            execute(db, "ROLLBACK TO editor_burst")?
+            ok = false
+        }
+    }
+    execute(db, "RELEASE editor_burst")?
+    ok
+}
+
+priv fn editor_batch(db: u64, batch: EditorBatch, start: u64) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    let rows = config_burst(batch)
+    let ms = std.num.min(batch.waitMs, 100)
+    execute(db, "PRAGMA busy_timeout=$ms")?
+    if scalar(db, "PRAGMA journal_mode")? != "wal" || !installed(db, "editor-v1")? {
+        fail DbError { code: 11 }
+    }
+    if batch.write { begin_write(db, start + batch.waitMs * 1000000)? }
+    else { execute(db, "BEGIN")? }
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    let saved = save_config_burst(db, rows)?
+    let reply = std.bytes.Bytes.new()
+    reply.push_str("[")
+    for index in 0..batch.commands.len() {
+        if index != 0 { reply.push_str(",") }
+        if saved && batch.commands[index].api { reply.push_str(editor_success()) }
+        else if saved { reply.push_str("{\"value\":null}") }
+        else { reply.push_str(editor_item(db, batch.commands[index], batch.write)?) }
+        if reply.len() > 67108860 { fail DbError { code: 18 } }
+    }
+    reply.push_str("]")
+    let result = reply.to_str() ?? { fail DbError { code: 11 } }
+    execute(db, "COMMIT")?
+    result
+}
+
+priv fn editor_request(mut connection: StudioConnection, input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    let batch = std.json.decode<EditorBatch>(input) ?? { return editor_error(20) }
+    if batch.commands.len() == 0 || batch.commands.len() > 128 || batch.waitMs > 5000 { return editor_error(20) }
+    for index in 16..batch.commands.len() {
+        if batch.commands[index].action != "set-config" { return editor_error(20) }
+    }
+    let execute_sql = false
+    for index in 0..batch.commands.len() {
+        if batch.commands[index].api {
+            let planned = editor_api_plan(batch.commands[index], batch.write)
+            batch.commands[index] = move planned
+        }
+        if !batch.commands[index].api || !batch.commands[index].action.is_empty() { execute_sql = true }
+    }
+    if !execute_sql {
+        let reply = std.bytes.Bytes.new()
+        reply.push_str("[")
+        for index in 0..batch.commands.len() {
+            if index > 0 { reply.push_str(",") }
+            reply.push_str(batch.commands[index].value)
+        }
+        reply.push_str("]")
+        return reply.to_str() ?? editor_error(20)
+    }
+    try {
+        let db = studio_handle(mut connection, batch.directory)?
+        editor_batch(db, batch, start)?
+    } catch {
+        DbError { code } => {
+            studio_close(mut connection)
+            editor_error(code)
+        }
+    }
+}
+
+priv fn editor_command(input: str) -> str needs { Sql, std.sys.Clock, std.sys.Fs } {
+    let connection = StudioConnection {}
+    defer studio_close(mut connection)
+    editor_request(mut connection, input)
+}

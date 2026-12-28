@@ -1,0 +1,90 @@
+namespace rules
+
+// Layout input rows are two opaque identity tokens, text/list/disabled
+// flags, the cumulative number of supplied memberships and the cumulative
+// ends of chain and block references. The second area contains two pairs
+// of temporary indices per row, followed by the unfiltered references.
+// A token is a host equality fact only. Blood owns anonymous and duplicate
+// identity, slot order, dangling and self links and the final projection.
+@export("documentLayout")
+pub fn document_layout(mut words: [u32], memberships: [f64], rows: u32, selected: f64, limit: u32) -> i32 {
+    let n = rows.to_u64()
+    let lookup = n * 6
+    let edges = n * 10
+    if limit == 0 || limit > 30 || edges > words.len() { return -1 }
+    let active = if std.f64.is_finite(selected) { prompter_set(selected,limit,0) } else { 0u32 }
+    for i in lookup..edges { words[i] = 0 }
+    let count = 0u32
+    let slots = 0u32
+    let cursor = 0u64
+    for i in 0..n {
+        let at = i * 6
+        let flags = words[at + 2]
+        let stop = words[at + 3].to_u64()
+        if stop < cursor || stop > memberships.len() { return -1 }
+        let mask = flags & 1
+        if flags & 2 == 0 {
+            if flags & 4 == 0 { mask |= 2 }
+        } else {
+            for j in cursor..stop {
+                let id = prompter_set(memberships[j],limit,1)
+                if id != 0 { mask |= 1u32 << id }
+            }
+        }
+        words[at + 2] = mask
+        cursor = stop
+        // Anonymous cards receive their own ordinal, but cannot be named
+        // by links. The token namespaces for cards and slots are separate.
+        for field in 0..2 {
+            let token = words[at + field].to_u64()
+            if token > n { return -1 }
+            let index = 0u32
+            if token > 0 { index = words[lookup + (token-1)*2 + field] }
+            if index == 0 {
+                if field == 0 { count += 1; index = count }
+                else { slots += 1; index = slots }
+                if token > 0 { words[lookup + (token-1)*2 + field] = index }
+            }
+            words[at + field] = index - 1
+        }
+    }
+    if cursor != memberships.len() { return -1 }
+    let read = edges
+    let write = edges
+    for i in 0..n {
+        let at = i * 6
+        words[at + 3] = write.to_u32()
+        for k in 4..6 {
+            let end = words[at + k].to_u64()
+            if end < read || end > words.len() { return -1 }
+            for j in read..end {
+                let token = words[j].to_u64()
+                if token == 0 { continue }
+                let target = count
+                if token <= n {
+                    let index = words[lookup + (token-1)*2]
+                    if index != 0 { target = index-1 }
+                }
+                if target == words[at] { continue }
+                words[write] = target
+                write += 1
+            }
+            read = end
+            words[at + k] = write.to_u32()
+        }
+    }
+    if read != words.len() { return -1 }
+    // The existing resolver validates all reference words, including
+    // unused padding left by duplicate slots and in-place compaction.
+    for i in lookup + 2*(slots+count).to_u64()..edges { words[i] = 0 }
+    for i in write..words.len() { words[i] = 0 }
+    let state = document_prompt(mut words,rows,slots,count,active)
+    if state == 2 { return 0 }
+    if state != 1 { return -1 }
+    let used = 0u64
+    for i in 0..slots.to_u64() {
+        let row = words[lookup + i*2]
+        if row != 0 { words[used] = row - 1; used += 1 }
+    }
+    used.to_i32()
+}

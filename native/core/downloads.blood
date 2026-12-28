@@ -1,0 +1,130 @@
+namespace umbra
+
+// One connection for the download worker's lifetime. The guard excludes
+// a second recovery worker, without taking a write lock on the Studio DB.
+@derive(std.Json)
+priv struct JournalRow { id: str, receipt: str }
+
+@derive(std.Json)
+priv struct JournalCommand {
+    action: str
+    id: str = ""
+    receipt: str = ""
+    entries: Vec<JournalRow> = []
+    waitMs: u64 = 4000
+}
+
+priv const JOURNAL_OK: str = r#"{"ok":true}"#
+
+priv fn journal_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Request/acknowledgement protocol. Only one request is in flight. Pipe
+    // writes may be split at any byte, including the middle of a UTF-8 scalar.
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 4194304 {
+        if std.sys.Stdio.read_in(mut bytes)? == 0 { return .None }
+        if bytes.byte(bytes.len() - 1) == 10 { return .Some(bytes.to_str() ?? { return .None }) }
+    }
+    .None
+}
+
+priv fn journal_reply(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out_no_sigpipe(message)?
+    std.sys.Stdio.write_out_no_sigpipe("\n")?
+}
+
+priv fn journal_validate(db: u64, id: str, receipt: str) -> str needs { Sql } fails { DbError } {
+    if id.is_empty() || id.len() > 1024 { return failure("request", "Invalid download ID.") }
+    if scalar(db, "SELECT CASE WHEN json_valid(?2) THEN json_extract(?2,'$.job.jobId') IS ?1 AND json_extract(?2,'$.phase') IN ('downloading','ready','copying','published') ELSE 0 END", id, receipt)? != "1" {
+        return failure("request", "Mismatched download recovery record.")
+    }
+    JOURNAL_OK
+}
+
+priv fn journal_save(db: u64, id: str, receipt: str) needs { Sql } fails { DbError } {
+    execute(db, "INSERT INTO studio_downloads(id,receipt) VALUES(?1,json_set(json_remove(?2,'$.job.civitaiToken','$.civitaiToken','$.snapshot'),'$.job.downloadUrl','')) ON CONFLICT(id) DO UPDATE SET receipt=excluded.receipt", id, receipt)?
+}
+
+priv fn journal_apply(db: u64, request: JournalCommand) -> str needs { Sql, std.sys.Clock } fails { DbError } {
+    // Only the remaining per-request wait budget is sent over the pipe.
+    let ms = request.waitMs
+    if ms > 4000 { return failure("request", "Invalid journal lock timeout.") }
+    let deadline = std.sys.Clock.now() + ms * 1000000
+    if request.action == "list" {
+        return scalar(db, "SELECT json_group_array(json(receipt)) FROM (SELECT receipt FROM studio_downloads ORDER BY rowid)")?
+    }
+    // A burst of progress events can share a single durable commit. Check
+    // each receipt before taking the writer. A commit error fails the group.
+    if request.action == "batch" {
+        if request.entries.len() == 0 || request.entries.len() > 64 { return failure("request", "Invalid journal batch.") }
+        let results: Vec<str> = []
+        for row in request.entries { results.push(journal_validate(db, row.id, row.receipt)?) }
+        begin_write(db, deadline)?
+        errdefer { execute(db, "ROLLBACK") ?? () }
+        for i in 0..request.entries.len() {
+            if results[i] == JOURNAL_OK { journal_save(db, request.entries[i].id, request.entries[i].receipt)? }
+        }
+        execute(db, "COMMIT")?
+        let joined = std.text.join(results, ",")
+        return "[$joined]"
+    }
+    if request.id.is_empty() || request.id.len() > 1024 {
+        return failure("request", "Invalid download ID.")
+    }
+    if request.action == "remove" {
+        begin_write(db, deadline)?
+        errdefer { execute(db, "ROLLBACK") ?? () }
+        execute(db, "DELETE FROM studio_downloads WHERE id=?", request.id)?
+        execute(db, "COMMIT")?
+        return JOURNAL_OK
+    }
+    if request.action != "save" || request.receipt.is_empty() { return failure("request", "Invalid download command.") }
+    let status = journal_validate(db, request.id, request.receipt)?
+    if status != JOURNAL_OK { return move status }
+    begin_write(db, deadline)?
+    errdefer { execute(db, "ROLLBACK") ?? () }
+    journal_save(db, request.id, request.receipt)?
+    execute(db, "COMMIT")?
+    JOURNAL_OK
+}
+
+priv fn journal_session(directory: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Sql } fails { std.sys.IoError, DbError } {
+    let locked = std.sys.Fs.try_lock_path(std.path.join(directory, "umbra-downloads"))?
+    let guard = locked ?? {
+        journal_reply(failure("conflict", "Another Studio worker owns download recovery."))?
+        return
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    let old = guard_legacy_downloads(directory)?
+    defer Sql.close(old)
+    let db = Sql.existing(std.path.join(directory, "GalleryDb.db"))
+    if db == 0 { fail DbError { code: 14 } }
+    defer Sql.close(db)
+    execute(db, "PRAGMA busy_timeout=4000")?
+    execute(db, "PRAGMA synchronous=FULL")?
+    if !installed(db, "model-downloads-v1")? { fail DbError { code: 11 } }
+    journal_reply(JOURNAL_OK)?
+    loop {
+        let line = journal_line()? ?? { return }
+        let request = std.json.decode<JournalCommand>(line) ?? {
+            journal_reply(failure("request", "Invalid download recovery request."))?
+            continue
+        }
+        let result = try { journal_apply(db, request)? } catch {
+            DbError { code } => {
+                if code == 5 || code == 6 { failure("busy", "The download journal is busy. Please retry.") }
+                else { failure("io", "Could not update the Studio download journal. Check available space and database access.") }
+            }
+        }
+        journal_reply(result)?
+    }
+}
+
+priv fn serve_downloads() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Sql } fails { std.sys.IoError } {
+    let first = journal_line()? ?? { return 2 }
+    let config = std.json.decode<CatalogRequest>(first) ?? { return 2 }
+    journal_session(config.directory) ?? {
+        journal_reply(failure("io", "Could not access Studio download storage."))?
+        return 1
+    }
+    0
+}

@@ -1,3 +1,5 @@
+import { generationRules } from './native/GenerationRules';
+import { datasetText, datasetWindow } from './native/DatasetImportRules';
 import { lookup as resolveHostname } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -6,55 +8,36 @@ import { Readable } from 'node:stream';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
 import sharp from 'sharp';
 
-const MAX_DATASET_IMPORT_BYTES = 256 * 1024 * 1024;
-const MAX_REDIRECTS = 4;
+const tooLarge = 'Dropped image exceeds the 256 MB import limit';
+const networkDenied = 'Remote image import cannot access local or private network addresses';
 
 type HostLookup = (hostname: string, options: { all: true; verbatim: true }) => Promise<Array<{ address: string }>>;
 type HttpFetch = (input: URL, init: RequestInit) => Promise<Response>;
 
-function isPrivateIpv4(value: string): boolean {
-  const match = value.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!match) return false;
-  const [a, b, c, d] = match.slice(1).map(Number);
-  if ([a, b, c, d].some(part => part > 255)) return false;
-  return a === 0 || a === 10 || a === 127
-    || (a === 100 && b >= 64 && b <= 127)
-    || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && b === 168)
-    || (a === 198 && (b === 18 || b === 19))
-    || a >= 224;
+// Verify every DNS candidate before pinning the first. Canonical URL parsing
+// expands dotted IPv6 tails. Interface scopes are not part of the address.
+function checkHost(host: string, local: boolean, resolved: boolean, invalid = false) {
+  const family = isIP(host);
+  if (resolved && !family) throw new Error(networkDenied);
+  const name = family === 6
+    ? new URL('http://[' + host.split('%')[0] + ']/').hostname.slice(1, -1)
+    : host;
+  const rules = generationRules();
+  const data = datasetText(rules, name.slice(-datasetWindow));
+  const issue = rules.importHost(data.byteOffset, data.length, family, +local, +invalid);
+  if (issue === 1) throw new Error('Only credential-free HTTP image URLs are supported');
+  if (issue) throw new Error(networkDenied);
 }
 
-function isPrivateIpv6(value: string): boolean {
-  const address = value.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
-  const dotted = address.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
-  const octets = dotted?.[2].split('.').map(Number);
-  if (octets && (octets.length !== 4 || octets.some(part => part < 0 || part > 255))) return false;
-  const normalized = dotted && octets
-    ? `${dotted[1]}${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`
-    : address;
-  const halves = normalized.split('::');
-  if (halves.length > 2) return false;
-  const parse = (part: string) => part ? part.split(':').map(segment => /^[0-9a-f]{1,4}$/.test(segment) ? Number.parseInt(segment, 16) : NaN) : [];
-  const left = parse(halves[0]);
-  const right = parse(halves[1] || '');
-  if ([...left, ...right].some(Number.isNaN) || left.length + right.length > 8 || (halves.length === 1 && left.length !== 8)) return false;
-  const groups = halves.length === 2
-    ? [...left, ...Array(8 - left.length - right.length).fill(0), ...right]
-    : left;
-  const allZero = groups.every(group => group === 0);
-  if (allZero || (groups.slice(0, 7).every(group => group === 0) && groups[7] === 1)) return true;
-  if ((groups[0] & 0xfe00) === 0xfc00 || (groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xff00) === 0xff00) return true;
-  const mappedPrefix = groups.slice(0, 5).every(group => group === 0) && groups[5] === 0xffff;
-  const compatiblePrefix = groups.slice(0, 6).every(group => group === 0);
-  if (!mappedPrefix && !compatiblePrefix) return false;
-  const ipv4 = `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
-  return isPrivateIpv4(ipv4);
+function responseMode(value: string, transport: boolean, status: number, redirects = 0) {
+  const rules = generationRules();
+  const data = datasetText(rules, value.slice(0, 64));
+  return rules.importHttp(data.byteOffset, data.length, transport ? 0 : 1, status, redirects);
 }
 
-function isPrivateNetworkAddress(value: string): boolean {
-  return isPrivateIpv4(value) || isPrivateIpv6(value);
+function checkSize(bytes: number) {
+  const issue = generationRules().importBytes(2, bytes, 0, Infinity);
+  if (issue) throw new Error(issue === 2 ? 'Dropped image was empty' : tooLarge);
 }
 
 async function validateDatasetImportUrl(
@@ -68,22 +51,17 @@ async function validateDatasetImportUrl(
   } catch {
     throw new Error('Invalid image URL');
   }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-    throw new Error('Only credential-free HTTP image URLs are supported');
-  }
   const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!allowPrivateNetwork && (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local') || isPrivateNetworkAddress(hostname))) {
-    throw new Error('Remote image import cannot access local or private network addresses');
-  }
+  checkHost(hostname, allowPrivateNetwork, false,
+    !['http:', 'https:'].includes(url.protocol) || !!url.username || !!url.password);
   let addresses: Array<{ address: string }>;
   try {
     addresses = await lookup(hostname, { all: true, verbatim: true });
   } catch {
     throw new Error('Remote image host could not be resolved');
   }
-  if (!addresses.length || addresses.some(entry => !isIP(entry.address) || (!allowPrivateNetwork && isPrivateNetworkAddress(entry.address)))) {
-    throw new Error('Remote image import cannot access local or private network addresses');
-  }
+  if (!addresses.length) throw new Error(networkDenied);
+  for (const { address } of addresses) checkHost(address, allowPrivateNetwork, true);
   return { url, address: addresses[0].address };
 }
 
@@ -108,42 +86,44 @@ function fetchPinnedImage(url: URL, address: string, init: RequestInit, maxBytes
         else if (value !== undefined) headers.set(name, value);
       }
       const status = response.statusCode || 502;
-      if (status < 200 || status > 599) {
+      const code = responseMode(headers.get('content-encoding')?.trim() || '', true, status);
+      if (code < 0) {
         response.destroy();
         reject(new Error(`Image server returned an unsupported HTTP status: ${status}`));
         return;
       }
-      let body: ReadableStream<Uint8Array> | null = null;
-      if (status !== 204 && status !== 205 && status !== 304) {
-        const encoding = headers.get('content-encoding')?.trim().toLowerCase();
-        const decoder = encoding === 'gzip' ? createGunzip()
-          : encoding === 'deflate' ? createInflate()
-          : encoding === 'br' ? createBrotliDecompress() : null;
+      let body: ReturnType<typeof Readable.toWeb> | null = null;
+      if (code) {
+        const decoder = code === 2 ? createGunzip()
+          : code === 3 ? createInflate()
+          : code === 4 ? createBrotliDecompress() : null;
         if (decoder) {
           // The pinned Node transport must match fetch's decoded-body contract.
           // Bound compressed bytes here and decoded bytes in the import reader.
           response.on('error', error => decoder.destroy(error));
           decoder.on('close', () => response.destroy());
-          if (Number(headers.get('content-length') || 0) > maxBytes) {
+          if (generationRules().importBytes(0, Number(headers.get('content-length') || 0), 0, maxBytes)) {
             response.destroy();
             decoder.destroy();
-            reject(new Error('Dropped image exceeds the 256 MB import limit'));
+            reject(new Error(tooLarge));
             return;
           }
           let wireBytes = 0;
           response.on('data', (chunk: Buffer) => {
             wireBytes += chunk.length;
-            if (wireBytes > maxBytes) response.destroy(new Error('Dropped image exceeds the 256 MB import limit'));
+            if (generationRules().importBytes(0, wireBytes, 0, maxBytes)) response.destroy(new Error(tooLarge));
           });
           response.pipe(decoder);
           headers.delete('content-encoding');
           headers.delete('content-length');
-          body = Readable.toWeb(decoder) as ReadableStream<Uint8Array>;
+          body = Readable.toWeb(decoder);
         } else {
-          body = Readable.toWeb(response) as ReadableStream<Uint8Array>;
+          body = Readable.toWeb(response);
         }
-      }
-      resolve(new Response(body, { status, headers }));
+      } else response.resume();
+      // Node's stream/web declarations and the DOM lib disagree on BYOB
+      // overloads. This boundary carries a byte stream produced by Node.
+      resolve(new Response(body as unknown as Response['body'], { status, headers }));
     });
     request.on('error', reject);
     request.end();
@@ -153,9 +133,7 @@ function fetchPinnedImage(url: URL, address: string, init: RequestInit, maxBytes
 export class DatasetImportImageValidationError extends Error {}
 
 export async function detectDatasetImportImage(bytes: Buffer): Promise<{ contentType: string; extension: string }> {
-  if (!bytes.length || bytes.length > MAX_DATASET_IMPORT_BYTES) {
-    throw new Error(bytes.length ? 'Dropped image exceeds the 256 MB import limit' : 'Dropped image was empty');
-  }
+  checkSize(bytes.length);
   const image = sharp(bytes, { failOn: 'warning', animated: true, limitInputPixels: 100_000_000 });
   const metadata = await image.metadata().catch((error: unknown) => {
     // Sharp reports this exact error only when its buffer loader cannot identify an image.
@@ -165,35 +143,23 @@ export async function detectDatasetImportImage(bytes: Buffer): Promise<{ content
     }
     throw error;
   });
-  if (!metadata.format || !metadata.width || !metadata.height) throw new DatasetImportImageValidationError('Dropped URL did not return an image');
-  const formats: Record<string, { contentType: string; extension: string }> = {
-    jpeg: { contentType: 'image/jpeg', extension: '.jpg' },
-    png: { contentType: 'image/png', extension: '.png' },
-    webp: { contentType: 'image/webp', extension: '.webp' },
-    gif: { contentType: 'image/gif', extension: '.gif' },
-    bmp: { contentType: 'image/bmp', extension: '.bmp' },
-    heif: { contentType: 'image/avif', extension: '.avif' },
-  };
-  const detected = formats[metadata.format];
-  if (!detected) throw new DatasetImportImageValidationError('Only JPEG, PNG, WebP, GIF, BMP, and AVIF images can be imported');
-  if (metadata.format === 'heif' && metadata.compression !== 'av1') {
-    throw new DatasetImportImageValidationError('Only AVIF images are supported in this image format');
-  }
+  const rules = generationRules();
+  const data = datasetText(rules, metadata.format || '');
+  const code = rules.importFormat(data.byteOffset, data.length, +(!!metadata.width && !!metadata.height), +(metadata.compression === 'av1'));
+  if (!code) throw new DatasetImportImageValidationError('Dropped URL did not return an image');
+  if (code === -2) throw new DatasetImportImageValidationError('Only AVIF images are supported in this image format');
+  if (code < 0) throw new DatasetImportImageValidationError('Only JPEG, PNG, WebP, GIF, BMP, and AVIF images can be imported');
+  const media = ['', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif'][code];
   await image.stats();
-  return detected;
+  return { contentType: 'image/' + media, extension: media === 'jpeg' ? '.jpg' : '.' + media };
 }
 
 async function readLimitedImageResponse(response: Response, signal: AbortSignal, maxBytes: number): Promise<{ bytes: Buffer; contentType: string }> {
-  const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
   const declaredSize = Number(response.headers.get('content-length') || 0);
-  const unsupportedContentType = Boolean(contentType)
-    && !contentType.startsWith('image/')
-    && contentType !== 'application/octet-stream';
-  if (!response.ok || unsupportedContentType || declaredSize > maxBytes || !response.body) {
+  const rules = generationRules();
+  if (!response.body || rules.importBytes(0, declaredSize, 0, maxBytes)) {
     await response.body?.cancel().catch(() => undefined);
-    if (!response.ok) throw new Error(`Failed to download image: ${response.status}`);
-    if (unsupportedContentType) throw new Error('Dropped URL did not return an image');
-    throw new Error('Dropped image exceeds the 256 MB import limit');
+    throw new Error(tooLarge);
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -204,12 +170,13 @@ async function readLimitedImageResponse(response: Response, signal: AbortSignal,
       const next = await reader.read();
       if (next.done) break;
       bytesRead += next.value.byteLength;
-      if (bytesRead > maxBytes) throw new Error('Dropped image exceeds the 256 MB import limit');
+      if (rules.importBytes(0, bytesRead, 0, maxBytes)) throw new Error(tooLarge);
       chunks.push(next.value);
     }
-    if (!bytesRead) throw new Error('Dropped image was empty');
     const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
-    if ((!encoding || encoding === 'identity') && declaredSize && bytesRead !== declaredSize) throw new Error('Dropped image download was incomplete');
+    const issue = rules.importBytes(!encoding || encoding === 'identity' ? 1 : 2, bytesRead, declaredSize, maxBytes);
+    if (issue === 2) throw new Error('Dropped image was empty');
+    if (issue) throw new Error('Dropped image download was incomplete');
     const bytes = Buffer.concat(chunks, bytesRead);
     return { bytes, contentType: (await detectDatasetImportImage(bytes)).contentType };
   } finally {
@@ -228,32 +195,45 @@ export async function fetchDatasetImportImage(
     : AbortSignal.timeout(options.timeoutMs ?? 120_000);
   signal.throwIfAborted();
   let target = await validateDatasetImportUrl(value, options.allowPrivateNetwork, lookup);
-  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
+  const maxBytes = options.maxBytes ?? Infinity;
+  for (let redirects = 0; ; redirects++) {
     signal.throwIfAborted();
-    const response = await (options.fetch || ((url, init) => fetchPinnedImage(url, target.address, init, options.maxBytes ?? MAX_DATASET_IMPORT_BYTES)))(target.url, {
+    const response = await (options.fetch || ((url, init) => fetchPinnedImage(url, target.address, init, maxBytes)))(target.url, {
       signal,
       redirect: 'manual',
       headers: { 'User-Agent': 'UmbraStudio/1.0 (dataset-builder)', Accept: 'image/*;q=1,*/*;q=0.1', 'Accept-Encoding': 'identity' },
     });
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      await response.body?.cancel().catch(() => undefined);
-      if (!location) throw new Error('Image redirect is missing its destination');
-      target = await validateDatasetImportUrl(new URL(location, target.url), options.allowPrivateNetwork, lookup);
-      continue;
-    }
-    return readLimitedImageResponse(response, signal, options.maxBytes ?? MAX_DATASET_IMPORT_BYTES);
+    const contentType = (response.headers.get('content-type') || '').split(';')[0].trim();
+    const mode = responseMode(contentType, false, response.status, redirects);
+    if (!mode) return readLimitedImageResponse(response, signal, maxBytes);
+    await response.body?.cancel().catch(() => undefined);
+    if (mode === -1) throw new Error('Failed to download image: ' + response.status);
+    if (mode === -2) throw new Error('Dropped URL did not return an image');
+    const location = response.headers.get('location');
+    if (!location) throw new Error('Image redirect is missing its destination');
+    if (mode === -3) throw new Error('Too many image redirects');
+    target = await validateDatasetImportUrl(new URL(location, target.url), options.allowPrivateNetwork, lookup);
   }
-  throw new Error('Too many image redirects');
 }
 
 export function decodeDatasetImportDataUrl(value: string): { bytes: Buffer; contentType: string } {
-  const match = value.match(/^data:(image\/[^;,]+);base64,([a-z0-9+/=\s]+)$/i);
-  if (!match) throw new Error('Invalid image data URL');
-  const contentType = match[1].toLowerCase();
-  const encoded = match[2].replace(/\s/g, '');
-  if (encoded.length > Math.ceil(MAX_DATASET_IMPORT_BYTES * 4 / 3) + 4) throw new Error('Dropped image exceeds the 256 MB import limit');
+  const comma = value.indexOf(',');
+  const rules = generationRules();
+  if (comma <= 0) throw new Error('Invalid image data URL');
+  // Keep the entire base64 marker in the final window.
+  for (let offset = 0; offset < comma;) {
+    const end = comma - offset <= datasetWindow ? comma : offset + datasetWindow - 8;
+    const header = datasetText(rules, value.slice(offset, end));
+    if (!rules.importData(header.byteOffset, header.length, +(offset === 0), +(end === comma))) {
+      throw new Error('Invalid image data URL');
+    }
+    offset = end;
+  }
+  const payload = value.slice(comma + 1);
+  if (!payload || /[^a-z0-9+/=\s]/i.test(payload)) throw new Error('Invalid image data URL');
+  const encoded = /\s/.test(payload) ? payload.replace(/\s/g, '') : payload;
+  if (rules.importBytes(3, encoded.length, 0, Infinity)) throw new Error(tooLarge);
   const bytes = Buffer.from(encoded, 'base64');
-  if (!bytes.length || bytes.length > MAX_DATASET_IMPORT_BYTES) throw new Error(bytes.length ? 'Dropped image exceeds the 256 MB import limit' : 'Dropped image was empty');
-  return { bytes, contentType };
+  checkSize(bytes.length);
+  return { bytes, contentType: value.slice(5, comma - 7).toLowerCase() };
 }

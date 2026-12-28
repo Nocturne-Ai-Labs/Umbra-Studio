@@ -1,0 +1,123 @@
+namespace umbra
+
+// Only this worker creates, writes or rolls back an exclusive file. The host
+// observes progress and may cancel by closing the lane at any checkpoint.
+@derive(std.Json)
+priv struct CopyStreamRequest {
+    source: str
+    target: str
+    expected: MigrationIdentity
+    accessed: str
+    notify: bool
+}
+
+priv fn copy_ack(frame: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_session_reply(frame)?
+    let ack = read_session_request()? ?? { return false }
+    ack == "{\"next\":true}\n"
+}
+
+priv fn copy_matches(path: str, original: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let current = std.sys.Fs.lstat(path) ?? { return false }
+    migration_same_object(original, current) && current.len == original.len && current.modified == original.modified
+}
+
+priv fn copy_stream(req: CopyStreamRequest, mut captured: Option<std.sys.Stat>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let changed = failure("conflict", "Source changed during transfer; original retained")
+    let replaced = failure("conflict", "Destination changed during transfer; source retained")
+    let accessed = std.num.parse_i64(req.accessed) ?? { return changed }
+    let flavor = std.path.host_flavor()
+    if !file_task_target(req.source, flavor) || !file_task_target(req.target, flavor) {
+        return failure("request", "Invalid exclusive copy path.")
+    }
+    let input = std.sys.Fs.open(req.source, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move input) }
+    let before = std.sys.Fs.stat_fd(input)?
+    if before.kind != .File || migration_identity(before) != req.expected { return changed }
+    let output = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(req.target), .ReadWriteCreateNew, 438u32) {
+        .Ok(fd) => move fd,
+        .Err(error) => {
+            if error.kind is .Exists { return "{\"exists\":true}" }
+            if error.kind is .NotFound { return "{\"missing\":true}" }
+            fail error
+        },
+    }
+    let checkpoint = std.sys.Fs.stat_fd(output) ?? { std.sys.Fs.close_quiet(move output); return replaced }
+    let committed = false
+    // Never remove a replacement, or bytes changed by an observer while
+    // control was outside the worker. Windows can update mtime on close.
+    defer {
+        let remove = !committed && copy_matches(req.target, checkpoint)
+        std.sys.Fs.close_quiet(move output)
+        if remove {
+            if (try std.sys.Fs.lstat(req.target)) is .Ok(current) && migration_same_object(checkpoint, current)
+                && current.len == checkpoint.len && (std.os.windows() || current.modified == checkpoint.modified) {
+                std.sys.Fs.remove(req.target) ?? ()
+            }
+        }
+    }
+    if checkpoint.kind != .File || checkpoint.len != 0 { return replaced }
+    if req.notify {
+        let identity = std.json.encode(migration_identity(checkpoint))
+        if !copy_ack("{\"created\":$identity}")? { return "null" }
+        if !copy_matches(req.target, checkpoint) { return replaced }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let offset = 0u64
+    let next = 0u64
+    while offset < before.len {
+        let count = std.num.min(1048576u64, before.len - offset)
+        bytes.clear()
+        if std.sys.Fs.read_at(input, offset, count, mut bytes)? != count { return changed }
+        if (try std.sys.Fs.write_all(output, bytes.view_of())) is .Err(error) {
+            // A short write can grow the descriptor before ENOSPC. Retain
+            // observer changes outside the range owned by this write.
+            if (try std.sys.Fs.stat_fd(output)) is .Ok(partial) && migration_same_object(checkpoint, partial)
+                && partial.len > offset && partial.len <= offset + count {
+                let tail = std.bytes.Bytes.new()
+                let length = partial.len - offset
+                if (std.sys.Fs.read_at(output, offset, length, mut tail) ?? 0) == length
+                    && std.bytes.eq(tail, bytes.view_of()[0..length]) { checkpoint = partial }
+            }
+            fail error
+        }
+        offset += count
+        checkpoint = std.sys.Fs.stat_fd(output)?
+        if checkpoint.len != offset { return replaced }
+        // Keep the lane responsive even when no JS progress hook was supplied.
+        let now = std.sys.Clock.now()
+        if now >= next {
+            next = now + 150000000
+            if !copy_ack("{\"bytes\":\"$offset\"}")? { return "null" }
+            if !copy_matches(req.target, checkpoint) { return replaced }
+        }
+    }
+    if !copy_matches(req.source, before) || migration_identity(std.sys.Fs.stat_fd(input)?) != req.expected { return changed }
+    std.sys.Fs.set_times_fd(output, .At { value: std.time.Timestamp { ns: accessed } }, .At { value: before.modified })?
+    checkpoint = std.sys.Fs.stat_fd(output)?
+    std.sys.Fs.sync(output, .Stable)?
+    if checkpoint.len != before.len || !copy_matches(req.target, checkpoint) { return replaced }
+    let receipt = std.json.encode(migration_identity(checkpoint))
+    if !copy_ack("{\"ready\":$receipt}")? { return "null" }
+    if !copy_matches(req.source, before) { return changed }
+    if !copy_matches(req.target, checkpoint) { return replaced }
+    captured = .Some(checkpoint)
+    committed = true
+    "{\"done\":true}"
+}
+
+priv fn serve_copy_stream() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        let req = std.json.decode<CopyStreamRequest>(line) ?? {
+            write_session_reply(failure("request", "Invalid copy stream"))?
+            continue
+        }
+        let captured: Option<std.sys.Stat> = .None
+        let reply = match try copy_stream(req, mut captured) {
+            .Ok(value) => move value,
+            .Err(error) => failure("io", "Copy failed: ${error.kind.message()}"),
+        }
+        write_session_reply(reply)?
+    }
+}

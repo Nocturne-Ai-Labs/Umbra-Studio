@@ -1,0 +1,249 @@
+namespace umbra
+
+// The manifest parser and path checks stay with the observer. The order of
+// declarations matters both for user consent and for case-folded duplicates.
+@derive(std.Json)
+priv struct SetupVersion { value: str = "", rank: u64 = 0 }
+
+@derive(std.Json)
+priv struct SetupModel { automatic: bool, profiles: Vec<str>, keys: Vec<str> }
+
+@derive(std.Json)
+priv struct SetupNode {
+    name: str
+    pin: str
+    requiredVersion: SetupVersion
+    installedVersion: str
+    installedCommit: str
+    missing: bool
+    filesVerified: bool
+    pythonDependenciesVerified: bool
+    runtimeReadiness: str
+    status: str = ""
+    reason: str = ""
+    classes: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct SetupFeature {
+    id: str
+    optIn: bool
+    profiles: Vec<str>
+    workflows: Vec<str>
+    core: SetupVersion
+    frontend: SetupVersion
+    commit: str
+    commitVerified: bool
+    nodes: Vec<SetupNode>
+    label: str = ""
+    builtins: Vec<str> = []
+    dependencies: Vec<SetupRuntimePackage> = []
+    holds: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct SetupInspection {
+    features: Vec<SetupFeature>
+    models: Vec<SetupModel>
+    core: u64
+    frontend: u64
+    installed: bool
+    observation: SetupObservation = SetupObservation {}
+}
+
+@derive(std.Json)
+priv struct SetupSuite {
+    target: str
+    pins: Vec<str> = []
+    requiredVersion: SetupVersion
+    installedVersion: str
+    installedCommit: str
+    filesVerified: bool = true
+    pythonDependenciesVerified: bool = true
+    runtimeReadiness: str = "ready"
+}
+
+@derive(std.Json)
+priv struct SetupGroup {
+    id: str
+    selection: Vec<u64> = []
+    suites: Vec<u64> = []
+    workflowIds: Vec<str> = []
+    modelProfiles: Vec<str> = []
+    holds: Vec<str> = []
+    core: SetupVersion
+    frontend: SetupVersion
+    commits: Vec<str> = []
+    coreVerified: bool = true
+    repair: SetupRepair = SetupRepair {}
+}
+
+@derive(std.Json)
+priv struct SetupDecision {
+    files: Vec<Vec<u64>> = []
+    suites: Vec<SetupSuite> = []
+    groups: Vec<SetupGroup> = []
+    minimumRequired: str = ""
+    minimumFrontendRequired: str = ""
+    minimumCommits: Vec<str> = []
+    repairOrder: Vec<str> = []
+}
+
+priv fn setup_files(models: Vec<SetupModel>, profiles: Vec<str>) -> Vec<u64> {
+    let requested: Set<str> = Set.new()
+    for profile in profiles { requested.insert(profile.clone()) }
+    let order: Map<str, u64> = Map.new()
+    let result: Vec<u64> = []
+    let offset: u64 = 0
+    for model in models {
+        let selected = for profile in model.profiles {
+            if requested.contains(profile) { break true }
+        } else { false }
+        if model.automatic && selected {
+            for i in 0..model.keys.len() {
+                let key = model.keys[i]
+                let position = order.get(key) ?? result.len()
+                if position < result.len() { result[position] = offset + i }
+                else {
+                    order.insert(key.clone(), result.len())
+                    result.push(offset + i)
+                }
+            }
+        }
+        offset += model.keys.len()
+    }
+    move result
+}
+
+priv fn setup_include(feature: SetupFeature, id: str) -> bool {
+    if id == "all-managed-dependencies" || id == "background-removal-compatibility" {
+        if !feature.optIn { return true }
+        for node in feature.nodes { if !node.missing { return true } }
+        return false
+    }
+    if id == "official-video-workflows" {
+        return feature.id == "official-dasiwa-h3-26" || feature.id == "official-dasiwa-ltx23-50"
+    }
+    feature.id == id && !feature.workflows.is_empty()
+}
+
+priv fn setup_add_unique(mut out: Vec<str>, mut seen: Set<str>, value: str) {
+    if !seen.contains(value) {
+        seen.insert(value.clone())
+        out.push(value.clone())
+    }
+}
+
+priv fn setup_group(req: SetupInspection, ids: Map<str, u64>, id: str, global: bool) -> SetupGroup {
+    let plan = SetupGroup { id: id.clone(), core: SetupVersion {}, frontend: SetupVersion {} }
+    let selected: Set<u64> = Set.new()
+    let commits: Set<str> = Set.new()
+    let profiles: Set<str> = Set.new()
+    let workflows: Set<str> = Set.new()
+    let holds: Set<str> = Set.new()
+    for i in 0..req.features.len() {
+        let feature = req.features[i]
+        if !global && !setup_include(feature, id) { continue }
+        plan.selection.push(i)
+        if feature.core.rank >= plan.core.rank { plan.core = feature.core.clone() }
+        if feature.frontend.rank >= plan.frontend.rank { plan.frontend = feature.frontend.clone() }
+        if !feature.commit.is_empty() {
+            setup_add_unique(mut plan.commits, mut commits, feature.commit)
+            if !feature.commitVerified { plan.coreVerified = false }
+        }
+        if global { continue }
+        for workflow in feature.workflows { setup_add_unique(mut plan.workflowIds, mut workflows, workflow) }
+        if id == "background-removal-compatibility" { continue }
+        for name in feature.profiles { setup_add_unique(mut plan.modelProfiles, mut profiles, name) }
+        // Older setup sessions supply preformatted holds without probe details.
+        for hold in feature.holds { setup_add_unique(mut plan.holds, mut holds, hold) }
+        for entry in feature.dependencies { setup_add_unique(mut plan.holds, mut holds, entry.detail) }
+        for node in feature.nodes {
+            let index = ids.get(node.name) ?? { continue }
+            if !selected.contains(index) { selected.insert(index); plan.suites.push(index) }
+        }
+    }
+    plan.coreVerified = plan.coreVerified && req.installed && req.core >= plan.core.rank && req.frontend >= plan.frontend.rank
+    move plan
+}
+
+priv fn setup_plan_command(input: str) -> str {
+    let invalid = failure("request", "Invalid managed dependency evidence.")
+    let req = std.json.decode<SetupInspection>(input) ?? { return invalid }
+    if req.features.len() > 64 { return invalid }
+    let result = SetupDecision {}
+    let ids: Map<str, u64> = Map.new()
+    let plans: Vec<str> = ["all-managed-dependencies", "background-removal-compatibility", "official-video-workflows"]
+    let known: Set<str> = Set.new()
+    for id in plans { known.insert(id.clone()) }
+    for feature in req.features {
+        if feature.nodes.len() > 64 { return invalid }
+        result.files.push(setup_files(req.models, feature.profiles))
+        if !feature.workflows.is_empty() { setup_add_unique(mut plans, mut known, feature.id) }
+        // A selected node must satisfy its pins in *every* feature, including
+        // inactive and opt-in features. The first observation supplies metadata.
+        for node in feature.nodes {
+            if !ids.contains(node.name) {
+                ids.insert(node.name.clone(), result.suites.len())
+                result.suites.push(SetupSuite { target: node.name.clone(), requiredVersion: SetupVersion {},
+                    installedVersion: node.installedVersion.clone(), installedCommit: node.installedCommit.clone() })
+            }
+            let i = ids.get(node.name) ?? { return invalid }
+            if !result.suites[i].pins.contains(node.pin) { result.suites[i].pins.push(node.pin.clone()) }
+            if !node.filesVerified { result.suites[i].filesVerified = false }
+            if !node.pythonDependenciesVerified { result.suites[i].pythonDependenciesVerified = false }
+            if node.requiredVersion.rank >= result.suites[i].requiredVersion.rank { result.suites[i].requiredVersion = node.requiredVersion.clone() }
+            if node.runtimeReadiness == "held" { result.suites[i].runtimeReadiness = "held" }
+            else if node.runtimeReadiness != "ready" && result.suites[i].runtimeReadiness != "held" { result.suites[i].runtimeReadiness = "unverified" }
+        }
+    }
+    let global = setup_group(req, ids, "", true)
+    result.minimumRequired = global.core.value.clone()
+    result.minimumFrontendRequired = global.frontend.value.clone()
+    result.minimumCommits = global.commits.clone()
+    result.repairOrder = setup_repair_order(req)
+    for id in plans {
+        let group = setup_group(req, ids, id, false)
+        setup_project_repair(req, result.suites, mut group)
+        result.groups.push(move group)
+    }
+    std.json.encode(result)
+}
+
+@derive(std.Json)
+priv struct HelperPackage { name: str, version: str }
+
+@derive(std.Json)
+priv struct HelperProbe {
+    python: str
+    required: str
+    packages: Vec<HelperPackage>
+    pins: Vec<str>
+}
+
+// Match exact release pins. Extras and duplicate observations are allowed,
+// and the order of package metadata must not affect readiness.
+priv fn helper_probe_ready(req: HelperProbe) -> bool {
+    if req.python != req.required { return false }
+    let observed: Set<str> = Set.new()
+    for package in req.packages {
+        observed.insert("${package.name}==${package.version}")
+    }
+    for pin in req.pins {
+        if !observed.contains(pin) { return false }
+    }
+    true
+}
+
+priv fn helper_probe_command(input: str) -> str {
+    let req = std.json.decode<HelperProbe>(input) ?? { return failure("request", "Invalid Python helper evidence.") }
+    std.json.encode(helper_probe_ready(req))
+}
+
+test "Python helpers require the interpreter and every exact package pin" {
+    let req = HelperProbe { python: "3.11", required: "3.11", pins: ["image==3.1"],
+        packages: [HelperPackage { name: "image", version: "3.1" }] }
+    assert helper_probe_ready(req)
+    req.pins.push("image==3")
+    assert !helper_probe_ready(req)
+}

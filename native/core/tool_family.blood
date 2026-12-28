@@ -1,0 +1,66 @@
+namespace umbra
+
+@derive(std.Json)
+priv struct ToolFamily {
+    tracked: u64
+    host: u64
+    candidates: Vec<u64>
+    children: Vec<u64>
+    parents: Vec<u64>
+}
+
+// A command-line match or an open port alone never proves ownership.
+// Cover cycles, disconnected trees, absent parent tools and reused IDs.
+priv fn owned_tool_pids(tree: ToolFamily) -> Vec<u64> {
+    let owned: Vec<u64> = []
+    if tree.tracked == 0 || tree.tracked == tree.host || tree.children.len() != tree.parents.len() {
+        return move owned
+    }
+    let parents: Map<u64, u64> = Map.new()
+    for i in 0..tree.children.len() {
+        let child = tree.children[i]
+        if parents.contains(child) { parents.insert(child, 0) }
+        else { parents.insert(child, tree.parents[i]) }
+    }
+    let verified: Set<u64> = Set.new()
+    let rejected: Set<u64> = Set.new()
+    let emitted: Set<u64> = Set.new()
+    verified.insert(tree.tracked)
+    owned.push(tree.tracked)
+    emitted.insert(tree.tracked)
+    for candidate in tree.candidates {
+        if emitted.contains(candidate) { continue }
+        let path: Vec<u64> = []
+        let visiting: Set<u64> = Set.new()
+        let pid = candidate
+        loop {
+            if pid == 0 || pid == tree.host || rejected.contains(pid) || visiting.contains(pid) {
+                for item in path { rejected.insert(item) }
+                break
+            }
+            if verified.contains(pid) {
+                for item in path { verified.insert(item) }
+                emitted.insert(candidate)
+                owned.push(candidate)
+                break
+            }
+            visiting.insert(pid)
+            path.push(pid)
+            pid = parents.get(pid) ?? 0
+        }
+    }
+    move owned
+}
+
+priv fn tool_family_command(input: str) -> str {
+    let tree = std.json.decode<ToolFamily>(input) ?? { return failure("request", "Invalid tool process inventory.") }
+    std.json.encode(owned_tool_pids(tree))
+}
+
+test "process family excludes foreign listeners and cyclic parent chains" {
+    let kept = owned_tool_pids(ToolFamily {
+        tracked: 100, host: 31, candidates: [100,2,1,88,8,2,31],
+        children: [2,14,1,88,31], parents: [14,100,88,1,100],
+    })
+    assert kept.len() == 2 && kept[0] == 100 && kept[1] == 2
+}

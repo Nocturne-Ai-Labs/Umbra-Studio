@@ -1,0 +1,182 @@
+namespace rules
+
+// Incoming priority is 1 interrupt, 2 next, 3 end. Zero in the queued
+// column means that row already owns the ID. Continue checking for duplicate
+// IDs even after finding the first insertion slot on an earlier page.
+@export("queueInsert")
+pub fn queue_insert(mut words: [u32], offset: u32, priority: u32, named: u32,
+                    worker: u32, controller: u32, rejected: u32) -> u32 {
+    if words.len() == 0 || priority < 1 || priority > 3 { return 0 }
+    if named == 0 || worker != 0 || controller != 0 || rejected != 0 { return 0 }
+    if offset == 0 { words[0] = 0 }
+    for i in 1..words.len() {
+        if words[i] == 0 || words[i] > 3 { return 0 }
+        if words[0] == 0 && words[i] > priority { words[0] = offset + i.to_u32() }
+    }
+    1
+}
+
+// Owners are 0 absent, 1 Power Prompter, 2 Umbra UI. Actions are keep,
+// stop after current, stop and interrupt, abort task, dequeue, finish
+// orphaned controller, refuse emergency, report live work.
+@export("queueControl")
+pub fn queue_control(command: u32, owner: u32, live: u32, worker: u32, queued: u32,
+                     held: u32, pending: u32, failed: u32, canceled: u32, aborted: u32) -> u32 {
+    if command == 5 {
+        if owner == 2 { return 0 }
+        if owner == 1 && live != 0 && (held != 0 || pending != 0 || failed != 0) { return 6 }
+        if worker == 1 { return 3 }
+        if queued == 1 { return 4 }
+        if owner == 1 && live != 0 { return 5 }
+        return 0
+    }
+    if command == 6 {
+        if (owner == 1 && live != 0) || queued == 1 { return 7 }
+        if worker == 1 && canceled == 0 && aborted == 0 { return 7 }
+        return 0
+    }
+    if held != 0 || command < 1 || command > 4 { return 0 }
+    if command == 2 && (owner != 2 || worker == 1 || queued == 1) { return 0 }
+    if worker != 0 {
+        if command == 2 { return 2 }
+        if command == 4 { return 3 }
+        return 1
+    }
+    if command != 3 && queued != 0 { return 4 }
+    0
+}
+
+// The host owns the actual cancel call. A missing ID can only be awaited
+// during submission. Check the captured task, index and prompt identity both
+// before the external call and again before committing a successful result.
+@export("queueInterrupt")
+pub fn queue_interrupt(stage: u32, owner: u32, state: u32, known: i32, matching: i32,
+                       interrupted: i32, busy: u32, canceled: u32, aborted: u32,
+                       changed: u32, withdrawn: u32, expired: u32) -> u32 {
+    if stage < 1 || stage > 6 || changed != 0 || withdrawn != 0 { return 0 }
+    if stage == 6 {
+        return if busy == 0 && known != 0 && matching != 0 && (state == SUBMITTING || state == RUNNING) { 1 } else { 0 }
+    }
+    if canceled != 0 || aborted != 0 || interrupted != 0 { return 0 }
+    if stage == 1 && owner != 1 { return 0 }
+    if stage == 2 && owner != 2 { return 0 }
+    if known == 0 && state == SUBMITTING {
+        if stage == 1 { return if expired != 0 { 3 } else { 2 } }
+        if stage == 2 { return 4 }
+    }
+    if can_interrupt(state, known, matching, interrupted) == 0 { return 0 }
+    if busy != 0 { return if stage == 2 { 4 } else { 0 } }
+    if stage == 4 { return 5 }
+    1
+}
+
+// Stage 1 delay, 2 compiled, 3 last check before POST. A new pending row
+// invalidates a compiled workflow. After marking it submitting, edits to the
+// unlocked tail only invalidate the durable marker, not the graph.
+@export("queueDispatch")
+pub fn queue_dispatch(stage: u32, canceled: u32, aborted: u32, stopped: u32, removed: u32,
+                      interrupt: u32, outside: u32, worker_changed: u32, row_changed: u32,
+                      blocked: u32, paused: u32, durable: u32, changed: u32) -> u32 {
+    let intent = queue_preflight(stage, canceled, aborted, stopped, removed, interrupt, outside, worker_changed, row_changed)
+    if intent != 0 { return intent }
+    if stage == 3 && (blocked != 0 || paused != 0 || (durable != 0 && changed != 0)) { return 6 }
+    0
+}
+
+priv fn queue_preflight(stage: u32, canceled: u32, aborted: u32, stopped: u32, removed: u32,
+                        interrupt: u32, outside: u32, worker_changed: u32, row_changed: u32) -> u32 {
+    if canceled != 0 || aborted != 0 || worker_changed != 0 { return 1 }
+    if stopped != 0 { return 2 }
+    if removed != 0 || outside != 0 { return 3 }
+    if interrupt != 0 { return 4 }
+    if stage == 2 && row_changed != 0 { return 5 }
+    0
+}
+
+// Service acknowledgment, returned ID, then publication after cancellation.
+// An uncertain POST is never retried on the strength of an HTTP error.
+priv fn queue_receipt(stage: u32, ok: u32, status: u32, known: u32, duplicate: u32,
+                     canceled: u32, aborted: u32, stop_all: u32, interrupted: u32, sent: u32) -> u32 {
+    if stage == 1 {
+        if ok != 0 { return 1 }
+        if status >= 400 && status < 500 { return 2 }
+        return 0
+    }
+    if known == 0 { return 0 }
+    if duplicate != 0 { return 3 }
+    if canceled != 0 || aborted != 0 { return 4 }
+    if stage == 2 && stop_all != 0 { return 5 }
+    if interrupted != 0 { return if sent == 0 { 6 } else { 7 } }
+    if sent == 0 { 8 } else { 9 }
+}
+
+// Total, completed, failed, interrupted, removed -> canceled and settled.
+// Terminal request status and UI counts are reduced from the same snapshot.
+priv fn queue_finish(mut words: [u32], stage: u32, canceled: u32, aborted: u32,
+                    stopping: u32, marker: u32, interrupt_reason: u32) -> u32 {
+    if words.len() != 7 { return 0 }
+    let settled = words[1] + words[2] + words[3]
+    if stage == 1 {
+        words[5] = if settled < words[0] { words[0] - settled } else { 0 }
+        words[6] = words[0]
+        return CANCELED
+    }
+    words[5] = words[4]
+    words[6] = settled + words[4]
+    if stage == 2 { return if words[2] > 0 { FAILED } else { COMPLETE } }
+    if marker != 0 || canceled != 0 || stopping != 0 || aborted != 0 {
+        return if interrupt_reason != 0 { INTERRUPTED } else { CANCELED }
+    }
+    FAILED
+}
+
+// Return zero for every untouched row, including settled rows with receipts.
+// Status 0 means stop after current and affects only the pending tail.
+@export("queueRows")
+pub fn queue_rows(mut words: [u32], status: u32) -> u32 {
+    for word in mut words {
+        let prior = word
+        word = 0
+        if queue_terminal(prior) { continue }
+        if status == 0 {
+            if prior == PENDING { word = CANCELED }
+        } else if status == INTERRUPTED {
+            word = if prior == RUNNING || prior == SUBMITTING { INTERRUPTED } else { CANCELED }
+        } else if status == FAILED {
+            word = if prior == PENDING { CANCELED } else { FAILED }
+        } else if status == COMPLETE || status == CANCELED {
+            word = status
+        }
+    }
+    1
+}
+
+// 0 defer, 1 merge into prior previews, 2 replace deferred previews,
+// 3 deduplicate by progress signature, 4 always write. A pending removal
+// takes precedence over revision holds unless the removal itself is saving.
+// Preview 0 is absent, 1 is an empty array, 2 is nonempty or still pending.
+@export("queueHistoryProgress")
+pub fn queue_history_progress(removing: u32, forced: u32, pending: u32, failed: u32, preview: u32) -> u32 {
+    if removing != 0 && forced == 0 { return if preview == 2 { 1 } else { 0 } }
+    if pending != 0 || failed != 0 { return if preview != 0 { 2 } else { 0 } }
+    if preview == 0 { 3 } else { 4 }
+}
+
+test "queue history holds preserve forced removal and preview precedence" {
+    assert queue_history_progress(1, 0, 1, 0, 2) == 1
+    assert queue_history_progress(1, 0, 1, 0, 1) == 0
+    assert queue_history_progress(1, 1, 1, 0, 1) == 2
+    assert queue_history_progress(1, 1, 0, 1, 0) == 0
+    assert queue_history_progress(1, 1, 0, 0, 0) == 3
+    assert queue_history_progress(0, 0, 0, 0, 1) == 4
+}
+
+test "active queue decisions preserve ownership, stale barriers and uncertain submissions" {
+    assert queue_control(5, 1, 1, 1, 0, 0, 1, 0, 0, 0) == 6
+    assert queue_control(5, 2, 1, 2, 0, 0, 0, 0, 0, 0) == 0
+    assert queue_interrupt(1, 1, SUBMITTING, 0, 1, 0, 0, 0, 0, 0, 0, 0) == 2
+    assert queue_interrupt(4, 1, RUNNING, 1, 1, 0, 0, 0, 0, 1, 0, 0) == 0
+    assert queue_dispatch(3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1) == 6
+    assert queue_receipt(1, 0, 502, 0, 0, 0, 0, 0, 0, 0) == 0
+    assert queue_receipt(2, 1, 200, 1, 0, 1, 0, 0, 0, 0) == 4
+}

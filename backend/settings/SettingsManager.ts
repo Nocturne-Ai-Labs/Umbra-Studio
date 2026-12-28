@@ -1,6 +1,10 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, renameSync, rmSync } from 'fs';
-import { randomUUID } from 'crypto';
+import { constants, readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from 'fs';
 import { join, resolve } from 'path';
+import { generationRules } from '../native/GenerationRules';
+
+const ROOT = '${PROJECT_ROOT}';
+const sections = ['app', 'paths', 'servers', 'training'];
+const shape = (value: unknown) => value === undefined ? 0 : value && typeof value === 'object' && !Array.isArray(value) ? 1 : 2;
 
 export interface UmbraSettings {
     paths: {
@@ -28,71 +32,60 @@ class SettingsManager {
     private bundledProjectRoot: string;
     private bundledSettingsPath: string;
     private settingsLoaded = false;
+    private rawFile = '';
+    private readonly windowsPrefix?: RegExp;
 
     constructor() {
-        this.bundledProjectRoot = resolve(__dirname, '../../');
+        // Bun inlines this module into UmbraServer.js in portable builds.
+        // Resolve from the module directory only for the unbundled sources.
+        this.bundledProjectRoot = /[\\/]backend[\\/]settings$/i.test(import.meta.dir)
+            ? resolve(import.meta.dir, '../..') : import.meta.dir;
         const runtimeRoot = String(process.env.UMBRA_ROOT || '').trim();
         this.projectRoot = runtimeRoot ? resolve(runtimeRoot) : this.bundledProjectRoot;
+        if (process.platform === 'win32') {
+            this.windowsPrefix = new RegExp('^' + this.projectRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        }
         this.settingsPath = join(this.projectRoot, 'User', 'Config', 'settings.json');
         this.bundledSettingsPath = join(this.bundledProjectRoot, 'User', 'Config', 'settings.json');
-        this.migrateBundledSettingsIfNeeded();
+        // Importing runtime paths in an auxiliary worker must never rewrite
+        // configuration or create files during recovery.
         this.settings = this.loadSettings();
     }
 
-    private migrateBundledSettingsIfNeeded() {
-        if (this.projectRoot === this.bundledProjectRoot) return;
-        if (existsSync(this.settingsPath)) return;
-        if (!existsSync(this.bundledSettingsPath)) return;
-
-        try {
-            const configDir = join(this.projectRoot, 'User', 'Config');
-            if (!existsSync(configDir)) {
-                mkdirSync(configDir, { recursive: true });
+    initialize(createIfMissing: boolean) {
+        const separate = this.projectRoot !== this.bundledProjectRoot;
+        const missing = createIfMissing && !existsSync(this.settingsPath);
+        const plan = generationRules().settingsBootstrap(+createIfMissing, +!missing, +separate,
+            +(missing && separate && existsSync(this.bundledSettingsPath)));
+        if (plan) {
+            mkdirSync(join(this.projectRoot, 'User', 'Config'), { recursive: true });
+            if (plan === 2) {
+                try { copyFileSync(this.bundledSettingsPath, this.settingsPath, constants.COPYFILE_EXCL); }
+                catch (err) { console.warn('[SettingsManager] Failed to migrate bundled settings:', err); }
             }
-            copyFileSync(this.bundledSettingsPath, this.settingsPath);
-        } catch (err) {
-            console.warn('[SettingsManager] Failed to migrate bundled settings:', err);
+            if (!existsSync(this.settingsPath)) {
+                const raw = this.serialize(this.buildDefaultSettings());
+                try { writeFileSync(this.settingsPath, raw, { encoding: 'utf8', flag: 'wx' }); }
+                catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+            }
         }
+        this.settings = this.loadSettings();
     }
 
-    private resolveVariables(obj: any): any {
-        if (typeof obj === 'string') {
-            return obj.replace(/\${PROJECT_ROOT}/g, this.projectRoot);
-        }
-        if (Array.isArray(obj)) {
-            return obj.map(item => this.resolveVariables(item));
-        }
-        if (typeof obj === 'object' && obj !== null) {
-            const result: any = {};
-            for (const [key, value] of Object.entries(obj)) {
-                result[key] = this.resolveVariables(value);
-            }
-            return result;
-        }
-        return obj;
-    }
-
-    private toPortableVariables(obj: any): any {
-        if (typeof obj === 'string') {
-            // Only replace the root itself or a descendant, never a sibling prefix.
-            const rootPattern = new RegExp(`^${this.escapeRegExp(this.projectRoot)}(?=$|[\\\\/])`, process.platform === 'win32' ? 'i' : '');
-            return obj.replace(rootPattern, '${PROJECT_ROOT}');
-        }
-        if (Array.isArray(obj)) {
-            return obj.map(item => this.toPortableVariables(item));
-        }
-        if (typeof obj === 'object' && obj !== null) {
-            const result: any = {};
-            for (const [key, value] of Object.entries(obj)) {
-                result[key] = this.toPortableVariables(value);
-            }
-            return result;
-        }
-        return obj;
-    }
-
-    private escapeRegExp(input: string): string {
-        return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    private serialize(settings: UmbraSettings, original: Record<string, unknown> = {}) {
+        const document = { ...original, ...settings };
+        const root = this.projectRoot, prefix = this.windowsPrefix;
+        const { runtimeScope } = generationRules();
+        // JSON visits a top-level property before its descendants. Only
+        // transform managed sections. Unrecognized sections stay verbatim.
+        let managed = false;
+        return JSON.stringify(document, function (key, value) {
+            if (this === document) managed = Object.hasOwn(settings, key);
+            if (!managed || typeof value !== 'string' || value.length < root.length) return value;
+            const matches = prefix ? prefix.test(value) : value.startsWith(root);
+            return runtimeScope(3, +matches, root.length, value.length, value.charCodeAt(root.length))
+                ? ROOT + value.slice(root.length) : value;
+        }, 2);
     }
 
     private buildDefaultSettings(): UmbraSettings {
@@ -139,7 +132,7 @@ class SettingsManager {
             },
             app: {
                 ...defaults.app,
-                ...((settings.app && typeof settings.app === 'object' && !Array.isArray(settings.app)) ? settings.app : {})
+                ...settings.app
             }
         };
     }
@@ -147,26 +140,22 @@ class SettingsManager {
     private loadSettings(): UmbraSettings {
         try {
             if (!existsSync(this.settingsPath)) {
-                const defaults = this.createDefaultSettings();
+                this.rawFile = '';
                 this.settingsLoaded = true;
-                return defaults;
+                return this.buildDefaultSettings();
             }
 
             const raw = readFileSync(this.settingsPath, 'utf-8');
-            const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                throw new Error('Settings must contain a JSON object.');
-            }
-            const resolved = this.resolveVariables(parsed);
-            const merged = this.mergeWithDefaults(resolved);
+            const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''), (_, value) =>
+                typeof value === 'string' && value.includes(ROOT)
+                    ? value.replaceAll(ROOT, () => this.projectRoot) : value);
+            const issue = generationRules().settingsDocument(shape(parsed), shape(parsed?.app),
+                shape(parsed?.paths), shape(parsed?.servers), shape(parsed?.training));
+            if (issue === 1) throw new Error('Settings must contain a JSON object.');
+            if (issue) throw new Error('Invalid settings section ' + sections[issue - 2] + '.');
+            this.rawFile = raw;
+            const merged = this.mergeWithDefaults(parsed);
             this.settingsLoaded = true;
-
-            // Self-heal sparse/missing config to keep schema consistent.
-            try {
-                this.saveSettings(merged);
-            } catch {
-                // A failed schema rewrite must not discard successfully loaded settings.
-            }
             return merged;
         } catch (err) {
             this.settingsLoaded = false;
@@ -176,33 +165,26 @@ class SettingsManager {
         }
     }
 
-    private createDefaultSettings(): UmbraSettings {
-        const defaults = this.buildDefaultSettings();
-        this.saveSettings(defaults);
-        return defaults;
+    // A staged patch has no visible side effects. Only publish the in-memory
+    // values after Blood confirms both the database and portable files.
+    prepareAppSettings(patch: Record<string, unknown>, expected: string) {
+        this.assertCurrent(expected);
+        const next = { ...this.settings, app: { ...this.settings.app, ...patch } };
+        const original = expected ? JSON.parse(expected.replace(/^\uFEFF/, '')) : {};
+        const raw = this.serialize(next, original);
+        return {
+            app: next.app,
+            raw,
+            publish: () => {
+                this.settings = next;
+                this.rawFile = raw;
+            },
+        };
     }
 
-    private saveSettings(settings: UmbraSettings) {
-        const temporaryPath = `${this.settingsPath}.${randomUUID()}.tmp`;
-        try {
-            const configDir = join(this.projectRoot, 'User', 'Config');
-            if (!existsSync(configDir)) {
-                mkdirSync(configDir, { recursive: true });
-            }
-
-            const portable = this.toPortableVariables(settings);
-            const raw = JSON.stringify(portable, null, 2);
-            writeFileSync(temporaryPath, raw, { encoding: 'utf-8', flag: 'wx' });
-            renameSync(temporaryPath, this.settingsPath);
-        } catch (err) {
-            console.error('[SettingsManager] Failed to save settings:', err);
-            throw err;
-        } finally {
-            try {
-                rmSync(temporaryPath, { force: true });
-            } catch (err) {
-                console.warn('[SettingsManager] Failed to remove temporary settings file:', err);
-            }
+    assertCurrent(expected: string) {
+        if (!this.settingsLoaded || expected.replace(/^\uFEFF/, '') !== this.rawFile.replace(/^\uFEFF/, '')) {
+            throw new Error('settings.json changed outside Studio. Restart Studio to load the saved configuration.');
         }
     }
 
@@ -214,27 +196,6 @@ class SettingsManager {
         return { ...(this.settings.app || {}) };
     }
 
-    updateAppSettings(patch: Record<string, unknown>) {
-        if (!this.settingsLoaded) {
-            const recovered = this.loadSettings();
-            if (!this.settingsLoaded) {
-                throw new Error('Settings could not be loaded. Repair settings.json before saving preferences; the original file has been preserved.');
-            }
-            this.settings = recovered;
-        }
-        const safe = (patch && typeof patch === 'object' && !Array.isArray(patch))
-            ? patch
-            : {};
-        const nextSettings = {
-            ...this.settings,
-            app: {
-                ...(this.settings.app || {}),
-                ...safe
-            }
-        };
-        this.saveSettings(nextSettings);
-        this.settings = nextSettings;
-    }
 }
 
 export const settingsManager = new SettingsManager();

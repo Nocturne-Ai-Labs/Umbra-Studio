@@ -1,0 +1,291 @@
+namespace umbra
+
+// Snapshots remain self-contained and portable. A small disposable index
+// avoids re-reading large prompt arrays when the user opens the queue picker.
+@derive(std.Json)
+priv struct SavedQueueRequest {
+    action: str
+    directory: str = ""
+    id: str = ""
+    document: std.json.Value = .Null
+    requests: Vec<QueueCaptureRequest> = []
+    paused: bool = false
+}
+
+@derive(std.Json)
+priv struct SavedQueueIndex {
+    version: u64
+    id: str
+    name: str
+    savedAt: f64
+    file: Option<str>
+    promptCount: u64
+    activeSetId: u64
+    mode: str
+    sourceSize: u64
+    sourceStamp: str = ""
+}
+
+priv const SAVED_QUEUE_LIMIT: u64 = 67108864
+
+priv fn saved_queue_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id == "queue-state" || id.len() > 96 { return false }
+    for ch in id.chars() {
+        if !(ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 95 || ch == 45 || ch == 46) { return false }
+    }
+    true
+}
+
+// Existing user-created files can have spaces, uppercase names or old
+// extensions. Map those names to the same public ID the HTTP API uses.
+priv fn saved_queue_leaf(name: str, snapshots: bool) -> Option<str> {
+    let extension = if snapshots { ".ppqueue.json" } else { ".json" }
+    let stem = std.text.strip_suffix(std.text.lower(name), extension) ?? { return .None }
+    let id = std.bytes.Bytes.new()
+    let separator = false
+    for ch in stem.chars() {
+        if ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 95 || ch == 46 {
+            if separator && id.len() > 0 { id.push_byte(45) }
+            if id.len() == 96 { break }
+            id.push_byte(ch.to_u8())
+            if id.len() == 96 { break }
+            separator = false
+        } else { separator = true }
+    }
+    let value = id.to_str() ?? { return .None }
+    if !saved_queue_id(value) { return .None }
+    .Some(move value)
+}
+
+priv fn saved_queue_stamp(stat: std.sys.Stat) -> str {
+    "${stat.dev}/${stat.inode}/${stat.inode_hi}/${stat.modified.ns}/${stat.len}"
+}
+
+priv fn saved_queue_text(document: std.json.Value, key: str) -> str {
+    let .Some(field) = document.get_view(key) else { return "" }
+    let .Some(text) = field.as_str() else { return "" }
+    std.text.trim(text)
+}
+
+priv fn saved_queue_number(document: std.json.Value, key: str) -> f64 {
+    let .Some(value) = document.get_view(key) else { return 0.0 }
+    if value.as_f64() is .Some(number) { return number }
+    let .Some(text) = value.as_str() else { return 0.0 }
+    std.num.parse_f64(std.text.trim(text)) ?? 0.0
+}
+
+priv fn saved_queue_count(snapshot: std.json.Value) -> u64 {
+    let .Some(prompts) = snapshot.get_view("prompts") else { return 0 }
+    let count = 0u64
+    if prompts is .List { items } {
+        for i in 0..items.len() {
+            let prompt = items.get(i)
+            if prompt.as_str() is .Some(text) {
+                if !std.text.trim(text).is_empty() { count += 1 }
+            } else if prompt.as_bool() is .Some(true) || (prompt.as_f64() ?? 0.0) != 0.0 {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn saved_queue_summary(document: std.json.Value, snapshot: std.json.Value, id: str, now: u64) -> Option<SavedQueueIndex> {
+    let count = saved_queue_count(snapshot)
+    if count == 0 { return .None }
+    let name = saved_queue_text(document, "name")
+    let timestamp = saved_queue_number(document, "savedAt")
+    let file = saved_queue_text(snapshot, "file")
+    let mode = std.text.lower(saved_queue_text(snapshot, "mode"))
+    let set_id = saved_queue_number(snapshot, "activeSetId")
+    .Some(SavedQueueIndex {
+        version: 1, id: id.clone(), name: if name.is_empty() { id.clone() } else { move name },
+        savedAt: if timestamp <= 0.0 { now.to_f64() } else { timestamp },
+        file: if file.is_empty() { .None } else { .Some(move file) },
+        promptCount: count, activeSetId: if set_id >= 10.0 { 10 } else if set_id >= 1.0 { set_id.to_u64() } else { 1 },
+        mode: if mode == "variants" || mode == "selected" { move mode } else { "prompt" },
+        sourceSize: 0, sourceStamp: ""
+    })
+}
+
+priv fn saved_queue_index(document: std.json.Value, id: str, now: u64) -> Option<SavedQueueIndex> {
+    if document.get_view("snapshot") is .Some(snapshot) {
+        if !snapshot.is_null() { return saved_queue_summary(document, snapshot, id, now) }
+    }
+    saved_queue_summary(document, document, id, now)
+}
+
+priv fn saved_queue_cached(path: str, id: str, source: std.sys.Stat) -> Option<SavedQueueIndex> needs { std.sys.Fs } {
+    let index = "$path.index"
+    let stat = std.sys.Fs.lstat(index) ?? { return .None }
+    if stat.kind != .File || stat.len > 16384 || stat.modified.ns < source.modified.ns { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(index, 16384) ?? { return .None }
+    let raw = bytes.to_str() ?? { return .None }
+    let item = std.json.decode<SavedQueueIndex>(raw) ?? { return .None }
+    if item.version != 1 || item.id != id || item.sourceSize != source.len || item.sourceStamp != saved_queue_stamp(source)
+        || item.name.is_empty() || std.text.trim(item.name).is_empty() || item.savedAt <= 0.0
+        || item.promptCount == 0 || item.promptCount > source.len || item.activeSetId == 0 || item.activeSetId > 10
+        || !(item.mode == "prompt" || item.mode == "selected" || item.mode == "variants") { return .None }
+    .Some(move item)
+}
+
+priv fn saved_queue_write_index(path: str, item: SavedQueueIndex) -> bool needs { std.sys.Fs } {
+    let index = "$path.index"
+    if (try std.sys.Fs.lstat(index)) is .Ok(stat) {
+        if stat.kind != .File { return false }
+    }
+    let text = std.json.encode(item)
+    if text.len() > 16384 { return false }
+    std.sys.Fs.write_durable(index, text, .Stable) ?? { return false }
+    true
+}
+
+priv fn saved_queue_file_index(path: str, id: str, now: u64) -> Option<SavedQueueIndex> needs { std.sys.Fs } {
+    let source = std.sys.Fs.lstat(path) ?? { return .None }
+    if source.kind != .File || source.len > SAVED_QUEUE_LIMIT { return .None }
+    if saved_queue_cached(path, id, source) is .Some(item) { return .Some(move item) }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, SAVED_QUEUE_LIMIT) ?? { return .None }
+    let raw = bytes.to_str() ?? { return .None }
+    let doc = std.json.decode<std.json.Value>(raw) ?? { return .None }
+    let item = saved_queue_index(doc, id, now) ?? { return .None }
+    let after = std.sys.Fs.lstat(path) ?? { return .None }
+    if after.kind != .File || raw.len() != source.len || saved_queue_stamp(source) != saved_queue_stamp(after) { return .None }
+    item.sourceSize = source.len
+    item.sourceStamp = saved_queue_stamp(source)
+    // A portable read-only directory is usable without a writable cache.
+    let _ = saved_queue_write_index(path, item)
+    .Some(move item)
+}
+
+priv struct SavedQueueFiles { paths: Vec<str>, ids: Vec<str>, seen: Set<str> }
+
+priv fn saved_queue_collect(mut files: SavedQueueFiles, directory: str, snapshots: bool, target: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(directory)? { return }
+    if std.sys.Fs.lstat(directory)?.kind != .Dir { return }
+    // A direct load never needs to walk a directory of unrelated snapshots.
+    if !target.is_empty() {
+        let name = if snapshots { "$target.ppqueue.json" } else { "$target.json" }
+        let path = std.path.join(directory, name)
+        if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+            if stat.kind == .File {
+                files.ids.push(target.clone())
+                files.paths.push(move path)
+            }
+            return
+        }
+    }
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.kind != .File { continue }
+        let .Some(id) = saved_queue_leaf(entry.name, snapshots) else { continue }
+        if !target.is_empty() && id != target { continue }
+        if files.seen.contains(id) { continue }
+        files.seen.insert(id.clone())
+        files.ids.push(move id)
+        files.paths.push(std.path.join(directory, entry.name))
+    }
+}
+
+priv fn saved_queue_save(req: SavedQueueRequest, directory: str, now: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid saved queue document.")
+    if saved_queue_text(req.document, "id") != req.id || saved_queue_number(req.document, "version") != 1.0 { return invalid }
+    let .Some(snapshot) = req.document.get_view("snapshot") else { return invalid }
+    let .Some(paused) = snapshot.get_view("paused") else { return invalid }
+    if paused.as_bool() != .Some(true) { return invalid }
+    let item = saved_queue_summary(req.document, snapshot, req.id, now) ?? { return invalid }
+    let path = std.path.join(directory, "${req.id}.ppqueue.json")
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) { return failure("conflict", "Saved queue already exists.") }
+    let text = std.json.encode(req.document)
+    if text.len() > SAVED_QUEUE_LIMIT { return failure("large", "Saved queue exceeds 64 MiB.") }
+    std.sys.Fs.write_durable(path, text, .Stable)?
+    // This is already committed. A failed index write must not report a
+    // failed save or invite a retry that duplicates the user's queue.
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        if stat.kind == .File && stat.len == text.len() {
+            item.sourceSize = stat.len
+            item.sourceStamp = saved_queue_stamp(stat)
+            if saved_queue_write_index(path, item) { return r#"{"indexed":true}"# }
+        }
+    }
+    r#"{"indexed":false}"#
+}
+
+priv fn saved_queue_run(req: SavedQueueRequest, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let action = req.action
+    if action != "save" && action != "list" && action != "load" && action != "delete" && action != "clear-state" {
+        return failure("request", "Unknown saved queue operation.")
+    }
+    if action != "list" && action != "clear-state" && !saved_queue_id(req.id) {
+        return failure("request", "Invalid saved queue ID.")
+    }
+    if !std.sys.Fs.exists(req.directory)? {
+        if action == "list" { return "[]" }
+        if action == "load" { return "null" }
+        if action != "save" { return "false" }
+        std.sys.Fs.make_dir_all(req.directory)?
+    }
+    if std.sys.Fs.lstat(req.directory)?.kind != .Dir { return failure("io", "Invalid queue directory.") }
+    let directory = std.path.join(req.directory, "Snapshots")
+    let files = SavedQueueFiles { paths: [], ids: [], seen: Set.new() }
+    if action == "list" || action == "load" {
+        saved_queue_collect(mut files, directory, true, req.id)?
+        if action == "list" || files.paths.len() == 0 { saved_queue_collect(mut files, req.directory, false, req.id)? }
+        if action == "load" {
+            if files.paths.len() == 0 { return "null" }
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(files.paths[0], SAVED_QUEUE_LIMIT)?
+            let text = bytes.to_str() ?? { return "null" }
+            let doc = std.json.decode<std.json.Value>(text) ?? { return "null" }
+            if saved_queue_index(doc, req.id, now) is .None { return "null" }
+            return "{\"document\":${std.json.encode(doc)}}"
+        }
+        let rows: Vec<SavedQueueIndex> = []
+        for i in 0..files.paths.len() {
+            if saved_queue_file_index(files.paths[i], files.ids[i], now) is .Some(row) {
+                rows.push(move row)
+            }
+        }
+        return std.json.encode(rows)
+    }
+    let lock = portable_lock(std.path.join(req.directory, "umbra-saved-queue"))? ?? { return failure("busy", "The saved queue is busy. Please retry.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    if action == "clear-state" {
+        let path = std.path.join(req.directory, "queue-state.json")
+        if !std.sys.Fs.exists(path)? || std.sys.Fs.lstat(path)?.kind != .File { return "false" }
+        std.sys.Fs.remove(path)?
+        return "true"
+    }
+    if action == "save" {
+        std.sys.Fs.make_dir_all(directory)?
+        if std.sys.Fs.lstat(directory)?.kind != .Dir { return failure("io", "Invalid queue snapshots directory.") }
+        return saved_queue_save(req, directory, now)?
+    }
+    saved_queue_collect(mut files, directory, true, req.id)?
+    files.seen = Set.new()
+    saved_queue_collect(mut files, req.directory, false, req.id)?
+    for path in files.paths {
+        std.sys.Fs.remove(path)?
+        let index = "$path.index"
+        if (try std.sys.Fs.lstat(index)) is .Ok(stat) {
+            if stat.kind == .File { std.sys.Fs.remove(index) ?? () }
+        }
+    }
+    if files.paths.len() > 0 { "true" } else { "false" }
+}
+
+priv fn saved_queue_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<SavedQueueRequest>(input) ?? { return failure("request", "Invalid saved queue operation.") }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1000000
+    if req.action == "split" { return split_saved_queue(req.document) }
+    if req.action == "capture" { return capture_saved_queue(req, now) }
+    saved_queue_run(req, now) ?? failure("io", "Could not access saved Power Prompter queues.")
+}
+
+test "saved queues reserve the active state file and distinguish legacy queues" {
+    assert !saved_queue_id("queue-state")
+    assert !saved_queue_id("../test")
+    assert !saved_queue_id("C:\\temp")
+    assert saved_queue_leaf("A   Test.QUEUE.JSON", false) == .Some("a-test.queue")
+    assert saved_queue_leaf("A--Test.PPQUEUE.JSON", true) == .Some("a-test")
+    assert saved_queue_leaf("queue-state.json", false) == .None
+    assert saved_queue_leaf("other.json", true) == .None
+}

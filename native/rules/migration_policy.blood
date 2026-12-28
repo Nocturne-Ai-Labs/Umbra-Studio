@@ -1,0 +1,299 @@
+namespace rules
+
+// Migration path components use the original UTF-16 units. Comparison
+// helpers fold ASCII only.
+priv fn migration_trim(c: u16) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+priv fn migration_name(path: [u16], start: u64, name: str) -> bool {
+    start + name.len() == path.len() && update_matches(path, start, name)
+}
+
+priv fn migration_nodes(path: [u16], start: u64, end: u64) -> bool {
+    let left = start
+    let right = end
+    while left < right && migration_trim(path[left]) { left += 1 }
+    while right > left && migration_trim(path[right - 1]) { right -= 1 }
+    right == left + 11 && update_matches(path, left, "umbra-nodes")
+}
+
+priv fn migration_owned(path: [u16]) -> bool {
+    if migration_name(path, 0, "user/config/onboarding.json") { return true }
+    let owner = "user/recovery/migrations/owner.sqlite"
+    if !update_matches(path, 0, owner) { return false }
+    let i = owner.len()
+    i == path.len() || migration_name(path, i, "-journal") || migration_name(path, i, "-wal") || migration_name(path, i, "-shm")
+}
+
+priv fn migration_literal(value: [u16], name: str) -> bool {
+    if value.len() != name.len() { return false }
+    for i in 0..name.len() {
+        if value[i].to_u32() != name.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+// Modes 0,1,2,3 select the public exclusion predicate, source inventory,
+// persisted receipt or JSON below User/Config. Return 1 to admit.
+@export("migrationPath")
+pub fn migration_path(path: [u16], mode: u32) -> u32 {
+    if mode == 3 {
+        let tail: u64 = 0
+        for i in 0..path.len() {
+            if path[i] == 47 { tail = i + 1 }
+        }
+        // Match extname on the final component, including hidden files.
+        // A leaf named exactly ".json" has no file extension.
+        if path.len() <= tail + 5 || !migration_name(path, path.len() - 5, ".json") { return 0 }
+        if migration_name(path, tail, "onboarding.json") || migration_name(path, 0, "settings.json")
+            || migration_name(path, 0, "powerprompter-settings.json") || migration_name(path, 0, "umbra-user-settings.json") { return 0 }
+        return 1
+    }
+    if mode > 3 || (mode != 0 && migration_owned(path)) { return 0 }
+    if mode == 2 {
+        // Case-sensitive tree names. Never accept a rooted name, an alternate
+        // stream, a traversal segment or a protected receipt owner on replay.
+        if !(path.len() > 5 && migration_literal(path[0..5], "User/"))
+            && !(path.len() > 6 && migration_literal(path[0..6], "Tools/")) { return 0 }
+    }
+    let start: u64 = 0
+    for i in 0..(path.len() + 1) {
+        if i < path.len() && mode == 2 && (path[i] == 58 || path[i] == 92 || path[i] == 0) { return 0 }
+        if i == path.len() || update_slash(path[i]) {
+            if mode == 2 && (start == i || (path[start] == 46 && (i == start + 1 || (i == start + 2 && path[start + 1] == 46)))) { return 0 }
+            if migration_nodes(path, start, i) { return 0 }
+            start = i + 1
+        }
+    }
+    1
+}
+
+// A recorded phase always starts with fresh evidence. Recovery must never
+// replay an acknowledged write, or discard the previous destination without
+// evidence that its replacement is still intact.
+@export("migrationPhase")
+pub fn migration_phase(value: [u16]) -> u32 {
+    if migration_literal(value, "planned") { return 1 }
+    if migration_literal(value, "staged") { return 2 }
+    if migration_literal(value, "backed_up") { return 3 }
+    if migration_literal(value, "published") { return 4 }
+    if migration_literal(value, "complete") { return 5 }
+    0
+}
+
+priv const MOVE_SOURCE: u32 = 1
+priv const MOVE_DESTINATION: u32 = 2
+priv const MOVE_INCOMING_EXISTS: u32 = 3
+priv const MOVE_COPY: u32 = 4
+priv const MOVE_RECOPY: u32 = 5
+priv const MOVE_INCOMING: u32 = 6
+priv const MOVE_SAVED_EXISTS: u32 = 7
+priv const MOVE_SAVE: u32 = 8
+priv const MOVE_RESAVE: u32 = 9
+priv const MOVE_NO_BACKUP: u32 = 10
+priv const MOVE_SAVED: u32 = 11
+priv const MOVE_RENAME: u32 = 12
+priv const MOVE_PUBLISHED: u32 = 13
+priv const MOVE_ACK_RENAME: u32 = 14
+priv const MOVE_SOURCE_EXISTS: u32 = 15
+priv const MOVE_REMOVE: u32 = 16
+priv const MOVE_ACK_REMOVE: u32 = 17
+priv const MOVE_DESTINATION_EXISTS: u32 = 18
+priv const MOVE_MISSING: u32 = 19
+priv const MOVE_REAPPEARED: u32 = 20
+priv const MOVE_DONE: u32 = 21
+
+// done is the last successfully observed guard within this phase. Terminal
+// actions restart at guard zero only after the SQLite owner acknowledges.
+@export("migrationAction")
+pub fn migration_action(phase: u32, previous: u32, done: u32, present: u32) -> u32 {
+    if phase == 1 {
+        if done == 0 { return MOVE_SOURCE }
+        if done == MOVE_SOURCE { return MOVE_DESTINATION }
+        if done == MOVE_DESTINATION { return MOVE_INCOMING_EXISTS }
+        if done == MOVE_INCOMING_EXISTS { return if present != 0 { MOVE_RECOPY } else { MOVE_COPY } }
+    } else if phase == 2 {
+        if done == 0 { return MOVE_INCOMING }
+        if done == MOVE_INCOMING { return MOVE_DESTINATION }
+        if done == MOVE_DESTINATION { return if previous != 0 { MOVE_SAVED_EXISTS } else { MOVE_NO_BACKUP } }
+        if done == MOVE_SAVED_EXISTS && previous != 0 { return if present != 0 { MOVE_RESAVE } else { MOVE_SAVE } }
+    } else if phase == 3 {
+        if done == 0 { return MOVE_SAVED }
+        if done == MOVE_SAVED { return MOVE_INCOMING_EXISTS }
+        // No incoming means a rename may have succeeded while the next
+        // receipt was in flight. Verify the published inode instead.
+        if done == MOVE_INCOMING_EXISTS { return if present != 0 { MOVE_SOURCE } else { MOVE_PUBLISHED } }
+        if done == MOVE_SOURCE { return MOVE_INCOMING }
+        if done == MOVE_INCOMING { return MOVE_DESTINATION }
+        if done == MOVE_DESTINATION { return MOVE_RENAME }
+        if done == MOVE_PUBLISHED { return MOVE_ACK_RENAME }
+    } else if phase == 4 {
+        // A crash after publication can leave the old destination backup
+        // missing or damaged. Recheck it before authorizing source removal.
+        if done == 0 { return if previous != 0 { MOVE_SAVED } else { MOVE_PUBLISHED } }
+        if done == MOVE_SAVED && previous != 0 { return MOVE_PUBLISHED }
+        if done == MOVE_PUBLISHED { return MOVE_SOURCE_EXISTS }
+        if done == MOVE_SOURCE_EXISTS { return if present != 0 { MOVE_SOURCE } else { MOVE_ACK_REMOVE } }
+        if done == MOVE_SOURCE { return MOVE_REMOVE }
+    } else if phase == 5 {
+        if done == 0 { return MOVE_DESTINATION_EXISTS }
+        if done == MOVE_DESTINATION_EXISTS { return if present != 0 { MOVE_SOURCE_EXISTS } else { MOVE_MISSING } }
+        if done == MOVE_SOURCE_EXISTS { return if present != 0 { MOVE_REAPPEARED } else { MOVE_DONE } }
+    }
+    0
+}
+
+@export("migrationImports")
+pub fn migration_imports(gallery: u32, editor: u32, corpus: u32, downloads: u32) -> u32 {
+    if gallery != 0 { return 0 }
+    let mask: u32 = 0
+    if editor != 0 { mask += 1 }
+    if corpus != 0 { mask += 2 }
+    if downloads != 0 { mask += 4 }
+    mask
+}
+
+// -2 skip, -1 persist only, 0..100 persist and publish console progress.
+@export("migrationProgress")
+pub fn migration_progress(force: u32, write_ms: f64, console_ms: f64, files: f64, done: f64, bytes: f64, copied: f64) -> f64 {
+    if force == 0 && write_ms < 250.0 { return -2.0 }
+    if force == 0 && console_ms < 2000.0 { return -1.0 }
+    let ratio = if bytes > 0.0 { copied / bytes } else if files > 0.0 { done / files } else { 0.0 }
+    let raw = std.num.clamp(ratio * 100.0, 0.0, 100.0)
+    let lower = std.f64.floor(raw)
+    if raw - lower >= 0.5 { lower + 1.0 } else { lower }
+}
+
+test "Migration checks publication before accepting interrupted rename or removal" {
+    assert migration_action(3, 0, MOVE_INCOMING_EXISTS, 0) == MOVE_PUBLISHED
+    assert migration_action(3, 0, MOVE_PUBLISHED, 0) == MOVE_ACK_RENAME
+    assert migration_action(4, 0, 0, 0) == MOVE_PUBLISHED
+    assert migration_action(4, 0, MOVE_SOURCE_EXISTS, 0) == MOVE_ACK_REMOVE
+    assert migration_action(4, 0, MOVE_SOURCE_EXISTS, 1) == MOVE_SOURCE
+    assert migration_action(5, 0, MOVE_SOURCE_EXISTS, 1) == MOVE_REAPPEARED
+    assert migration_action(3, 0, MOVE_RENAME, 1) == 0
+    assert migration_imports(1, 1, 1, 1) == 0
+    assert migration_progress(0, 250.0, 1999.0, 10.0, 5.0, 0.0, 0.0) == -1.0
+}
+
+// Restartable worker sequence. Each preceding action must have completed
+// successfully before requesting the next. A transfer must exhaust both
+// counters before preferences or Studio data can be rewritten.
+@export("migrationWorker")
+pub fn migration_worker(previous: u32, wait: u32, files: f64, processed: f64, bytes: f64, copied: f64) -> u32 {
+    if previous == 0 { return if wait != 0 { 1 } else { 2 } }
+    if previous == 1 { return 2 } // revalidate after shutdown
+    if previous == 2 { return 3 } // acquire and inventory
+    if previous == 3 { return 4 } // transfer
+    if previous == 4 {
+        if files < 0.0 || bytes < 0.0 || files != processed || bytes != copied { return 90 }
+        return 5
+    }
+    if previous == 5 { return 6 } // prepare legacy imports before preference transaction
+    if previous == 6 { return 7 } // portable documents
+    if previous == 7 { return 8 } // database rewrite
+    if previous == 8 { return 9 } // refresh nodes
+    if previous == 9 { return 10 } // durable receipt commit
+    if previous == 10 { return 11 } // publish completion to onboarding
+    if previous == 11 { return 0 }
+    99
+}
+
+// Keep PIDs and process operations in the host. The worker never treats
+// permission failure as proof that another process has exited.
+@export("migrationSignal")
+pub fn migration_signal(operation: u32, a: u32, b: u32, c: u32, d: u32, elapsed: f64) -> u32 {
+    if operation == 0 {
+        if a == 0 { return 500 }
+        if a != 1 && a != 2 { return 2 }
+        return if elapsed > 600000.0 { 1 } else { 250 }
+    }
+    if operation == 1 {
+        if a == 0 { return 0 }
+        if b == 0 { return 1 }
+        return if c != 0 && d != 0 { 3 } else { 2 }
+    }
+    if operation == 2 {
+        if a == 0 || b != 0 { return 0 }
+        if c == 1 { return 1 }
+        if c == 2 && d != 0 { return 2 }
+        return 3
+    }
+    if operation == 3 {
+        return if a != 0 && b != 0 && c != 0 && d != 0 { 1 } else { 0 }
+    }
+    99
+}
+
+priv fn migration_id(value: [u16]) -> bool {
+    if value.len() == 0 || value.len() > 19 || value[0] == 48 { return false }
+    let maximum = "9223372036854775807"
+    let smaller = value.len() < 19
+    for i in 0..value.len() {
+        let unit = value[i].to_u32()
+        if unit < 48 || unit > 57 { return false }
+        if !smaller {
+            let limit = maximum.byte(i).to_u32()
+            if unit > limit { return false }
+            if unit < limit { smaller = true }
+        }
+    }
+    true
+}
+
+// SQLite row IDs must be positive canonical integers and strictly increase
+// across pages. Never join an unverified receipt ID to a recovery directory.
+// Mode 1 validates numeric identity fields, allowing negative timestamps.
+@export("migrationReceipt")
+pub fn migration_receipt(value: [u16], operation: u32, argument: u32) -> u32 {
+    if operation == 0 {
+        let n = argument.to_u64()
+        if n >= value.len() { return 0 }
+        let id = value[n..value.len()]
+        if !migration_id(id) { return 0 }
+        if n < id.len() { return 1 }
+        if n > id.len() { return 0 }
+        for i in 0..n {
+            if value[i] < id[i] { return 1 }
+            if value[i] > id[i] { return 0 }
+        }
+        return 0
+    }
+    if operation == 1 {
+        let start: u64 = 0
+        let fields: u32 = 0
+        for i in 0..(value.len() + 1) {
+            if i == value.len() || value[i] == 47 {
+                if i == start || i > start + 32 { return 0 }
+                fields += 1
+                start = i + 1
+            } else if fields == 3 && i == start && value[i] == 45 {
+                start += 1
+                if start == value.len() || value[start] == 45 { return 0 }
+            } else if value[i] < 48 || value[i] > 57 { return 0 }
+        }
+        return if fields == 4 { 1 } else { 0 }
+    }
+    0
+}
+
+test "Portable document selection excludes bare extensions and unrelated files" {
+    assert migration_path([120, 46, 74, 115, 111, 110], 3) == 1
+    assert migration_path([120, 47, 46, 106, 115, 111, 110], 3) == 0
+    assert migration_path([46, 120, 46, 106, 115, 111, 110], 3) == 1
+    assert migration_path([120, 46, 116, 120, 116], 3) == 0
+}
+
+test "Interrupted conflict publication and detached migration checks" {
+    assert migration_action(4, 1, 0, 0) == MOVE_SAVED
+    assert migration_action(4, 1, MOVE_SAVED, 1) == MOVE_PUBLISHED
+    assert migration_worker(4, 1, 4.0, 3.0, 9.0, 9.0) == 90
+    assert migration_worker(4, 1, 4.0, 4.0, 9.0, 8.0) == 90
+    assert migration_worker(4, 0, 4.0, 4.0, 9.0, 9.0) == 5
+    assert migration_signal(0, 2, 0, 0, 0, 600000.0) == 250
+    assert migration_signal(0, 1, 0, 0, 0, 600001.0) == 1
+    assert migration_signal(1, 1, 1, 0, 1, 0.0) == 2
+    assert migration_signal(2, 1, 1, 1, 0, 0.0) == 0
+}

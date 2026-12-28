@@ -1,0 +1,68 @@
+namespace rules
+
+// Discovery is separate from publication. Keep diagnostic addresses visible
+// to the host without using them as the default link or QR target.
+priv const LINK_CONNECTED: u32 = 1
+priv const LINK_DIRECT: u32 = 2
+priv const LINK_VPN: u32 = 4
+priv const LINK_LAN: u32 = 8
+priv const LINK_PROXY: u32 = 16
+priv const LINK_PUBLIC: u32 = 32
+priv const LINK_RESTART: u32 = 64
+priv const LINK_CONFIGURED: u32 = 128
+priv const LINK_ENABLED: u32 = 256
+priv const LINK_LAN_CORS: u32 = 512
+
+@export("remoteOffer")
+pub fn remote_offer(enabled: u32, restricted: u32, direct: u32, connected: u32,
+        served: u32, origin: u32, inactive: u32, published: u32) -> u32 {
+    let plan = 0u32
+    let online = connected != 0 || origin != 0
+    if online { plan += LINK_CONNECTED }
+    if direct != 0 {
+        plan += LINK_DIRECT
+        if restricted == 0 { plan += LINK_LAN }
+        if published == 0 { plan += LINK_LAN_CORS }
+    }
+    if enabled != 0 {
+        plan += LINK_ENABLED
+        if online && (direct != 0 || served != 0 || origin != 0) { plan += LINK_VPN }
+        if published != 0 && (served != 0 || origin != 0) { plan += LINK_RESTART }
+    }
+    if served != 0 { plan += LINK_CONFIGURED }
+    if restricted == 0 {
+        plan += LINK_PROXY
+        if inactive == 0 || served != 0 { plan += LINK_PUBLIC }
+    }
+    plan
+}
+
+@export("remoteShow")
+pub fn remote_show(offer: u32, prefer: u32, hide: u32, https: u32, proxy: u32,
+        secure_manual: u32, manual: u32, vpn: u32, local: u32) -> u32 {
+    let secure = offer & LINK_VPN != 0 && https != 0
+    let manual_lan = offer & LINK_LAN != 0 && manual != 0
+    let suppress = prefer != 0 && hide != 0 && (https != 0 || proxy != 0 || (offer & LINK_ENABLED != 0 && manual_lan && secure_manual != 0))
+    let plan: u32 = if suppress { 1 } else { 0 }
+    if offer & LINK_VPN != 0 && (vpn != 0 || https != 0) { plan += 2 }
+    if offer & LINK_LAN != 0 && (local != 0 || manual_lan) { plan += 4 }
+    if offer & LINK_ENABLED != 0 {
+        if secure { plan += 8 }
+        if !suppress && offer & LINK_DIRECT != 0 && vpn != 0 { plan += 16 }
+        if !suppress && offer & LINK_LAN != 0 && local != 0 { plan += 32 }
+        if manual_lan && (!suppress || secure_manual != 0) { plan += 64 }
+        if offer & LINK_PROXY != 0 && proxy != 0 { plan += 128 }
+    }
+    plan
+}
+
+test "Remote links exclude hidden and disabled addresses" {
+    let plan = remote_offer(1,0,1,0,0,0,0,0)
+    assert remote_show(plan,1,1,0,1,0,1,0,1) == 133
+    assert remote_show(plan,1,1,0,0,0,1,0,0) == 68
+    assert remote_show(plan,1,1,0,0,1,1,0,1) == 69
+    let restricted = remote_offer(1,1,1,1,0,0,0,1)
+    assert remote_show(restricted,1,1,1,0,0,1,1,1) == 11
+    let disabled = remote_offer(0,0,1,1,1,1,0,0)
+    assert remote_show(disabled,0,1,1,1,1,1,1,1) == 4
+}

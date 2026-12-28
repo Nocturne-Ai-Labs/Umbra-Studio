@@ -1,0 +1,288 @@
+namespace umbra
+
+// This is the history projection, not the live queue. In particular, an
+// interrupted ComfyUI submission is still in flight until drain is confirmed.
+@derive(std.Json)
+priv struct HistoryLivePrompt {
+    status: str
+    drained: bool = false
+    submitted: bool = false
+    started: bool = false
+    removed: bool = false
+    error: str = ""
+}
+
+priv fn history_live_status(prompt: HistoryLivePrompt) -> str {
+    if prompt.status == "interrupted" {
+        if prompt.drained { return "interrupted_confirmed" }
+        return if prompt.submitted { "running" } else { "submitting" }
+    }
+    if prompt.status == "canceled" && !prompt.removed && !prompt.started && !prompt.submitted
+        && prompt.error != "removed" && prompt.error != "clear_future" { return "unstarted" }
+    prompt.status.clone()
+}
+
+priv fn history_status_name(code: u8) -> str {
+    if code == 112 { return "pending" }
+    if code == 115 { return "submitting" }
+    if code == 114 { return "running" }
+    if code == 100 { return "completed" }
+    if code == 99 { return "canceled" }
+    if code == 105 { return "interrupted" }
+    if code == 107 { return "interrupted_confirmed" }
+    if code == 102 { return "failed" }
+    if code == 117 { return "unstarted" }
+    ""
+}
+
+priv fn history_status_code(status: str) -> str {
+    if status == "pending" { return "p" }
+    if status == "submitting" { return "s" }
+    if status == "running" { return "r" }
+    if status == "completed" { return "d" }
+    if status == "canceled" { return "c" }
+    if status == "interrupted" { return "i" }
+    if status == "interrupted_confirmed" { return "k" }
+    if status == "failed" { return "f" }
+    if status == "unstarted" { return "u" }
+    ""
+}
+
+priv fn history_queue_status(value: str) -> str {
+    let status = std.text.ascii_lower_str(value)
+    if status == "running" || status == "completed" || status == "canceled"
+        || status == "failed" || status == "interrupted" { return move status }
+    "queued"
+}
+
+// Unknown or partial codes have no reliable per-prompt resume count. Leave
+// that field absent so legacy clients can apply the original count fallback.
+priv fn history_resume(codes: str, count: u64, owned: bool) -> Option<u64> {
+    if codes.len() != count { return .None }
+    let n = 0u64
+    for i in 0..count {
+        let code = codes.byte(i)
+        // p, u, k are always safe. Only client-owned s, r, i can be replayed.
+        if code == 112 || code == 117 || code == 107 { n += 1 }
+        else if code == 115 || code == 114 || code == 105 {
+            if !owned { n += 1 }
+        } else if code != 100 && code != 99 && code != 102 { return .None }
+    }
+    .Some(n)
+}
+
+@derive(std.Json)
+priv struct HistoryState {
+    promptCount: u64
+    backendOwned: bool = false
+    updatedAt: f64 = 0.0
+    createdAt: f64 = 0.0
+    requestId: str = ""
+    status: str = ""
+    promptStatusCodes: Option<str> = .None
+    completed: u64 = 0
+    failed: u64 = 0
+    canceled: u64 = 0
+}
+
+@derive(std.Json)
+priv struct HistoryChange {
+    promptCount: u64
+    now: f64 = 0.0
+    previous: Option<HistoryState> = .None
+    status: Option<str> = .None
+    completed: Option<f64> = .None
+    failed: Option<f64> = .None
+    canceled: Option<f64> = .None
+    replaceStatuses: bool = false
+    codes: Option<str> = .None
+    statuses: Option<Vec<str>> = .None
+    live: Option<Vec<HistoryLivePrompt>> = .None
+    facts: Option<str> = .None
+    outputFolders: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct HistoryDerived {
+    promptCount: u64
+    updatedAt: f64
+    status: str
+    completed: u64 = 0
+    failed: u64 = 0
+    canceled: u64 = 0
+    promptStatusCodes: Option<str> = .None
+    outputFolders: Vec<str> = []
+}
+
+priv fn history_bounded(value: Option<f64>, count: u64, fallback: u64) -> u64 {
+    let .Some(n) = value else { return fallback }
+    std.f64.floor(std.num.clamp(n, 0.0, count.to_f64())).to_u64()
+}
+
+// The host preserves the state and six source flags. These bytes are
+// transient and are never stored in public history or on disk.
+priv fn history_apply_facts(mut row: HistoryDerived, facts: str, status: bool) {
+    if facts.len() % 2 != 0 { return }
+    let codes = ""
+    let valid = facts.len() / 2 == row.promptCount
+    for i in 0..facts.len() / 2 {
+        let kind = facts.byte(2 * i)
+        let encoded = facts.byte(2 * i + 1)
+        if encoded < 48 || encoded > 95 { valid = false; continue }
+        let flags = encoded - 48
+        let drained = flags / 8 % 2 == 1
+        if kind == 105 {
+            if status && !drained { row.status = "running" }
+            if drained { codes.push("k") }
+            else if flags % 2 == 1 { codes.push("r") }
+            else { codes.push("s") }
+        } else if kind == 99 {
+            if flags == 0 || flags == 8 { codes.push("u") }
+            else { codes.push("c") }
+        } else if flags != 0 { valid = false }
+        else if kind == 112 { codes.push("p") }
+        else if kind == 115 { codes.push("s") }
+        else if kind == 114 { codes.push("r") }
+        else if kind == 100 { codes.push("d") }
+        else if kind == 102 { codes.push("f") }
+        else { valid = false }
+    }
+    if valid { row.promptStatusCodes = .Some(move codes) }
+}
+
+priv fn history_codes(change: HistoryChange) -> Option<str> {
+    if change.live is .Some(prompts) {
+        if prompts.len() != change.promptCount { return .None }
+        let codes = ""
+        for prompt in prompts { codes.push(history_status_code(history_live_status(prompt))) }
+        if codes.len() == change.promptCount { return .Some(move codes) }
+        return .None
+    }
+    if change.statuses is .Some(statuses) {
+        if statuses.len() != change.promptCount { return .None }
+        let codes = ""
+        for status in statuses { codes.push(history_status_code(status)) }
+        if codes.len() == change.promptCount { return .Some(move codes) }
+        return .None
+    }
+    if change.codes is .Some(codes) && history_resume(codes, change.promptCount, true) is .Some(_) {
+        return .Some(codes.clone())
+    }
+    .None
+}
+
+priv fn history_derive(change: HistoryChange) -> HistoryDerived {
+    let count = change.promptCount
+    let row = HistoryDerived { promptCount: count, updatedAt: change.now, status: "queued" }
+    if change.previous is .Some(previous) {
+        row.updatedAt = std.num.max(change.now, previous.updatedAt + 1.0)
+        row.status = previous.status.clone()
+        row.completed = previous.completed
+        row.failed = previous.failed
+        row.canceled = previous.canceled
+        if !change.replaceStatuses && previous.promptCount == count {
+            row.promptStatusCodes = previous.promptStatusCodes.clone()
+        }
+    }
+    row.completed = history_bounded(change.completed, count, row.completed)
+    row.failed = history_bounded(change.failed, count, row.failed)
+    row.canceled = history_bounded(change.canceled, count, row.canceled)
+    if change.replaceStatuses && change.facts is .None { row.promptStatusCodes = history_codes(change) }
+    if change.status is .Some(status) {
+        row.status = history_queue_status(status)
+        if change.live is .Some(prompts) {
+            for prompt in prompts {
+                if prompt.status == "interrupted" && !prompt.drained { row.status = "running"; break }
+            }
+        }
+    }
+    if change.replaceStatuses && change.facts is .Some(facts) {
+        history_apply_facts(mut row, facts, change.status is .Some(_))
+    }
+    let seen: Set<str> = Set.new()
+    for folder in change.outputFolders {
+        if seen.contains(folder) { continue }
+        seen.insert(folder.clone())
+        row.outputFolders.push(folder.clone())
+        if row.outputFolders.len() == 200 { break }
+    }
+    move row
+}
+
+@derive(std.Json, Copy)
+priv struct HistoryProjection {
+    index: u64
+    stale: bool
+    @std.Json(omit_empty)
+    resumablePromptCount: Option<u64>
+}
+
+@derive(std.Json)
+priv struct HistoryBatch {
+    boot: f64
+    active: Vec<str>
+    items: Vec<HistoryState>
+}
+
+priv fn history_project(batch: HistoryBatch) -> str {
+    let active: Set<str> = Set.new()
+    for id in batch.active { let _added = active.insert(id.clone()) }
+    let rows: Vec<HistoryProjection> = []
+    for i in 0..batch.items.len() {
+        let item = batch.items[i]
+        let stale = item.backendOwned && item.updatedAt < batch.boot
+            && (item.status == "running" || item.status == "queued") && !active.contains(item.requestId)
+        let resume: Option<u64> = if item.promptStatusCodes is .Some(codes) { history_resume(codes, item.promptCount, item.backendOwned) } else { .None }
+        rows.push(HistoryProjection { index: i, stale: stale, resumablePromptCount: resume })
+    }
+    rows.sort_by { a, b =>
+        let left = batch.items[a.index]
+        let right = batch.items[b.index]
+        if left.updatedAt > right.updatedAt { .Less }
+        else if left.updatedAt < right.updatedAt { .Greater }
+        else if left.createdAt > right.createdAt { .Less }
+        else if left.createdAt < right.createdAt { .Greater }
+        else { a.index.cmp(b.index) }
+    }
+    std.json.encode(rows)
+}
+
+@derive(std.Json)
+priv struct HistoryDecode { promptCount: u64, codes: Option<str> = .None }
+
+priv fn queue_history_command(input: str) -> str {
+    let invalid = failure("request", "Invalid queue history projection.")
+    let action = std.json.Cursor.new(input).str_or("action", "") ?? { return invalid }
+    if action == "derive" {
+        let change = std.json.decode<HistoryChange>(input) ?? { return invalid }
+        return std.json.encode(history_derive(change))
+    }
+    if action == "project" {
+        let request = std.json.decode<HistoryBatch>(input) ?? { return invalid }
+        return history_project(request)
+    }
+    if action == "decode" {
+        let request = std.json.decode<HistoryDecode>(input) ?? { return invalid }
+        let .Some(codes) = request.codes else { return "null" }
+        if codes.len() != request.promptCount { return "null" }
+        let statuses: Vec<str> = []
+        for i in 0..codes.len() {
+            let status = history_status_name(codes.byte(i))
+            if status.is_empty() { return "null" }
+            statuses.push(move status)
+        }
+        return std.json.encode(statuses)
+    }
+    invalid
+}
+
+test "queue history codes preserve drain and legacy replay rules" {
+    let codes = "psrdcikfu"
+    for i in 0..codes.len() {
+        assert history_status_code(history_status_name(codes.byte(i))).byte(0) == codes.byte(i)
+    }
+    assert history_resume(codes, 9, true) == .Some(3)
+    assert history_resume(codes, 9, false) == .Some(6)
+    assert history_resume("p?", 2, false) == .None
+    assert history_resume("pp", 3, false) == .None
+}

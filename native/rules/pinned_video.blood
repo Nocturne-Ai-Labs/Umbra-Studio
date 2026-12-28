@@ -1,0 +1,36 @@
+namespace rules
+
+// Keep platform-specific basename, resolve and relative on the host.
+// Direct paths take precedence, even for externally configured ComfyUI.
+// Only history subfolders use portable separators.
+@export("pinnedVideoSource")
+pub fn pinned_video_source(mut path: [u16], kind: [u16], direct: u32, named: u32) -> u32 {
+    if direct != 0 { return 1 }
+    if named == 0 { return 0 }
+    for c in mut path { if c == 92 { c = 47 } }
+    if boot_path(kind,"temp") { return 3 }
+    if boot_path(kind,"input") { return 4 }
+    2
+}
+
+// -1 leaves non-video outputs alone. Zero requires a valid job ID.
+// Preserve case, filter before truncation and retain the original extension.
+// A caller can authorize stills for the separate image output route.
+@export("pinnedVideoLabel")
+pub fn pinned_video_label(mut id: [u16], tail: [u16], still: u32) -> i32 {
+    let video = dataset_suffix(tail,".mp4") || dataset_suffix(tail,".webm") || dataset_suffix(tail,".mov")
+        || dataset_suffix(tail,".mkv") || dataset_suffix(tail,".gif") || dataset_suffix(tail,".avi")
+        || dataset_suffix(tail,".m4v")
+    if !video && (still == 0 || !(dataset_suffix(tail,".png") || dataset_suffix(tail,".jpg")
+        || dataset_suffix(tail,".jpeg") || dataset_suffix(tail,".webp"))) { return -1 }
+    let count = 0u64
+    for i in 0..id.len() {
+        let c = id[i]
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 {
+            id[count] = c
+            count += 1
+            if count == 80 { break }
+        }
+    }
+    count.to_i32()
+}

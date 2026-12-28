@@ -1,0 +1,95 @@
+namespace rules
+
+// The status endpoint is synchronous and does not fetch metadata. Consume
+// one committed snapshot plus the current clock, never a DB handle or path.
+priv fn corpus_positive(n: f64) -> f64 {
+    if n > 0.0 && std.f64.is_finite(n) { n } else { 0.0 }
+}
+
+priv fn corpus_rounded(n: f64) -> f64 {
+    let floor = std.f64.floor(n)
+    if n - floor >= 0.5 { floor + 1.0 } else { floor }
+}
+
+priv const CORPUS_EMPTY: u32 = 1
+priv const CORPUS_RUNNING: u32 = 2
+priv const CORPUS_PAUSED: u32 = 3
+priv const CORPUS_DONE: u32 = 4
+priv const CORPUS_FAILED: u32 = 5
+
+@export("corpusStatus")
+pub fn corpus_status(mut fields: [f64], state: u32, all: u32, failed: u32, now: f64) -> u32 {
+    if fields.len() != 17 { return 0 }
+    // 0 target, 1 available, 2 checked, 3 indexed, 4 scanned, 5 score,
+    // 6 cursor, 7 requests, 8 batch, 9..11 run times, 12 bytes, 13 baseline.
+    let target = integer(fields[0],2000000.0,1.0,50000000.0)
+    fields[0] = target
+    fields[1] = integer(fields[1],0.0,0.0,50000000.0)
+    fields[2] = corpus_positive(fields[2])
+    fields[3] = integer(fields[3],0.0,0.0,MAX_SAFE)
+    fields[4] = integer(fields[4],fields[3],0.0,MAX_SAFE)
+    fields[5] = integer(fields[5],0.0,0.0,1000000.0)
+    fields[6] = corpus_positive(fields[6])
+    fields[7] = integer(fields[7],0.0,0.0,MAX_SAFE)
+    fields[8] = integer(fields[8],0.0,0.0,1200.0)
+    for i in 9..13 { fields[i] = corpus_positive(fields[i]) }
+    fields[13] = integer(fields[13],0.0,0.0,MAX_SAFE)
+
+    let progress = if all != 0 { fields[4] } else { fields[3] }
+    let effective = if failed != 0 { CORPUS_FAILED }
+        else if progress >= target && state != CORPUS_RUNNING && state != CORPUS_FAILED { CORPUS_DONE }
+        else if state != 0 { state }
+        else if fields[3] > 0.0 { CORPUS_PAUSED } else { CORPUS_EMPTY }
+
+    let end = if fields[11] > 0.0 { fields[11] } else { now }
+    let elapsed = if fields[9] > 0.0 { std.num.max(0.0,end-fields[9]) } else { 0.0 }
+    let rate = if elapsed > 0.0 { std.num.max(0.0,progress-fields[13])/elapsed } else { 0.0 }
+    fields[14] = elapsed
+    fields[15] = if effective == CORPUS_RUNNING && rate > 0.0 {
+        std.num.max(0.0,corpus_rounded((target-progress)/rate))
+    } else { -1.0 }
+    fields[16] = if effective == CORPUS_DONE { 100.0 }
+        else { std.num.min(100.0,corpus_rounded(progress/target*10000.0)/100.0) }
+    effective
+}
+
+@export("corpusRefresh")
+pub fn corpus_refresh(available: f64, checked: f64, now: f64) -> u32 {
+    if available == 0.0 || checked == 0.0 || now - checked >= 3600000.0 { 1 } else { 0 }
+}
+
+// A partial matrix is not a smaller matrix. Require a complete square
+// corresponding to the surviving normalized tag labels, ignoring extra cells.
+// Layout: four counters, ten tag counts, ten row lengths, 10x10 cells.
+@export("corpusMatrix")
+pub fn corpus_matrix(mut fields: [f64], count: u32, rows: u32) -> u32 {
+    if fields.len() != 124 || count == 0 || count > 10 || rows < count { return 0 }
+    for i in 0..count.to_u64() {
+        if !(fields[14 + i] >= count.to_f64()) { return 0 }
+    }
+    for counter in mut fields { counter = integer(counter,0.0,0.0,MAX_SAFE) }
+    count
+}
+
+// Classifiers use the same bit positions as the search index. The count
+// vector already uses either all or safe rows from a single catalog version.
+@export("forgeSummary")
+pub fn forge_summary(counts: [f64], explicit: u32, include: u32) -> u32 {
+    if counts.len() > 32 { return 0 }
+    let result: u32 = 0
+    for i in 0..counts.len() {
+        let bit = 1u32 << i.to_u32()
+        if counts[i] > 0.0 && (include != 0 || (bit & explicit) == 0) { result = result | bit }
+    }
+    result
+}
+
+// The native sampler has counted string bytes, escaping and punctuation.
+// Four JS numbers per row each require at most 32 bytes. Ask the host for
+// exact decimal lengths only when that upper bound straddles the limit.
+@export("forgeBudget")
+pub fn forge_budget(known: f64, rows: u32) -> u32 {
+    if !(known >= 0.0 && known <= 8388608.0) { return 0 }
+    if known + rows.to_f64()*128.0 <= 8388608.0 { return 1 }
+    2
+}

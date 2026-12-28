@@ -1,0 +1,921 @@
+namespace umbra
+
+// project.json is the publication point. Unlisted directories are never
+// scanned into a batch, including interrupted imports and detached originals.
+// A per-project lock protects only native read-modify-write operations.
+// No detector, image codec or Gallery callback runs while it is held.
+priv const REVIEW_DOCUMENT_LIMIT: u64 = 33554432
+
+@derive(std.Json)
+priv struct ReviewStaged { name: str, descriptor: str }
+
+@derive(std.Json)
+priv struct ReviewStoreRequest {
+    action: str, directory: str, id: str = "", item: str = "", name: str = "", event: str = ""
+    expected: std.json.Value = .Null
+    token: str = "", output: str = ""
+    change: std.json.Value = .Null
+    settings: std.json.Value = .Null
+    regionEnabled: std.json.Value = .Null
+    staged: Vec<ReviewStaged> = []
+    device: str = "", inode: str = ""
+}
+
+@derive(std.Json)
+priv struct ReviewStoreIndex { id: str, name: str, createdAt: f64, itemIds: Vec<str> }
+
+priv struct ReviewStoreSummary {
+    stamp: std.sys.Stat, updated: f64, approved: bool, text: str
+}
+
+priv struct ReviewStoreCache {
+    entries: Map<str, ReviewStoreSummary> = Map.new()
+    bytes: u64 = 0
+}
+
+priv fn review_store_invalid() -> str {
+    failure("forbidden", "Review path is outside its project storage.")
+}
+
+priv fn review_store_conflict() -> str {
+    failure("conflict", "This image changed in another session. Reload it before saving.")
+}
+
+priv fn review_store_damaged() -> str {
+    failure("damaged", "Review image does not match its storage.")
+}
+
+// Replace only named keys. Keep unknown fields and the original tokens for
+// brush coordinates, escaped strings and numbers outside binary64 precision.
+priv fn review_store_overlay(raw: [u8], patch: [u8]) -> Option<str> {
+    let fields = std.json.Cursor.new(patch)
+    let replaced: Set<str> = Set.new()
+    loop {
+        let field = (fields.next_field() ?? { return .None }) ?? { break }
+        if !replaced.insert(field.key_str() ?? { return .None }) { return .None }
+    }
+    let old = std.json.Cursor.new(raw)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    loop {
+        let field = (old.next_field() ?? { return .None }) ?? { break }
+        if replaced.contains(field.key_str() ?? { return .None }) { continue }
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str("\"")
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        out.push_bytes(field.value.raw() ?? { return .None })
+    }
+    if !replaced.is_empty() {
+        if out.len() > 1 { out.push_str(",") }
+        out.push_bytes(patch[1..patch.len()])
+    } else { out.push_str("}") }
+    .Some(out.to_str() ?? { return .None })
+}
+
+priv fn review_store_field(raw: [u8], key: str) -> Option<str> {
+    let field = std.json.Cursor.new(raw).field(key) ?? { return .None }
+    let bytes = field.raw() ?? { return .None }
+    .Some(std.text.from_utf8_slice(bytes) ?? { return .None })
+}
+
+priv fn review_store_unique(raw: [u8]) -> bool {
+    let fields = std.json.Cursor.new(raw)
+    let seen: Set<str> = Set.new()
+    loop {
+        let field = (fields.next_field() ?? { return false }) ?? { break }
+        if !seen.insert(field.key_str() ?? { return false }) { return false }
+    }
+    true
+}
+
+priv fn review_store_index(raw: [u8], id: str) -> Option<ReviewStoreIndex> {
+    if !review_store_unique(raw) { return .None }
+    let project = std.json.decode_bytes<ReviewStoreIndex>(raw) ?? { return .None }
+    if project.id != id || !json_one_document(raw) { return .None }
+    let seen: Set<str> = Set.new()
+    for item in project.itemIds {
+        if !rs_id(item) || !seen.insert(item.clone()) { return .None }
+    }
+    .Some(move project)
+}
+
+// Decode only policy and summary fields. Skip the potentially large
+// rectangles, brush point arrays and opaque top-level extensions.
+priv fn review_store_state(data: [u8]) -> Option<std.json.Value> {
+    let fields = std.json.Cursor.new(data)
+    let output: Vec<BrushField> = []
+    let seen: Set<str> = Set.new()
+    loop {
+        let field = (fields.next_field() ?? { return .None }) ?? { break }
+        let key = field.key_str() ?? { return .None }
+        if !seen.insert(key.clone()) { return .None }
+        if key != "id" && key != "name" && key != "width" && key != "height" && key != "revision"
+            && key != "editRevision" && key != "renderedEditRevision" && key != "status" && key != "error"
+            && key != "updatedAt" && key != "lastExport" && key != "sourceBytes" && key != "protectedMedia"
+            && key != "settings" && key != "sourceFile" && key != "previewFile" && key != "maskFile"
+            && key != "sourceHash" && key != "censored" && key != "regions" && key != "warnings" && key != "detectedCutoff" && key != "detectedCensorCutoff"
+            && key != "detectedPadding" && key != "detectedTargets" { continue }
+        let raw = field.value.raw() ?? { return .None }
+        // The host and the policy engine must see the same asset names,
+        // receipt path and settings even with escaped JSON keys.
+        if key == "regions" {
+            let rows = std.json.Cursor.new(raw)
+            loop {
+                let row = (rows.next_elem() ?? { return .None }) ?? { break }
+                if !review_store_unique(row.raw() ?? { return .None }) { return .None }
+            }
+        } else if (key == "settings" || key == "lastExport") && raw[0] == 123 && !review_store_unique(raw) {
+            return .None
+        }
+        let value = std.json.decode_bytes<std.json.Value>(raw) ?? { return .None }
+        output.push(BrushField { key: move key, value: move value })
+    }
+    if !json_one_document(data) { return .None }
+    .Some(brush_object(output))
+}
+
+priv fn review_store_validate(state: std.json.Value, id: str) -> str {
+    let damaged = review_store_damaged()
+    if canvas_literal(state, "id") != id || image_get(state, "revision", -1.0) < 0.0 { return damaged }
+    let unsafe_asset = failure("forbidden", "Invalid review asset.")
+    if !rf_asset_name(canvas_literal(state, "sourceFile")) { return unsafe_asset }
+    for field in ["previewFile", "maskFile"] {
+        if state.get_view(field) is .Some(value) {
+            let name = value.as_str() ?? { return damaged }
+            if !name.is_empty() && !rf_asset_name(name) { return unsafe_asset }
+        }
+    }
+    let .Some(.List { items }) = state.get_view("regions") else { return damaged }
+    for i in 0..items.len() {
+        let row = items.get(i)
+        if row.get_view("maskFile") is .Some(value) && !value.is_null() {
+            let name = value.as_str() ?? { return damaged }
+            if !name.is_empty() && !rf_asset_name(name) { return unsafe_asset }
+        }
+    }
+    ""
+}
+
+priv fn review_store_context(state: std.json.Value) -> std.json.Value {
+    let settings = state.get("settings") ?? .Null
+    let warnings = false
+    if state.get_view("warnings") is .Some(.List { items }) { warnings = items.len() > 0 }
+    let fields: Vec<BrushField> = [
+        brush_flag("failed", !canvas_literal(state, "error").is_empty()),
+        brush_flag("preview", !canvas_literal(state, "previewFile").is_empty()),
+        brush_flag("warnings", warnings)
+    ]
+    for key in ["autoDetect", "targets", "cutoff", "reviewThreshold", "padding"] {
+        rf_item_field(mut fields, settings, key)
+    }
+    for key in ["status", "editRevision", "renderedEditRevision", "detectedCutoff", "detectedCensorCutoff",
+        "detectedPadding", "detectedTargets", "regions"] { rf_item_field(mut fields, state, key) }
+    brush_object(fields)
+}
+
+priv fn review_store_summary(state: std.json.Value) -> Option<str> {
+    let policy = std.json.decode<ImageReview>(image_review(review_store_context(state))) ?? { return .None }
+    let fields: Vec<BrushField> = [brush_flag("needsDetection", policy.needsDetection)]
+    for key in ["id", "name", "width", "height", "revision", "editRevision", "renderedEditRevision", "status",
+        "error", "updatedAt", "lastExport", "sourceBytes", "protectedMedia"] { rf_item_field(mut fields, state, key) }
+    let attention = std.json.encode(policy.attention)
+    let patch = "{\"attention\":$attention}"
+    review_store_overlay(std.json.encode(brush_object(fields)), patch)
+}
+
+priv fn review_store_row(dir: str, id: str, mut cache: ReviewStoreCache) -> Option<ReviewStoreSummary> needs { std.sys.Fs } {
+    let root = std.path.join(dir, id)
+    let path = std.path.join(root, "state.json")
+    if (std.sys.Fs.lstat(root) ?? { return .None }).kind != .Dir { return .None }
+    let info = std.sys.Fs.lstat(path) ?? { return .None }
+    if info.kind != .File || info.len > REVIEW_DOCUMENT_LIMIT { return .None }
+    if cache.entries.get_view(path) is .Some(saved) && saved.stamp == info && info.file_id().is_some() {
+        return .Some(saved.to_owned())
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, REVIEW_DOCUMENT_LIMIT) ?? { return .None }
+    if (std.sys.Fs.lstat(path) ?? { return .None }) != info { return .None }
+    let state = review_store_state(data) ?? { return .None }
+    if !review_store_validate(state, id).is_empty() { return .None }
+    let row = ReviewStoreSummary {
+        stamp: info, updated: image_get(state, "updatedAt"), approved: canvas_literal(state, "status") == "approved",
+        text: review_store_summary(state) ?? { return .None }
+    }
+    let bytes = row.text.len() + path.len()
+    if bytes < 8388608 {
+        if cache.entries.len() >= 10000 || cache.bytes + bytes > 8388608 { cache = ReviewStoreCache {} }
+        cache.entries.insert(path.clone(), row.clone())
+        cache.bytes += bytes
+    }
+    .Some(move row)
+}
+
+priv fn review_store_collect(dir: str, project: ReviewStoreIndex, mut summary: RfProject, mut items: std.bytes.Bytes, list: bool,
+    mut cache: ReviewStoreCache) -> bool needs { std.sys.Fs } {
+    if !portable_directory_safe(dir) { return false }
+    summary.name = project.name.clone()
+    summary.createdAt = project.createdAt
+    summary.updatedAt = project.createdAt
+    for id in project.itemIds {
+        // A replacement between the stat and read is retried once.
+        let row = review_store_row(dir, id, mut cache) ?? (review_store_row(dir, id, mut cache) ?? { return false })
+        if !list {
+            if items.len() > 0 { items.push_str(",") }
+            items.push_str(row.text)
+            if items.len() > 67108000 { return false }
+        }
+        summary.updatedAt = std.num.max(summary.updatedAt, row.updated)
+        summary.itemCount += 1
+        if row.approved { summary.approvedCount += 1 }
+    }
+    true
+}
+
+priv fn review_store_project_error(dir: str, project: ReviewStoreIndex) -> str needs { std.sys.Fs } {
+    for key in project.itemIds {
+        let folder = std.path.join(dir, key)
+        if !portable_directory_safe(folder) || !portable_leaf(std.path.join(folder, "state.json")) {
+            return review_store_invalid()
+        }
+    }
+    review_store_damaged()
+}
+
+priv fn review_store_project(dir: str, project: ReviewStoreIndex, mut cache: ReviewStoreCache) -> Option<str> needs { std.sys.Fs } {
+    let summary = RfProject { id: project.id.clone(), name: "", createdAt: 0.0, updatedAt: 0.0 }
+    let rows = std.bytes.Bytes.new()
+    if !review_store_collect(dir, project, mut summary, mut rows, false, mut cache) { return .None }
+    let items = rows.to_str() ?? { return .None }
+    let name = std.json.encode(project.name)
+    let created = std.json.encode(summary.createdAt)
+    let updated = std.json.encode(summary.updatedAt)
+    let id = project.id
+    .Some("{\"id\":\"$id\",\"name\":$name,\"createdAt\":$created,\"updatedAt\":$updated,\"items\":[$items]}")
+}
+
+priv fn review_store_list(base: str, mut cache: ReviewStoreCache) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<RfProject> = []
+    let order: Vec<u64> = []
+    for entry in std.sys.Fs.list(base)? {
+        if entry.kind != .Dir || !rs_id(entry.name) { continue }
+        let root = std.path.join(base, entry.name)
+        let path = std.path.join(root, "project.json")
+        let dir = std.path.join(root, "items")
+        let short = canvas_limit(entry.name.clone(), 8)
+        let fallback = RfProject { id: entry.name.clone(), name: "Unavailable project ($short)", createdAt: 0.0, updatedAt: 0.0 }
+        let summary = fallback.clone()
+        let items = std.bytes.Bytes.new()
+        order.push(rows.len())
+        if portable_directory_safe(root)
+            && (try std.sys.Fs.read_regular_bounded_nofollow(path, REVIEW_DOCUMENT_LIMIT)) is .Ok(data)
+            && review_store_index(data, entry.name) is .Some(project)
+            && review_store_collect(dir, project, mut summary, mut items, true, mut cache) {
+            rows.push(move summary)
+        } else { rows.push(move fallback) }
+    }
+    order.sort_by { a, b =>
+        if rows[a].updatedAt == rows[b].updatedAt { a.cmp(b) } else { rows[b].updatedAt.cmp(rows[a].updatedAt) }
+    }
+    let sorted: Vec<RfProject> = []
+    for i in order { sorted.push(rows[i].clone()) }
+    std.json.encode(sorted)
+}
+
+// Include the identity as well as the digest. An external replacement with
+// the same revision and timestamp must not inherit a pending operation.
+priv fn review_store_token(data: [u8], info: std.sys.Stat) -> str {
+    let stamp = saved_queue_stamp(info)
+    let digest = std.enc.hex_32(std.crypto.sha256(data))
+    "$stamp/$digest"
+}
+
+priv fn review_store_gate(state: std.json.Value, expected: std.json.Value, event: str) -> str {
+    let policy = review_store_context(state)
+    let settings = image_settings(state.get("settings") ?? .Null)
+    let targets = std.json.decode<std.json.Value>(std.json.encode(settings.targets)) ?? .Null
+    json_replace_field(mut policy, "targets", move targets)
+    json_replace_field(mut policy, "event", .Str { value: event.clone() })
+    json_replace_field(mut policy, "expected", expected.clone())
+    json_replace_field(mut policy, "revision", state.get("revision") ?? .Null)
+    rf_gate(policy)
+}
+
+priv fn review_store_reply(data: str, state: std.json.Value, info: std.sys.Stat, floor: str = "0") -> str {
+    let token = review_store_token(data, info)
+    let settings = std.json.encode(image_settings(state.get("settings") ?? .Null))
+    "{\"item\":$data,\"settings\":$settings,\"token\":\"$token\",\"floor\":$floor}"
+}
+
+priv fn review_store_regions(raw: str, enabled: Vec<bool>, disable: bool) -> Option<str> {
+    let rows = std.json.Cursor.new(raw)
+    let result = std.bytes.Bytes.new()
+    result.push_str("[")
+    let i = 0u64
+    loop {
+        let row = (rows.next_elem() ?? { return .None }) ?? { break }
+        let value = if disable { false } else if i < enabled.len() { enabled[i] } else { return .None }
+        let patch = if value { r#"{"enabled":true}"# } else { r#"{"enabled":false}"# }
+        if i > 0 { result.push_str(",") }
+        result.push_str(review_store_overlay(row.raw() ?? { return .None }, patch) ?? { return .None })
+        i += 1
+    }
+    if !disable && i != enabled.len() { return .None }
+    result.push_str("]")
+    .Some(result.to_str() ?? { return .None })
+}
+
+priv fn review_store_transition(state: std.json.Value, change: std.json.Value) -> str needs { std.sys.Clock } {
+    let settings = image_settings(state.get("settings") ?? .Null)
+    let fields: Vec<BrushField> = [
+        brush_number("now", (std.sys.Clock.wall().ns.to_u64() / 1000000).to_f64()),
+        brush_number("cutoff", settings.cutoff), brush_number("padding", settings.padding)
+    ]
+    let targets = std.json.decode<std.json.Value>(std.json.encode(settings.targets)) ?? .Null
+    fields.push(BrushField { key: "targets", value: move targets })
+    for key in ["revision", "editRevision", "sourceFile", "lastExport"] { rf_item_field(mut fields, state, key) }
+    for key in ["event", "message", "floor", "maskFile", "previewFile", "censored", "unchanged", "path", "directory"] {
+        rf_item_field(mut fields, change, key)
+    }
+    rf_transition(brush_object(fields))
+}
+
+priv fn review_store_change(enabled: Vec<bool>, event: str, input: str, raw: str, transition: RfTransition) -> Option<str> {
+    let patch = std.json.encode(transition.patch)
+    if event == "edited" || transition.disable {
+        let stored = review_store_field(raw, "settings") ?? "{}"
+        if !stored.starts_with("{") { stored = "{}" }
+        let next = if transition.disable { r#"{"autoDetect":false}"# }
+            else { review_store_field(input, "settings") ?? { return .None } }
+        let settings = review_store_overlay(stored, next) ?? { return .None }
+        let rows = review_store_field(raw, "regions") ?? { return .None }
+        let regions = review_store_regions(rows, enabled, transition.disable) ?? { return .None }
+        let extra = "\"settings\":$settings,\"regions\":$regions"
+        if !transition.disable {
+            let rects = review_store_field(input, "rectangles") ?? { return .None }
+            let strokes = review_store_field(input, "strokes") ?? { return .None }
+            extra.push(",\"rectangles\":$rects,\"strokes\":$strokes")
+        }
+        patch = review_store_overlay(patch, "{$extra}") ?? { return .None }
+    } else if event == "detected" {
+        let regions = review_store_field(input, "regions") ?? { return .None }
+        let warnings = review_store_field(input, "warnings") ?? { return .None }
+        patch = review_store_overlay(patch, "{\"regions\":$regions,\"warnings\":$warnings}") ?? { return .None }
+    } else if event == "registered" {
+        let receipt = review_store_field(raw, "lastExport") ?? { return .None }
+        let saved = review_store_overlay(receipt, r#"{"registered":true}"#) ?? { return .None }
+        patch = review_store_overlay(patch, "{\"lastExport\":$saved}") ?? { return .None }
+    }
+    review_store_overlay(raw, patch)
+}
+
+priv fn review_store_assets(state: std.json.Value) -> Set<str> {
+    let keep: Set<str> = Set.new()
+    for key in ["previewFile", "maskFile", "sourceFile"] { keep.insert(canvas_literal(state, key)) }
+    if state.get_view("regions") is .Some(.List { items }) {
+        for i in 0..items.len() { keep.insert(canvas_literal(items.get(i), "maskFile")) }
+    }
+    move keep
+}
+
+// The host attests to the files it actually opened. Compare integer
+// fields as decimal strings so nanoseconds and file IDs retain precision.
+priv fn review_store_matches(info: std.sys.Stat, descriptor: str) -> bool {
+    if info.kind != .File || info.file_id().is_none() { return false }
+    let stamp = transfer_batch_stamp(info)
+    descriptor == "${stamp.device}/${stamp.inode}/${stamp.bytes}/${stamp.modified}"
+}
+
+// Never release staged files outside the project writer lock. A lost reply
+// may follow a durable commit, so consult membership and current references
+// first. Unknown files and replacements belong to someone else.
+priv fn review_store_release(req: ReviewStoreRequest, dir: str, state: std.json.Value) needs { std.sys.Fs } {
+    let importing = req.action == "rollback"
+    let keep: Set<str> = Set.new()
+    let current = review_store_assets(state)
+    for name in current.items_view() {
+        keep.insert(if std.os.windows() { std.text.ascii_lower_str(name) } else { name.clone() })
+    }
+    let parent = std.sys.Fs.lstat(dir) ?? { return }
+    if parent.kind != .Dir || parent.file_id().is_none() { return }
+    if importing && !review_store_stage_matches(req, dir) { return }
+    for entry in req.staged {
+        let name = entry.name
+        if !rf_asset_name(name) { continue }
+        if importing {
+            if name != "thumbnail.jpg" && !name.starts_with("source.") { continue }
+        } else if !rf_generated(name) { continue }
+        let key = if std.os.windows() { std.text.ascii_lower_str(name) } else { name.clone() }
+        if keep.contains(key) { continue }
+        let path = std.path.join(dir, name)
+        if !portable_directory_safe(dir) || (std.sys.Fs.lstat(dir) ?? { return }).file_id() != parent.file_id() { return }
+        if review_store_matches(std.sys.Fs.lstat(path) ?? { continue }, entry.descriptor) {
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+}
+
+// Remove only files referenced by the superseded state. A concurrent
+// detector may already have staged new files that are not in any state.
+priv fn review_store_cleanup(dir: str, before: std.json.Value, after: std.json.Value) needs { std.sys.Fs } {
+    let current = review_store_assets(after)
+    let keep: Set<str> = Set.new()
+    for name in current.items_view() {
+        keep.insert(if std.os.windows() { std.text.ascii_lower_str(name) } else { name.clone() })
+    }
+    let parent = std.sys.Fs.lstat(dir) ?? { return }
+    if parent.kind != .Dir || !portable_directory_safe(dir) { return }
+    let old = review_store_assets(before)
+    for file in old.items_view() {
+        let key = if std.os.windows() { std.text.ascii_lower_str(file) } else { file.clone() }
+        if keep.contains(key) || !rf_generated(file) { continue }
+        let path = std.path.join(dir, file)
+        let info = std.sys.Fs.lstat(path) ?? { continue }
+        if info.kind != .File || info.file_id().is_none() { continue }
+        if (std.sys.Fs.lstat(dir) ?? { return }).file_id() != parent.file_id() { return }
+        if (std.sys.Fs.lstat(path) ?? { continue }) == info { std.sys.Fs.remove(path) ?? () }
+    }
+}
+
+// Compare against the validated edit in serialization order, as the old
+// JSON.parse / JSON.stringify check did. Only legacy or changed arrays
+// need this walk. Never allocate a second tree of up to 200,000 points.
+priv fn review_store_same_value(saved: std.json.Cursor, edit: std.json.Cursor, depth: u64) -> bool {
+    if depth > 5 { return false }
+    let raw = edit.raw() ?? { return false }
+    if raw.is_empty() { return false }
+    let left = saved
+    let right = edit
+    if raw[0] == 91 {
+        loop {
+            let a = left.next_elem() ?? { return false }
+            let b = right.next_elem() ?? { return false }
+            let x = a ?? { return b.is_none() }
+            let y = b ?? { return false }
+            if !review_store_same_value(x, y, depth + 1) { return false }
+        }
+    }
+    if raw[0] == 123 {
+        loop {
+            let a = left.next_field() ?? { return false }
+            let b = right.next_field() ?? { return false }
+            let x = a ?? { return b.is_none() }
+            let y = b ?? { return false }
+            if (x.key_str() ?? { return false }) != (y.key_str() ?? { return false }) { return false }
+            if !review_store_same_value(x.value, y.value, depth + 1) { return false }
+        }
+    }
+    if raw[0] == 34 { return (saved.as_str() ?? { return false }) == (edit.as_str() ?? { return false }) }
+    if raw[0] == 116 || raw[0] == 102 {
+        let value = saved.raw() ?? { return false }
+        return !value.is_empty() && value[0] == raw[0]
+    }
+    (saved.as_f64() ?? { return false }) == (edit.as_f64() ?? { return false })
+}
+
+priv fn review_store_same_geometry(raw: str, input: str, key: str) -> bool {
+    let saved = review_store_field(raw, key) ?? { return false }
+    let edit = review_store_field(input, key) ?? { return false }
+    saved == edit || review_store_same_value(std.json.Cursor.new(saved), std.json.Cursor.new(edit), 0)
+}
+
+priv fn review_store_commit(dir: str, path: str, info: std.sys.Stat, body: str, state: std.json.Value, next: std.json.Value,
+    cleanup: bool) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !portable_directory_safe(dir) || std.sys.Fs.lstat(path)? != info { return .None }
+    std.sys.Fs.write_durable(path, body, .Stable)?
+    let saved = std.sys.Fs.lstat(path)?
+    if cleanup { review_store_cleanup(dir, state, next) }
+    .Some(saved)
+}
+
+priv fn review_store_edit(req: ReviewStoreRequest) -> bool {
+    req.action == "save" && canvas_literal(req.change, "event") == "edited"
+}
+
+priv struct ReviewExportFile {
+    path: str = ""
+    stamp: Option<std.sys.Stat> = .None
+    keep: bool = false
+}
+
+priv fn review_export_cleanup(file: ReviewExportFile) needs { std.sys.Fs } {
+    if file.keep || file.path.is_empty() || !file_task_safe(file.path) { return }
+    let stamp = file.stamp ?? { return }
+    if stamp.file_id().is_some() && copy_matches(file.path, stamp) { std.sys.Fs.remove(file.path) ?? () }
+}
+
+// Use the approved descriptor throughout. Hashing, copying, and reading
+// back the new file run outside the project lock on a separate worker.
+priv fn review_export_file(req: ReviewStoreRequest, dir: str, state: std.json.Value, mut file: ReviewExportFile)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let name = canvas_literal(state, "previewFile")
+    let source = std.path.join(dir, name)
+    let invalid = failure("request", "The approved preview is missing, empty, or exceeds the export size limit. Render it again before exporting.")
+    let changed = failure("request", "The approved preview changed during export. Review it again before exporting.")
+    if !rf_asset_name(name) || !portable_leaf(source) { return review_store_invalid() }
+    let before = std.sys.Fs.lstat(source) ?? { return invalid }
+    if before.kind != .File || before.len == 0 || before.len > 268435456 { return invalid }
+    let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close_quiet(move input) }
+    if std.sys.Fs.stat_fd(input)? != before { return changed }
+    let digest = pin_digest(input, before.len, input, false)?
+    if digest.is_empty() || !copy_matches(source, before) { return changed }
+    let fields: Vec<BrushField> = [brush_text("directory", req.output), brush_text("stem", req.name),
+        brush_flag("sourceMatches", digest == canvas_literal(state, "sourceHash"))]
+    for key in ["previewFile", "sourceFile", "censored", "lastExport", "editRevision"] {
+        rf_item_field(mut fields, state, key)
+    }
+    let result = rf_export(brush_object(fields))
+    let plan = std.json.decode<RfExport>(result) ?? { return result }
+    if !file_task_target(std.path.join_in(flavor, req.output, "export.png"), flavor)
+        || !portable_directory(req.output)? { return review_store_invalid() }
+    if plan.previous {
+        let last = canvas_literal(state.get("lastExport") ?? .Null, "path")
+        let leaf = std.path.file_name_in(flavor, last) ?? ""
+        if !leaf.is_empty() && last == std.path.join_in(flavor, req.output, leaf) && file_task_safe(last)
+            && (try std.sys.Fs.lstat(last)) is .Ok(old) && old.kind == .File && old.len == before.len
+            && (stable_file_digest(last, old) ?? "") == digest {
+            if !copy_matches(source, before) { return changed }
+            return "reuse"
+        }
+    }
+    let dot = std.text.rfind(name, ".") ?? { return invalid }
+    let ext = name[dot..name.len()].clone()
+    for sequence in 0..1000000 {
+        let suffix = if sequence == 0 { "" } else { "-$sequence" }
+        let path = std.path.join_in(flavor, req.output, "${plan.stem}$suffix$ext")
+        if !file_task_safe(path) { return review_store_invalid() }
+        let output = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 438u32) {
+            .Ok(fd) => move fd,
+            .Err(error) => {
+                if error.kind is .Exists { continue }
+                fail error
+            },
+        }
+        {
+            defer { std.sys.Fs.close_quiet(move output) }
+            let owner = std.sys.Fs.stat_fd(output)?
+            if owner.file_id().is_none() || owner.kind != .File || owner.len != 0 { return changed }
+            file.path = path.clone()
+            file.stamp = .Some(owner)
+            // A failed write may leave a partial prefix. Only claim the
+            // still-open file if its contents match the approved descriptor.
+            errdefer {
+                if (try std.sys.Fs.stat_fd(output)) is .Ok(partial) && migration_same_object(owner, partial)
+                    && partial.len > 0 && partial.len <= before.len && partial.nlink == 1
+                    && (try std.sys.Fs.stat_fd(input)) is .Ok(original) && original == before
+                    && (try pin_digest(output, partial.len, output, false)) is .Ok(prefix)
+                    && !prefix.is_empty() && prefix == (pin_digest(input, partial.len, input, false) ?? "")
+                    && copy_matches(path, partial) {
+                    file.stamp = .Some(partial)
+                }
+            }
+            let written = pin_digest(input, before.len, output, true)?
+            std.sys.Fs.set_times_fd(output, .At { value: before.modified }, .At { value: before.modified })?
+            std.sys.Fs.sync(output, .Stable)?
+            let complete = std.sys.Fs.stat_fd(output)?
+            if written != digest || complete.len != before.len || complete.nlink != 1 { return changed }
+            file.stamp = .Some(complete)
+        }
+        let created = file.stamp ?? { return changed }
+        let closed = std.sys.Fs.lstat(path)?
+        if !migration_same_object(created, closed) || closed.len != before.len || closed.nlink != 1 { return changed }
+        if stable_file_digest(path, closed)? != digest { return changed }
+        file.stamp = .Some(closed)
+        if !copy_matches(source, before) || std.sys.Fs.stat_fd(input)? != before { return changed }
+        return "receipt"
+    }
+    failure("request", "Could not reserve an export filename.")
+}
+
+priv fn review_store_item(req: ReviewStoreRequest, input: str, dir: str, index: str, original: std.sys.Stat) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "state.json")
+    if !portable_directory_safe(dir) || !portable_leaf(path) { return review_store_invalid() }
+    if !std.sys.Fs.exists(path)? { return failure("missing", "Review image not found.") }
+    let info = std.sys.Fs.lstat(path)?
+    if info.len > REVIEW_DOCUMENT_LIMIT { return failure("large", "The review image document exceeds the 32 MB limit.") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, REVIEW_DOCUMENT_LIMIT)?
+    if std.sys.Fs.lstat(path)? != info { return review_store_conflict() }
+    let state = review_store_state(data) ?? { return review_store_damaged() }
+    let problem = review_store_validate(state, req.item)
+    if !problem.is_empty() { return problem }
+    if req.action == "release" {
+        review_store_release(req, dir, state)
+        return "true"
+    }
+    if req.action == "asset" {
+        if req.name != "thumbnail.jpg" && !review_store_assets(state).contains(req.name) {
+            return failure("missing", "Review asset not found.")
+        }
+        if !portable_leaf(std.path.join(dir, req.name)) { return review_store_invalid() }
+        return "true"
+    }
+    let raw = data.to_str() ?? { return review_store_damaged() }
+    if req.action == "item" {
+        let floor = if req.event.is_empty() { "0" } else { review_store_gate(state, req.expected, req.event) }
+        if floor.starts_with("{") { return floor }
+        if req.event == "edit" {
+            // The host only needs the normalized overlay path and a snapshot
+            // token. Keep the old brush arrays off the host's event loop.
+            let token = review_store_token(data, info)
+            let settings = std.json.encode(image_settings(req.settings))
+            return "{\"token\":\"$token\",\"settings\":$settings}"
+        }
+        return review_store_reply(raw, state, info, floor)
+    }
+    let revision = image_get(state, "revision", -1.0)
+    if revision != (req.expected.as_f64() ?? -2.0) { return review_store_conflict() }
+    if req.action == "remove" { return "true" }
+    let event = if req.action == "export" { "receipt" } else { canvas_literal(req.change, "event") }
+    // Decisions depend only on this locked revision. External codec work
+    // and edits still require the original snapshot token.
+    if req.action == "decide" {
+        if event == "original" {
+            let source = std.path.join(dir, canvas_literal(state, "sourceFile"))
+            if !portable_leaf(source) { return review_store_invalid() }
+            if !std.sys.Fs.exists(source)? { return failure("missing", "Review asset not found.") }
+        } else if event != "approve" && event != "reject" {
+            return failure("request", "Invalid review decision.")
+        }
+    } else if req.token != review_store_token(data, info) { return review_store_conflict() }
+    if revision >= 9007199254740991.0 || event == "import" { return review_store_damaged() }
+    let gate = if event == "receipt" || event == "registered" { "export" } else if event == "rendered" { "render" }
+        else if event == "detected" { "detect" } else { event.clone() }
+    if gate == "approve" || gate == "export" || gate == "render" || gate == "detect" {
+        let decision = review_store_gate(state, req.expected, gate)
+        if decision.starts_with("{") { return decision }
+    }
+    let enabled: Vec<bool> = []
+    if event == "edited" {
+        let .Some(.List { items }) = state.get_view("regions") else { return review_store_damaged() }
+        let changed = false
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let old = (row.get("enabled") ?? .Null).as_bool() ?? { return review_store_damaged() }
+            let next = canvas_bool(req.regionEnabled, canvas_literal(row, "id"), old)
+            if next != old { changed = true }
+            enabled.push(next)
+        }
+        if !changed && std.json.encode(image_settings(state.get("settings") ?? .Null)) == std.json.encode(image_settings(req.settings))
+            && review_store_same_geometry(raw, input, "rectangles")
+            && review_store_same_geometry(raw, input, "strokes") {
+            if std.sys.Fs.lstat(index)? != original || std.sys.Fs.lstat(path)? != info { return review_store_conflict() }
+            return review_store_reply(raw, state, info)
+        }
+    }
+    let file = ReviewExportFile {}
+    defer { review_export_cleanup(file) }
+    let change = req.change.clone()
+    if req.action == "export" {
+        let outcome = review_export_file(req, dir, state, mut file)?
+        if outcome == "reuse" {
+            if std.sys.Fs.lstat(index)? != original || std.sys.Fs.lstat(path)? != info { return review_store_conflict() }
+            return review_store_reply(raw, state, info)
+        }
+        if outcome != "receipt" { return outcome }
+        change = brush_object([brush_text("event", "receipt"), brush_text("directory", req.output),
+            brush_text("path", file.path), brush_flag("unchanged", true)])
+    }
+    let result = review_store_transition(state, change)
+    let transition = std.json.decode<RfTransition>(result) ?? { return result }
+    let body = review_store_change(enabled, event, input, raw, transition) ?? { return review_store_damaged() }
+    if body.len() > REVIEW_DOCUMENT_LIMIT { return failure("large", "The review image document exceeds the 32 MB limit.") }
+    let next = review_store_state(body) ?? { return review_store_damaged() }
+    let invalid = review_store_validate(next, req.item)
+    if !invalid.is_empty() { return invalid }
+    let saved = if review_store_edit(req) || req.action == "export" {
+        // Prepare the edit optimistically. No-op edits never queue for a writer.
+        // A detach or another edit invalidates our snapshots before publication.
+        let id = req.id
+        if !portable_leaf(std.path.join(req.directory, ".write+$id.lock")) { return review_store_invalid() }
+        let lock = std.sys.Fs.lock_path_within(std.path.join(req.directory, "write+$id"), std.time.seconds(4)) ?? {
+            return failure("busy", "Review project storage is busy. Please retry.")
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        if !portable_directory_safe(dir) || std.sys.Fs.lstat(index)? != original { return review_store_conflict() }
+        if req.action == "export" {
+            let stamp = file.stamp ?? { return review_store_conflict() }
+            if !file_task_safe(file.path) || !copy_matches(file.path, stamp) || std.sys.Fs.lstat(path)? != info {
+                return review_store_conflict()
+            }
+            // If durable publication reports an ambiguous I/O error, retain
+            // the verified export. A committed receipt may already refer to it.
+            file.keep = true
+        }
+        let committed = review_store_commit(dir, path, info, body, state, next, transition.cleanup)?
+        if committed.is_none() { file.keep = false }
+        move committed
+    } else {
+        review_store_commit(dir, path, info, body, state, next, transition.cleanup)?
+    }
+    // Hash and serialize the committed edit after releasing its writer.
+    review_store_reply(body, next, saved ?? { return review_store_conflict() })
+}
+
+priv fn review_store_stage_matches(req: ReviewStoreRequest, dir: str) -> bool needs { std.sys.Fs } {
+    if !portable_directory_safe(dir) { return false }
+    let info = std.sys.Fs.lstat(dir) ?? { return false }
+    let stamp = transfer_batch_stamp(info)
+    info.kind == .Dir && stamp.device == req.device && stamp.inode == req.inode
+}
+
+priv fn review_store_attach(req: ReviewStoreRequest, input: str, dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "state.json")
+    if !review_store_stage_matches(req, dir) || !portable_leaf(path) { return review_store_invalid() }
+    if std.sys.Fs.exists(path)? { return review_store_conflict() }
+    let upload = review_store_field(input, "upload") ?? { return review_store_damaged() }
+    let change = brush_object([brush_text("event", "import")])
+    let transition = std.json.decode<RfTransition>(review_store_transition(.Null, change)) ?? { return review_store_damaged() }
+    let body = review_store_overlay(upload, std.json.encode(transition.patch)) ?? { return review_store_damaged() }
+    if body.len() > REVIEW_DOCUMENT_LIMIT { return failure("large", "The review image document exceeds the 32 MB limit.") }
+    let state = review_store_state(body) ?? { return review_store_damaged() }
+    let problem = review_store_validate(state, req.item)
+    if !problem.is_empty() { return problem }
+    let name = canvas_literal(state, "sourceFile")
+    let source = std.sys.Fs.lstat(std.path.join(dir, name))?
+    let thumbnail = std.sys.Fs.lstat(std.path.join(dir, "thumbnail.jpg"))?
+    if !name.starts_with("source.") || source.kind != .File || thumbnail.kind != .File { return review_store_invalid() }
+    if req.staged.len() != 2 || req.staged[0].name != name || req.staged[1].name != "thumbnail.jpg"
+        || !review_store_matches(source, req.staged[0].descriptor) || !review_store_matches(thumbnail, req.staged[1].descriptor)
+        || source.len == 0 || source.len > 268435456 || source.len.to_f64() != image_get(state, "sourceBytes") {
+        return failure("request", "Source changed during import. Retry once it has finished writing.")
+    }
+    std.sys.Fs.write_durable(path, body, .Stable)?
+    "true"
+}
+
+// The index must still be the original file before an uncommitted state
+// can be removed. An ambiguous commit is left intact for the next read.
+priv fn review_store_rollback(index: str, original: std.sys.Stat, path: str, staged: std.sys.Stat) needs { std.sys.Fs } {
+    if !portable_directory_safe(std.path.parent_in(std.path.host_flavor(), path) ?? "") { return }
+    if (std.sys.Fs.lstat(index) ?? { return }) != original { return }
+    if (std.sys.Fs.lstat(path) ?? { return }) != staged || staged.file_id().is_none() { return }
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn review_store_publish(dir: str, path: str, original: std.sys.Stat, body: str, project: ReviewStoreIndex,
+    mut cache: ReviewStoreCache, mut published: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reply = review_store_project(dir, project, mut cache) ?? { return review_store_project_error(dir, project) }
+    if reply.len() > 67108864 { return failure("large", "The review project exceeds the native response limit.") }
+    if !portable_directory_safe(dir) || std.sys.Fs.lstat(path)? != original { return review_store_conflict() }
+    std.sys.Fs.write_durable(path, body, .Stable)?
+    published = true
+    move reply
+}
+
+priv fn review_store_existing(req: ReviewStoreRequest, input: str, root: str, mut cache: ReviewStoreCache) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(root, "project.json")
+    let dir = std.path.join(root, "items")
+    if !portable_directory_safe(dir) || !portable_leaf(path) { return review_store_invalid() }
+    if !std.sys.Fs.exists(path)? { return failure("missing", "Review project not found.") }
+    let damaged = failure("damaged", "Review project does not match its storage.")
+    let original = std.sys.Fs.lstat(path)?
+    if original.len > REVIEW_DOCUMENT_LIMIT { return damaged }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, REVIEW_DOCUMENT_LIMIT)?
+    let project = review_store_index(raw, req.id) ?? { return damaged }
+    if req.action == "project" { return review_store_project(dir, project, mut cache) ?? review_store_project_error(dir, project) }
+    if req.action == "prepare" { return "true" }
+    let patch = ""
+    if req.action == "rename" {
+        let name = canvas_text(brush_object([brush_text("name", req.name)]), "name", 120)
+        if name.is_empty() { return failure("request", "Enter a project name.") }
+        project.name = move name
+        let text = std.json.encode(project.name)
+        patch = "{\"name\":$text}"
+    } else {
+        if !rs_id(req.item) { return failure("request", "Invalid review identifier.") }
+        let folder = std.path.join(dir, req.item)
+        let exists = project.itemIds.contains(req.item)
+        if req.action == "rollback" {
+            if exists || !review_store_stage_matches(req, folder) { return "false" }
+            let file = std.path.join(folder, "state.json")
+            if !portable_leaf(file) || std.sys.Fs.exists(file)? { return "false" }
+            review_store_release(req, folder, .Null)
+            if review_store_stage_matches(req, folder) { std.os.rmdir(folder) ?? () }
+            return "true"
+        }
+        if req.action == "attach" {
+            if exists { return review_store_conflict() }
+            project.itemIds.push(req.item.clone())
+        } else {
+            if !exists { return failure("missing", "Review image not found.") }
+            let result = review_store_item(req, input, folder, path, original)?
+            if req.action != "remove" || result != "true" { return result }
+            // Removal detaches the item, never its original files or receipts.
+            let remaining: Vec<str> = []
+            for key in project.itemIds { if key != req.item { remaining.push(key.clone()) } }
+            project.itemIds = move remaining
+        }
+        let ids = std.json.encode(project.itemIds)
+        patch = "{\"itemIds\":$ids}"
+    }
+    let body = review_store_overlay(raw, patch) ?? { return damaged }
+    if body.len() > REVIEW_DOCUMENT_LIMIT { return failure("large", "The review project index exceeds the 32 MB limit.") }
+    let published = false
+    if req.action != "attach" { return review_store_publish(dir, path, original, body, project, mut cache, mut published)? }
+    let folder = std.path.join(dir, req.item)
+    let result = review_store_attach(req, input, folder)?
+    if result != "true" { return result }
+    let state = std.path.join(folder, "state.json")
+    let staged = std.sys.Fs.lstat(state)?
+    let reply = review_store_publish(dir, path, original, body, project, mut cache, mut published) ?? failure("io", "Could not save the review project.")
+    if !published { review_store_rollback(path, original, state, staged) }
+    move reply
+}
+
+priv fn review_store_run(req: ReviewStoreRequest, input: str, mut cache: ReviewStoreCache) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let base = req.directory
+    if !std.path.OsPath.from_str(base).is_absolute() || !base.ends_with("/User/UmbraUI/CensorReviews")
+        || base.contains("/../") || base.contains("/./") || base.contains("\0") || !portable_directory_safe(base) {
+        return review_store_invalid()
+    }
+    if req.action == "create" || req.action == "list" {
+        if !portable_directory(base)? { return review_store_invalid() }
+        if req.action == "list" { return review_store_list(base, mut cache)? }
+    }
+    if req.action == "asset" && !rf_asset_name(req.name) { return failure("request", "Invalid review asset.") }
+    if !rs_id(req.id) { return failure("request", "Invalid review identifier.") }
+    let root = std.path.join(base, req.id)
+    if req.action == "project" || req.action == "item" || req.action == "prepare" || req.action == "asset" || req.action == "export" || review_store_edit(req) {
+        return review_store_existing(req, input, root, mut cache)?
+    }
+    if req.action != "rename" && req.action != "remove" && req.action != "create" && req.action != "attach"
+        && req.action != "save" && req.action != "rollback" && req.action != "decide" && req.action != "release" { return failure("request", "Invalid review action.") }
+    if !std.sys.Fs.exists(base)? { return failure("missing", "Review project not found.") }
+    let id = req.id
+    if !portable_leaf(std.path.join(base, ".write+$id.lock")) { return review_store_invalid() }
+    let lock = std.sys.Fs.lock_path_within(std.path.join(base, "write+$id"), std.time.seconds(4)) ?? {
+        return failure("busy", "Review project storage is busy. Please retry.")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if req.action != "create" { return review_store_existing(req, input, root, mut cache)? }
+    if !portable_directory_safe(root) { return review_store_invalid() }
+    if std.sys.Fs.exists(root)? { return review_store_conflict() }
+    let dir = std.path.join(root, "items")
+    if !portable_directory(dir)? { return review_store_invalid() }
+    let path = std.path.join(root, "project.json")
+    if !portable_leaf(path) || std.sys.Fs.exists(path)? { return review_store_conflict() }
+    let name = canvas_text(brush_object([brush_text("name", req.name)]), "name", 120, "Censor review")
+    let project = ReviewStoreIndex {
+        id: id.clone(), name: move name, itemIds: [], createdAt: (std.sys.Clock.wall().ns.to_u64() / 1000000).to_f64()
+    }
+    let reply = review_store_project(dir, project, mut cache) ?? { return review_store_damaged() }
+    std.sys.Fs.write_durable(path, std.json.encode(project), .Stable)?
+    move reply
+}
+
+priv fn review_store_request(input: str, mut cache: ReviewStoreCache) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let req = std.json.decode<ReviewStoreRequest>(input) ?? { return failure("request", "Invalid review request.") }
+    if std.os.windows() { req.directory = req.directory.replace("\\", "/") }
+    if review_store_edit(req) {
+        // Validate and compact up to 200,000 points before taking the
+        // project writer lock. Only the canonical geometry reaches save.
+        let invalid = failure("request", "Invalid mask edits.")
+        let geometry = review_store_field(input, "geometry") ?? { return invalid }
+        let edits = review_project_command(geometry)
+        if review_store_field(edits, "error").is_some() { return edits }
+        if review_store_field(edits, "strokes").is_none() { return invalid }
+        let settings = std.json.encode(image_settings(req.settings))
+        let body = review_store_overlay(edits, "{\"settings\":$settings}") ?? { return invalid }
+        return review_store_run(req, body, mut cache) ?? failure("io", "Could not access review project files.")
+    }
+    review_store_run(req, input, mut cache) ?? failure("io", "Could not access review project files.")
+}
+
+priv fn review_store_command(input: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let cache = ReviewStoreCache {}
+    review_store_request(input, mut cache)
+}
+
+priv fn serve_review_store() -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let cache = ReviewStoreCache {}
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(review_store_request(line, mut cache))?
+    }
+}
+
+test "review store patches escaped fields without rewriting opaque numbers" {
+    let raw = r#"{"na\u006de":"old","extension":{"n":900719925474099312345,"f":1.4001000}}"#
+    let next = review_store_overlay(raw, r#"{"name":"new"}"#) ?? ""
+    assert next == r#"{"extension":{"n":900719925474099312345,"f":1.4001000},"name":"new"}"#
+}
+
+test "review store rejects duplicate and nonportable memberships" {
+    let id = "00000000-0000-0000-0000-000000000000"
+    let header = "{\"id\":\"$id\",\"name\":\"review\",\"createdAt\":1,"
+    assert review_store_index("$header\"itemIds\":[\"$id\",\"$id\"]}", id).is_none()
+    assert review_store_index("$header\"itemIds\":[\"../other\"]}", id).is_none()
+}
+
+
+test "review geometry compares decoded values without coercing scalar types" {
+    let saved = r#"{"strokes":[{"i\u0064":"\u0061","points":[[-0, 1e-1]],"erase":false}]}"#
+    let edit = r#"{"strokes":[{"id":"a","points":[[0,0.1]],"erase":false}]}"#
+    assert review_store_same_geometry(saved, edit, "strokes")
+    assert !review_store_same_geometry(saved.replace("1e-1", "0.2"), edit, "strokes")
+    assert !review_store_same_geometry(saved.replace("1e-1", "\"0.1\""), edit, "strokes")
+    assert !review_store_same_geometry(saved.replace("false", "true"), edit, "strokes")
+}

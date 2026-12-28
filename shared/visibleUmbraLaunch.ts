@@ -18,7 +18,7 @@ export function visibleUmbraLaunchScript(runtimeRoot: string, command: string, a
 }
 
 /** The helper stays hidden; the explicitly requested Studio terminal is visible. */
-export function launchVisibleWindowsUmbra(options: { runtimeRoot: string; command: string; args: string[]; port: number; host?: string; relaunch?: boolean }) {
+export function launchVisibleWindowsUmbra(options: { runtimeRoot: string; command: string; args: string[]; port: number; host?: string; relaunch?: boolean; attempt?: string }) {
   const runtimeRoot = resolve(options.runtimeRoot);
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
     visibleUmbraLaunchScript(runtimeRoot, options.command, options.args)], {
@@ -26,7 +26,7 @@ export function launchVisibleWindowsUmbra(options: { runtimeRoot: string; comman
     env: { ...process.env, UMBRA_ROOT: runtimeRoot, UMBRA_PORT: String(options.port),
       UMBRA_HOST: options.host || '127.0.0.1', UMBRA_TERMINAL_MODE: 'visible',
       UMBRA_TERMINAL_CHILD: '1', UMBRA_LAUNCHER_IN_TERMINAL: '1', UMBRA_PAUSE_ON_EXIT: '0',
-      ...(options.relaunch ? { UMBRA_UPDATER_RELAUNCH: '1' } : {}) },
+      ...(options.relaunch ? { UMBRA_UPDATER_RELAUNCH: '1', UMBRA_RELAUNCH_ATTEMPT: options.attempt || '' } : {}) },
   });
   const pid = Number(String(result.stdout || '').trim());
   if (result.status !== 0 || !Number.isInteger(pid) || pid <= 0) {

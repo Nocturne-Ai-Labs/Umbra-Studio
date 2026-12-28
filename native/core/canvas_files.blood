@@ -1,0 +1,344 @@
+namespace umbra
+
+// Inpaint v1–v19 is a different portable format from CanvasProjects. The
+// editor owns revision (undo can move it backwards). Compare actual saved
+// bytes to detect concurrent changes while binary uploads are in flight.
+priv const INPAINT_LIMIT: u64 = 33554432
+priv const INPAINT_PREFIX: str = "umbra-project-asset:"
+
+@derive(std.Json)
+priv struct InpaintRequest {
+    directory: str
+    action: str
+    id: str = ""
+    key: str = ""
+    name: str = ""
+    expected: str = ""
+}
+
+@derive(std.Json)
+priv struct InpaintAsset { imageUrl: str = "" }
+
+@derive(std.Json)
+priv struct InpaintLayer {
+    id: str = ""
+    kind: str = ""
+    maskLayerId: str = ""
+    purpose: str = ""
+    method: str = ""
+    visible: bool = true
+    asset: InpaintAsset = InpaintAsset {}
+}
+
+@derive(std.Json)
+priv struct InpaintStage { id: str = "", createdAt: u64 = 0, asset: InpaintAsset = InpaintAsset {} }
+
+@derive(std.Json)
+priv struct InpaintDocument {
+    id: str = ""
+    version: u64 = 1
+    name: str = ""
+    revision: u64 = 0
+    updatedAt: u64 = 0
+    width: u64
+    height: u64
+    layers: Vec<InpaintLayer> = []
+    staging: Vec<InpaintStage> = []
+    previewStageId: str = ""
+}
+
+@derive(std.Json)
+priv struct InpaintPoint { id: str, name: str, createdAt: u64, project: InpaintDocument }
+
+@derive(std.Json)
+priv struct InpaintSummary {
+    id: str
+    name: str
+    thumbnailUrl: str
+    width: u64
+    height: u64
+    layerCount: u64
+    stagingCount: u64
+    updatedAt: u64
+}
+
+@derive(std.Json)
+priv struct InpaintPointSummary {
+    id: str
+    name: str
+    createdAt: u64
+    revision: u64
+    layerCount: u64
+    stagingCount: u64
+}
+
+priv fn inpaint_id(text: str) -> bool {
+    workspace_token(text) && text.len() <= 120 && !text.ends_with(".")
+}
+
+priv fn inpaint_valid(doc: InpaintDocument, id: str) -> bool {
+    (doc.id.is_empty() || doc.id == id) && doc.version <= 19 && doc.revision <= WORKSPACE_LAST_REVISION
+        && doc.width > 0 && doc.height > 0 && doc.width <= 16384 && doc.height <= 16384 && doc.width * doc.height <= 67108864
+}
+
+// Match the editor's removal of legacy regional guidance and orphaned
+// reference masks without materializing brush strokes, curves or history.
+priv fn inpaint_summary(doc: InpaintDocument, id: str) -> InpaintSummary {
+    let discarded: Set<str> = Set.new()
+    let referenced: Set<str> = Set.new()
+    for layer in doc.layers {
+        let mask = std.text.trim(layer.maskLayerId)
+        if mask.is_empty() { continue }
+        if layer.kind == "regional_guidance" { discarded.insert(move mask) }
+        else if layer.kind != "reference" || layer.method == "ip_adapter" { referenced.insert(move mask) }
+    }
+    let count = 0u64
+    let first = ""
+    let visible = ""
+    for layer in doc.layers {
+        if layer.kind == "regional_guidance" { continue }
+        if layer.kind == "mask" && (discarded.contains(std.text.trim(layer.id))
+            || layer.purpose == "reference" && !referenced.contains(layer.id)) { continue }
+        count += 1
+        if layer.kind != "raster" || layer.asset.imageUrl.is_empty() { continue }
+        if first.is_empty() { first = layer.asset.imageUrl.clone() }
+        if layer.visible { visible = layer.asset.imageUrl.clone() }
+    }
+    let recent = ""
+    let stamp = 0u64
+    let preview = ""
+    let target = std.text.trim(doc.previewStageId)
+    for stage in doc.staging {
+        if stage.asset.imageUrl.is_empty() { continue }
+        if !target.is_empty() && stage.id == target { preview = stage.asset.imageUrl.clone(); break }
+        if recent.is_empty() || stage.createdAt > stamp { recent = stage.asset.imageUrl.clone(); stamp = stage.createdAt }
+    }
+    let url = if !preview.is_empty() { move preview } else if !visible.is_empty() { move visible }
+        else if !recent.is_empty() { move recent } else { move first }
+    let filename = std.text.strip_prefix(url, INPAINT_PREFIX) ?? ""
+    let thumb = if workspace_image(filename) { "/api/umbra-ui/inpaint/projects/$id/assets/$filename?thumb=1" } else { "" }
+    InpaintSummary {
+        id: id.clone(), name: if doc.name.is_empty() { id.clone() } else { doc.name.clone() },
+        thumbnailUrl: move thumb, width: doc.width, height: doc.height, layerCount: count,
+        stagingCount: doc.staging.len(), updatedAt: doc.updatedAt
+    }
+}
+
+priv fn inpaint_index(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<InpaintSummary> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .Dir || !inpaint_id(entry.name) { continue }
+        let root = std.path.join(dir, entry.name)
+        if !portable_directory_safe(root) { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, "project.json"), INPAINT_LIMIT) ?? { continue }
+        let doc = std.json.decode_bytes<InpaintDocument>(data) ?? { continue }
+        if inpaint_valid(doc, entry.name) { rows.push(inpaint_summary(doc, entry.name)) }
+    }
+    std.json.encode(rows)
+}
+
+priv fn inpaint_point_row(point: InpaintPoint) -> InpaintPointSummary {
+    let doc = point.project
+    InpaintPointSummary { id: point.id.clone(), name: point.name.clone(), createdAt: point.createdAt,
+        revision: doc.revision, layerCount: inpaint_summary(doc, doc.id).layerCount, stagingCount: doc.staging.len() }
+}
+
+priv fn inpaint_point(data: [u8], id: str, key: str) -> Option<InpaintPoint> {
+    let point = std.json.decode_bytes<InpaintPoint>(data) ?? { return .None }
+    if point.id != key || !inpaint_valid(point.project, id) { return .None }
+    .Some(move point)
+}
+
+priv fn inpaint_points(dir: str, id: str) -> Vec<InpaintPointSummary> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<InpaintPointSummary> = []
+    if !std.sys.Fs.exists(dir)? { return move rows }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .File { continue }
+        let key = std.text.strip_suffix(entry.name, ".json") ?? { continue }
+        if !inpaint_id(key) { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, entry.name), INPAINT_LIMIT) ?? { continue }
+        let point = inpaint_point(data, id, key) ?? { continue }
+        rows.push(inpaint_point_row(point))
+    }
+    move rows
+}
+
+priv fn inpaint_point_operation(req: InpaintRequest, dir: str, project: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let invalid = failure("request", "Invalid or unsupported Inpaint restore point.")
+    if !portable_directory_safe(dir) || !inpaint_id(req.key) { return invalid }
+    let key = req.key
+    let path = std.path.join(dir, "$key.json")
+    if !portable_leaf(path) { return invalid }
+    if req.action == "add-point" {
+        if !std.sys.Fs.exists(project)? { return failure("missing", "Save the canvas project before creating a restore point.") }
+        if !portable_directory(dir)? || std.sys.Fs.exists(path)? || !preset_fits(req.name, 160) { return invalid }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(project, INPAINT_LIMIT) ?? { return invalid }
+        if !json_one_document(data) { return invalid }
+        let raw = data.to_str() ?? { return invalid }
+        let name = std.json.encode(req.name)
+        let stamp = std.sys.Clock.wall().ns.to_u64() / 1000000
+        let body = "{\"id\":\"$key\",\"name\":$name,\"createdAt\":$stamp,\"project\":$raw}"
+        if body.len() > INPAINT_LIMIT { return failure("large", "The restore point exceeds the 32 MB limit.") }
+        let point = inpaint_point(body, req.id, key) ?? { return invalid }
+        std.sys.Fs.write_durable(path, body, .Stable)?
+        let rows = inpaint_points(dir, req.id)?
+        if rows.len() > 50 {
+            rows.sort_by { a, b =>
+                if a.createdAt != b.createdAt { b.createdAt.cmp(a.createdAt) } else { a.id.cmp(b.id) }
+            }
+            for i in 50..rows.len() {
+                let old = rows[i].id
+                let source = std.path.join(dir, "$old.json")
+                let saved = std.sys.Fs.read_regular_bounded_nofollow(source, INPAINT_LIMIT) ?? { continue }
+                if inpaint_point(saved, req.id, old) is .Some(_) { std.sys.Fs.remove(source)? }
+            }
+        }
+        return std.json.encode(inpaint_point_row(point))
+    }
+    if !std.sys.Fs.exists(path)? { return "null" }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, INPAINT_LIMIT) ?? { return invalid }
+    if inpaint_point(data, req.id, key) is .None { return invalid }
+    if req.action == "remove-point" {
+        std.sys.Fs.remove(path)?
+        return "true"
+    }
+    let body = data.to_str() ?? { return invalid }
+    "{\"point\":$body}"
+}
+
+// Include extension fields, pending masks and nested stage records. Never
+// collect orphaned images if even one snapshot cannot be inspected.
+priv fn inpaint_references(value: std.json.Value, mut keep: Set<str>, assets: str) -> bool needs { std.sys.Fs } {
+    if value is .Object { values, .. } {
+        for i in 0..values.len() {
+            if !inpaint_references(values.get(i), mut keep, assets) { return false }
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() {
+            if !inpaint_references(items.get(i), mut keep, assets) { return false }
+        }
+    } else if value.as_str_view() is .Some(url) {
+        let name = std.text.strip_prefix(url, INPAINT_PREFIX) ?? { return true }
+        if !workspace_image(name) { return false }
+        let token = if std.os.windows() { std.text.ascii_lower_str(name) } else { name.clone() }
+        if !assets.is_empty() && !keep.contains(token) && !workspace_size(std.path.join(assets, name), 268435456) { return false }
+        keep.insert(move token)
+    }
+    true
+}
+
+priv fn inpaint_collect(dir: str, assets: str, id: str, mut keep: Set<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !portable_directory_safe(dir) || !portable_directory_safe(assets) { return false }
+    if std.sys.Fs.exists(dir)? {
+        for entry in std.sys.Fs.list(dir)? {
+            if !canvas_recovery_target(entry.name, false).is_empty() { return false }
+            let key = std.text.strip_suffix(entry.name, ".json") ?? { continue }
+            if entry.kind != .File || !inpaint_id(key) { return false }
+            let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, entry.name), INPAINT_LIMIT)?
+            if inpaint_point(data, id, key) is .None { return false }
+            let root = std.json.decode_bytes<std.json.Value>(data) ?? { return false }
+            if !inpaint_references(root, mut keep, "") { return false }
+        }
+    }
+    if !std.sys.Fs.exists(assets)? { return true }
+    for entry in std.sys.Fs.list(assets)? {
+        if entry.kind != .File || !workspace_image(entry.name) { continue }
+        let token = if std.os.windows() { std.text.ascii_lower_str(entry.name) } else { entry.name.clone() }
+        if keep.contains(token) { continue }
+        std.sys.Fs.remove(std.path.join(assets, entry.name))?
+    }
+    true
+}
+
+priv fn inpaint_project(req: InpaintRequest, root: str, input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, "project.json")
+    let assets = std.path.join(root, "assets")
+    let points = std.path.join(root, "snapshots")
+    let invalid = failure("request", "Invalid or unsupported Inpaint project. The original was preserved.")
+    let etag = ""
+    if std.sys.Fs.exists(path)? {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, INPAINT_LIMIT) ?? { return invalid }
+        let doc = std.json.decode_bytes<InpaintDocument>(data) ?? { return invalid }
+        if !inpaint_valid(doc, req.id) { return invalid }
+        etag = std.enc.hex_32(std.crypto.sha256(data))
+        if req.action == "read" {
+            let body = data.to_str() ?? { return invalid }
+            return "{\"etag\":\"$etag\",\"project\":$body}"
+        }
+    } else if req.action == "read" { return "null" }
+    if etag.is_empty() && canvas_has_backup(root, false)? {
+        return failure("conflict", "Inpaint recovery is incomplete. The project backups were preserved.")
+    }
+    if req.expected != etag {
+        return failure("conflict", "This Inpaint project changed elsewhere. Reload it before saving again.")
+    }
+    let data = (std.json.Cursor.new(input).field("project") ?? { return invalid }).raw() ?? { return invalid }
+    if data.len() > INPAINT_LIMIT { return failure("large", "The Inpaint project document exceeds the 32 MB limit.") }
+    let doc = std.json.decode_bytes<InpaintDocument>(data) ?? { return invalid }
+    if !inpaint_valid(doc, req.id) || doc.version != 19 || doc.id != req.id { return invalid }
+    let keep: Set<str> = Set.new()
+    let value = std.json.decode_bytes<std.json.Value>(data) ?? { return invalid }
+    if req.action == "save" && !portable_directory(assets)? { return invalid }
+    if !portable_directory_safe(assets) || !inpaint_references(value, mut keep, assets) {
+        return failure("request", "An Inpaint image asset is missing or invalid. Reload the saved project before saving again.")
+    }
+    std.sys.Fs.write_durable(path, data, .Stable)?
+    // A cleanup failure cannot invalidate an already acknowledged save.
+    if req.action == "save" && (canvas_has_backup(root, false) ?? true) { return "false" }
+    if req.action == "save" { return std.json.encode(inpaint_collect(points, assets, req.id, mut keep) ?? false) }
+    "true"
+}
+
+priv fn inpaint_run(req: InpaintRequest, input: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let base = req.directory
+    let invalid = failure("forbidden", "Invalid or redirected Inpaint project path.")
+    if !std.path.OsPath.from_str(base).is_absolute() || !base.ends_with("/UmbraUI/InpaintProjects")
+        || base.contains("/../") || base.contains("/./") || base.contains("\0") || !portable_directory_safe(base) { return invalid }
+    if req.action == "init" { return if portable_directory(base)? { "true" } else { invalid } }
+    if req.action == "recover" { return canvas_recover_projects(base, false)? }
+    if req.action == "list" { return inpaint_index(base)? }
+    if !inpaint_id(req.id) { return invalid }
+    if req.action == "plan-save" || req.action == "plan-restore" { return canvas_save_plan(input, false) }
+    let root = std.path.join(base, req.id)
+    let assets = std.path.join(root, "assets")
+    let points = std.path.join(root, "snapshots")
+    let path = std.path.join(root, "project.json")
+    if !portable_directory_safe(root) || !portable_leaf(path) { return invalid }
+    if req.action == "asset" {
+        if !portable_directory_safe(assets) || !workspace_image(req.key) { return "null" }
+        let info = std.sys.Fs.lstat(std.path.join(assets, req.key)) ?? { return "null" }
+        return if info.kind == .File && info.len <= 268435456 { std.json.encode(info.len) } else { "null" }
+    }
+    if req.action == "read" {
+        if !portable_directory_safe(assets) { return invalid }
+        return inpaint_project(req, root, input)?
+    }
+    if req.action == "points" {
+        if !portable_directory_safe(points) { return invalid }
+        return std.json.encode(inpaint_points(points, req.id)?)
+    }
+    if req.action == "point" { return inpaint_point_operation(req, points, path)? }
+    if req.action != "add-point" && req.action != "remove-point" && req.action != "save" && req.action != "restore" && req.action != "delete" { return invalid }
+    if !std.sys.Fs.exists(root)? {
+        if req.action == "remove-point" || req.action == "delete" { return "null" }
+        if req.action == "add-point" { return failure("missing", "Save the canvas project before creating a restore point.") }
+    }
+    let guard = canvas_lock(base, req.id) ?? {
+        return failure("busy", "Inpaint project storage is busy. Please retry.")
+    }
+    defer std.sys.Fs.Lock.release(move guard)
+    if !portable_directory_safe(root) || !portable_leaf(path) { return invalid }
+    if req.action == "delete" {
+        if std.sys.Fs.exists(root)? { std.sys.Fs.remove_tree(root)? }
+        return "true"
+    }
+    if !portable_directory(root)? { return invalid }
+    if req.action == "add-point" || req.action == "remove-point" { return inpaint_point_operation(req, points, path)? }
+    inpaint_project(req, root, input)?
+}
+
+priv fn canvas_files_command(input: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let req = std.json.decode<InpaintRequest>(input) ?? { return failure("request", "Invalid Inpaint storage request.") }
+    if std.os.windows() { req.directory = req.directory.replace("\\", "/") }
+    inpaint_run(req, input) ?? failure("io", "Could not access Inpaint project files.")
+}

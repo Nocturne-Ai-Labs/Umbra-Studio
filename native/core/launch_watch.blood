@@ -1,0 +1,60 @@
+namespace umbra
+
+// A launch observation never authorizes a signal. The visible terminal
+// may not be the launcher PID, and PIDs can be reused between observations.
+@derive(std.Json)
+priv struct LaunchObservation {
+    processState: str
+    health: str
+    ready: bool
+    server: u64
+    parent: u64
+    expectedServer: u64
+    expectedParent: u64
+    attempt: str
+    expectedAttempt: str
+    slow: bool
+}
+
+priv fn launch_decision(item: LaunchObservation) -> str {
+    if item.processState == "canceled" { return "cancel" }
+    if item.health == "foreign" { return "refuse" }
+    if item.health == "owned" && item.ready {
+        if item.server == 0 || item.parent == 0 || item.server == item.parent { return "refuse" }
+        if item.expectedServer != 0 {
+            if item.server != item.expectedServer || item.parent != item.expectedParent { return "refuse" }
+        } else if item.expectedAttempt.is_empty() || item.expectedAttempt != item.attempt {
+            return "refuse"
+        }
+        if item.processState != "running" { return "refuse" }
+        return "ready"
+    }
+    if item.processState == "exited" && item.health == "absent" { return "retry" }
+    if item.processState != "running" { return "refuse" }
+    if item.slow { return "warn" }
+    "wait"
+}
+
+priv fn launch_watch_command(input: str) -> str {
+    let observation = std.json.decode<LaunchObservation>(input) ?? { return failure("request", "Invalid launch observation.") }
+    std.json.encode(launch_decision(observation))
+}
+
+test "elapsed time is never evidence of a stopped launcher" {
+    let facts = LaunchObservation { processState: "running", health: "absent", ready: false,
+        server: 0, parent: 0, expectedServer: 0, expectedParent: 0, attempt: "", expectedAttempt: "first", slow: true }
+    assert launch_decision(facts) == "warn"
+    facts.processState = "exited"
+    assert launch_decision(facts) == "retry"
+    facts.health = "unknown"
+    assert launch_decision(facts) == "refuse"
+    facts.processState = "running"
+    facts.health = "owned"
+    facts.ready = true
+    facts.server = 12
+    facts.parent = 11
+    facts.attempt = "other"
+    assert launch_decision(facts) == "refuse"
+    facts.attempt = "first"
+    assert launch_decision(facts) == "ready"
+}

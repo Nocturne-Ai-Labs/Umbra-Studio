@@ -1,0 +1,203 @@
+namespace umbra
+
+// The owning process keeps the authorized name inventory and its ICU order.
+// This cursor pins ordinals and (only for the filesystem worker) the stat or
+// provisional position that determined order. The database is not held open.
+@derive(std.Json)
+priv struct GalleryListingRequest {
+    action: str
+    id: str = ""
+    now: u64 = 0
+    cursor: u64 = 0
+    limit: u64 = 0
+    worker: bool = false
+    fast: bool = false
+    plan: Option<GalleryPageRequest> = .None
+    parents: Vec<u64> = []
+    ranks: Vec<u64> = []
+    boundaries: Vec<bool> = []
+}
+
+priv struct ListingIndex {
+    id: str
+    touched: u64
+    count: u64
+    descending: bool
+    created: bool
+    fast: bool
+    dated: bool
+    scanned: u64 = 0
+    order: Vec<u64> = []
+    stats: Vec<FsFileInfo> = []
+    positions: Vec<i64> = []
+}
+
+@derive(std.Json)
+priv struct ListingWindow {
+    indices: Vec<u64> = []
+    input: Vec<u64> = []
+    stats: Vec<FsFileInfo> = []
+    positions: Vec<i64> = []
+    total: u64
+    nextCursor: Option<u64> = .None
+}
+
+priv fn listing_total(index: ListingIndex) -> u64 {
+    if index.fast { return index.count }
+    if index.dated { return index.stats.len() }
+    index.order.len()
+}
+
+priv fn listing_window(index: ListingIndex, cursor: u64, limit: u64) -> str {
+    if index.dated && index.scanned != index.count { return failure("conflict", "Incomplete Gallery listing.") }
+    let total = listing_total(index)
+    let result = ListingWindow { total: total }
+    let start = std.num.min(cursor, total)
+    let end = if limit == 0 { total } else { start + std.num.min(limit, total - start) }
+    if end < total { result.nextCursor = .Some(end) }
+    for i in start..end {
+        let slot = if index.fast {
+            if index.descending { total - 1 - i } else { i }
+        } else if index.dated {
+            result.stats.push(index.stats[i])
+            index.stats[i].index
+        } else { index.order[i] }
+        result.indices.push(slot)
+        if !index.positions.is_empty() { result.positions.push(index.positions[slot]) }
+    }
+    // For Gallery writes, allocate any new custom positions in insertion
+    // order even when the requested presentation order runs backwards.
+    if !index.fast && !index.dated && index.positions.is_empty() {
+        result.input = result.indices.clone()
+        result.input.sort_by { a, b => a.cmp(b) }
+    }
+    std.json.encode(result)
+}
+
+priv fn listing_dates(mut index: ListingIndex, req: GalleryListingRequest) -> str needs { FsInfo } {
+    let plan = req.plan ?? { return failure("request", "Missing dates.") }
+    if !index.dated || req.cursor != index.scanned || plan.names.len() > 512 || plan.names.is_empty()
+        || index.scanned + plan.names.len() > index.count || plan.directory.contains("\0")
+        || !std.path.is_abs_in(std.path.host_flavor(), plan.directory) {
+        return failure("conflict", "Invalid Gallery date range.")
+    }
+    let fields: Vec<i64> = [0, 0, 0, 0]
+    for name in plan.names {
+        if !gallery_child_name(name) { return failure("request", "Invalid Gallery child name.") }
+        let status = FsInfo.info(std.path.join_in(std.path.host_flavor(), plan.directory, name), mut fields)
+        if status < 0 { return failure("io", "Could not inspect Gallery media.") }
+        if status == 1 { index.stats.push(fs_details(index.scanned, fields)) }
+        index.scanned += 1
+    }
+    if index.scanned == index.count {
+        fs_order_dates(mut index.stats, index.created, index.descending)
+    }
+    std.json.encode(index.stats.len())
+}
+
+priv fn listing_drop_prefix(mut slots: Vec<ListingIndex>, count: u64) {
+    if count == 0 { return }
+    slots.reverse()
+    slots.truncate(slots.len() - count)
+    slots.reverse()
+}
+
+priv fn listing_open(mut slots: Vec<ListingIndex>, req: GalleryListingRequest) -> str {
+    let plan = req.plan ?? { return failure("request", "Missing listing plan.") }
+    if plan.count > 4000000 || req.id.is_empty() || (req.fast && plan.sortBy != "name") {
+        return failure("request", "Invalid Gallery listing plan.")
+    }
+    let dated = req.worker && (plan.sortBy == "created" || plan.sortBy == "modified")
+    let index = ListingIndex { id: req.id.clone(), count: plan.count, touched: req.now,
+        descending: plan.descending, created: plan.sortBy == "created", fast: req.fast, dated: dated }
+    if !dated && !req.fast {
+        index.order = gallery_page_order(plan) ?? { return failure("request", "Invalid Gallery order.") }
+        if req.worker && plan.sortBy == "custom" {
+            for key in plan.keys {
+                index.positions.push(key ?? { return failure("request", "Missing provisional position.") })
+            }
+        }
+    }
+    // The host caches at most eight cursors. Allow additional builds in
+    // flight, with a hard cap even if a host disappears mid-request.
+    let units = plan.count * (if dated { 4u64 } else { 2u64 })
+    for entry in slots { units += entry.count * (if entry.dated { 4u64 } else { 2u64 }) }
+    let drop = 0u64
+    for entry in slots {
+        if slots.len() - drop < 24 && units <= 16000000 { break }
+        units -= entry.count * (if entry.dated { 4u64 } else { 2u64 })
+        drop += 1
+    }
+    listing_drop_prefix(mut slots, drop)
+    let total = listing_total(index)
+    slots.push(move index)
+    std.json.encode(total)
+}
+
+@derive(std.Json, Copy)
+priv struct OrderedBranch { index: u64, hasChildren: bool }
+
+priv fn listing_tree(req: GalleryListingRequest) -> str {
+    let n = req.parents.len()
+    if n != req.ranks.len() || n != req.boundaries.len() { return failure("request", "Invalid Gallery tree.") }
+    let branches: Vec<OrderedBranch> = []
+    for i in 0..n {
+        let parent = req.parents[i]
+        if parent > i { return failure("request", "Invalid Gallery parent.") }
+        if parent > 0 { branches[parent - 1].hasChildren = true }
+        branches.push(OrderedBranch { index: i, hasChildren: req.boundaries[i] })
+    }
+    // Parents precede children in the original native traversal. Grouping
+    // by original parent number therefore leaves each owner available.
+    branches.sort_by { left, right =>
+        let a = left.index
+        let b = right.index
+        if req.parents[a] != req.parents[b] { req.parents[a].cmp(req.parents[b]) }
+        else if req.ranks[a] != req.ranks[b] { req.ranks[a].cmp(req.ranks[b]) }
+        else { a.cmp(b) }
+    }
+    std.json.encode(branches)
+}
+
+// Ordered path joins run on interned IDs in the listing WASM module.
+priv fn listing_step(mut slots: Vec<ListingIndex>, line: str) -> str needs { FsInfo } {
+    let req = std.json.decode<GalleryListingRequest>(line) ?? { return failure("request", "Invalid Gallery listing request.") }
+    if req.action == "tree" { return listing_tree(req) }
+    let expired = 0u64
+    for entry in slots {
+        if req.now < entry.touched || req.now - entry.touched < 120000 { break }
+        expired += 1
+    }
+    listing_drop_prefix(mut slots, expired)
+    if req.action == "open" { return listing_open(mut slots, req) }
+    for i in 0..slots.len() {
+        if slots[i].id != req.id { continue }
+        let index = slots.remove(i) ?? { break }
+        if req.action == "release" { return "true" }
+        let result = if req.action == "dates" { listing_dates(mut index, req) }
+            else if req.action == "page" { listing_window(index, req.cursor, req.limit) }
+            else { failure("request", "Unknown Gallery listing operation.") }
+        index.touched = req.now
+        slots.push(move index)
+        return move result
+    }
+    if req.action == "release" { return "false" }
+    failure("conflict", "Gallery listing expired. Refresh the folder to retry.")
+}
+
+priv fn serve_gallery_listing() -> u8 needs { std.sys.Stdio, FsInfo } fails { std.sys.IoError } {
+    let slots: Vec<ListingIndex> = []
+    loop {
+        let line = read_session_request()? ?? { return 0 }
+        write_session_reply(listing_step(mut slots, line))?
+    }
+}
+
+test "Gallery cursor counts examined positions, isolates media and preserves hydration order" {
+    let index = ListingIndex { id: "a", touched: 1, count: 4, descending: true, created: false,
+        fast: false, dated: false, order: [3, 1, 2, 0] }
+    let first = std.json.decode<ListingWindow>(listing_window(index, 0, 2))?
+    assert first.indices == [3, 1] && first.input == [1, 3] && (first.nextCursor ?? 0) == 2
+    let end = std.json.decode<ListingWindow>(listing_window(index, 4, 3))?
+    assert end.total == 4 && end.indices.is_empty() && end.nextCursor.is_none()
+}
