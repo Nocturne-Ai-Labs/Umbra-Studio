@@ -3,7 +3,7 @@
 ## v0.92.0-Blood-Rewrite - 2026-12-28
 
 > [!WARNING]
-> **0.92.000-Blood_Rewrite requires a fresh install.** Do not use the in-app updater or extract the ZIP over your existing installation. **Back up both `User` and `Tools` before migrating.** Migration moves them out of the old installation, leaving it incomplete.
+> **0.92.000-Blood_Rewrite requires a fresh install.** Do not use the in-app updater or extract the ZIP over your existing installation. **Back up both `User` and `Tools` before migrating.** You must transfer both folders manually before the first launch.
 
 ### TL;DR - Setup After Updating
 
@@ -15,9 +15,9 @@
 
 1. Finish active jobs. Close Umbra Studio, ComfyUI, Fizgig and AI Toolkit. Make a separate backup of your existing `User` and `Tools` folders, including your models and outputs. Keep that backup until you have checked the new installation.
 2. Download the **Fresh-Install** ZIP for your platform. Extract the entire archive to a new, empty location outside the old installation. Leave the old launchers, `resources` and `Runtime` behind.
-3. Launch the new copy with `UmbraStudio.bat` on Windows or `./start-umbra.sh` on Linux. Returning users should choose **Migrate a previous build** → **Choose previous build** and select the old **Umbra Studio** folder containing both `User` and `Tools`. Confirm the detected folders, then choose **Migrate and restart**. First-time users can select **Start fresh**.
-4. Keep the migration page open until Studio reconnects. A move across drives can take longer and needs enough free space for both folders. Studio downloads a fresh copy of Umbra-Nodes for managed ComfyUI. Keep internet access available.
-5. Verify your settings, gallery, models and tools before deleting anything. If a tool needs repair, open `UmbraSetup.bat` on Windows or `./umbra-setup.sh` on Linux. Restart ComfyUI after node changes. If migration fails, keep both installations and your backups intact.
+3. **Returning users** — Before opening Studio or Setup, copy the old `User` and `Tools` folders into the new `Umbra Studio` folder. Merge them with the supplied folders. Check that you have `Umbra Studio/User/Config` and your tools directly under `Umbra Studio/Tools`. Avoid nested folders such as `User/User`. Setup does not transfer these files for you. First-time users can skip this step.
+4. Check any shortcuts, symbolic links or junctions that point into the old installation. If tools report missing Python environments, use **Advanced → Tools** in `UmbraSetup.bat` on Windows or `./umbra-setup.sh` on Linux to repair them. This can download dependencies again. Restart ComfyUI after changing its environment or nodes.
+5. Launch the new copy with `UmbraStudio.bat` on Windows or `./start-umbra.sh` on Linux. Verify your settings, gallery, models and tools before removing the old copy. If migration fails, keep both installations and your backup intact.
 
 ### What changed
 

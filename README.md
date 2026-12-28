@@ -1,7 +1,7 @@
 # Umbra Studio
 
 > [!WARNING]
-> **0.92.000-Blood_Rewrite requires a fresh install.** Do not use the in-app updater or extract the ZIP over your existing installation. **Back up both `User` and `Tools` before migrating.** Migration moves them out of the old installation, leaving it incomplete.
+> **0.92.000-Blood_Rewrite requires a fresh install.** Do not use the in-app updater or extract the ZIP over your existing installation. **Back up both `User` and `Tools` before migrating.** You must transfer both folders manually before the first launch.
 > [Follow the migration steps before launching the new build.](CHANGELOG.md)
 
 ![Umbra Studio](.github/assets/umbra-studio-banner.png)
@@ -251,8 +251,7 @@ install Bun separately.
 v0.22.0 is a one-time manual migration boundary for older Windows EXE builds.
 Close Umbra Studio and its managed tools, extract the new BAT package, then move
 only the old `User` and `Tools` folders into the new `Umbra Studio` folder. Do
-not copy the old `UmbraStudio.exe`. Once migrated, Umbra Setup > Updates can install
-future BAT releases normally while preserving `User` and `Tools`.
+not copy the old `UmbraStudio.exe`. For the Blood rewrite, follow the fresh installation instructions at the top of this page.
 
 Linux releases start from `start-umbra.sh`. Users should not need to clone the
 repository or install Bun.
